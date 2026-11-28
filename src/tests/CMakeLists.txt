@@ -104,3 +104,11 @@ add_executable(version-gate-tests core/version_gate.cpp)
 target_include_directories(version-gate-tests PRIVATE ..)
 target_link_libraries(version-gate-tests PRIVATE Catch2::Catch2WithMain)
 add_test(NAME version-gate-tests COMMAND version-gate-tests)
+
+# The window flags of the borderless fullscreen window (header only; Qt's flag types).
+if (ENABLE_QT)
+    add_executable(borderless-window-tests yuzu/borderless_window.cpp)
+    target_include_directories(borderless-window-tests PRIVATE ..)
+    target_link_libraries(borderless-window-tests PRIVATE Qt6::Core Catch2::Catch2WithMain)
+    add_test(NAME borderless-window-tests COMMAND borderless-window-tests)
+endif()

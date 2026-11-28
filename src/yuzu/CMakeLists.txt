@@ -38,6 +38,7 @@ add_executable(yuzu
     applets/qt_web_browser.cpp
     applets/qt_web_browser.h
     applets/qt_web_browser_scripts.h
+    borderless_window.h
     bootmanager.cpp
     bootmanager.h
     configuration/configuration_shared.cpp

@@ -22,6 +22,7 @@
 
 #include "common/fs/ryujinx_compat.h"
 #include "main_window.h"
+#include "yuzu/borderless_window.h"
 #include "yuzu/control_trace.h"
 #include "network/network.h"
 #include "qt_common/discord/discord.h"
@@ -3302,7 +3303,7 @@ void MainWindow::ShowFullscreen() {
             return;
         }
         window->hide();
-        window->setWindowFlags(window->windowFlags() | Qt::FramelessWindowHint);
+        window->setWindowFlags(BorderlessWindow::FullscreenFlags(window->windowFlags()));
         const auto screen_geometry = GuessCurrentScreen(window)->geometry();
         const int extra_height = ControlServer::BackgroundMode() ? 0 : 1;
         window->setGeometry(screen_geometry.x(), screen_geometry.y(), screen_geometry.width(),
@@ -3333,7 +3334,7 @@ void MainWindow::HideFullscreen() {
             restoreGeometry(UISettings::values.geometry);
         } else {
             hide();
-            setWindowFlags(windowFlags() & ~Qt::FramelessWindowHint);
+            setWindowFlags(BorderlessWindow::WindowedFlags(windowFlags()));
             restoreGeometry(UISettings::values.geometry);
             if (!ControlServer::BackgroundMode()) {
                 raise();
@@ -3349,7 +3350,7 @@ void MainWindow::HideFullscreen() {
             render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
         } else {
             render_window->hide();
-            render_window->setWindowFlags(windowFlags() & ~Qt::FramelessWindowHint);
+            render_window->setWindowFlags(BorderlessWindow::WindowedFlags(windowFlags()));
             render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
             if (!ControlServer::BackgroundMode()) {
                 render_window->raise();

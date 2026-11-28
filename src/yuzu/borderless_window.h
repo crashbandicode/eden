@@ -18,14 +18,23 @@ inline constexpr bool HostMaximizesOnShow = false;
 
 /// Window flags of the borderless fullscreen window made from a window with `flags`.
 [[nodiscard]] inline Qt::WindowFlags FullscreenFlags(
-    Qt::WindowFlags flags, [[maybe_unused]] bool host_maximizes_on_show = HostMaximizesOnShow) {
-    return flags | Qt::FramelessWindowHint;
+    Qt::WindowFlags flags, bool host_maximizes_on_show = HostMaximizesOnShow) {
+    flags |= Qt::FramelessWindowHint;
+    if (host_maximizes_on_show) {
+        flags &= ~Qt::WindowFlags{Qt::WindowMaximizeButtonHint};
+    }
+    return flags;
 }
 
-/// Window flags of that window when it leaves fullscreen.
+/// Window flags of that window when it leaves fullscreen. Eden's main and render windows have
+/// a maximize button, so it comes back where FullscreenFlags took it away.
 [[nodiscard]] inline Qt::WindowFlags WindowedFlags(
-    Qt::WindowFlags flags, [[maybe_unused]] bool host_maximizes_on_show = HostMaximizesOnShow) {
-    return flags & ~Qt::FramelessWindowHint;
+    Qt::WindowFlags flags, bool host_maximizes_on_show = HostMaximizesOnShow) {
+    flags &= ~Qt::WindowFlags{Qt::FramelessWindowHint};
+    if (host_maximizes_on_show) {
+        flags |= Qt::WindowMaximizeButtonHint;
+    }
+    return flags;
 }
 
 } // namespace BorderlessWindow

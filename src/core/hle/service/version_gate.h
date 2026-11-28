@@ -19,12 +19,16 @@ constexpr u32 MakeVersionGate(std::tuple<u32, u32, u32> since,
 }
 
 /// Whether a command with `gate` is available on the installed firmware. `firmware` returns the
-/// installed version (members major, minor, micro).
+/// installed version (members major, minor, micro). It reads the system NAND, and every guest
+/// service request comes through here: it is called only for a gated command, and then once.
 template <typename Firmware>
 [[nodiscard]] bool VersionGateAllows(u32 gate, Firmware&& firmware) {
-    u32 const c_maj = firmware().major;
-    u32 const c_min = firmware().minor;
-    u32 const c_pat = firmware().micro;
+    if (gate == 0)
+        return true;
+    auto const version = firmware();
+    u32 const c_maj = version.major;
+    u32 const c_min = version.minor;
+    u32 const c_pat = version.micro;
     u32 const cg = (c_pat << 0) | (c_min << 4) | (c_maj << 8);
     u32 const sg = (gate >> 16) & 0xffff;
     u32 const ug = gate & 0xffff;

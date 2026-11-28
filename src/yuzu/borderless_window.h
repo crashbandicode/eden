@@ -27,14 +27,25 @@ inline constexpr bool HostMaximizesOnShow = false;
 }
 
 /// Window flags of that window when it leaves fullscreen. Eden's main and render windows have
-/// a maximize button, so it comes back where FullscreenFlags took it away.
+/// a maximize button, so it comes back where FullscreenFlags took it away. `pinned_to_bottom`
+/// says whether the windowed window stays at the bottom of the stacking order (control
+/// background mode).
 [[nodiscard]] inline Qt::WindowFlags WindowedFlags(
-    Qt::WindowFlags flags, bool host_maximizes_on_show = HostMaximizesOnShow) {
+    Qt::WindowFlags flags, [[maybe_unused]] bool pinned_to_bottom,
+    bool host_maximizes_on_show = HostMaximizesOnShow) {
     flags &= ~Qt::WindowFlags{Qt::FramelessWindowHint};
     if (host_maximizes_on_show) {
         flags |= Qt::WindowMaximizeButtonHint;
     }
     return flags;
+}
+
+/// Whether a window with `flags` is a fullscreen window that another program may bring above
+/// the other windows; control background mode lowers every other window it shows.
+[[nodiscard]] inline bool MayBeRaised(
+    [[maybe_unused]] Qt::WindowFlags flags,
+    [[maybe_unused]] bool host_maximizes_on_show = HostMaximizesOnShow) {
+    return false;
 }
 
 } // namespace BorderlessWindow

@@ -23,9 +23,32 @@ TEST_CASE("The fullscreen window has no maximize button where the host maximizes
         const Qt::WindowFlags fullscreen = BorderlessWindow::FullscreenFlags(flags, true);
         REQUIRE(fullscreen.testFlag(Qt::FramelessWindowHint));
         REQUIRE_FALSE(fullscreen.testFlag(Qt::WindowMaximizeButtonHint));
-        // Nothing else changes.
-        REQUIRE((fullscreen | Qt::WindowMaximizeButtonHint) == (flags | Qt::FramelessWindowHint));
+        // Nothing else changes, except what the next case is about.
+        REQUIRE((fullscreen | Qt::WindowMaximizeButtonHint | Qt::WindowStaysOnBottomHint) ==
+                (flags | Qt::FramelessWindowHint | Qt::WindowStaysOnBottomHint));
     }
+}
+
+// Qt keeps a window with the stay-on-bottom hint at the bottom of the stacking order whatever
+// another program asks. On Windows, where every window shares one desktop, the taskbar and any
+// other window were therefore drawn over a fullscreen Eden in control background mode.
+TEST_CASE("The fullscreen window is not pinned to the bottom on such a host", "[yuzu]") {
+    const Qt::WindowFlags fullscreen = BorderlessWindow::FullscreenFlags(Background, true);
+    REQUIRE_FALSE(fullscreen.testFlag(Qt::WindowStaysOnBottomHint));
+    REQUIRE(fullscreen.testFlag(Qt::WindowDoesNotAcceptFocus));
+    REQUIRE(BorderlessWindow::MayBeRaised(fullscreen, true));
+    // The windowed window is pinned again, and only a fullscreen window is ever exempt.
+    const Qt::WindowFlags windowed = BorderlessWindow::WindowedFlags(fullscreen, true, true);
+    REQUIRE(windowed.testFlag(Qt::WindowStaysOnBottomHint));
+    REQUIRE_FALSE(BorderlessWindow::MayBeRaised(windowed, true));
+    REQUIRE_FALSE(BorderlessWindow::MayBeRaised(Background, true));
+    REQUIRE_FALSE(BorderlessWindow::MayBeRaised(Ordinary, true));
+    // Other hosts keep the pin, and nothing is exempt there.
+    const Qt::WindowFlags elsewhere = BorderlessWindow::FullscreenFlags(Background, false);
+    REQUIRE(elsewhere.testFlag(Qt::WindowStaysOnBottomHint));
+    REQUIRE_FALSE(BorderlessWindow::MayBeRaised(elsewhere, false));
+    REQUIRE_FALSE(
+        BorderlessWindow::MayBeRaised(BorderlessWindow::FullscreenFlags(Ordinary, false), false));
 }
 
 TEST_CASE("The fullscreen window keeps its buttons on other hosts", "[yuzu]") {
@@ -40,7 +63,9 @@ TEST_CASE("Leaving fullscreen gives the window its flags back", "[yuzu]") {
         for (const Qt::WindowFlags flags : {Ordinary, Background}) {
             const Qt::WindowFlags fullscreen =
                 BorderlessWindow::FullscreenFlags(flags, host_maximizes_on_show);
-            REQUIRE(BorderlessWindow::WindowedFlags(fullscreen, host_maximizes_on_show) == flags);
+            const bool pinned_to_bottom = flags.testFlag(Qt::WindowStaysOnBottomHint);
+            REQUIRE(BorderlessWindow::WindowedFlags(fullscreen, pinned_to_bottom,
+                                                    host_maximizes_on_show) == flags);
         }
     }
 }

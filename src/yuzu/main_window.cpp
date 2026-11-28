@@ -3334,7 +3334,8 @@ void MainWindow::HideFullscreen() {
             restoreGeometry(UISettings::values.geometry);
         } else {
             hide();
-            setWindowFlags(BorderlessWindow::WindowedFlags(windowFlags()));
+            setWindowFlags(BorderlessWindow::WindowedFlags(windowFlags(),
+                                                           ControlServer::BackgroundMode()));
             restoreGeometry(UISettings::values.geometry);
             if (!ControlServer::BackgroundMode()) {
                 raise();
@@ -3350,7 +3351,8 @@ void MainWindow::HideFullscreen() {
             render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
         } else {
             render_window->hide();
-            render_window->setWindowFlags(BorderlessWindow::WindowedFlags(windowFlags()));
+            render_window->setWindowFlags(BorderlessWindow::WindowedFlags(
+                windowFlags(), ControlServer::BackgroundMode()));
             render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
             if (!ControlServer::BackgroundMode()) {
                 render_window->raise();

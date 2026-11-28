@@ -48,6 +48,7 @@
 #include <sys/stat.h>
 #endif
 
+#include "yuzu/borderless_window.h"
 #include "yuzu/control_server.h"
 
 namespace {
@@ -459,7 +460,8 @@ bool ControlServer::eventFilter(QObject* object, QEvent* event) {
             // explicit raise calls. Lower after Qt finishes mapping the popup.
             QPointer<QWidget> window{widget};
             QTimer::singleShot(0, this, [window] {
-                if (window && window->isVisible()) {
+                if (window && window->isVisible() &&
+                    !BorderlessWindow::MayBeRaised(window->windowFlags())) {
                     window->lower();
                 }
             });

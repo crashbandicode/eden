@@ -18,6 +18,7 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/sockets/bsd.h"
+#include "core/hle/service/sockets/send_flags.h"
 #include "core/hle/service/sockets/sockets_translate.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/nso_lan.h"
@@ -58,6 +59,16 @@ void PutValue(std::span<u8> buffer, const T& t) {
 }
 
 } // Anonymous namespace
+
+std::pair<s32, Network::Errno> SendWithFlags(DescriptorTable& descriptors, s32 fd,
+                                            const DescriptorTable::Entry& descriptor, u32 flags,
+                                            std::span<const u8> message,
+                                            const Network::SockAddrIn* address, bool send_to) {
+    if (send_to) {
+        return descriptor.socket->SendTo(flags, message, address);
+    }
+    return descriptor.socket->Send(message, flags);
+}
 
 void BSD_USA::PollWork::Execute(BSD_USA* bsd) {
     std::tie(ret, bsd_errno) = bsd->PollImpl(write_buffer, read_buffer, nfds, timeout);
@@ -1030,7 +1041,7 @@ std::pair<s32, Errno> BSD_USA::SendImpl(s32 fd, u32 flags, std::span<const u8> m
         LOG_WARNING(Service, "Uninitialized socket");
         return {-1, Errno::BADF};
     }
-    return Translate(descriptor->socket->Send(message, flags));
+    return Translate(SendWithFlags(file_descriptors, fd, *descriptor, flags, message, nullptr, false));
 }
 
 std::pair<s32, Errno> BSD_USA::SendToImpl(s32 fd, u32 flags, std::span<const u8> message,
@@ -1059,7 +1070,7 @@ std::pair<s32, Errno> BSD_USA::SendToImpl(s32 fd, u32 flags, std::span<const u8>
         p_addr_in = &addr_in;
     }
 
-    return Translate(descriptor->socket->SendTo(flags, message, p_addr_in));
+    return Translate(SendWithFlags(file_descriptors, fd, *descriptor, flags, message, p_addr_in, true));
 }
 
 Errno BSD_USA::CloseImpl(s32 fd) {

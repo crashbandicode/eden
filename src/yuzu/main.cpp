@@ -97,7 +97,8 @@ int main(int argc, char* argv[]) {
                        "  --control-log PATH     Write rotating control diagnostics\n"
                        "  --trace-config PATH    Load persistent guest trace points before boot\n"
                        "  --control-verbose      Enable Debug emulator logs and console output\n"
-                       "  --control-background   Keep agent windows below other apps without desktop input grabs\n"
+                       "  --control-background   Show windows without activating them or grabbing desktop input\n"
+                       "                         On Windows in fullscreen, another app can raise Eden\n"
                        "Attach: python3 tools/edenctl.py --socket PATH schema\n"
                        "Bounded run: python3 tools/eden-run.py --output DIR -- /path/to/eden\n", stdout);
             return 0;

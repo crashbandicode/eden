@@ -27,7 +27,10 @@ available through the socket. `ping.result.background` confirms the mode.
 Auto-pause on loss of focus is bypassed for this launch; saved preferences are
 unchanged. Restart without the flag for ordinary interactive window focus.
 Fullscreen requests in background mode use a screen-sized borderless window,
-avoiding the compositor's exclusive-fullscreen activation policy.
+avoiding the compositor's exclusive-fullscreen activation policy. On Windows,
+this window is not pinned below other apps: Eden does not raise or activate it
+when entering fullscreen, but a capture tool or another app can bring it in
+front of your desktop. Leaving fullscreen pins the window below other apps again.
 
 Window screenshots work while other applications cover Eden; use `target: all`
 or a window ID. `target: screen` captures the desktop instead. Third-party

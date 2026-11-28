@@ -56,11 +56,11 @@ inline constexpr bool HostMaximizesOnShow = false;
 }
 
 /// Whether the macro cue window is shown while a macro counts down, records or plays. On such
-/// a host a second window shown over the fullscreen window brings the taskbar back over it.
-[[nodiscard]] inline bool ShowsCueWindow(
-    [[maybe_unused]] bool background,
-    [[maybe_unused]] bool host_maximizes_on_show = HostMaximizesOnShow) {
-    return true;
+/// a host a second window shown over the fullscreen window brings the taskbar back over it,
+/// and control background mode has nobody at the window to cue.
+[[nodiscard]] inline bool ShowsCueWindow(bool background,
+                                         bool host_maximizes_on_show = HostMaximizesOnShow) {
+    return !(background && host_maximizes_on_show);
 }
 
 } // namespace BorderlessWindow

@@ -14,7 +14,7 @@ Open the Smash submenu and leave **Smash** highlighted. Press **Ctrl+Shift+M** t
 place a marker here. Then move down to **Tourney** and press **Ctrl+Shift+F12** to
 stop and save.
 
-<video src="https://git.syntaxbyexample.com/intpa/eden/media/blob/508e020a865bcc5d0eba63cd2eb1360c3914c07f" aria-label="Base route opens the Smash submenu and selects Tourney" autoplay muted loop playsinline controls></video> [Open the clip](assets/input-macros/record-route.mp4)
+<video src="https://git.syntaxbyexample.com/intpa/eden/media/blob/a0100fd2e677ccd8608751e85faecf4bb16f63dd" aria-label="Base route opens the Smash submenu and selects Tourney" autoplay muted loop playsinline controls></video> [Open the clip](assets/input-macros/record-route.mp4)
 
 Tip: for a named marker like **Branch point**, reopen Input Macros while recording,
 enter its **Marker name**, and click **Add marker** instead of using the shortcut.
@@ -35,7 +35,7 @@ After the countdown, **blue means the opening is playing back**. At the marker,
 stop. Your new named file contains the shared opening plus this ending;
 **Base route stays unchanged**.
 
-<video src="https://git.syntaxbyexample.com/intpa/eden/media/blob/3e057976a8e34f038c1e91a19c57263d938151fc" aria-label="The branch repeats the opening and selects Special Smash" autoplay muted loop playsinline controls></video> [Open the clip](assets/input-macros/branch-route.mp4)
+<video src="https://git.syntaxbyexample.com/intpa/eden/media/blob/41de6e95d770866c77fa6c2615eae5979f899679" aria-label="The branch repeats the opening and selects Special Smash" autoplay muted loop playsinline controls></video> [Open the clip](assets/input-macros/branch-route.mp4)
 
 ## 3. Replay and share
 

@@ -69,3 +69,12 @@ TEST_CASE("Leaving fullscreen gives the window its flags back", "[yuzu]") {
         }
     }
 }
+// The macro player shows a cue window while a macro plays. On the Ally that window, shown over
+// the fullscreen Eden of a film take, brought the taskbar back over the picture.
+TEST_CASE("Control background mode shows no macro cue window on such a host", "[yuzu]") {
+    REQUIRE_FALSE(BorderlessWindow::ShowsCueWindow(true, true));
+    // A person at the window still gets the cue, and other hosts are unchanged.
+    REQUIRE(BorderlessWindow::ShowsCueWindow(false, true));
+    REQUIRE(BorderlessWindow::ShowsCueWindow(true, false));
+    REQUIRE(BorderlessWindow::ShowsCueWindow(false, false));
+}

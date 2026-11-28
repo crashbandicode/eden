@@ -34,6 +34,7 @@
 #include "qt_common/qt_common.h"
 #include "qt_common/render/emu_thread.h"
 #include "yuzu/bootmanager.h"
+#include "yuzu/borderless_window.h"
 #include "yuzu/control_server.h"
 
 namespace {
@@ -1682,7 +1683,8 @@ void MacroRecorder::ShowIndicator(const QJsonObject& status) {
         return;
     }
     const QString cue = status.value(QStringLiteral("cue")).toString();
-    if (cue.isEmpty() || cue == QStringLiteral("none")) {
+    if (cue.isEmpty() || cue == QStringLiteral("none") ||
+        !BorderlessWindow::ShowsCueWindow(ControlServer::BackgroundMode())) {
         indicator->hide();
         return;
     }

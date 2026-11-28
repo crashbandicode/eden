@@ -55,4 +55,12 @@ inline constexpr bool HostMaximizesOnShow = false;
            !flags.testFlag(Qt::WindowStaysOnBottomHint);
 }
 
+/// Whether the macro cue window is shown while a macro counts down, records or plays. On such
+/// a host a second window shown over the fullscreen window brings the taskbar back over it.
+[[nodiscard]] inline bool ShowsCueWindow(
+    [[maybe_unused]] bool background,
+    [[maybe_unused]] bool host_maximizes_on_show = HostMaximizesOnShow) {
+    return true;
+}
+
 } // namespace BorderlessWindow

@@ -98,3 +98,9 @@ if(WIN32)
     target_link_libraries(ldn-mitm-runtime-tests PRIVATE ws2_32 mswsock)
 endif()
 add_test(NAME ldn-mitm-runtime-tests COMMAND ldn-mitm-runtime-tests)
+
+# The firmware version gate of guest service requests (header only).
+add_executable(version-gate-tests core/version_gate.cpp)
+target_include_directories(version-gate-tests PRIVATE ..)
+target_link_libraries(version-gate-tests PRIVATE Catch2::Catch2WithMain)
+add_test(NAME version-gate-tests COMMAND version-gate-tests)

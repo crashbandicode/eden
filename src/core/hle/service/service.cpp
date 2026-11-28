@@ -18,6 +18,7 @@
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/service.h"
 #include "core/hle/service/sm/sm.h"
+#include "core/hle/service/version_gate.h"
 #include "core/reporter.h"
 #include "frontend_common/firmware_manager.h"
 
@@ -72,17 +73,8 @@ void ServiceFrameworkBase::ReportUnimplementedFunction(HLERequestContext& ctx, c
 }
 
 [[nodiscard]] static bool VersionGateCheck(Core::System& system, u32 vg) {
-    u32 const c_maj = FirmwareManager::GetFirmwareVersion(system).first.major;
-    u32 const c_min = FirmwareManager::GetFirmwareVersion(system).first.minor;
-    u32 const c_pat = FirmwareManager::GetFirmwareVersion(system).first.micro;
-    u32 const cg = (c_pat << 0) | (c_min << 4) | (c_maj << 8);
-    u32 const sg = (vg >> 16) & 0xffff;
-    u32 const ug = vg & 0xffff;
-    // feature available after current
-    if (sg && cg < sg)
-        return false;
-    // feature until xxx (0 = up to current)
-    return ug ? ug >= cg : true;
+    return VersionGateAllows(
+        vg, [&system] { return FirmwareManager::GetFirmwareVersion(system).first; });
 }
 
 void ServiceFrameworkBase::InvokeRequest(HLERequestContext& ctx) {

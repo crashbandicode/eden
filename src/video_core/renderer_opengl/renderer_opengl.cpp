@@ -148,10 +148,10 @@ void RendererOpenGL::Composite(std::span<const Tegra::FramebufferConfig> framebu
 
     RenderAppletCaptureLayer(framebuffers);
     RenderScreenshot(framebuffers);
+    RenderRecording(framebuffers);
+
     state_tracker.BindFramebuffer(0);
-    const auto layout = emu_window.GetFramebufferLayout();
-    blit_screen->DrawScreen(framebuffers, layout, false);
-    RenderRecording(layout);
+    blit_screen->DrawScreen(framebuffers, emu_window.GetFramebufferLayout(), false);
 
     ++m_current_frame;
 
@@ -227,7 +227,7 @@ bool RendererOpenGL::TryTeardownRecording() {
     return true;
 }
 
-void RendererOpenGL::RenderRecording(const Layout::FramebufferLayout& layout) {
+void RendererOpenGL::RenderRecording(std::span<const Tegra::FramebufferConfig> framebuffers) {
     auto session = RecordingSession();
     if (session != active_recording) {
         if (!TryTeardownRecording()) {
@@ -266,17 +266,19 @@ void RendererOpenGL::RenderRecording(const Layout::FramebufferLayout& layout) {
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw_fb);
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &old_pack_buffer);
     glGetIntegerv(GL_PACK_ROW_LENGTH, &old_row_length);
-    const bool scissor = glIsEnabledi(GL_SCISSOR_TEST, 0);
     SCOPE_EXIT {
-        if (scissor) {
-            glEnablei(GL_SCISSOR_TEST, 0);
-        }
         glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(old_read_fb));
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(old_draw_fb));
         glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(old_pack_buffer));
         glPixelStorei(GL_PACK_ROW_LENGTH, old_row_length);
     };
     try {
+        const auto layers = Tegra::FilterLayerStack(
+            framebuffers, Service::Nvnflinger::LayerStackId::Default, record_layers);
+        if (layers.empty()) {
+            session->CancelFrame(*slot);
+            return;
+        }
         if (record_slots.empty()) {
             record_framebuffer.Create();
             record_renderbuffer.Create();
@@ -304,15 +306,9 @@ void RendererOpenGL::RenderRecording(const Layout::FramebufferLayout& layout) {
             }
             record_slots = std::move(slots);
         }
-        const auto& screen = layout.screen;
-        glDisablei(GL_SCISSOR_TEST, 0);
-        glBlitNamedFramebuffer(0, record_framebuffer.handle, static_cast<GLint>(screen.left),
-                               static_cast<GLint>(layout.height - screen.bottom),
-                               static_cast<GLint>(screen.right),
-                               static_cast<GLint>(layout.height - screen.top), 0, 0,
-                               static_cast<GLint>(session->Width()), static_cast<GLint>(session->Height()),
-                               GL_COLOR_BUFFER_BIT, GL_LINEAR);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, record_framebuffer.handle);
+        glBindFramebuffer(GL_FRAMEBUFFER, record_framebuffer.handle);
+        const auto layout = Layout::DefaultFrameLayout(session->Width(), session->Height());
+        blit_screen->DrawScreen(layers, layout, false);
         auto& item = record_slots[*slot];
         glBindBuffer(GL_PIXEL_PACK_BUFFER, item.buffer.handle);
         glPixelStorei(GL_PACK_ROW_LENGTH, 0);

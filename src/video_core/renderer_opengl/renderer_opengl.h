@@ -59,7 +59,7 @@ private:
     void RenderToBuffer(std::span<const Tegra::FramebufferConfig> framebuffers,
                         const Layout::FramebufferLayout& layout, void* dst);
     void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
-    void RenderRecording(const Layout::FramebufferLayout& layout);
+    void RenderRecording(std::span<const Tegra::FramebufferConfig> framebuffers);
     bool TryTeardownRecording();
     void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
 
@@ -89,6 +89,7 @@ private:
     OGLFramebuffer record_framebuffer;
     OGLRenderbuffer record_renderbuffer;
     std::vector<RecordingSlot> record_slots;
+    std::vector<Tegra::FramebufferConfig> record_layers;
 };
 
 } // namespace OpenGL

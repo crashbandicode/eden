@@ -224,7 +224,8 @@ TraceFault::Context DynarmicCallbacks64::FaultContext() {
         out.fp = self.m_parent.m_jit->GetRegister(29);
         out.sp = self.m_parent.m_jit->GetSP();
 #ifdef ARCHITECTURE_x86_64
-        out.pc_quality = TraceFault::Quality::Exact;
+        out.pc_quality = self.m_precise_memory_callback_pc ? TraceFault::Quality::Exact
+                                                           : TraceFault::Quality::Sampled;
 #else
         out.pc_quality = TraceFault::Quality::Sampled;
 #endif
@@ -462,7 +463,9 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     }
     // Out-of-range addresses and cross-page accesses must reach the callbacks.
     config.fastmem_address_space_bits = std::uint32_t(address_space_bits);
-    config.precise_memory_callback_pc = true;
+    m_cb->m_precise_memory_callback_pc = TraceFault::NeedsPreciseMemoryCallbackPc(
+        m_system.GetUnmappedAccess().IsExplicitlyConfigured(), m_system.GetGuestTrace().HasPoints());
+    config.precise_memory_callback_pc = m_cb->m_precise_memory_callback_pc;
     config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
     if (m_system.GetUnmappedAccess().GetMode() == TraceFault::Mode::Fault) {
         config.check_halt_on_memory_access = true;

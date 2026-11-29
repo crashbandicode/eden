@@ -295,6 +295,8 @@ QJsonObject ControlTrace::Handle(const QString& method, const QJsonObject& param
                             std::move(selected));
         }
         const auto status = state.Inspect();
+        const bool precise_pc = Core::TraceFault::NeedsPreciseMemoryCallbackPc(
+            state.IsExplicitlyConfigured(), system.GetGuestTrace().HasPoints());
         const auto names = [](const std::vector<std::string>& values) {
             QJsonArray array;
             for (const auto& value : values) array.append(QString::fromStdString(value));
@@ -304,7 +306,7 @@ QJsonObject ControlTrace::Handle(const QString& method, const QJsonObject& param
             {QStringLiteral("run_mode"), status.mode == Core::TraceFault::Mode::Fault ? QStringLiteral("fault") : QStringLiteral("log")},
             {QStringLiteral("modules"), names(state.GetFaultModules())},
             {QStringLiteral("run_modules"), names(status.fault_modules)},
-            {QStringLiteral("pc_quality"), supported ? QStringLiteral("exact") : QStringLiteral("sampled_not_fault_site")},
+            {QStringLiteral("pc_quality"), supported && precise_pc ? QStringLiteral("exact") : QStringLiteral("sampled_not_fault_site")},
             {QStringLiteral("fault_supported"), supported},
             {QStringLiteral("fault_semantics"), QStringLiteral("diagnostic_stop_not_guest_exception")},
             {QStringLiteral("total"), QString::number(status.total)},

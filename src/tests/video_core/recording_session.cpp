@@ -236,6 +236,26 @@ TEST_CASE("A late first picture does not shorten the take", "[recording][session
     CHECK(U32(data, stts.payload + 12) == 22500); // second picture still begins at 250 ms
 }
 
+TEST_CASE("An old recorder cannot publish to a stopped or rebooted renderer", "[recording][session]") {
+    TempDir dir;
+    auto state = std::make_shared<FakeState>();
+    std::string error;
+    auto session = Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+    auto first = std::make_shared<SessionTarget>();
+    std::weak_ptr<SessionTarget> old = first;
+    REQUIRE(PublishSession(old, session));
+    CHECK(first->load() == session);
+    first.reset(); // emulation exits while the GUI still owns the recorder
+    auto reboot = std::make_shared<SessionTarget>();
+    REQUIRE(PublishSession(reboot, session));
+    CHECK_FALSE(PublishSession(old, session)); // late encoder open
+    CHECK_FALSE(PublishSession(old, nullptr)); // late Stop
+    CHECK(reboot->load() == session);
+    CHECK(PublishSession(reboot, nullptr));
+    CHECK_FALSE(reboot->load());
+}
+
 TEST_CASE("Session selects encoders in order on its worker thread", "[recording][session]") {
     TempDir dir;
     auto first = std::make_shared<FakeState>();

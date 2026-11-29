@@ -216,6 +216,26 @@ TEST_CASE("Session preserves frame mapping and timing", "[recording][session]") 
     }
 }
 
+TEST_CASE("A late first picture does not shorten the take", "[recording][session]") {
+    TempDir dir;
+    const auto path = dir.path / "late.mp4";
+    auto state = std::make_shared<FakeState>();
+    Buffers buffers;
+    std::string error;
+    auto session = Session::Create({path, 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+    for (s64 t : {100000, 250000}) {
+        auto slot = session->BeginFrameAt(t);
+        REQUIRE(slot);
+        Submit(session, buffers, *slot, t, 100);
+    }
+    REQUIRE(StopBounded(session, 300000));
+    auto data = ReadFile(path);
+    REQUIRE(MediaDuration(data) == 27000);
+    const auto stts = Child(data, Stbl(data, Child(data, {"root", 0, 0, data.size()}, "moov")), "stts");
+    CHECK(U32(data, stts.payload + 12) == 22500); // second picture still begins at 250 ms
+}
+
 TEST_CASE("Session selects encoders in order on its worker thread", "[recording][session]") {
     TempDir dir;
     auto first = std::make_shared<FakeState>();
@@ -416,6 +436,8 @@ TEST_CASE("Renderer detach waits for queued slot ownership", "[recording][sessio
     REQUIRE(second);
     REQUIRE(*second < Session::SLOT_COUNT);
     Submit(session, buffers, *second, 2, 20);
+    // During normal presentation, teardown must defer, not wait on the blocked encoder.
+    CHECK_FALSE(session->TryDetachRenderer());
     auto done = std::make_shared<std::promise<void>>();
     auto result = done->get_future();
     std::thread([session, done] {

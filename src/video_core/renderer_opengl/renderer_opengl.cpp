@@ -8,16 +8,19 @@
 #include <cstddef>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 
 #include <glad/glad.h>
 
 #include "common/assert.h"
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/capture.h"
 #include "video_core/present.h"
+#include "video_core/recording/session.h"
 #include "video_core/renderer_opengl/gl_blit_screen.h"
 #include "video_core/renderer_opengl/gl_rasterizer.h"
 #include "video_core/renderer_opengl/gl_shader_manager.h"
@@ -132,7 +135,11 @@ RendererOpenGL::RendererOpenGL(Core::Frontend::EmuWindow& emu_window_,
                           VideoCore::Capture::LinearHeight);
 }
 
-RendererOpenGL::~RendererOpenGL() = default;
+RendererOpenGL::~RendererOpenGL() {
+    if (active_recording) {
+        active_recording->DetachRenderer();
+    }
+}
 
 void RendererOpenGL::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
     if (framebuffers.empty()) {
@@ -141,6 +148,7 @@ void RendererOpenGL::Composite(std::span<const Tegra::FramebufferConfig> framebu
 
     RenderAppletCaptureLayer(framebuffers);
     RenderScreenshot(framebuffers);
+    RenderRecording(framebuffers);
 
     state_tracker.BindFramebuffer(0);
     blit_screen->DrawScreen(framebuffers, emu_window.GetFramebufferLayout(), false);
@@ -192,6 +200,125 @@ void RendererOpenGL::RenderToBuffer(std::span<const Tegra::FramebufferConfig> fr
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read_fb);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw_fb);
+}
+
+void RendererOpenGL::TeardownRecording() {
+    if (!active_recording) {
+        return;
+    }
+    active_recording->DetachRenderer();
+    if (!record_slots.empty()) {
+        glFinish();
+    }
+    for (auto& slot : record_slots) {
+        if (slot.mapped) {
+            glUnmapNamedBuffer(slot.buffer.handle);
+            slot.mapped = nullptr;
+        }
+        slot.fence.Release();
+        slot.buffer.Release();
+    }
+    record_slots.clear();
+    record_framebuffer.Release();
+    record_renderbuffer.Release();
+    active_recording.reset();
+}
+
+void RendererOpenGL::RenderRecording(std::span<const Tegra::FramebufferConfig> framebuffers) {
+    auto session = RecordingSession();
+    if (session != active_recording) {
+        TeardownRecording();
+        active_recording = std::move(session);
+    }
+    if (!active_recording) {
+        return;
+    }
+    session = active_recording;
+    session->CompleteFrames(
+        [&](u64 ticket) {
+            const auto fence = record_slots[static_cast<size_t>(ticket)].fence.handle;
+            const GLenum result = glClientWaitSync(fence, 0, 0);
+            return result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED;
+        },
+        [&](u32 slot) {
+            return VideoCore::Recording::FrameView{record_slots[slot].mapped, session->Width() * 4, true};
+        });
+    if (!session->WantsFrames()) {
+        if (session->PendingFrames() == 0) {
+            TeardownRecording();
+        }
+        return;
+    }
+    const auto slot = session->BeginFrame();
+    if (!slot) {
+        return;
+    }
+    GLint old_read_fb{}, old_draw_fb{}, old_pack_buffer{}, old_row_length{};
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read_fb);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw_fb);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &old_pack_buffer);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &old_row_length);
+    SCOPE_EXIT {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(old_read_fb));
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(old_draw_fb));
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(old_pack_buffer));
+        glPixelStorei(GL_PACK_ROW_LENGTH, old_row_length);
+    };
+    try {
+        const auto layers = Tegra::FilterLayerStack(
+            framebuffers, Service::Nvnflinger::LayerStackId::Default, record_layers);
+        if (layers.empty()) {
+            session->CancelFrame(*slot);
+            return;
+        }
+        if (record_slots.empty()) {
+            record_framebuffer.Create();
+            record_renderbuffer.Create();
+            if (!record_framebuffer.handle || !record_renderbuffer.handle) {
+                throw std::runtime_error("could not create recording framebuffer");
+            }
+            glNamedRenderbufferStorage(record_renderbuffer.handle, GL_SRGB8,
+                                       static_cast<GLsizei>(session->Width()),
+                                       static_cast<GLsizei>(session->Height()));
+            glNamedFramebufferRenderbuffer(record_framebuffer.handle, GL_COLOR_ATTACHMENT0,
+                                           GL_RENDERBUFFER, record_renderbuffer.handle);
+            if (glCheckNamedFramebufferStatus(record_framebuffer.handle, GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                throw std::runtime_error("recording framebuffer is incomplete");
+            }
+            const GLsizeiptr size = static_cast<GLsizeiptr>(session->Width()) * session->Height() * 4;
+            constexpr GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            std::vector<RecordingSlot> slots(VideoCore::Recording::Session::SLOT_COUNT);
+            for (auto& item : slots) {
+                item.buffer.Create();
+                glNamedBufferStorage(item.buffer.handle, size, nullptr, flags);
+                item.mapped = static_cast<u8*>(glMapNamedBufferRange(item.buffer.handle, 0, size, flags));
+                if (!item.mapped) {
+                    throw std::runtime_error("could not map recording pixel buffer");
+                }
+            }
+            record_slots = std::move(slots);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, record_framebuffer.handle);
+        const auto layout = Layout::DefaultFrameLayout(session->Width(), session->Height());
+        blit_screen->DrawScreen(layers, layout, false);
+        auto& item = record_slots[*slot];
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, item.buffer.handle);
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glReadPixels(0, 0, static_cast<GLsizei>(session->Width()), static_cast<GLsizei>(session->Height()),
+                     GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, nullptr);
+        item.fence.Release();
+        item.fence.Create();
+        if (!item.fence.handle) {
+            throw std::runtime_error("could not create recording fence");
+        }
+        session->SubmitFrame(*slot, *slot);
+    } catch (const std::exception& error) {
+        LOG_ERROR(Render_OpenGL, "Recording capture failed: {}", error.what());
+        session->CancelFrame(*slot);
+    } catch (...) {
+        LOG_ERROR(Render_OpenGL, "Recording capture failed with an unknown exception");
+        session->CancelFrame(*slot);
+    }
 }
 
 void RendererOpenGL::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {

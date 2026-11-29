@@ -53,7 +53,7 @@ Standalone Qt tests may use root/usr CMAKE_PREFIX_PATH and runner for relocated 
 
 ## GIF recording
 
-`recording.start`, `recording.stop`, and `recording.status` capture animated game GIFs.
+`recording.start`, `recording.stop`, and `recording.status` capture game GIFs or H.264 MP4s.
 See [GIF recording](docs/user/GIFRecording.md) for GUI and CLI usage, limits, and output semantics.
 
 ## Input macros

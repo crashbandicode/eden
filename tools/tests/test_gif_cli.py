@@ -17,6 +17,14 @@ class RecordingCLI(unittest.TestCase):
         cases = [
             (["start", "C:/clips/game.gif", "--fps", "15", "--width", "800", "--duration-ms", "5000"],
              "recording.start", {"path": "C:/clips/game.gif", "fps": 15, "width": 800, "duration_ms": 5000}),
+            (["start", "C:/clips/default.gif"],
+             "recording.start", {"path": "C:/clips/default.gif"}),
+            (["start", "C:/clips/game.mp4", "--format", "mp4", "--fps", "60", "--width", "1920",
+              "--duration-ms", "90000", "--bitrate-kbps", "16000"],
+             "recording.start", {"path": "C:/clips/game.mp4", "format": "mp4", "fps": 60,
+                                 "width": 1920, "duration_ms": 90000, "bitrate_kbps": 16000}),
+            (["start", "C:/clips/default.mp4", "--format", "mp4"],
+             "recording.start", {"path": "C:/clips/default.mp4", "format": "mp4"}),
             (["stop"], "recording.stop", {}),
             (["status"], "recording.status", {}),
         ]

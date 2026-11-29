@@ -209,3 +209,17 @@ TEST_CASE("Recording request ignores unknown fields but rejects gif bitrate",
         Valid(object, RecordingRequest::Format::Mp4, 60, 1920, 30000, 0);
     }
 }
+
+TEST_CASE("Recording request errors explain the allowed values", "[recording-request]") {
+    auto mp4 = Request("mp4");
+    mp4.insert(QStringLiteral("fps"), 61);
+    const auto fps = ParseRecordingStart(mp4);
+    REQUIRE(std::holds_alternative<QString>(fps));
+    CHECK(std::get<QString>(fps) == QStringLiteral("fps must be an integer from 1 to 60 for mp4"));
+
+    auto gif = Request("gif");
+    gif.insert(QStringLiteral("bitrate_kbps"), 500);
+    const auto bitrate = ParseRecordingStart(gif);
+    REQUIRE(std::holds_alternative<QString>(bitrate));
+    CHECK(std::get<QString>(bitrate) == QStringLiteral("bitrate_kbps applies to mp4 only"));
+}

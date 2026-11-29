@@ -73,6 +73,8 @@ private:
                               const Layout::FramebufferLayout& layout, VkFormat format,
                               VkDeviceSize buffer_size);
     void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
+    void RenderRecording(std::span<const Tegra::FramebufferConfig> framebuffers);
+    void TeardownRecording();
     void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
 
     std::vector<Tegra::FramebufferConfig> applet_capture_layers;
@@ -99,6 +101,7 @@ private:
     PresentManager present_manager;
     BlitScreen blit_swapchain;
     BlitScreen blit_capture;
+    BlitScreen blit_record;
     BlitScreen blit_applet;
     RasterizerVulkan rasterizer;
 #ifdef HAS_LSFG
@@ -107,6 +110,10 @@ private:
     std::optional<TurboMode> turbo_mode;
 
     Frame applet_frame;
+    Frame record_frame{};
+    std::shared_ptr<VideoCore::Recording::Session> active_recording;
+    std::vector<vk::Buffer> record_buffers;
+    std::vector<Tegra::FramebufferConfig> record_layers;
 };
 
 } // namespace Vulkan

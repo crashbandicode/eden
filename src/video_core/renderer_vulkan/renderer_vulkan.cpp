@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,6 +24,7 @@
 #include "video_core/capture.h"
 #include "video_core/gpu.h"
 #include "video_core/present.h"
+#include "video_core/recording/session.h"
 #include "video_core/renderer_vulkan/present/util.h"
 #ifdef HAS_RESHADE
 #include "video_core/post_processing/fx_chain.h"
@@ -169,6 +171,12 @@ try
                    present_manager,
                    scheduler,
                    PresentFiltersForDisplay)
+    , blit_record(device_memory,
+                  device,
+                  memory_allocator,
+                  present_manager,
+                  scheduler,
+                  PresentFiltersForDisplay)
     , blit_applet(device_memory,
                   device,
                   memory_allocator,
@@ -197,6 +205,7 @@ try
 }
 
 RendererVulkan::~RendererVulkan() {
+    TeardownRecording();
     scheduler.RegisterOnSubmit([] {});
     void(device.GetLogical().WaitIdle());
 }
@@ -213,6 +222,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     }
 
     RenderScreenshot(framebuffers);
+    RenderRecording(framebuffers);
     Frame* frame = present_manager.GetRenderFrame();
 
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -294,6 +304,108 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
     // Copy backing image data to the capture buffer
     dst_buffer.Invalidate();
     return dst_buffer;
+}
+
+void RendererVulkan::TeardownRecording() {
+    if (!active_recording) {
+        return;
+    }
+    active_recording->DetachRenderer();
+    if (!record_buffers.empty() || record_frame.image) {
+        scheduler.Finish();
+    }
+    record_buffers.clear();
+    record_frame.framebuffer = {};
+    record_frame.storage_view = {};
+    record_frame.image_view = {};
+    record_frame.image = {};
+    record_frame = Frame{};
+    active_recording.reset();
+}
+
+void RendererVulkan::RenderRecording(std::span<const Tegra::FramebufferConfig> framebuffers) {
+    auto session = RecordingSession();
+    if (session != active_recording) {
+        TeardownRecording();
+        active_recording = std::move(session);
+    }
+    if (!active_recording) {
+        return;
+    }
+    session = active_recording;
+    if (session->PendingFrames() != 0) {
+        scheduler.RefreshGpuTick();
+    }
+    session->CompleteFrames(
+        [&](u64 tick) { return scheduler.IsFree(tick); },
+        [&](u32 slot) {
+            auto& buffer = record_buffers[slot];
+            if (!buffer.IsHostCoherent()) {
+                buffer.Invalidate();
+            }
+            return VideoCore::Recording::FrameView{buffer.Mapped().data(), session->Width() * 4, false};
+        });
+    if (!session->WantsFrames()) {
+        if (session->PendingFrames() == 0) {
+            TeardownRecording();
+        }
+        return;
+    }
+    const auto slot = session->BeginFrame();
+    if (!slot) {
+        return;
+    }
+    try {
+        const auto layers = Tegra::FilterLayerStack(
+            framebuffers, Service::Nvnflinger::LayerStackId::Default, record_layers);
+        if (layers.empty()) {
+            session->CancelFrame(*slot);
+            return;
+        }
+        if (record_buffers.empty()) {
+            const VkDeviceSize size = static_cast<VkDeviceSize>(session->Width()) * session->Height() * 4;
+            std::vector<vk::Buffer> buffers;
+            buffers.reserve(VideoCore::Recording::Session::SLOT_COUNT);
+            for (u32 i = 0; i < VideoCore::Recording::Session::SLOT_COUNT; ++i) {
+                buffers.push_back(CreateWrappedBuffer(memory_allocator, size, MemoryUsage::Download));
+            }
+            record_buffers = std::move(buffers);
+        }
+        const auto layout = Layout::DefaultFrameLayout(session->Width(), session->Height());
+        // Like the presentation pass, descriptor reuse waits on an older GPU tick.
+        // At least three slots avoid waiting on the immediately preceding frame
+        // even when the swapchain is smaller.
+        const size_t ring_size = std::max<size_t>(present_manager.SwapchainImageCount(), 3);
+        blit_record.DrawToFrame(device, rasterizer, &record_frame, layers, layout, ring_size,
+                                VK_FORMAT_B8G8R8A8_UNORM);
+        scheduler.RequestOutsideRenderPassOperationContext();
+        const auto image = *record_frame.image;
+        const auto buffer = *record_buffers[*slot];
+        const VkExtent3D extent{session->Width(), session->Height(), 1};
+        scheduler.Record([image, buffer, extent](vk::CommandBuffer cmdbuf) {
+            DownloadColorImage(cmdbuf, image, buffer, extent);
+            const VkBufferMemoryBarrier host_barrier{
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = buffer,
+                .offset = 0,
+                .size = VK_WHOLE_SIZE,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                   host_barrier);
+        });
+        session->SubmitFrame(*slot, scheduler.CurrentTick());
+    } catch (const std::exception& error) {
+        LOG_ERROR(Render_Vulkan, "Recording capture failed: {}", error.what());
+        session->CancelFrame(*slot);
+    } catch (...) {
+        LOG_ERROR(Render_Vulkan, "Recording capture failed with an unknown exception");
+        session->CancelFrame(*slot);
+    }
 }
 
 void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {

@@ -9,6 +9,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 #include "common/common_funcs.h"
 #include "common/common_types.h"
@@ -22,6 +23,10 @@ class GraphicsContext;
 } // namespace Core::Frontend
 
 namespace VideoCore {
+
+namespace Recording {
+class Session;
+}
 
 struct RendererSettings {
     // Screenshot
@@ -98,7 +103,14 @@ public:
                            Service::Nvnflinger::LayerStackId layer_stack =
                                Service::Nvnflinger::LayerStackId::Default);
 
+    /// Attaches a recording session (nullptr detaches). Any thread. Captures start on the next
+    /// Composite; submitted frames keep completing after capture stops, and resources are
+    /// released when the session is detached, replaced or finished.
+    void SetRecordingSession(std::shared_ptr<Recording::Session> session);
+
 protected:
+    [[nodiscard]] std::shared_ptr<Recording::Session> RecordingSession() const;
+
     Core::Frontend::EmuWindow& render_window; ///< Reference to the render window handle.
     std::unique_ptr<Core::Frontend::GraphicsContext> context;
     f32 m_current_fps = 0.0f; ///< Current framerate, should be set by the renderer
@@ -107,6 +119,9 @@ protected:
     RendererSettings renderer_settings;
 
 private:
+    mutable std::mutex recording_mutex;
+    std::shared_ptr<Recording::Session> recording_session;
+
     /// Updates the framebuffer layout of the contained render window handle.
     void UpdateCurrentFramebufferLayout();
 };

@@ -129,6 +129,11 @@ public:
         return master_semaphore->IsFree(tick);
     }
 
+    /// Refreshes the cached GPU tick without waiting for completion.
+    void RefreshGpuTick() {
+        master_semaphore->Refresh();
+    }
+
     /// Waits for the given GPU tick, optionally pacing frames.
     void Wait(u64 tick, double target_fps = 0.0) {
         if (tick > 0) {

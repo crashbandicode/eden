@@ -215,5 +215,5 @@ reaching the total lifetime reports `runtime_limit`.
 
 ## GIF recording
 
-`recording.start`, `recording.stop`, and `recording.status` capture animated game GIFs.
+`recording.start`, `recording.stop`, and `recording.status` capture game GIFs or H.264 MP4s.
 See [GIF recording](GIFRecording.md) for GUI and CLI usage, limits, and output semantics.

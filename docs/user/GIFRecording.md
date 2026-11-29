@@ -56,6 +56,33 @@ Only one recording can run at once. `stop` is idempotent.
 
 Status reports `state` (`idle`, `recording`, `finished`, or `error`), `path`,
 `frames`, `dropped_frames`, `elapsed_ms`, `duration_ms`, `fps`, `width`, `height`,
-and `error`. Check `state` and `error` after stopping or reaching the limit;
+`format`, `encoder`, and `error`. Check `state` and `error` after stopping or reaching the limit;
 successful acceptance of a start command does not guarantee that later disk
 writes succeed. GUI and CLI controls operate the same recording.
+
+## MP4 recording
+
+The control API and CLI also support H.264 MP4; the GUI menu records GIF only.
+For example:
+
+```text
+python tools/edenctl.py --socket /absolute/eden.sock recording start /absolute/clip.mp4 --format mp4 --fps 60 --width 1920 --duration-ms 30000 --bitrate-kbps 16000
+```
+
+Set `format` to `mp4` and supply an absolute `.mp4` path. MP4 `fps` is 1–60
+(default 60), `width` is even and 160–1920 (default 1920), and `duration_ms` is
+100–600000 (default 30000). `bitrate_kbps` is 500–50000 when specified; omitted
+means automatic. Height follows the configured aspect ratio, rounded down to an
+even number. Existing output files are refused.
+
+Windows tries GPU vendor Media Foundation encoders first, then Microsoft's
+software encoder. Linux's planned libavcodec backends (`h264_vaapi`,
+`h264_nvenc`, `libx264`) are not in this build yet. `format` and `encoder` in
+status identify the recording format and selected encoder; GIF reports `gif` as
+its encoder. Before any take, format is `gif` and encoder is empty.
+
+The recorder captures presented frames up to the requested fps. Frame durations
+vary with presentation timing, and file length reflects the take length.
+`frames` counts written access units; `dropped_frames` counts frames accepted
+by the pacer but lost because no capture slot was free or they were abandoned
+at stop. MP4 has no audio.

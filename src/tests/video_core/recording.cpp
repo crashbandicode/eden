@@ -54,6 +54,63 @@ TEST_CASE("Frame pacer follows the nearest presentation grid", "[recording]") {
         REQUIRE_FALSE(pacer.Accept(1000));
         REQUIRE(pacer.Accept(101000));
     }
+    SECTION("uneven 53 fps at 60 fps") {
+        FramePacer pacer{60};
+        s64 time = 0;
+        int accepted = 0;
+        for (int i = 0; i < 600; ++i) {
+            accepted += pacer.Accept(time) ? 1 : 0;
+            time += i % 2 == 0 ? 12000 : 25700;
+        }
+        REQUIRE(accepted == 600);
+    }
+    SECTION("random jitter at 60 fps") {
+        FramePacer pacer{60};
+        u32 state = 0x12345678;
+        s64 last = 0;
+        int accepted = 0;
+        for (s64 i = 0; i < 600; ++i) {
+            state = state * 1664525U + 1013904223U;
+            const s64 jitter = i == 0 ? 0 : static_cast<s64>(state % 14001) - 7000;
+            const s64 time = i * 18000 + jitter;
+            REQUIRE(time >= last);
+            accepted += pacer.Accept(time) ? 1 : 0;
+            last = time;
+        }
+        REQUIRE(accepted == 600);
+    }
+    SECTION("120 fps limited to 60 fps") {
+        FramePacer pacer{60};
+        int accepted = 0;
+        for (s64 i = 0; i < 1200; ++i) {
+            accepted += pacer.Accept(i * 1000000 / 120) ? 1 : 0;
+        }
+        REQUIRE(accepted >= 599);
+        REQUIRE(accepted <= 601);
+    }
+    SECTION("uneven 53 fps limited to 30 fps") {
+        FramePacer pacer{30};
+        s64 time = 0;
+        s64 last = 0;
+        int accepted = 0;
+        for (int i = 0; i < 600; ++i) {
+            accepted += pacer.Accept(time) ? 1 : 0;
+            last = time;
+            time += i % 2 == 0 ? 12000 : 25700;
+        }
+        const s64 expected = (last * 30 + 500000) / 1000000;
+        REQUIRE(accepted >= expected - 1);
+        REQUIRE(accepted <= expected + 1);
+    }
+    SECTION("burst after a gap is bounded") {
+        FramePacer pacer{60};
+        REQUIRE(pacer.Accept(0));
+        int accepted = 0;
+        for (s64 i = 0; i < 5; ++i) {
+            accepted += pacer.Accept(500000 + i * 1000) ? 1 : 0;
+        }
+        REQUIRE(accepted <= 2);
+    }
 }
 
 TEST_CASE("NV12 conversion uses BT.709 limited range", "[recording]") {

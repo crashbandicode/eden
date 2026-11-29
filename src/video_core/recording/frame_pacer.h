@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <limits>
+#include <algorithm>
 
 #include "common/common_types.h"
 
@@ -12,27 +12,31 @@ namespace VideoCore::Recording {
 class FramePacer {
 public:
     /// fps is in 1..60.
-    explicit FramePacer(u32 fps_) : fps{fps_} {}
-    /// t_us is non-decreasing microseconds since recording started.
+    explicit FramePacer(u32 fps_) : fps{static_cast<s64>(fps_)} {}
+    /// Limits the average rate with half a frame of tolerance; an early frame is accepted
+    /// whenever the accumulated credit permits it.
     bool Accept(s64 t_us) {
-        if (t_us < 0 || fps == 0 || fps > 60) {
-            return false;
+        if (first) {
+            first = false;
+            credit = 1000000;
+            last_t = t_us;
+        } else {
+            credit += std::max<s64>(0, t_us - last_t) * fps;
+            last_t = t_us;
+            credit = std::min<s64>(credit, 2000000);
         }
-        const s64 seconds = t_us / 1000000;
-        const s64 remainder = t_us % 1000000;
-        const s64 slot = seconds > (std::numeric_limits<s64>::max() - 60) / fps
-                             ? std::numeric_limits<s64>::max()
-                             : seconds * fps + (remainder * fps + 500000) / 1000000;
-        if (slot <= last) {
-            return false;
+        if (credit * 2 > 1000000) {
+            credit -= 1000000;
+            return true;
         }
-        last = slot;
-        return true;
+        return false;
     }
 
 private:
-    u32 fps;
-    s64 last{-1};
+    s64 fps;
+    s64 credit{};
+    s64 last_t{};
+    bool first{true};
 };
 
 } // namespace VideoCore::Recording

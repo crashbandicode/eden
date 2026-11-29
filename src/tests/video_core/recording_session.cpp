@@ -472,11 +472,13 @@ TEST_CASE("Session abandons unfinished GPU tickets on stop", "[recording][sessio
     auto first = session->BeginFrameAt(0);
     REQUIRE(first);
     REQUIRE(*first < Session::SLOT_COUNT);
+    session->SetSourceSize(32, 24);
     Submit(session, buffers, *first, 1, 20);
     REQUIRE(WaitUntil([&] { return session->Stats().frames == 1; }));
     for (int i = 1; i <= 2; ++i) {
         auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60);
         REQUIRE(slot);
+        session->SetSourceSize(64, 48);
         session->SubmitFrame(*slot, static_cast<u64>(i + 1));
     }
     REQUIRE(session->PendingFrames() == 2);
@@ -485,6 +487,9 @@ TEST_CASE("Session abandons unfinished GPU tickets on stop", "[recording][sessio
     CHECK(session->Stats().state == SessionStats::State::Finished);
     REQUIRE(std::filesystem::exists(path));
     CHECK(SampleCount(ReadFile(path)) == 1);
+    // The only picture in the file was enlarged. The later full-size copies never completed.
+    CHECK(session->Stats().source_width == 32);
+    CHECK(session->Stats().source_height == 24);
 }
 
 TEST_CASE("Renderer detach waits for queued slot ownership", "[recording][session]") {

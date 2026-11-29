@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -147,6 +148,87 @@ TEST_CASE("NV12 handles inverted input and preserves stride padding", "[recordin
             CHECK(uv2[row * uv_stride + col] == 0xcd);
         }
     }
+}
+
+TEST_CASE("NV12 dispatch matches scalar for padded frames", "[recording][nv12]") {
+    constexpr std::array sizes{std::array<u32, 2>{2, 2},      std::array<u32, 2>{6, 4},
+                               std::array<u32, 2>{8, 4},      std::array<u32, 2>{16, 2},
+                               std::array<u32, 2>{18, 6},     std::array<u32, 2>{34, 10},
+                               std::array<u32, 2>{1920, 1080}};
+    u32 seed = 0x12345678;
+    const auto random_byte = [&] {
+        seed = seed * 1664525U + 1013904223U;
+        return static_cast<u8>(seed >> 24);
+    };
+    for (const auto& [width, height] : sizes) {
+        const u32 src_stride = width * 4 + 19;
+        const u32 y_stride = width + 13;
+        const u32 uv_stride = width + 17;
+        for (const bool bottom_up : {false, true}) {
+            for (int alpha = 0; alpha < 3; ++alpha) {
+                INFO("size=" << width << "x" << height << " bottom_up=" << bottom_up
+                             << " alpha_mode=" << alpha);
+                std::vector<u8> source(static_cast<std::size_t>(src_stride) * height, 0x7a);
+                for (u32 row = 0; row < height; ++row) {
+                    for (u32 col = 0; col < width; ++col) {
+                        const std::size_t pos =
+                            static_cast<std::size_t>(row) * src_stride + col * 4;
+                        source[pos] = random_byte();
+                        source[pos + 1] = random_byte();
+                        source[pos + 2] = random_byte();
+                        source[pos + 3] =
+                            static_cast<u8>(alpha == 0 ? 0 : (alpha == 1 ? 255 : random_byte()));
+                    }
+                }
+                std::vector<u8> scalar_y(static_cast<std::size_t>(y_stride) * height, 0xcd);
+                std::vector<u8> scalar_uv(static_cast<std::size_t>(uv_stride) * height / 2, 0xcd);
+                auto actual_y = scalar_y;
+                auto actual_uv = scalar_uv;
+                BgraToNv12Scalar(source.data(), src_stride, bottom_up, width, height,
+                                 scalar_y.data(), y_stride, scalar_uv.data(), uv_stride);
+                BgraToNv12(source.data(), src_stride, bottom_up, width, height, actual_y.data(),
+                           y_stride, actual_uv.data(), uv_stride);
+                CHECK(actual_y == scalar_y);
+                CHECK(actual_uv == scalar_uv);
+                bool padding_intact = true;
+                for (u32 row = 0; row < height; ++row) {
+                    for (u32 col = width; col < y_stride; ++col) {
+                        padding_intact =
+                            padding_intact &&
+                            actual_y[static_cast<std::size_t>(row) * y_stride + col] == 0xcd;
+                    }
+                }
+                for (u32 row = 0; row < height / 2; ++row) {
+                    for (u32 col = width; col < uv_stride; ++col) {
+                        padding_intact =
+                            padding_intact &&
+                            actual_uv[static_cast<std::size_t>(row) * uv_stride + col] == 0xcd;
+                    }
+                }
+                CHECK(padding_intact);
+            }
+        }
+    }
+}
+
+TEST_CASE("NV12 conversion timing", "[recording][nv12][timing]") {
+    constexpr u32 width = 1920, height = 1080, frames = 60;
+    std::vector<u8> source(static_cast<std::size_t>(width) * height * 4, 127);
+    std::vector<u8> y(static_cast<std::size_t>(width) * height);
+    std::vector<u8> uv(static_cast<std::size_t>(width) * height / 2);
+    const auto measure = [&](auto convert) {
+        const auto start = std::chrono::steady_clock::now();
+        for (u32 frame = 0; frame < frames; ++frame) {
+            convert(source.data(), width * 4, false, width, height, y.data(), width, uv.data(),
+                    width);
+        }
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                   .count() /
+               static_cast<double>(frames);
+    };
+    const double scalar_ms = measure(BgraToNv12Scalar);
+    const double dispatch_ms = measure(BgraToNv12);
+    WARN("NV12 1920x1080 scalar_ms=" << scalar_ms << " dispatch_ms=" << dispatch_ms);
 }
 
 TEST_CASE("Annex B parser handles mixed start codes and trailing zeroes", "[recording]") {

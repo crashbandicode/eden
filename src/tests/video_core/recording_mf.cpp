@@ -22,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <windows.h>
 
+#include "recording_integration.h"
 #include "recording_test_util.h"
 #include "video_core/recording/h264_encoder_mf.h"
 #include "video_core/recording/nv12.h"
@@ -29,6 +30,7 @@
 
 using namespace VideoCore::Recording;
 using namespace RecordingTest;
+using namespace RecordingIntegration;
 using namespace std::chrono_literals;
 
 namespace {
@@ -71,174 +73,6 @@ private:
     std::unique_ptr<H264Encoder> encoder;
     std::shared_ptr<Timing> timing;
 };
-std::wstring Env(const wchar_t* key) {
-    const DWORD length = GetEnvironmentVariableW(key, nullptr, 0);
-    if (!length) {
-        return {};
-    }
-    std::wstring result(length, L'\0');
-    const DWORD actual = GetEnvironmentVariableW(key, result.data(), length);
-    if (!actual || actual >= length) {
-        return {};
-    }
-    result.resize(actual);
-    return result;
-}
-std::optional<std::filesystem::path> FindFfmpeg() {
-    const auto env = Env(L"EDEN_TEST_FFMPEG");
-    if (!env.empty()) {
-        const std::filesystem::path path(env);
-        if (std::filesystem::is_regular_file(path)) {
-            return path;
-        }
-    }
-    const DWORD size = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, 0, nullptr, nullptr);
-    if (!size) {
-        return std::nullopt;
-    }
-    std::wstring path(size, L'\0');
-    const DWORD actual = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, size, path.data(), nullptr);
-    if (!actual || actual >= size) {
-        return std::nullopt;
-    }
-    path.resize(actual);
-    return std::filesystem::path(path);
-}
-struct DecodeResult {
-    int exit_code{-1};
-    bool timed_out{};
-    std::string output;
-    std::string errors;
-};
-DecodeResult Decode(const std::filesystem::path& ffmpeg, const std::filesystem::path& input) {
-    DecodeResult result;
-    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-    HANDLE read_out{}, write_out{}, read_err{}, write_err{};
-    if (!CreatePipe(&read_out, &write_out, &security, 0) ||
-        !CreatePipe(&read_err, &write_err, &security, 0)) {
-        if (read_out) {
-            CloseHandle(read_out);
-        }
-        if (write_out) {
-            CloseHandle(write_out);
-        }
-        result.errors = "CreatePipe failed";
-        return result;
-    }
-    SetHandleInformation(read_out, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(read_err, HANDLE_FLAG_INHERIT, 0);
-    std::wstring cmd = L"\"" + ffmpeg.native() + L"\" -nostdin -v error -i \"" + input.native() +
-                       L"\" -fps_mode passthrough -f framemd5 -";
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdOutput = write_out;
-    startup.hStdError = write_err;
-    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(ffmpeg.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                        nullptr, nullptr, &startup, &process)) {
-        result.errors = "CreateProcessW failed: " + std::to_string(GetLastError());
-        CloseHandle(write_out);
-        CloseHandle(read_out);
-        CloseHandle(write_err);
-        CloseHandle(read_err);
-        return result;
-    }
-    CloseHandle(write_out);
-    CloseHandle(write_err);
-    CloseHandle(process.hThread);
-    const auto read_available = [](HANDLE pipe, std::string& destination) {
-        DWORD available{};
-        while (PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) && available) {
-            std::array<char, 4096> chunk{};
-            DWORD read{};
-            const DWORD count = std::min<DWORD>(available, static_cast<DWORD>(chunk.size()));
-            if (!ReadFile(pipe, chunk.data(), count, &read, nullptr) || !read) {
-                break;
-            }
-            destination.append(chunk.data(), read);
-        }
-    };
-    const auto deadline = std::chrono::steady_clock::now() + 120s;
-    for (;;) {
-        read_available(read_out, result.output);
-        read_available(read_err, result.errors);
-        if (WaitForSingleObject(process.hProcess, 10) == WAIT_OBJECT_0) {
-            read_available(read_out, result.output);
-            read_available(read_err, result.errors);
-            break;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            TerminateProcess(process.hProcess, 124);
-            WaitForSingleObject(process.hProcess, 5000);
-            result.timed_out = true;
-            break;
-        }
-    }
-    DWORD code{};
-    GetExitCodeProcess(process.hProcess, &code);
-    result.exit_code = static_cast<int>(code);
-    CloseHandle(process.hProcess);
-    CloseHandle(read_out);
-    CloseHandle(read_err);
-    return result;
-}
-struct FrameHashes {
-    int count{};
-    std::set<std::string> unique;
-    bool dimensions{};
-};
-FrameHashes ParseHashes(const std::string& output, u32 width, u32 height) {
-    FrameHashes hashes;
-    std::istringstream lines(output);
-    std::string line;
-    const auto dimensions = std::to_string(width) + "x" + std::to_string(height);
-    while (std::getline(lines, line)) {
-        if (line.starts_with("#dimensions") && line.find(dimensions) != std::string::npos) {
-            hashes.dimensions = true;
-        }
-        if (line.empty() || line[0] == '#') {
-            continue;
-        }
-        const auto comma = line.rfind(',');
-        if (comma == std::string::npos) {
-            continue;
-        }
-        std::string hash = line.substr(comma + 1);
-        hash.erase(
-            std::remove_if(hash.begin(), hash.end(),
-                           [](unsigned char c) { return c == ' ' || c == '\r' || c == '\t'; }),
-            hash.end());
-        if (!hash.empty()) {
-            ++hashes.count;
-            hashes.unique.insert(hash);
-        }
-    }
-    return hashes;
-}
-void FillPattern(std::vector<u8>& data, u32 width, u32 height, u32 frame) {
-    const u32 block_x = (frame * 17) % (width - 32);
-    for (u32 y = 0; y < height; ++y) {
-        for (u32 x = 0; x < width; ++x) {
-            const auto p = (static_cast<std::size_t>(y) * width + x) * 4;
-            data[p] = static_cast<u8>((x + frame) % 256);
-            data[p + 1] = static_cast<u8>((y + frame * 3) % 256);
-            data[p + 2] = static_cast<u8>((x / 4 + y / 4) % 256);
-            data[p + 3] = 255;
-            if (x >= block_x && x < block_x + 32 && y >= 32 && y < 64) {
-                data[p] = 255;
-                data[p + 1] = 255;
-                data[p + 2] = 255;
-            }
-            if (x < 16 && y < 16) {
-                data[p] = static_cast<u8>(frame);
-                data[p + 1] = static_cast<u8>(frame * 7);
-                data[p + 2] = static_cast<u8>(frame * 13);
-            }
-        }
-    }
-}
 bool WaitUntil(const std::function<bool()>& predicate, std::chrono::seconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -248,15 +82,6 @@ bool WaitUntil(const std::function<bool()>& predicate, std::chrono::seconds time
         std::this_thread::sleep_for(2ms);
     }
     return predicate();
-}
-bool StopBounded(std::shared_ptr<Session> session, s64 end) {
-    auto done = std::make_shared<std::promise<void>>();
-    auto future = done->get_future();
-    std::thread([session = std::move(session), done, end] {
-        session->StopAt(end);
-        done->set_value();
-    }).detach();
-    return future.wait_for(120s) == std::future_status::ready;
 }
 struct Recording {
     bool opened{};
@@ -290,13 +115,13 @@ Recording Record(std::unique_ptr<H264Encoder> candidate, const std::filesystem::
                        30s) ||
             !session->WantsFrames()) {
             result.error = "waiting for a free slot: " + session->Stats().error;
-            StopBounded(session, static_cast<s64>(count) * 1000000 / fps);
+            StopBounded(session, static_cast<s64>(count) * 1000000 / fps, 120s);
             return result;
         }
         const auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / fps);
         if (!slot || *slot >= Session::SLOT_COUNT) {
             result.error = "capture slot unavailable";
-            StopBounded(session, static_cast<s64>(count) * 1000000 / fps);
+            StopBounded(session, static_cast<s64>(count) * 1000000 / fps, 120s);
             return result;
         }
         FillPattern(slots[*slot], width, height, i);
@@ -311,7 +136,7 @@ Recording Record(std::unique_ptr<H264Encoder> candidate, const std::filesystem::
             [](u64) { return true; },
             [&](u32 index) { return FrameView{slots[index].data(), width * 4, false}; });
     }
-    if (!StopBounded(session, static_cast<s64>(count) * 1000000 / fps)) {
+    if (!StopBounded(session, static_cast<s64>(count) * 1000000 / fps, 120s)) {
         result.error = "Stop timed out";
         return result;
     }

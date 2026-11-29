@@ -274,6 +274,13 @@ std::shared_ptr<Session> Session::Create(const SessionConfig& config,
             error = message;
             return nullptr;
         }
+        {
+            std::lock_guard lock(session->impl->mutex);
+            session->impl->start = Clock::now();
+            if (session->impl->stats.state == SessionStats::State::Error) {
+                session->impl->stats.elapsed_us = 0;
+            }
+        }
         error.clear();
         return session;
     } catch (const std::exception& ex) {

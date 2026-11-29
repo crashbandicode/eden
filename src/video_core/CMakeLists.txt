@@ -114,6 +114,8 @@ add_library(video_core STATIC
     recording/encoder_factory.cpp
     recording/frame_pacer.h
     recording/h264_encoder.h
+    recording/h264_encoder_avcodec.cpp
+    recording/h264_encoder_avcodec.h
     recording/mp4_writer.cpp
     recording/mp4_writer.h
     recording/nv12.cpp

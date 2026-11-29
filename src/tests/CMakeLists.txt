@@ -119,15 +119,24 @@ endif()
 
 add_executable(mp4-recording-tests
     video_core/recording.cpp
+    video_core/recording_avcodec.cpp
     video_core/recording_mp4.cpp
     video_core/recording_session.cpp
     ../video_core/recording/nv12.cpp
     ../video_core/recording/annexb.cpp
     ../video_core/recording/encoder_factory.cpp
+    ../video_core/recording/h264_encoder_avcodec.cpp
     ../video_core/recording/mp4_writer.cpp
     ../video_core/recording/session.cpp)
-target_include_directories(mp4-recording-tests PRIVATE ..)
-target_link_libraries(mp4-recording-tests PRIVATE Catch2::Catch2WithMain Threads::Threads)
+target_include_directories(mp4-recording-tests PRIVATE .. ${FFmpeg_INCLUDE_DIR})
+target_link_libraries(mp4-recording-tests PRIVATE Catch2::Catch2WithMain Threads::Threads ${FFmpeg_LIBRARIES})
+target_link_options(mp4-recording-tests PRIVATE ${FFmpeg_LDFLAGS})
+if(LIBVA_FOUND)
+    target_link_libraries(mp4-recording-tests PRIVATE ${LIBVA_LIBRARIES})
+endif()
+if(YUZU_USE_EXTERNAL_FFMPEG)
+    add_dependencies(mp4-recording-tests ffmpeg-build)
+endif()
 add_test(NAME mp4-recording-tests COMMAND mp4-recording-tests)
 
 if(WIN32)

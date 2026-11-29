@@ -76,10 +76,12 @@ means automatic. Height follows the configured aspect ratio, rounded down to an
 even number. Existing output files are refused.
 
 Windows tries GPU vendor Media Foundation encoders first, then Microsoft's
-software encoder. Linux's planned libavcodec backends (`h264_vaapi`,
-`h264_nvenc`, `libx264`) are not in this build yet. `format` and `encoder` in
-status identify the recording format and selected encoder; GIF reports `gif` as
-its encoder. Before any take, format is `gif` and encoder is empty.
+software encoder. Linux tries libavcodec's `h264_vaapi`, `h264_nvenc`, then
+`libx264`, depending on what the linked FFmpeg provides. A build whose FFmpeg
+has no H.264 encoder reports an error at start if no other encoder is available.
+`format` and `encoder` in status identify the recording format and selected
+encoder; GIF reports `gif` as its encoder. Before any take, format is `gif`
+and encoder is empty.
 
 The recorder captures presented frames up to the requested fps. Frame durations
 vary with presentation timing, and file length reflects the take length.

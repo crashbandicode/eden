@@ -29,6 +29,7 @@ struct FakeState {
     bool blocked{};
     bool entered{};
     bool fail_open{};
+    std::chrono::milliseconds open_delay{};
     int fail_frame{};
     int calls{};
     std::vector<u8> means;
@@ -46,6 +47,7 @@ public:
         return false;
     }
     bool Open(const EncoderConfig& config, std::string& error) override {
+        std::this_thread::sleep_for(state->open_delay);
         std::lock_guard lock(state->mutex);
         state->open_thread = std::this_thread::get_id();
         width = config.width;
@@ -137,16 +139,6 @@ bool WaitUntil(const std::function<bool()>& condition, std::chrono::milliseconds
     }
     return condition();
 }
-bool StopBounded(std::shared_ptr<Session> session, s64 time,
-                 std::chrono::milliseconds timeout = 2000ms) {
-    auto done = std::make_shared<std::promise<void>>();
-    auto result = done->get_future();
-    std::thread([session = std::move(session), done, time] {
-        session->StopAt(time);
-        done->set_value();
-    }).detach();
-    return result.wait_for(timeout) == std::future_status::ready;
-}
 void Submit(const std::shared_ptr<Session>& session, Buffers& buffers, u32 slot, u64 ticket,
             u8 grey) {
     buffers.Fill(slot, grey);
@@ -160,6 +152,28 @@ void Release(const std::shared_ptr<FakeState>& state) {
     state->cv.notify_all();
 }
 } // namespace
+
+TEST_CASE("Session clock starts after encoder opens", "[recording][session]") {
+    TempDir dir;
+    auto state = std::make_shared<FakeState>();
+    state->open_delay = 300ms;
+    Buffers buffers;
+    std::string error;
+    auto session =
+        Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+    CHECK(session->Stats().elapsed_us < 100000);
+
+    const auto slot = session->BeginFrame();
+    REQUIRE(slot);
+    Submit(session, buffers, *slot, 0, 128);
+    REQUIRE(WaitUntil([&] { return session->Stats().frames == 1 || !session->WantsFrames(); }));
+    REQUIRE(StopBounded(session, 100000));
+    std::lock_guard lock(state->mutex);
+    REQUIRE(state->timestamps.size() == 1);
+    CHECK(state->timestamps.front() >= 0);
+    CHECK(state->timestamps.front() < 100000);
+}
 
 TEST_CASE("Session preserves frame mapping and timing", "[recording][session]") {
     TempDir dir;

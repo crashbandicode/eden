@@ -8,13 +8,31 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/recording/session.h"
 
 namespace RecordingTest {
+
+inline bool StopBounded(std::shared_ptr<VideoCore::Recording::Session> session, s64 time,
+                        std::chrono::milliseconds timeout = std::chrono::seconds(2),
+                        std::shared_ptr<void> keep_alive = {}) {
+    auto done = std::make_shared<std::promise<void>>();
+    auto result = done->get_future();
+    std::thread([session = std::move(session), done, time, keep_alive = std::move(keep_alive)] {
+        session->StopAt(time);
+        done->set_value();
+        (void)keep_alive;
+    }).detach();
+    return result.wait_for(timeout) == std::future_status::ready;
+}
 
 inline const std::vector<u8> SPS{0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02,
                                  0x27, 0xe5, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04,

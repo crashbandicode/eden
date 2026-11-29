@@ -495,10 +495,7 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
             ",\"cpu_accuracy\":" + std::to_string(static_cast<int>(Settings::values.cpu_accuracy.GetValue())));
     }
     m_check_halt_base = config.check_halt_on_memory_access;
-    const auto& watchpoints = m_cb->m_process->GetWatchpoints();
-    if (std::any_of(watchpoints.begin(), watchpoints.end(), [](const auto& watchpoint) {
-            return watchpoint.type != Kernel::DebugWatchpointType::None;
-        })) {
+    if (m_cb->m_process->WatchpointChecksActive()) {
         config.check_halt_on_memory_access = true;
     }
     m_jit.emplace(config);

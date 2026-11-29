@@ -271,6 +271,9 @@ private:
         if (frontend) {
             static_cast<GDBStub*>(frontend.get())->RemoveBreakpoints();
         }
+        if (auto* const process = debug_process.GetPointerUnsafe()) {
+            process->EndWatchpointChecks();
+        }
         if (resume && debug_process.GetPointerUnsafe() != nullptr) {
             ResumeEmulation();
         }

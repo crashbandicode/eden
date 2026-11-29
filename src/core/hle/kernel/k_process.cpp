@@ -1362,16 +1362,16 @@ bool KProcess::InsertWatchpoint(KernelCore& kernel, KProcessAddress addr, u64 si
         return false;
     }
 
-    const bool first = std::none_of(m_watchpoints.begin(), m_watchpoints.end(), [](const auto& wp) {
-        return wp.type != DebugWatchpointType::None;
-    });
-    for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
-        if (auto* arm = GetArmInterface(i)) {
-            arm->SetWatchpointChecks(true);
+    // Watched accesses must stop inside a block. The JIT emits those checks from the first watchpoint until
+    // the debugger client leaves (EndWatchpointChecks): each switch recompiles every core's code.
+    if (!m_watchpoint_checks) {
+        m_watchpoint_checks = true;
+        for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
+            if (auto* arm = GetArmInterface(i)) {
+                arm->SetWatchpointChecks(true);
+            }
         }
-    }
-    if (first) {
-        LOG_INFO(Debug_GDBStub, "JIT memory-abort checks switched on; code cache will be recompiled");
+        LOG_WARNING(Debug_GDBStub, "JIT memory-abort checks switched on (first watchpoint); every core recompiles its code");
     }
 
     watch->start_address = addr;
@@ -1408,18 +1408,22 @@ bool KProcess::RemoveWatchpoint(KernelCore& kernel, KProcessAddress addr, u64 si
         }
     }
 
-    if (std::none_of(m_watchpoints.begin(), m_watchpoints.end(), [](const auto& wp) {
+    return true;
+}
+
+void KProcess::EndWatchpointChecks() {
+    if (!m_watchpoint_checks || std::any_of(m_watchpoints.begin(), m_watchpoints.end(), [](const auto& wp) {
             return wp.type != DebugWatchpointType::None;
         })) {
-        for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
-            if (auto* arm = GetArmInterface(i)) {
-                arm->SetWatchpointChecks(false);
-            }
-        }
-        LOG_INFO(Debug_GDBStub, "JIT memory-abort checks switched off; code cache will be recompiled");
+        return;
     }
-
-    return true;
+    m_watchpoint_checks = false;
+    for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
+        if (auto* arm = GetArmInterface(i)) {
+            arm->SetWatchpointChecks(false);
+        }
+    }
+    LOG_WARNING(Debug_GDBStub, "JIT memory-abort checks switched off (debugger client left); every core recompiles its code");
 }
 
 } // namespace Kernel

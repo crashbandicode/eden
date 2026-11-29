@@ -77,6 +77,7 @@ private:
     std::array<u64, Core::Hardware::NUM_CPU_CORES> m_running_thread_switch_counts{};
     std::array<KThread*, Core::Hardware::NUM_CPU_CORES> m_pinned_threads{};
     std::array<DebugWatchpoint, Core::Hardware::NUM_WATCHPOINTS> m_watchpoints{};
+    bool m_watchpoint_checks{};
     std::map<KProcessAddress, u64> m_debug_page_refcounts{};
 #ifdef HAS_NCE
     ::Common::unordered_map<u64, u64> m_post_handlers{};
@@ -515,6 +516,12 @@ public:
 
     // Attempts to remove the watchpoint specified by the given parameters.
     bool RemoveWatchpoint(KernelCore& kernel, KProcessAddress addr, u64 size, DebugWatchpointType type);
+
+    /// The debugger client that set watchpoints has gone: stop paying for watchpoint checks in the JIT.
+    void EndWatchpointChecks();
+    bool WatchpointChecksActive() const {
+        return m_watchpoint_checks;
+    }
 
     const std::array<DebugWatchpoint, Core::Hardware::NUM_WATCHPOINTS>& GetWatchpoints() const {
         return m_watchpoints;

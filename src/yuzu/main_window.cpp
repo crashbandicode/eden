@@ -945,6 +945,7 @@ void MainWindow::WebBrowserRequestExit() {
 void MainWindow::InitializeWidgets() {
     render_window = new GRenderWindow(this, input_subsystem);
     gif_recorder = std::make_unique<GifRecorder>(*render_window);
+    connect(this, &MainWindow::EmulationStarting, gif_recorder.get(), &GifRecorder::OnEmulationStarting);
     macro_recorder = std::make_unique<MacroRecorder>(*render_window, *input_subsystem, *this);
     connect(this, &MainWindow::EmulationStopping, macro_recorder.get(), &MacroRecorder::Stop);
     connect(this, &MainWindow::EmulationStopping, gif_recorder.get(), &GifRecorder::Stop);

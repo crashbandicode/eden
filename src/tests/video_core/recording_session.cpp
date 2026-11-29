@@ -17,6 +17,7 @@
 
 #include "recording_test_util.h"
 #include "video_core/recording/session.h"
+#include "video_core/recording/session_target.h"
 
 using namespace VideoCore::Recording;
 using namespace RecordingTest;

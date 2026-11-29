@@ -8,12 +8,10 @@
 #include <QObject>
 #include <QThread>
 #include <QTimer>
+#include "video_core/recording/session_target.h"
 
 class GRenderWindow;
 struct RecordingRequest;
-namespace VideoCore::Recording {
-class Session;
-}
 
 // All public methods run on the GUI thread. Encoding and file I/O run off the GUI thread.
 class GifRecorder final : public QObject {
@@ -21,6 +19,7 @@ class GifRecorder final : public QObject {
 public:
     explicit GifRecorder(GRenderWindow& window, QObject* parent = nullptr);
     ~GifRecorder() override;
+    void OnEmulationStarting();
     bool Start(const RecordingRequest& request, QString& error);
     void Stop();
     bool IsRecording() const;
@@ -47,6 +46,7 @@ private:
     QString format{QStringLiteral("gif")};
     QString encoder_name;
     std::shared_ptr<VideoCore::Recording::Session> mp4_session;
+    std::weak_ptr<VideoCore::Recording::SessionTarget> mp4_target;
     int width{}, height{}, fps{}, duration_ms{}, frames{}, dropped{};
     qint64 elapsed_ms{};
     quint64 generation{};

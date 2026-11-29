@@ -9,13 +9,13 @@
 #include <atomic>
 #include <functional>
 #include <memory>
-#include <mutex>
 
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/gpu.h"
 #include "video_core/rasterizer_interface.h"
+#include "video_core/recording/session_target.h"
 
 namespace Core::Frontend {
 class EmuWindow;
@@ -23,10 +23,6 @@ class GraphicsContext;
 } // namespace Core::Frontend
 
 namespace VideoCore {
-
-namespace Recording {
-class Session;
-}
 
 struct RendererSettings {
     // Screenshot
@@ -103,10 +99,8 @@ public:
                            Service::Nvnflinger::LayerStackId layer_stack =
                                Service::Nvnflinger::LayerStackId::Default);
 
-    /// Attaches a recording session (nullptr detaches). Any thread. Captures start on the next
-    /// Composite; submitted frames keep completing after capture stops, and resources are
-    /// released when the session is detached, replaced or finished.
-    void SetRecordingSession(std::shared_ptr<Recording::Session> session);
+    /// Obtain before starting the emulation thread. Publishing does not require a live renderer.
+    std::weak_ptr<Recording::SessionTarget> RecordingTarget() const { return recording_target; }
 
 protected:
     [[nodiscard]] std::shared_ptr<Recording::Session> RecordingSession() const;
@@ -119,8 +113,8 @@ protected:
     RendererSettings renderer_settings;
 
 private:
-    mutable std::mutex recording_mutex;
-    std::shared_ptr<Recording::Session> recording_session;
+    const std::shared_ptr<Recording::SessionTarget> recording_target =
+        std::make_shared<Recording::SessionTarget>();
 
     /// Updates the framebuffer layout of the contained render window handle.
     void UpdateCurrentFramebufferLayout();

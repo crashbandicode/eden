@@ -22,14 +22,8 @@ RendererBase::RendererBase(Core::Frontend::EmuWindow& window_,
 
 RendererBase::~RendererBase() = default;
 
-void RendererBase::SetRecordingSession(std::shared_ptr<Recording::Session> session) {
-    std::lock_guard lock{recording_mutex};
-    recording_session = std::move(session);
-}
-
 std::shared_ptr<Recording::Session> RendererBase::RecordingSession() const {
-    std::lock_guard lock{recording_mutex};
-    return recording_session;
+    return recording_target->load();
 }
 
 void RendererBase::RefreshBaseSettings() {

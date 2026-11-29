@@ -59,6 +59,11 @@ GifRecorder::~GifRecorder() {
     worker_thread.wait();
 }
 
+void GifRecorder::OnEmulationStarting() {
+    Stop();
+    mp4_target = QtCommon::system->Renderer().RecordingTarget();
+}
+
 bool GifRecorder::Start(const RecordingRequest& request, QString& error) {
     if (IsRecording()) {
         error = tr("A recording is already active.");
@@ -95,7 +100,11 @@ bool GifRecorder::Start(const RecordingRequest& request, QString& error) {
             error = QString::fromUtf8(session_error.c_str());
             return false;
         }
-        QtCommon::system->Renderer().SetRecordingSession(mp4_session);
+        if (!VideoCore::Recording::PublishSession(mp4_target, mp4_session)) {
+            mp4_session.reset();
+            error = tr("Emulation stopped while opening the encoder.");
+            return false;
+        }
         encoder_name = QString::fromUtf8(mp4_session->Stats().encoder.c_str());
     } else {
         bool opened{};
@@ -146,7 +155,7 @@ void GifRecorder::UpdateMp4Stats() {
     dropped = static_cast<int>(stats.dropped_frames);
     elapsed_ms = stats.elapsed_us / 1000;
     encoder_name = QString::fromUtf8(stats.encoder.c_str());
-    if (stats.state == VideoCore::Recording::SessionStats::State::Error) {
+    if (stats.state == VideoCore::Recording::SessionStats::State::Error || mp4_target.expired()) {
         failure = QString::fromUtf8(stats.error.c_str());
         Stop();
     }
@@ -215,9 +224,7 @@ void GifRecorder::Stop() {
     status_timer.stop();
     if (mp4_session) {
         mp4_session->Stop();
-        if (QtCommon::system->IsPoweredOn()) {
-            QtCommon::system->Renderer().SetRecordingSession(nullptr);
-        }
+        VideoCore::Recording::PublishSession(mp4_target, nullptr);
         const auto stats = mp4_session->Stats();
         frames = static_cast<int>(stats.frames);
         dropped = static_cast<int>(stats.dropped_frames);

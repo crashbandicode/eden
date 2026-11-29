@@ -32,7 +32,7 @@ struct FaultEnv : A64TestEnv {
 TEST_CASE("A64 cached data access gains and loses an exact callback PC", "[callback_pc]") {
     struct TraceEnv final : FaultEnv {
         bool trace{};
-        bool WantsMemoryCallbackPc() const { return trace; }
+        bool WantsMemoryCallbackPc() const override { return trace; }
     } env;
     env.code_mem_start_address = 0x10000;
     env.code_mem = {0xd2800aa5, 0xf9400008, 0x14000000}; // MOV X5,#0x55; LDR X8,[X0]; B .

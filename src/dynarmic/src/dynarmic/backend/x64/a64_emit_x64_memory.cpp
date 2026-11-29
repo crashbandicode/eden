@@ -410,7 +410,7 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
 }
 
 void A64EmitX64::EmitMemoryAccessPC(IR::Inst* inst) {
-    if (!conf.precise_memory_callback_pc) return;
+    if (!conf.precise_memory_callback_pc && !conf.callbacks->WantsMemoryCallbackPc()) return;
     const A64::LocationDescriptor location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
     // Preserve every host register and flags, including fallback arguments.
     const u64 pc = location.PC();

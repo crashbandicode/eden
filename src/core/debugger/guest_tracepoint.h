@@ -55,6 +55,7 @@ public:
     // previous result untouched. Only one bounded result is retained.
     std::string Arm(u64 process_id, const Config& config, Clock::time_point now = Clock::now());
     bool ShouldInstrument(u64 process_id, u64 address) const;
+    bool IsArmed() const { return armed_address.load(std::memory_order_acquire) != 0; }
     void Capture(u64 process_id, u64 thread_id, const Registers& registers,
                  const MemoryReader& read, Clock::time_point now = Clock::now());
     Result Status(Clock::time_point now = Clock::now());

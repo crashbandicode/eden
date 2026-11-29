@@ -195,9 +195,12 @@ an explicit loss watermark after clear, even when no records remain.
 
 On x64 hosts, AArch64 unmapped data accesses (8/16/32/64/128-bit, including fastmem
 and exclusive callbacks) report an exact instruction PC with registered module
-and offset while unmapped-access tracing is explicitly configured or guest
-tracepoints are armed. Without either trace, the default log remains available
-but reports a sampled PC and avoids recording the PC before every memory access.
+and offset while unmapped-access tracing is explicitly configured, a guest
+tracepoint is armed, or the GPU read recorder is enabled. Live arm waits
+for guest execution to stop before cores resume with the new setting. Changing
+PC capture invalidates each core's translations at its next dispatch.
+Without tracing the default log remains available but does not read the callback PC
+(`PC=unavailable`).
 Register/backtrace samples in log mode remain labeled `sampled_not_fault_site`.
 Non-guest accesses explicitly report unavailable context.
 

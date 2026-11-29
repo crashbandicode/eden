@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QRegularExpression>
 
+#include "common/scope_exit.h"
 #include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/debugger/guest_tracepoint.h"
@@ -160,6 +161,10 @@ QJsonObject HandleGuestTracepoint(Core::System& system, const QString& method,
     return ControlServer::Error(QStringLiteral("tracepoint_unsupported"),
                                QStringLiteral("Tracepoints currently require x86-64 Dynarmic and an AArch64 guest"));
 #else
+    auto lifetime = system.TryLockTraceProcess();
+    if (!lifetime.owns_lock()) {
+        return ControlServer::Error(QStringLiteral("trace_busy"), QStringLiteral("Main process teardown is in progress"));
+    }
     auto* process = system.ApplicationProcess();
     if (!system.IsPoweredOn() || system.IsShuttingDown() || system.IsPaused() || !process) {
         return ControlServer::Error(QStringLiteral("not_running"), QStringLiteral("A game must be running"));
@@ -171,6 +176,8 @@ QJsonObject HandleGuestTracepoint(Core::System& system, const QString& method,
     if (!process->GetMemory().IsValidVirtualAddressRange(config.address, sizeof(u32))) {
         return ControlServer::Error(QStringLiteral("tracepoint_unmapped"), QStringLiteral("Tracepoint address is unmapped"));
     }
+    auto stall = system.StallApplication();
+    SCOPE_EXIT { system.UnstallApplication(); };
     const auto error = trace.Arm(process->GetProcessId(), config);
     if (!error.empty()) {
         return ControlServer::Error(QString::fromStdString(error),

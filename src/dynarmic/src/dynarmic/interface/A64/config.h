@@ -98,6 +98,9 @@ struct UserCallbacks {
     // Queried only while translating. The caller invalidates cached code on arm.
     virtual bool IsTracepoint(VAddr /*vaddr*/) { return false; }
 
+    // Queried during translation only. Invalidate cached code when the answer changes.
+    virtual bool WantsMemoryCallbackPc() const { return false; }
+
     // Reads through these callbacks may not be aligned.
     virtual std::uint64_t MemoryRead(VAddr vaddr, std::size_t size) = 0;
     virtual Vector MemoryRead128(VAddr vaddr) = 0;

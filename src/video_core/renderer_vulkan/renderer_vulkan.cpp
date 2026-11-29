@@ -379,6 +379,7 @@ void RendererVulkan::RenderRecording(const Frame& presented, const Layout::Frame
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             });
         }
+        session->SetSourceSize(layout.screen.GetWidth(), layout.screen.GetHeight());
         scheduler.RequestOutsideRenderPassOperationContext();
         scheduler.Record([src = *presented.image, dst = *record_image,
                           buffer = *record_buffers[*slot], screen = layout.screen,

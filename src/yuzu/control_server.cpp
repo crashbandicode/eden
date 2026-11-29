@@ -1059,7 +1059,7 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 {QStringLiteral("macro.status"), QStringLiteral("{} -> state, cue, name, path, player, frame, duration_frames, countdown_remaining, paused, error")},
                 {QStringLiteral("recording.start"), QStringLiteral("{path:absolute .gif|.mp4, format?:gif|mp4=gif, fps?:gif 1..30=10 | mp4 1..60=60, width?:gif 160..1280=640 | mp4 even 160..1920=1920, duration_ms?:gif 100..120000 | mp4 100..600000, =30000, bitrate_kbps?:mp4 only 500..50000, default automatic}; no overwrite; requires running loaded game")},
                 {QStringLiteral("recording.stop"), QStringLiteral("{} -> finalize the recording; idempotent")},
-                {QStringLiteral("recording.status"), QStringLiteral("{} -> state, path, format, encoder, frames, dropped_frames, elapsed_ms, duration_ms, fps, width, height, error")},
+                {QStringLiteral("recording.status"), QStringLiteral("{} -> state, path, format, encoder, frames, dropped_frames, elapsed_ms, duration_ms, fps, width, height, source_width, source_height, error")},
                 {QStringLiteral("ui.tree"), QStringLiteral("{target?, visible_only?:bool, class?:string, brief?:bool} -> QWidget, QAction and QShortcut objects; brief omits properties")},
                 {QStringLiteral("ui.actions"), QStringLiteral("same filters as ui.tree; QAction and QShortcut (hotkey-only commands) objects only")},
                 {QStringLiteral("ui.trigger"), QStringLiteral("{target} QAction or QShortcut. Items of an open popup menu follow the keyboard path (menu closes first); menubar menus open; result.path reports which")},

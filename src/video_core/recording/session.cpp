@@ -299,6 +299,11 @@ u32 Session::Width() const {
 u32 Session::Height() const {
     return impl->config.height;
 }
+void Session::SetSourceSize(u32 width, u32 height) {
+    std::lock_guard lock(impl->mutex);
+    impl->stats.source_width = width;
+    impl->stats.source_height = height;
+}
 std::optional<u32> Session::BeginFrame() {
     return BeginFrameAt(impl->Now());
 }

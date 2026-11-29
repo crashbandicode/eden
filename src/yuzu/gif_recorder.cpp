@@ -130,6 +130,11 @@ bool GifRecorder::Start(const RecordingRequest& request, QString& error) {
     format = mp4 ? QStringLiteral("mp4") : QStringLiteral("gif");
     frames = dropped = 0;
     elapsed_ms = 0;
+    source_width = source_height = 0;
+    if (!mp4) {
+        source_width = width;
+        source_height = height;
+    }
     failure.clear();
     busy = false;
     ++generation;
@@ -229,6 +234,8 @@ void GifRecorder::Stop() {
         frames = static_cast<int>(stats.frames);
         dropped = static_cast<int>(stats.dropped_frames);
         elapsed_ms = stats.elapsed_us / 1000;
+        source_width = stats.source_width;
+        source_height = stats.source_height;
         encoder_name = QString::fromUtf8(stats.encoder.c_str());
         if (!stats.error.empty())
             failure = QString::fromUtf8(stats.error.c_str());
@@ -262,18 +269,24 @@ void GifRecorder::Stop() {
 QJsonObject GifRecorder::Status() const {
     auto current_frames = frames;
     auto current_dropped = dropped;
+    auto current_source_width = source_width;
+    auto current_source_height = source_height;
     qint64 current_elapsed = IsRecording() ? clock.elapsed() : elapsed_ms;
     if (mp4_session) {
         const auto stats = mp4_session->Stats();
         current_frames = static_cast<int>(stats.frames);
         current_dropped = static_cast<int>(stats.dropped_frames);
         current_elapsed = stats.elapsed_us / 1000;
+        current_source_width = stats.source_width;
+        current_source_height = stats.source_height;
     }
     return {{QStringLiteral("state"), state}, {QStringLiteral("path"), path},
             {QStringLiteral("frames"), current_frames}, {QStringLiteral("dropped_frames"), current_dropped},
             {QStringLiteral("elapsed_ms"), current_elapsed},
             {QStringLiteral("duration_ms"), duration_ms}, {QStringLiteral("fps"), fps},
             {QStringLiteral("width"), width}, {QStringLiteral("height"), height},
+            {QStringLiteral("source_width"), current_source_width},
+            {QStringLiteral("source_height"), current_source_height},
             {QStringLiteral("format"), format}, {QStringLiteral("encoder"), encoder_name},
             {QStringLiteral("error"), failure}};
 }

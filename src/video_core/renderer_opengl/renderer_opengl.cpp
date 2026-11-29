@@ -306,6 +306,7 @@ void RendererOpenGL::RenderRecording(std::span<const Tegra::FramebufferConfig> f
             }
             record_slots = std::move(slots);
         }
+        session->SetSourceSize(session->Width(), session->Height());
         glBindFramebuffer(GL_FRAMEBUFFER, record_framebuffer.handle);
         const auto layout = Layout::DefaultFrameLayout(session->Width(), session->Height());
         blit_screen->DrawScreen(layers, layout, false);

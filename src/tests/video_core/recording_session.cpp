@@ -154,6 +154,58 @@ void Release(const std::shared_ptr<FakeState>& state) {
 }
 } // namespace
 
+TEST_CASE("Session reports the source picture size", "[recording][session]") {
+    TempDir dir;
+    auto state = std::make_shared<FakeState>();
+    Buffers buffers;
+    std::string error;
+    auto session =
+        Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+    auto stats = session->Stats();
+    CHECK(stats.source_width == 0);
+    CHECK(stats.source_height == 0);
+
+    session->SetSourceSize(1280, 720);
+    const auto slot = session->BeginFrameAt(0);
+    REQUIRE(slot);
+    Submit(session, buffers, *slot, 0, 128);
+    stats = session->Stats();
+    CHECK(stats.source_width == 1280);
+    CHECK(stats.source_height == 720);
+
+    session->SetSourceSize(1920, 1080);
+    stats = session->Stats();
+    CHECK(stats.source_width == 1920);
+    CHECK(stats.source_height == 1080);
+    REQUIRE(StopBounded(session, 100000));
+    stats = session->Stats();
+    CHECK(stats.state == SessionStats::State::Finished);
+    CHECK(stats.source_width == 1920);
+    CHECK(stats.source_height == 1080);
+}
+
+TEST_CASE("Session retains the source picture size after encoder error", "[recording][session]") {
+    TempDir dir;
+    auto state = std::make_shared<FakeState>();
+    state->fail_frame = 1;
+    Buffers buffers;
+    std::string error;
+    auto session =
+        Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+    session->SetSourceSize(1280, 720);
+    const auto slot = session->BeginFrameAt(0);
+    REQUIRE(slot);
+    Submit(session, buffers, *slot, 0, 128);
+    REQUIRE(WaitUntil([&] { return session->Stats().state == SessionStats::State::Error; }));
+    REQUIRE(StopBounded(session, 100000));
+    const auto stats = session->Stats();
+    CHECK(stats.state == SessionStats::State::Error);
+    CHECK(stats.source_width == 1280);
+    CHECK(stats.source_height == 720);
+}
+
 TEST_CASE("Session clock starts after encoder opens", "[recording][session]") {
     TempDir dir;
     auto state = std::make_shared<FakeState>();

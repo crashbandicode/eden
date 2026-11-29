@@ -56,9 +56,10 @@ Only one recording can run at once. `stop` is idempotent.
 
 Status reports `state` (`idle`, `recording`, `finished`, or `error`), `path`,
 `frames`, `dropped_frames`, `elapsed_ms`, `duration_ms`, `fps`, `width`, `height`,
-`format`, `encoder`, and `error`. Check `state` and `error` after stopping or reaching the limit;
-successful acceptance of a start command does not guarantee that later disk
-writes succeed. GUI and CLI controls operate the same recording.
+`source_width`, `source_height`, `format`, `encoder`, and `error`. Check `state`
+and `error` after stopping or reaching the limit; successful acceptance of a
+start command does not guarantee that later disk writes succeed. GUI and CLI
+controls operate the same recording.
 
 ## MP4 recording
 
@@ -86,8 +87,12 @@ and encoder is empty.
 
 The recorder captures Eden's composed game image before the desktop sees it,
 scaling the game area to the requested dimensions. It does not capture other
-desktop windows. Frame durations follow presentation timing up to the requested
-fps. The first picture covers any delay from take start to first presentation.
+desktop windows. `source_width` x `source_height` is the size of the game
+picture Eden copied for the latest frame; when smaller than `width` x `height`,
+the file enlarges a smaller window picture (record full screen or with a window
+at least the recording size to avoid this). Frame durations follow presentation
+timing up to the requested fps. The first picture covers any delay from take
+start to first presentation.
 `frames` counts written access units; `dropped_frames` counts frames accepted
 by the pacer but lost because no capture slot was free or they were abandoned
 at stop. MP4 has no audio.

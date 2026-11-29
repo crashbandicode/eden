@@ -31,6 +31,8 @@ struct SessionStats {
     enum class State { Recording, Finished, Error } state{};
     u64 frames{};
     u64 dropped_frames{};
+    u32 source_width{};
+    u32 source_height{};
     s64 elapsed_us{};
     std::string encoder;
     std::string error;
@@ -45,6 +47,8 @@ public:
     ~Session();
     [[nodiscard]] u32 Width() const;
     [[nodiscard]] u32 Height() const;
+    /// Render thread: report the source picture size for the captured frame.
+    void SetSourceSize(u32 width, u32 height);
     /// Render thread: pace and reserve a slot, or count a drop when none is free.
     std::optional<u32> BeginFrame();
     std::optional<u32> BeginFrameAt(s64 t_us);

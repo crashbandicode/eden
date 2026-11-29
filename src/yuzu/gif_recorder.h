@@ -48,7 +48,7 @@ private:
     std::shared_ptr<VideoCore::Recording::Session> mp4_session;
     std::weak_ptr<VideoCore::Recording::SessionTarget> mp4_target;
     int width{}, height{}, fps{}, duration_ms{}, frames{}, dropped{};
-    qint64 elapsed_ms{};
+    qint64 elapsed_ms{}, source_width{}, source_height{};
     quint64 generation{};
     bool busy{};
 };

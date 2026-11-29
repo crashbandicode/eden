@@ -42,6 +42,11 @@ Run `./build/bin/eden-cli -c <path to your config file (see logs where you run E
 
 - `target remote localhost:6543`
 
+The GDB stub can stay enabled without measurable CPU cost when no watchpoints are set.
+The first watchpoint recompiles each core's code with a check after every memory access,
+costing about a tenth of guest-core CPU time while watchpoints are active.
+Removing the last watchpoint or disconnecting the client restores the original code.
+
 Type `c` (for continue) and then if it crashes just do a `bt` (backtrace) and `layout asm`
 
 ### gdb cheatsheet

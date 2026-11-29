@@ -101,6 +101,10 @@ public:
         m_watchpoints = watchpoints;
     }
 
+    // Watched accesses must be able to stop inside a block; a backend that does
+    // not always pay for that switches it here.
+    virtual void SetWatchpointChecks(bool enabled) {}
+
     // Signal an interrupt for execution to halt as soon as possible.
     // It is safe to call this if the CPU is not running.
     virtual void SignalInterrupt(Kernel::KThread* thread) = 0;

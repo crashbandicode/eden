@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <cstdlib>
 #include <string_view>
 
@@ -289,7 +290,9 @@ bool DynarmicCallbacks64::CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWat
     }
 
     const auto match{m_parent.MatchingWatchpoint(normalized, size, type)};
-    if (match) {
+    // Until this core's code has the abort check (a watchpoint set while it was inside a block), a hit cannot
+    // stop before the access commits; let that access through rather than hand the guest a wrong value.
+    if (match && m_parent.m_jit->ChecksHaltOnMemoryAccess()) {
         m_parent.m_halted_watchpoint = match;
         m_parent.m_jit->HaltExecution(DataAbort);
         return false;
@@ -364,11 +367,6 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
 #else
     config.code_cache_size = std::uint32_t(512_MiB);
 #endif
-
-    // Allow memory fault handling to work
-    if (m_system.DebuggerEnabled()) {
-        config.check_halt_on_memory_access = true;
-    }
 
     // null_jit
     if (!page_table) {
@@ -496,7 +494,18 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
             ",\"reactive_flushing\":" + std::to_string(Settings::values.use_reactive_flushing.GetValue()) +
             ",\"cpu_accuracy\":" + std::to_string(static_cast<int>(Settings::values.cpu_accuracy.GetValue())));
     }
+    m_check_halt_base = config.check_halt_on_memory_access;
+    const auto& watchpoints = m_cb->m_process->GetWatchpoints();
+    if (std::any_of(watchpoints.begin(), watchpoints.end(), [](const auto& watchpoint) {
+            return watchpoint.type != Kernel::DebugWatchpointType::None;
+        })) {
+        config.check_halt_on_memory_access = true;
+    }
     m_jit.emplace(config);
+}
+
+void ArmDynarmic64::SetWatchpointChecks(bool enabled) {
+    m_jit->SetCheckHaltOnMemoryAccess(m_check_halt_base || enabled);
 }
 
 HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {

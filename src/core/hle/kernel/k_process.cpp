@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <optional>
 #include <random>
 #include "common/scope_exit.h"
@@ -1361,6 +1362,18 @@ bool KProcess::InsertWatchpoint(KernelCore& kernel, KProcessAddress addr, u64 si
         return false;
     }
 
+    const bool first = std::none_of(m_watchpoints.begin(), m_watchpoints.end(), [](const auto& wp) {
+        return wp.type != DebugWatchpointType::None;
+    });
+    for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
+        if (auto* arm = GetArmInterface(i)) {
+            arm->SetWatchpointChecks(true);
+        }
+    }
+    if (first) {
+        LOG_INFO(Debug_GDBStub, "JIT memory-abort checks switched on; code cache will be recompiled");
+    }
+
     watch->start_address = addr;
     watch->end_address = addr + size;
     watch->type = type;
@@ -1393,6 +1406,17 @@ bool KProcess::RemoveWatchpoint(KernelCore& kernel, KProcessAddress addr, u64 si
         if (!m_debug_page_refcounts[page]) {
             this->GetMemory().MarkRegionDebug(page, PageSize, false);
         }
+    }
+
+    if (std::none_of(m_watchpoints.begin(), m_watchpoints.end(), [](const auto& wp) {
+            return wp.type != DebugWatchpointType::None;
+        })) {
+        for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
+            if (auto* arm = GetArmInterface(i)) {
+                arm->SetWatchpointChecks(false);
+            }
+        }
+        LOG_INFO(Debug_GDBStub, "JIT memory-abort checks switched off; code cache will be recompiled");
     }
 
     return true;

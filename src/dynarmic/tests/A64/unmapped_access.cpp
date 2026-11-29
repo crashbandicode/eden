@@ -29,6 +29,36 @@ struct FaultEnv : A64TestEnv {
 };
 }
 
+TEST_CASE("A64 cached data access gains and loses an exact callback PC", "[callback_pc]") {
+    struct TraceEnv final : FaultEnv {
+        bool trace{};
+        bool WantsMemoryCallbackPc() const { return trace; }
+    } env;
+    env.code_mem_start_address = 0x10000;
+    env.code_mem = {0xd2800aa5, 0xf9400008, 0x14000000}; // MOV X5,#0x55; LDR X8,[X0]; B .
+    Dynarmic::A64::UserConfig conf;
+    conf.callbacks = &env;
+    conf.code_cache_size = 16 * 1024 * 1024;
+    Dynarmic::A64::Jit jit{conf};
+    env.jit = &jit;
+    const auto execute = [&] {
+        const auto before = env.count;
+        jit.SetPC(0x10000);
+        env.ticks_left = 3;
+        jit.Run();
+        REQUIRE(env.count == before + 1);
+        return env.pc;
+    };
+    REQUIRE(execute() != 0x10004);
+    env.trace = true;
+    jit.ClearCache();
+    REQUIRE(execute() == 0x10004);
+    REQUIRE(execute() == 0x10004);
+    env.trace = false;
+    jit.ClearCache();
+    REQUIRE(execute() != 0x10004);
+}
+
 TEST_CASE("A64 unmapped callbacks retain the exact instruction and abort state", "[unmapped]") {
     // Independent architectural encodings: LDR/STR {B,H,W,X,Q} [X0], then ADD X9,X9,#1.
     constexpr std::array<u32, 10> instructions{

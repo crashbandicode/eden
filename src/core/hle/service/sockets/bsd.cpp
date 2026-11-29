@@ -60,27 +60,11 @@ void PutValue(std::span<u8> buffer, const T& t) {
 
 } // Anonymous namespace
 
-std::pair<s32, Network::Errno> SendWithFlags(DescriptorTable& descriptors, s32 fd,
-                                            const DescriptorTable::Entry& descriptor, u32 flags,
+std::pair<s32, Network::Errno> SendWithFlags(const DescriptorTable::Entry& descriptor, u32 flags,
                                             std::span<const u8> message,
                                             const Network::SockAddrIn* address, bool send_to) {
-    const bool change_mode = (flags & Network::FLAG_MSG_DONTWAIT) != 0 &&
-                             (descriptor.flags & Network::FLAG_O_NONBLOCK) == 0;
-    flags &= ~Network::FLAG_MSG_DONTWAIT;
-    if (change_mode) {
-        descriptor.socket->SetNonBlock(true);
-    }
-
-    const auto result = send_to ? descriptor.socket->SendTo(flags, message, address)
-                                : descriptor.socket->Send(message, flags);
-
-    if (change_mode) {
-        const auto current_flags = descriptors.GetFlags(fd, descriptor.serial);
-        if (current_flags && (*current_flags & Network::FLAG_O_NONBLOCK) == 0) {
-            descriptor.socket->SetNonBlock(false);
-        }
-    }
-    return result;
+    return send_to ? descriptor.socket->SendTo(flags, message, address)
+                   : descriptor.socket->Send(message, flags);
 }
 
 void BSD_USA::PollWork::Execute(BSD_USA* bsd) {
@@ -1054,7 +1038,7 @@ std::pair<s32, Errno> BSD_USA::SendImpl(s32 fd, u32 flags, std::span<const u8> m
         LOG_WARNING(Service, "Uninitialized socket");
         return {-1, Errno::BADF};
     }
-    return Translate(SendWithFlags(file_descriptors, fd, *descriptor, flags, message, nullptr, false));
+    return Translate(SendWithFlags(*descriptor, flags, message, nullptr, false));
 }
 
 std::pair<s32, Errno> BSD_USA::SendToImpl(s32 fd, u32 flags, std::span<const u8> message,
@@ -1083,7 +1067,7 @@ std::pair<s32, Errno> BSD_USA::SendToImpl(s32 fd, u32 flags, std::span<const u8>
         p_addr_in = &addr_in;
     }
 
-    return Translate(SendWithFlags(file_descriptors, fd, *descriptor, flags, message, p_addr_in, true));
+    return Translate(SendWithFlags(*descriptor, flags, message, p_addr_in, true));
 }
 
 Errno BSD_USA::CloseImpl(s32 fd) {

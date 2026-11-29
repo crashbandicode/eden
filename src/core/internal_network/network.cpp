@@ -829,6 +829,7 @@ Socket::~Socket() {
 
 Socket::Socket(Socket&& rhs) noexcept {
     fd = std::exchange(rhs.fd, INVALID_SOCKET);
+    is_non_blocking = rhs.is_non_blocking;
 }
 
 template <typename T>
@@ -896,6 +897,10 @@ std::pair<SocketBase::AcceptResult, Errno> Socket::Accept() {
         .socket = std::make_unique<Socket>(new_socket),
         .sockaddr_in = TranslateToSockAddrIn(addr, addrlen),
     };
+#ifdef _WIN32
+    // Winsock inherits the listening socket's mode on accept.
+    static_cast<Socket&>(*result.socket).is_non_blocking = !wait_for_accept;
+#endif
 
     return {std::move(result), Errno::SUCCESS};
 }
@@ -1003,27 +1008,51 @@ std::pair<s32, Errno> Socket::RecvFrom(int flags, std::span<u8> message, SockAdd
     return {-1, GetAndLogLastError()};
 }
 
+template <typename SendCall>
+std::pair<s32, Errno> Socket::NativeSend(u32 flags, int native_flags, SendCall&& send_call) {
+    ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
+    const bool dont_wait = (flags & FLAG_MSG_DONTWAIT) != 0;
+#ifdef _WIN32
+    // Winsock has no MSG_DONTWAIT. Serialize the temporary change with other
+    // flagged sends and mode setters on this socket, not on a guest fd alias.
+    std::unique_lock lock{send_mode_mutex, std::defer_lock};
+    if (dont_wait) {
+        lock.lock();
+    }
+    const bool restore = dont_wait && !is_non_blocking;
+    if (restore && !EnableNonBlock(fd, true)) {
+        return {-1, GetAndLogLastError()};
+    }
+#else
+    if (dont_wait) {
+        native_flags |= MSG_DONTWAIT;
+    }
+#endif
+    const auto sent = send_call(native_flags);
+    const Errno error = sent == SOCKET_ERROR ? GetAndLogLastError(CallType::Send) : Errno::SUCCESS;
+#ifdef _WIN32
+    if (restore && !EnableNonBlock(fd, false)) {
+        // Do not invite a second send of bytes Winsock already accepted.
+        (void)GetAndLogLastError();
+    }
+#endif
+    return {static_cast<s32>(sent), error};
+}
+
 std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
-    ASSERT(flags == 0);
-
     int native_flags = 0;
 #ifdef __unix__
     native_flags |= MSG_NOSIGNAL; // do not send us SIGPIPE
 #endif
-    const auto result = send(fd, reinterpret_cast<const char*>(message.data()),
-                             static_cast<int>(message.size()), native_flags);
-    if (result != SOCKET_ERROR) {
-        return {static_cast<s32>(result), Errno::SUCCESS};
-    }
-
-    return {-1, GetAndLogLastError(CallType::Send)};
+    return NativeSend(flags, native_flags, [&](int host_flags) {
+        return send(fd, reinterpret_cast<const char*>(message.data()),
+                    static_cast<int>(message.size()), host_flags);
+    });
 }
 
 std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
                                      const SockAddrIn* addr) {
-    ASSERT(flags == 0);
-
     const sockaddr* to = nullptr;
     const int to_len = addr ? sizeof(sockaddr) : 0;
     sockaddr host_addr_in;
@@ -1033,13 +1062,10 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
         to = &host_addr_in;
     }
 
-    const auto result = sendto(fd, reinterpret_cast<const char*>(message.data()),
-                               static_cast<int>(message.size()), 0, to, to_len);
-    if (result != SOCKET_ERROR) {
-        return {static_cast<s32>(result), Errno::SUCCESS};
-    }
-
-    return {-1, GetAndLogLastError(CallType::Send)};
+    return NativeSend(flags, 0, [&](int host_flags) {
+        return sendto(fd, reinterpret_cast<const char*>(message.data()),
+                      static_cast<int>(message.size()), host_flags, to, to_len);
+    });
 }
 
 Errno Socket::Close() {
@@ -1090,6 +1116,9 @@ Errno Socket::SetRcvTimeo(u32 value) {
 }
 
 Errno Socket::SetNonBlock(bool enable) {
+#ifdef _WIN32
+    std::scoped_lock lock{send_mode_mutex};
+#endif
     if (EnableNonBlock(fd, enable)) {
         is_non_blocking = enable;
         return Errno::SUCCESS;

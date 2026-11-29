@@ -92,18 +92,12 @@ TEST_CASE("BSD send preserves other flags and current descriptor state", "[core]
             constexpr u32 other_flag = 0x20;
             const u32 flags = other_flag | (scenario == 0 ? 0 : Network::FLAG_MSG_DONTWAIT);
             const std::vector<u8> payload{1};
-            const auto result = Service::Sockets::SendWithFlags(descriptors, fd, *descriptor, flags,
+            const auto result = Service::Sockets::SendWithFlags(*descriptor, flags,
                                                                  payload, nullptr, send_to);
             REQUIRE(result.first == -1);
             REQUIRE(result.second == Network::Errno::AGAIN);
-            REQUIRE(sender->observed_flags == other_flag);
-            if (scenario == 0 || scenario == 2) {
-                REQUIRE(sender->switches.empty());
-            } else if (scenario == 1) {
-                REQUIRE(sender->switches == std::vector<bool>{true, false});
-            } else {
-                REQUIRE(sender->switches == std::vector<bool>{true});
-            }
+            REQUIRE(sender->observed_flags == flags);
+            REQUIRE(sender->switches.empty());
         }
     }
 }
@@ -180,7 +174,7 @@ TEST_CASE("BSD send honors MSG_DONTWAIT and preserves descriptor mode", "[core]"
 
             const auto start = std::chrono::steady_clock::now();
             const auto [sent, error] = Service::Sockets::SendWithFlags(
-                descriptors, fd, *descriptor, Network::FLAG_MSG_DONTWAIT, payload, nullptr, send_to);
+                *descriptor, Network::FLAG_MSG_DONTWAIT, payload, nullptr, send_to);
             const auto elapsed = std::chrono::steady_clock::now() - start;
             REQUIRE(sent == -1);
             REQUIRE(error == Network::Errno::AGAIN);
@@ -194,7 +188,7 @@ TEST_CASE("BSD send honors MSG_DONTWAIT and preserves descriptor mode", "[core]"
             if (already_nonblocking) {
                 const auto second_start = std::chrono::steady_clock::now();
                 const auto second = Service::Sockets::SendWithFlags(
-                    descriptors, fd, *descriptor, 0, payload, nullptr, send_to);
+                    *descriptor, 0, payload, nullptr, send_to);
                 REQUIRE(second.first == -1);
                 REQUIRE(second.second == Network::Errno::AGAIN);
                 REQUIRE(std::chrono::steady_clock::now() - second_start < 250ms);

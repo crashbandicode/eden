@@ -12,8 +12,7 @@
 
 namespace Service::Sockets {
 
-std::pair<s32, Network::Errno> SendWithFlags(DescriptorTable& descriptors, s32 fd,
-                                            const DescriptorTable::Entry& descriptor, u32 flags,
+std::pair<s32, Network::Errno> SendWithFlags(const DescriptorTable::Entry& descriptor, u32 flags,
                                             std::span<const u8> message,
                                             const Network::SockAddrIn* address, bool send_to);
 

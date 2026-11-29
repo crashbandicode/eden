@@ -8,6 +8,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <utility>
 
@@ -166,6 +167,11 @@ public:
     void HandleProxyPacket(const ProxyPacket& packet) override;
 
 private:
+#ifdef _WIN32
+    std::mutex send_mode_mutex;
+#endif
+    template <typename SendCall>
+    std::pair<s32, Errno> NativeSend(u32 flags, int native_flags, SendCall&& send_call);
     bool is_non_blocking = false;
 };
 

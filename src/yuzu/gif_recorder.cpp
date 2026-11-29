@@ -131,10 +131,6 @@ bool GifRecorder::Start(const RecordingRequest& request, QString& error) {
     frames = dropped = 0;
     elapsed_ms = 0;
     source_width = source_height = 0;
-    if (!mp4) {
-        source_width = width;
-        source_height = height;
-    }
     failure.clear();
     busy = false;
     ++generation;
@@ -198,6 +194,8 @@ void GifRecorder::Capture() {
         QMetaObject::invokeMethod(qApp, [target, image, token, inverted] {
             if (!target || !target->IsRecording() || target->generation != token) return;
             auto* self = target.data();
+            self->source_width = image->width();
+            self->source_height = image->height();
             const auto timestamp = self->clock.elapsed();
             QMetaObject::invokeMethod(self->worker, [self, target, image, token, inverted, timestamp] {
                 auto& enc = *self->encoder;

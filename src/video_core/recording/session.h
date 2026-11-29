@@ -47,13 +47,11 @@ public:
     ~Session();
     [[nodiscard]] u32 Width() const;
     [[nodiscard]] u32 Height() const;
-    /// Render thread: report the source picture size for the captured frame.
-    void SetSourceSize(u32 width, u32 height);
     /// Render thread: pace and reserve a slot, or count a drop when none is free.
     std::optional<u32> BeginFrame();
     std::optional<u32> BeginFrameAt(s64 t_us);
     /// Submit the queued GPU readback ticket, or cancel an unsubmitted slot.
-    void SubmitFrame(u32 slot, u64 ticket);
+    void SubmitFrame(u32 slot, u64 ticket, u32 source_width, u32 source_height);
     void CancelFrame(u32 slot);
     /// Render thread: complete ready tickets oldest first without blocking.
     void CompleteFrames(const std::function<bool(u64)>& is_done,

@@ -24,6 +24,7 @@ struct Session::Impl {
     struct Slot {
         SlotState state{SlotState::Free};
         u64 ticket{};
+        u32 source_width{}, source_height{};
         s64 pts{};
         FrameView view{};
     };
@@ -299,11 +300,6 @@ u32 Session::Width() const {
 u32 Session::Height() const {
     return impl->config.height;
 }
-void Session::SetSourceSize(u32 width, u32 height) {
-    std::lock_guard lock(impl->mutex);
-    impl->stats.source_width = width;
-    impl->stats.source_height = height;
-}
 std::optional<u32> Session::BeginFrame() {
     return BeginFrameAt(impl->Now());
 }
@@ -323,7 +319,7 @@ std::optional<u32> Session::BeginFrameAt(s64 t_us) {
     ++impl->stats.dropped_frames;
     return std::nullopt;
 }
-void Session::SubmitFrame(u32 slot, u64 ticket) {
+void Session::SubmitFrame(u32 slot, u64 ticket, u32 source_width, u32 source_height) {
     std::lock_guard lock(impl->mutex);
     if (slot >= SLOT_COUNT || !impl->accepting ||
         impl->slots[slot].state != Impl::SlotState::Acquired) {
@@ -331,6 +327,8 @@ void Session::SubmitFrame(u32 slot, u64 ticket) {
     }
     impl->slots[slot].state = Impl::SlotState::Submitted;
     impl->slots[slot].ticket = ticket;
+    impl->slots[slot].source_width = source_width;
+    impl->slots[slot].source_height = source_height;
     impl->pending.push_back(slot);
 }
 void Session::CancelFrame(u32 slot) {
@@ -377,6 +375,8 @@ void Session::CompleteFrames(const std::function<bool(u64)>& is_done,
             impl->pending.pop_front();
             impl->slots[slot].view = view;
             impl->slots[slot].state = Impl::SlotState::Queued;
+            impl->stats.source_width = impl->slots[slot].source_width;
+            impl->stats.source_height = impl->slots[slot].source_height;
             impl->queue.push_back(slot);
             impl->cv.notify_all();
         }

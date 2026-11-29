@@ -379,7 +379,6 @@ void RendererVulkan::RenderRecording(const Frame& presented, const Layout::Frame
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             });
         }
-        session->SetSourceSize(layout.screen.GetWidth(), layout.screen.GetHeight());
         scheduler.RequestOutsideRenderPassOperationContext();
         scheduler.Record([src = *presented.image, dst = *record_image,
                           buffer = *record_buffers[*slot], screen = layout.screen,
@@ -435,7 +434,7 @@ void RendererVulkan::RenderRecording(const Frame& presented, const Layout::Frame
         });
         // Keep GPU ownership even when Stop races SubmitFrame and abandons the ticket.
         record_tick = scheduler.CurrentTick();
-        session->SubmitFrame(*slot, record_tick);
+        session->SubmitFrame(*slot, record_tick, layout.screen.GetWidth(), layout.screen.GetHeight());
     } catch (const std::exception& error) {
         LOG_ERROR(Render_Vulkan, "Recording capture failed: {}", error.what());
         session->CancelFrame(*slot);

@@ -88,10 +88,11 @@ and encoder is empty.
 The recorder captures Eden's composed game image before the desktop sees it,
 scaling the game area to the requested dimensions. It does not capture other
 desktop windows. `source_width` x `source_height` is the size of the game
-picture Eden copied for the latest frame; when smaller than `width` x `height`,
-the file enlarges a smaller window picture (record full screen or with a window
-at least the recording size to avoid this). Frame durations follow presentation
-timing up to the requested fps. The first picture covers any delay from take
+picture in the latest completed readback (both zero before the first). On Vulkan,
+if either dimension is smaller than its output dimension, that frame was enlarged.
+OpenGL MP4 and GIF copy an offscreen picture rendered at the requested size.
+After a resize the fields describe the latest copy, not the whole take. Frame
+durations follow presentation timing up to the requested fps. The first picture covers any delay from take
 start to first presentation.
 `frames` counts written access units; `dropped_frames` counts frames accepted
 by the pacer but lost because no capture slot was free or they were abandoned

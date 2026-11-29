@@ -128,7 +128,7 @@ Recording Record(std::unique_ptr<H264Encoder> encoder, const std::filesystem::pa
         result.conversion_ms.push_back(
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
                 .count());
-        session->SubmitFrame(*slot, index);
+        session->SubmitFrame(*slot, index, width, height);
         session->CompleteFrames(
             [](u64) { return true; },
             [&](u32 slot_index) { return FrameView{slots[slot_index].data(), width * 4, false}; });

@@ -141,9 +141,9 @@ bool WaitUntil(const std::function<bool()>& condition, std::chrono::milliseconds
     return condition();
 }
 void Submit(const std::shared_ptr<Session>& session, Buffers& buffers, u32 slot, u64 ticket,
-            u8 grey) {
+            u8 grey, u32 source_width = 64, u32 source_height = 48) {
     buffers.Fill(slot, grey);
-    session->SubmitFrame(slot, ticket);
+    session->SubmitFrame(slot, ticket, source_width, source_height);
     session->CompleteFrames([](u64) { return true; },
                             [&](u32 index) { return buffers.View(index); });
 }
@@ -166,15 +166,20 @@ TEST_CASE("Session reports the source picture size", "[recording][session]") {
     CHECK(stats.source_width == 0);
     CHECK(stats.source_height == 0);
 
-    session->SetSourceSize(1280, 720);
     const auto slot = session->BeginFrameAt(0);
     REQUIRE(slot);
-    Submit(session, buffers, *slot, 0, 128);
+    Submit(session, buffers, *slot, 0, 128, 1280, 720);
     stats = session->Stats();
     CHECK(stats.source_width == 1280);
     CHECK(stats.source_height == 720);
 
-    session->SetSourceSize(1920, 1080);
+    const auto second = session->BeginFrameAt(16667);
+    REQUIRE(second);
+    session->SubmitFrame(*second, 1, 1920, 1080);
+    CHECK(session->Stats().source_width == 1280);
+    CHECK(session->Stats().source_height == 720);
+    session->CompleteFrames([](u64) { return true; },
+                            [&](u32 index) { return buffers.View(index); });
     stats = session->Stats();
     CHECK(stats.source_width == 1920);
     CHECK(stats.source_height == 1080);
@@ -194,10 +199,9 @@ TEST_CASE("Session retains the source picture size after encoder error", "[recor
     auto session =
         Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error);
     REQUIRE(session);
-    session->SetSourceSize(1280, 720);
     const auto slot = session->BeginFrameAt(0);
     REQUIRE(slot);
-    Submit(session, buffers, *slot, 0, 128);
+    Submit(session, buffers, *slot, 0, 128, 1280, 720);
     REQUIRE(WaitUntil([&] { return session->Stats().state == SessionStats::State::Error; }));
     REQUIRE(StopBounded(session, 100000));
     const auto stats = session->Stats();
@@ -407,7 +411,7 @@ TEST_CASE("Session completes submitted slots oldest first", "[recording][session
         REQUIRE(*slot < Session::SLOT_COUNT);
         buffers.Fill(*slot, static_cast<u8>(i));
         slots.push_back(*slot);
-        session->SubmitFrame(*slot, i + 1);
+        session->SubmitFrame(*slot, i + 1, 64, 48);
     }
     CHECK(session->PendingFrames() == 3);
     std::vector<u64> checked;
@@ -472,14 +476,12 @@ TEST_CASE("Session abandons unfinished GPU tickets on stop", "[recording][sessio
     auto first = session->BeginFrameAt(0);
     REQUIRE(first);
     REQUIRE(*first < Session::SLOT_COUNT);
-    session->SetSourceSize(32, 24);
-    Submit(session, buffers, *first, 1, 20);
+    Submit(session, buffers, *first, 1, 20, 32, 24);
     REQUIRE(WaitUntil([&] { return session->Stats().frames == 1; }));
     for (int i = 1; i <= 2; ++i) {
         auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60);
         REQUIRE(slot);
-        session->SetSourceSize(64, 48);
-        session->SubmitFrame(*slot, static_cast<u64>(i + 1));
+        session->SubmitFrame(*slot, static_cast<u64>(i + 1), 64, 48);
     }
     REQUIRE(session->PendingFrames() == 2);
     REQUIRE(StopBounded(session, 100000, 1000ms));

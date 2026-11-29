@@ -306,7 +306,6 @@ void RendererOpenGL::RenderRecording(std::span<const Tegra::FramebufferConfig> f
             }
             record_slots = std::move(slots);
         }
-        session->SetSourceSize(session->Width(), session->Height());
         glBindFramebuffer(GL_FRAMEBUFFER, record_framebuffer.handle);
         const auto layout = Layout::DefaultFrameLayout(session->Width(), session->Height());
         blit_screen->DrawScreen(layers, layout, false);
@@ -320,7 +319,7 @@ void RendererOpenGL::RenderRecording(std::span<const Tegra::FramebufferConfig> f
         if (!item.fence.handle) {
             throw std::runtime_error("could not create recording fence");
         }
-        session->SubmitFrame(*slot, *slot);
+        session->SubmitFrame(*slot, *slot, session->Width(), session->Height());
     } catch (const std::exception& error) {
         LOG_ERROR(Render_OpenGL, "Recording capture failed: {}", error.what());
         session->CancelFrame(*slot);

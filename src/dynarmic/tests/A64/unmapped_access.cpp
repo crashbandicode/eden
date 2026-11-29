@@ -96,6 +96,77 @@ TEST_CASE("A64 unmapped callbacks retain the exact instruction and abort state",
     }
 }
 
+TEST_CASE("A64 memory-abort checks switch on and off on a live Jit", "[check_halt]") {
+    Common::HostMemory memory(2 * 1024 * 1024, 64 * 1024 * 1024);
+    REQUIRE(memory.VirtualBasePointer() != nullptr);
+    std::array<void*, 16384> pages{};
+    for (int path = 0; path < 3; ++path) {
+        INFO("path=" << path);
+        FaultEnv env;
+        env.fault = true;
+        env.code_mem_start_address = 0x10000;
+        env.code_mem = {0xd2800aa5, 0xf9400008, 0xd2800cc5, 0x91000529, 0x14000000};
+        Dynarmic::A64::UserConfig conf;
+        conf.callbacks = &env;
+        conf.code_cache_size = 16 * 1024 * 1024;
+        conf.precise_memory_callback_pc = true;
+        conf.check_halt_on_memory_access = false;
+        conf.page_table_address_space_bits = 26;
+        conf.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
+        conf.only_detect_misalignment_via_page_table_on_page_boundary = true;
+        if (path == 1) conf.page_table = pages.data();
+        if (path == 2) {
+            conf.fastmem_pointer = reinterpret_cast<uintptr_t>(memory.VirtualBasePointer());
+            conf.fastmem_address_space_bits = 26;
+            conf.silently_mirror_fastmem = false;
+        }
+        Dynarmic::A64::Jit jit{conf};
+        env.jit = &jit;
+        jit.SetRegister(0, 0x21);
+        const auto run = [&] {
+            jit.SetPC(0x10000);
+            jit.SetRegister(5, 0x11);
+            jit.SetRegister(8, 0xfeed);
+            jit.SetRegister(9, 7);
+            env.ticks_left = 5;
+            jit.ClearHalt(Dynarmic::HaltReason::MemoryAbort);
+            return jit.Run();
+        };
+
+        CHECK_FALSE(jit.ChecksHaltOnMemoryAccess());
+        run();
+        CHECK(jit.GetRegister(9) == 8);
+        CHECK(jit.GetRegister(5) == 0x66);
+        CHECK(jit.GetRegister(8) == 0);
+        CHECK(jit.GetPC() != 0x10004);
+
+        jit.SetCheckHaltOnMemoryAccess(true);
+        auto count = env.count;
+        const auto reason = run();
+        CHECK(jit.ChecksHaltOnMemoryAccess());
+        CHECK(Dynarmic::Has(reason, Dynarmic::HaltReason::MemoryAbort));
+        CHECK(jit.GetPC() == 0x10004);
+        CHECK(jit.GetRegister(9) == 7);
+        CHECK(jit.GetRegister(8) == 0xfeed);
+        CHECK(jit.GetRegister(5) == 0x55);
+        CHECK(env.count == count + 1);
+
+        jit.SetCheckHaltOnMemoryAccess(false);
+        run();
+        CHECK_FALSE(jit.ChecksHaltOnMemoryAccess());
+        CHECK(jit.GetRegister(9) == 8);
+        CHECK(jit.GetRegister(5) == 0x66);
+
+        jit.SetCheckHaltOnMemoryAccess(true);
+        for (int retry = 0; retry < 2; ++retry) {
+            count = env.count;
+            CHECK(Dynarmic::Has(run(), Dynarmic::HaltReason::MemoryAbort));
+            CHECK(jit.GetPC() == 0x10004);
+            CHECK(env.count == count + 1);
+        }
+    }
+}
+
 TEST_CASE("A64 unmapped log reads preserve zero-result branches and indirect continuation", "[unmapped]") {
     Common::HostMemory memory(2 * 1024 * 1024, 64 * 1024 * 1024);
     REQUIRE(memory.VirtualBasePointer() != nullptr);

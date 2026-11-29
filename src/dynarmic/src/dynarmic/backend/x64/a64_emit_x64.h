@@ -52,6 +52,8 @@ public:
 
     void ClearCache() override;
 
+    void SetCheckHaltOnMemoryAccess(bool enable);
+
     void InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
     void ForgetCode(const boost::icl::interval_set<u32>& invalidated) override;
 
@@ -126,7 +128,7 @@ public:
     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;
 
 //data
-    const A64::UserConfig conf;
+    A64::UserConfig conf;
     RegAlloc reg_alloc; //reusable reg alloc
     BlockRangeInformation<u64> block_ranges;
     std::array<FastDispatchEntry, fast_dispatch_table_size> fast_dispatch_table;

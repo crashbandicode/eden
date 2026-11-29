@@ -107,6 +107,20 @@ public:
         HaltExecution(HaltReason::CacheInvalidation);
     }
 
+    void SetCheckHaltOnMemoryAccess(bool enable) {
+        std::unique_lock lock{invalidation_mutex};
+        if (requested_check_halt == enable) {
+            return;
+        }
+        requested_check_halt = enable;
+        invalidate_entire_cache = true;
+        HaltExecution(HaltReason::CacheInvalidation);
+    }
+
+    bool ChecksHaltOnMemoryAccess() const {
+        return conf.check_halt_on_memory_access;
+    }
+
     void InvalidateCacheRange(u64 start_address, size_t length) {
         std::unique_lock lock{invalidation_mutex};
         const auto end_address = static_cast<u64>(start_address + length - 1);
@@ -277,6 +291,10 @@ private:
 
             jit_state.ResetRSB();
             if (invalidate_entire_cache) {
+                if (conf.check_halt_on_memory_access != requested_check_halt) {
+                    conf.check_halt_on_memory_access = requested_check_halt;
+                    emitter.SetCheckHaltOnMemoryAccess(requested_check_halt);
+                }
                 block_of_code.ClearCache();
                 emitter.ClearCache();
             } else {
@@ -288,12 +306,13 @@ private:
     }
 
     IR::Block ir_block = {LocationDescriptor(0, FP::FPCR(0), false)};
-    const UserConfig conf;
+    UserConfig conf;
     A64JitState jit_state;
     BlockOfCode block_of_code;
     A64EmitX64 emitter;
     Optimization::PolyfillOptions polyfill_options;
     bool is_executing = false;
+    bool requested_check_halt = conf.check_halt_on_memory_access;
     bool invalidate_entire_cache = false;
     boost::icl::interval_set<u64> invalid_cache_ranges;
     std::mutex invalidation_mutex;
@@ -314,6 +333,14 @@ HaltReason Jit::Step() {
 
 void Jit::ClearCache() {
     impl->ClearCache();
+}
+
+void Jit::SetCheckHaltOnMemoryAccess(bool enable) {
+    impl->SetCheckHaltOnMemoryAccess(enable);
+}
+
+bool Jit::ChecksHaltOnMemoryAccess() const {
+    return impl->ChecksHaltOnMemoryAccess();
 }
 
 void Jit::InvalidateCacheRange(u64 start_address, size_t length) {

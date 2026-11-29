@@ -24,6 +24,8 @@ public:
 
     void InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
 
+    void SetCheckHaltOnMemoryAccess(bool enable);
+
 protected:
     friend class A64Core;
 
@@ -31,7 +33,7 @@ protected:
     EmitConfig GetEmitConfig() override;
     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
 
-    const A64::UserConfig conf;
+    A64::UserConfig conf;
     BlockRangeInformation<u64> block_ranges;
 };
 

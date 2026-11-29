@@ -56,6 +56,20 @@ struct Jit::Impl final {
         HaltExecution(HaltReason::CacheInvalidation);
     }
 
+    void SetCheckHaltOnMemoryAccess(bool enable) {
+        std::unique_lock lock{invalidation_mutex};
+        if (requested_check_halt == enable) {
+            return;
+        }
+        requested_check_halt = enable;
+        invalidate_entire_cache = true;
+        HaltExecution(HaltReason::CacheInvalidation);
+    }
+
+    bool ChecksHaltOnMemoryAccess() const {
+        return conf.check_halt_on_memory_access;
+    }
+
     void InvalidateCacheRange(std::uint64_t start_address, std::size_t length) {
         std::unique_lock lock{invalidation_mutex};
         invalid_cache_ranges.add(boost::icl::discrete_interval<u64>::closed(start_address, start_address + length - 1));
@@ -150,6 +164,10 @@ private:
             ClearHalt(HaltReason::CacheInvalidation);
 
             if (invalidate_entire_cache) {
+                if (conf.check_halt_on_memory_access != requested_check_halt) {
+                    conf.check_halt_on_memory_access = requested_check_halt;
+                    current_address_space.SetCheckHaltOnMemoryAccess(requested_check_halt);
+                }
                 current_address_space.ClearCache();
 
                 invalidate_entire_cache = false;
@@ -177,6 +195,7 @@ private:
     boost::icl::interval_set<u64> invalid_cache_ranges;
     bool invalidate_entire_cache = false;
     bool is_executing = false;
+    bool requested_check_halt = conf.check_halt_on_memory_access;
 };
 
 Jit::Jit(UserConfig conf)
@@ -195,6 +214,14 @@ HaltReason Jit::Step() {
 
 void Jit::ClearCache() {
     impl->ClearCache();
+}
+
+void Jit::SetCheckHaltOnMemoryAccess(bool enable) {
+    impl->SetCheckHaltOnMemoryAccess(enable);
+}
+
+bool Jit::ChecksHaltOnMemoryAccess() const {
+    return impl->ChecksHaltOnMemoryAccess();
 }
 
 void Jit::InvalidateCacheRange(std::uint64_t start_address, std::size_t length) {

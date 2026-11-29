@@ -43,6 +43,20 @@ struct Jit::Impl final {
         HaltExecution(HaltReason::CacheInvalidation);
     }
 
+    void SetCheckHaltOnMemoryAccess(bool enable) {
+        std::unique_lock lock{invalidation_mutex};
+        if (conf.check_halt_on_memory_access == enable) {
+            return;
+        }
+        conf.check_halt_on_memory_access = enable;
+        invalidate_entire_cache = true;
+        HaltExecution(HaltReason::CacheInvalidation);
+    }
+
+    bool ChecksHaltOnMemoryAccess() const {
+        return conf.check_halt_on_memory_access;
+    }
+
     void InvalidateCacheRange(u64 start_address, size_t length) {
         std::unique_lock lock{invalidation_mutex};
         const auto end_address = u64(start_address + length - 1);
@@ -190,6 +204,14 @@ HaltReason Jit::Step() {
 
 void Jit::ClearCache() {
     impl->ClearCache();
+}
+
+void Jit::SetCheckHaltOnMemoryAccess(bool enable) {
+    impl->SetCheckHaltOnMemoryAccess(enable);
+}
+
+bool Jit::ChecksHaltOnMemoryAccess() const {
+    return impl->ChecksHaltOnMemoryAccess();
 }
 
 void Jit::InvalidateCacheRange(u64 start_address, size_t length) {

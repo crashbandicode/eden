@@ -29,6 +29,18 @@ struct Jit::Impl final {
         HaltExecution(HaltReason::CacheInvalidation);
     }
 
+    void SetCheckHaltOnMemoryAccess(bool enable) {
+        if (conf.check_halt_on_memory_access == enable) {
+            return;
+        }
+        conf.check_halt_on_memory_access = enable;
+        ClearCache();
+    }
+
+    bool ChecksHaltOnMemoryAccess() const {
+        return conf.check_halt_on_memory_access;
+    }
+
     void InvalidateCacheRange(u64, std::size_t) {
         HaltExecution(HaltReason::CacheInvalidation);
     }
@@ -163,6 +175,14 @@ HaltReason Jit::Step() {
 
 void Jit::ClearCache() {
     impl->ClearCache();
+}
+
+void Jit::SetCheckHaltOnMemoryAccess(bool enable) {
+    impl->SetCheckHaltOnMemoryAccess(enable);
+}
+
+bool Jit::ChecksHaltOnMemoryAccess() const {
+    return impl->ChecksHaltOnMemoryAccess();
 }
 
 void Jit::InvalidateCacheRange(u64 start_address, std::size_t length) {

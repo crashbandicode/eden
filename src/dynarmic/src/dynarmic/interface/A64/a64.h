@@ -45,6 +45,20 @@ public:
     void ClearCache();
 
     /**
+     * Switches the check for a memory abort after every data memory access
+     * (UserConfig::check_halt_on_memory_access) on or off. Can be called at any
+     * time from any thread. It takes effect together with a clear of the whole
+     * code cache, the next time this Jit is not inside a block (like ClearCache).
+     * Halts execution if called within a callback.
+     */
+    void SetCheckHaltOnMemoryAccess(bool enable);
+
+    /// Whether the code this Jit emits now checks for a memory abort after every
+    /// data memory access. Only meaningful on the thread that runs the Jit
+    /// (for example in a memory callback) or while it is not running.
+    bool ChecksHaltOnMemoryAccess() const;
+
+    /**
      * Invalidate the code cache at a range of addresses.
      * @param start_address The starting address of the range to invalidate.
      * @param length The length (in bytes) of the range to invalidate.

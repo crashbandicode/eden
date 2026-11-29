@@ -148,10 +148,10 @@ void RendererOpenGL::Composite(std::span<const Tegra::FramebufferConfig> framebu
 
     RenderAppletCaptureLayer(framebuffers);
     RenderScreenshot(framebuffers);
-    RenderRecording(framebuffers);
-
     state_tracker.BindFramebuffer(0);
-    blit_screen->DrawScreen(framebuffers, emu_window.GetFramebufferLayout(), false);
+    const auto layout = emu_window.GetFramebufferLayout();
+    blit_screen->DrawScreen(framebuffers, layout, false);
+    RenderRecording(layout);
 
     ++m_current_frame;
 
@@ -202,13 +202,15 @@ void RendererOpenGL::RenderToBuffer(std::span<const Tegra::FramebufferConfig> fr
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw_fb);
 }
 
-void RendererOpenGL::TeardownRecording() {
-    if (!active_recording) {
-        return;
+bool RendererOpenGL::TryTeardownRecording() {
+    if (active_recording && !active_recording->TryDetachRenderer()) {
+        return false;
     }
-    active_recording->DetachRenderer();
-    if (!record_slots.empty()) {
-        glFinish();
+    // Stop may abandon a GPU ticket before it signals. Do not unmap its PBO yet.
+    for (const auto& slot : record_slots) {
+        if (slot.fence.handle && !slot.fence.IsSignaled()) {
+            return false;
+        }
     }
     for (auto& slot : record_slots) {
         if (slot.mapped) {
@@ -222,12 +224,18 @@ void RendererOpenGL::TeardownRecording() {
     record_framebuffer.Release();
     record_renderbuffer.Release();
     active_recording.reset();
+    return true;
 }
 
-void RendererOpenGL::RenderRecording(std::span<const Tegra::FramebufferConfig> framebuffers) {
+void RendererOpenGL::RenderRecording(const Layout::FramebufferLayout& layout) {
     auto session = RecordingSession();
     if (session != active_recording) {
-        TeardownRecording();
+        if (!TryTeardownRecording()) {
+            return;
+        }
+        if (!session || !session->WantsFrames()) {
+            return;
+        }
         active_recording = std::move(session);
     }
     if (!active_recording) {
@@ -245,7 +253,7 @@ void RendererOpenGL::RenderRecording(std::span<const Tegra::FramebufferConfig> f
         });
     if (!session->WantsFrames()) {
         if (session->PendingFrames() == 0) {
-            TeardownRecording();
+            TryTeardownRecording();
         }
         return;
     }
@@ -258,19 +266,17 @@ void RendererOpenGL::RenderRecording(std::span<const Tegra::FramebufferConfig> f
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw_fb);
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &old_pack_buffer);
     glGetIntegerv(GL_PACK_ROW_LENGTH, &old_row_length);
+    const bool scissor = glIsEnabledi(GL_SCISSOR_TEST, 0);
     SCOPE_EXIT {
+        if (scissor) {
+            glEnablei(GL_SCISSOR_TEST, 0);
+        }
         glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(old_read_fb));
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(old_draw_fb));
         glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(old_pack_buffer));
         glPixelStorei(GL_PACK_ROW_LENGTH, old_row_length);
     };
     try {
-        const auto layers = Tegra::FilterLayerStack(
-            framebuffers, Service::Nvnflinger::LayerStackId::Default, record_layers);
-        if (layers.empty()) {
-            session->CancelFrame(*slot);
-            return;
-        }
         if (record_slots.empty()) {
             record_framebuffer.Create();
             record_renderbuffer.Create();
@@ -298,9 +304,15 @@ void RendererOpenGL::RenderRecording(std::span<const Tegra::FramebufferConfig> f
             }
             record_slots = std::move(slots);
         }
-        glBindFramebuffer(GL_FRAMEBUFFER, record_framebuffer.handle);
-        const auto layout = Layout::DefaultFrameLayout(session->Width(), session->Height());
-        blit_screen->DrawScreen(layers, layout, false);
+        const auto& screen = layout.screen;
+        glDisablei(GL_SCISSOR_TEST, 0);
+        glBlitNamedFramebuffer(0, record_framebuffer.handle, static_cast<GLint>(screen.left),
+                               static_cast<GLint>(layout.height - screen.bottom),
+                               static_cast<GLint>(screen.right),
+                               static_cast<GLint>(layout.height - screen.top), 0, 0,
+                               static_cast<GLint>(session->Width()), static_cast<GLint>(session->Height()),
+                               GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, record_framebuffer.handle);
         auto& item = record_slots[*slot];
         glBindBuffer(GL_PIXEL_PACK_BUFFER, item.buffer.handle);
         glPixelStorei(GL_PACK_ROW_LENGTH, 0);

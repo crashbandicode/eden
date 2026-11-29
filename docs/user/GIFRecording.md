@@ -75,16 +75,19 @@ Set `format` to `mp4` and supply an absolute `.mp4` path. MP4 `fps` is 1–60
 means automatic. Height follows the configured aspect ratio, rounded down to an
 even number. Existing output files are refused.
 
-Windows tries GPU vendor Media Foundation encoders first, then Microsoft's
-software encoder. Linux tries libavcodec's `h264_vaapi`, `h264_nvenc`, then
-`libx264`, depending on what the linked FFmpeg provides. A build whose FFmpeg
+Windows tries hardware Media Foundation encoders first. On both platforms,
+libavcodec tries available hardware encoders in `h264_vaapi`, `h264_nvenc`,
+`h264_amf` order. If hardware cannot open, Windows tries its Media Foundation
+software encoder before the common `libx264` fallback. A build whose FFmpeg
 has no H.264 encoder reports an error at start if no other encoder is available.
 `format` and `encoder` in status identify the recording format and selected
 encoder; GIF reports `gif` as its encoder. Before any take, format is `gif`
 and encoder is empty.
 
-The recorder captures presented frames up to the requested fps. Frame durations
-vary with presentation timing, and file length reflects the take length.
+The recorder captures Eden's composed game image before the desktop sees it,
+scaling the game area to the requested dimensions. It does not capture other
+desktop windows. Frame durations follow presentation timing up to the requested
+fps. The first picture covers any delay from take start to first presentation.
 `frames` counts written access units; `dropped_frames` counts frames accepted
 by the pacer but lost because no capture slot was free or they were abandoned
 at stop. MP4 has no audio.

@@ -58,6 +58,8 @@ public:
     [[nodiscard]] u32 PendingFrames() const;
     /// Number of currently free capture slots, for a single render-thread producer.
     [[nodiscard]] u32 AvailableSlots() const;
+    /// Normal presentation: defer retirement if any readback or worker still owns a slot.
+    [[nodiscard]] bool TryDetachRenderer();
     /// Waits until slot memory is no longer held and prevents further captures.
     void DetachRenderer();
     /// Waits up to 250 ms for GPU completions, abandons remaining slots, drains and joins.

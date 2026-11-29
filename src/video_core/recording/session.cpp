@@ -132,7 +132,9 @@ struct Session::Impl {
             std::vector<u8> nv12(pixels + pixels / 2);
             std::string sink_error;
             const PacketSink sink = [&](const Packet& packet) {
-                if (!writer.AddAccessUnit(packet.data, packet.pts_us, packet.keyframe,
+                // Hold the first picture from take start; keep subsequent presentation times.
+                const s64 pts = writer.SampleCount() == 0 ? 0 : packet.pts_us;
+                if (!writer.AddAccessUnit(packet.data, pts, packet.keyframe,
                                           sink_error)) {
                     return false;
                 }
@@ -388,6 +390,15 @@ u32 Session::AvailableSlots() const {
     return static_cast<u32>(
         std::count_if(impl->slots.begin(), impl->slots.end(),
                       [](const auto& slot) { return slot.state == Impl::SlotState::Free; }));
+}
+bool Session::TryDetachRenderer() {
+    std::lock_guard lock(impl->mutex);
+    if (std::any_of(impl->slots.begin(), impl->slots.end(),
+                    [](const auto& slot) { return slot.state != Impl::SlotState::Free; })) {
+        return false;
+    }
+    impl->accepting = impl->attached = false;
+    return true;
 }
 void Session::DetachRenderer() {
     std::unique_lock lock(impl->mutex);

@@ -15,8 +15,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "video_core/recording/session.h"
 #include "recording_test_util.h"
+#include "video_core/recording/session.h"
 
 using namespace VideoCore::Recording;
 using namespace RecordingTest;
@@ -37,22 +37,44 @@ struct FakeState {
 };
 class FakeEncoder final : public H264Encoder {
 public:
-    FakeEncoder(std::string name_, std::shared_ptr<FakeState> state_) : name(std::move(name_)), state(std::move(state_)) {}
-    std::string Name() const override { return name; }
-    bool IsHardware() const override { return false; }
+    FakeEncoder(std::string name_, std::shared_ptr<FakeState> state_)
+        : name(std::move(name_)), state(std::move(state_)) {}
+    std::string Name() const override {
+        return name;
+    }
+    bool IsHardware() const override {
+        return false;
+    }
     bool Open(const EncoderConfig& config, std::string& error) override {
-        std::lock_guard lock(state->mutex); state->open_thread = std::this_thread::get_id(); width = config.width; height = config.height;
-        if (state->fail_open) { error = name + " open failed"; return false; }
+        std::lock_guard lock(state->mutex);
+        state->open_thread = std::this_thread::get_id();
+        width = config.width;
+        height = config.height;
+        if (state->fail_open) {
+            error = name + " open failed";
+            return false;
+        }
         return true;
     }
-    bool Encode(const Nv12Frame& frame, s64 pts, const PacketSink& sink, std::string& error) override {
-        std::unique_lock lock(state->mutex); state->entered = true; state->cv.notify_all();
-        if (!state->cv.wait_for(lock, 5s, [&] { return !state->blocked; })) { error = "fake gate timed out"; return false; }
+    bool Encode(const Nv12Frame& frame, s64 pts, const PacketSink& sink,
+                std::string& error) override {
+        std::unique_lock lock(state->mutex);
+        state->entered = true;
+        state->cv.notify_all();
+        if (!state->cv.wait_for(lock, 5s, [&] { return !state->blocked; })) {
+            error = "fake gate timed out";
+            return false;
+        }
         ++state->calls;
-        if (state->fail_frame == state->calls) { error = "fake encode failed"; return false; }
+        if (state->fail_frame == state->calls) {
+            error = "fake encode failed";
+            return false;
+        }
         u64 sum = 0;
         for (u32 row = 0; row < height; ++row) {
-            for (u32 col = 0; col < width; ++col) { sum += frame.y[static_cast<std::size_t>(row) * frame.y_stride + col]; }
+            for (u32 col = 0; col < width; ++col) {
+                sum += frame.y[static_cast<std::size_t>(row) * frame.y_stride + col];
+            }
         }
         state->means.push_back(static_cast<u8>(sum / (static_cast<u64>(width) * height)));
         state->timestamps.push_back(pts);
@@ -61,7 +83,10 @@ public:
         lock.unlock();
         return sink(Packet{unit, pts, key});
     }
-    bool Finish(const PacketSink&, std::string&) override { return true; }
+    bool Finish(const PacketSink&, std::string&) override {
+        return true;
+    }
+
 private:
     std::string name;
     std::shared_ptr<FakeState> state;
@@ -70,140 +95,458 @@ private:
 };
 struct GateRelease {
     std::shared_ptr<FakeState> state;
-    ~GateRelease() { std::lock_guard lock(state->mutex); state->blocked = false; state->cv.notify_all(); }
+    ~GateRelease() {
+        std::lock_guard lock(state->mutex);
+        state->blocked = false;
+        state->cv.notify_all();
+    }
 };
 struct Buffers {
     std::array<std::vector<u8>, Session::SLOT_COUNT> slots;
-    Buffers() { for (auto& slot : slots) { slot.resize(64 * 48 * 4); } }
+    Buffers() {
+        for (auto& slot : slots) {
+            slot.resize(64 * 48 * 4);
+        }
+    }
     void Fill(u32 slot, u8 grey) {
         auto& data = slots.at(slot);
-        for (std::size_t i = 0; i < data.size(); i += 4) { data[i] = grey; data[i + 1] = grey; data[i + 2] = grey; data[i + 3] = 255; }
+        for (std::size_t i = 0; i < data.size(); i += 4) {
+            data[i] = grey;
+            data[i + 1] = grey;
+            data[i + 2] = grey;
+            data[i + 3] = 255;
+        }
     }
-    FrameView View(u32 slot) const { return {slots.at(slot).data(), 64 * 4, false}; }
+    FrameView View(u32 slot) const {
+        return {slots.at(slot).data(), 64 * 4, false};
+    }
 };
-std::vector<std::unique_ptr<H264Encoder>> Candidates(std::shared_ptr<FakeState> state, std::string name = "fake") {
-    std::vector<std::unique_ptr<H264Encoder>> out; out.push_back(std::make_unique<FakeEncoder>(std::move(name), std::move(state))); return out;
+std::vector<std::unique_ptr<H264Encoder>> Candidates(std::shared_ptr<FakeState> state,
+                                                     std::string name = "fake") {
+    std::vector<std::unique_ptr<H264Encoder>> out;
+    out.push_back(std::make_unique<FakeEncoder>(std::move(name), std::move(state)));
+    return out;
 }
 bool WaitUntil(const std::function<bool()>& condition, std::chrono::milliseconds timeout = 2000ms) {
     const auto end = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < end) { if (condition()) { return true; } std::this_thread::sleep_for(2ms); }
+    while (std::chrono::steady_clock::now() < end) {
+        if (condition()) {
+            return true;
+        }
+        std::this_thread::sleep_for(2ms);
+    }
     return condition();
 }
-bool StopBounded(std::shared_ptr<Session> session, s64 time, std::chrono::milliseconds timeout = 2000ms) {
-    auto done = std::make_shared<std::promise<void>>(); auto result = done->get_future();
-    std::thread([session = std::move(session), done, time] { session->StopAt(time); done->set_value(); }).detach();
+bool StopBounded(std::shared_ptr<Session> session, s64 time,
+                 std::chrono::milliseconds timeout = 2000ms) {
+    auto done = std::make_shared<std::promise<void>>();
+    auto result = done->get_future();
+    std::thread([session = std::move(session), done, time] {
+        session->StopAt(time);
+        done->set_value();
+    }).detach();
     return result.wait_for(timeout) == std::future_status::ready;
 }
-void Submit(const std::shared_ptr<Session>& session, Buffers& buffers, u32 slot, u64 ticket, u8 grey) {
-    buffers.Fill(slot, grey); session->SubmitFrame(slot, ticket);
-    session->CompleteFrames([](u64) { return true; }, [&](u32 index) { return buffers.View(index); });
+void Submit(const std::shared_ptr<Session>& session, Buffers& buffers, u32 slot, u64 ticket,
+            u8 grey) {
+    buffers.Fill(slot, grey);
+    session->SubmitFrame(slot, ticket);
+    session->CompleteFrames([](u64) { return true; },
+                            [&](u32 index) { return buffers.View(index); });
 }
 void Release(const std::shared_ptr<FakeState>& state) {
-    std::lock_guard lock(state->mutex); state->blocked = false; state->cv.notify_all();
+    std::lock_guard lock(state->mutex);
+    state->blocked = false;
+    state->cv.notify_all();
 }
 } // namespace
 
 TEST_CASE("Session preserves frame mapping and timing", "[recording][session]") {
-    TempDir dir; const auto path = dir.path / "take.mp4"; auto state = std::make_shared<FakeState>(); Buffers buffers;
-    std::string error; const auto caller = std::this_thread::get_id();
+    TempDir dir;
+    const auto path = dir.path / "take.mp4";
+    auto state = std::make_shared<FakeState>();
+    Buffers buffers;
+    std::string error;
+    const auto caller = std::this_thread::get_id();
     auto session = Session::Create({path, 64, 48, 60, 1000}, Candidates(state), error);
-    REQUIRE(session); CHECK(session->Width() == 64); CHECK(session->Height() == 48);
+    REQUIRE(session);
+    CHECK(session->Width() == 64);
+    CHECK(session->Height() == 48);
     for (int i = 0; i < 120; ++i) {
         const auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60);
-        REQUIRE(slot); REQUIRE(*slot < Session::SLOT_COUNT); Submit(session, buffers, *slot, static_cast<u64>(i), static_cast<u8>(i));
-        REQUIRE(WaitUntil([&] { return session->Stats().frames >= static_cast<u64>(i + 1) || !session->WantsFrames(); }));
+        REQUIRE(slot);
+        REQUIRE(*slot < Session::SLOT_COUNT);
+        Submit(session, buffers, *slot, static_cast<u64>(i), static_cast<u8>(i));
+        REQUIRE(WaitUntil([&] {
+            return session->Stats().frames >= static_cast<u64>(i + 1) || !session->WantsFrames();
+        }));
         REQUIRE(session->WantsFrames());
     }
-    REQUIRE(StopBounded(session, 2000000)); const auto stats = session->Stats();
-    CHECK(stats.state == SessionStats::State::Finished); CHECK(stats.frames == 120); CHECK(stats.dropped_frames == 0); CHECK(stats.encoder == "fake");
-    REQUIRE(std::filesystem::exists(path)); const auto data = ReadFile(path); CHECK(SampleCount(data) == 120); CHECK(MediaDuration(data) == 180000);
-    std::lock_guard lock(state->mutex); CHECK(state->open_thread != caller); REQUIRE(state->means.size() == 120); REQUIRE(state->timestamps.size() == 120);
-    for (int i = 0; i < 120; ++i) { CHECK(state->means[static_cast<std::size_t>(i)] == 16 + (220 * i + 128) / 256); CHECK(state->timestamps[static_cast<std::size_t>(i)] == static_cast<s64>(i) * 1000000 / 60); }
+    REQUIRE(StopBounded(session, 2000000));
+    const auto stats = session->Stats();
+    CHECK(stats.state == SessionStats::State::Finished);
+    CHECK(stats.frames == 120);
+    CHECK(stats.dropped_frames == 0);
+    CHECK(stats.encoder == "fake");
+    REQUIRE(std::filesystem::exists(path));
+    const auto data = ReadFile(path);
+    CHECK(SampleCount(data) == 120);
+    CHECK(MediaDuration(data) == 180000);
+    std::lock_guard lock(state->mutex);
+    CHECK(state->open_thread != caller);
+    REQUIRE(state->means.size() == 120);
+    REQUIRE(state->timestamps.size() == 120);
+    for (int i = 0; i < 120; ++i) {
+        CHECK(state->means[static_cast<std::size_t>(i)] == 16 + (220 * i + 128) / 256);
+        CHECK(state->timestamps[static_cast<std::size_t>(i)] == static_cast<s64>(i) * 1000000 / 60);
+    }
 }
 
 TEST_CASE("Session selects encoders in order on its worker thread", "[recording][session]") {
-    TempDir dir; auto first = std::make_shared<FakeState>(); first->fail_open = true; auto second = std::make_shared<FakeState>();
-    std::vector<std::unique_ptr<H264Encoder>> candidates; candidates.push_back(std::make_unique<FakeEncoder>("first", first)); candidates.push_back(std::make_unique<FakeEncoder>("second", second));
-    std::string error; const auto caller = std::this_thread::get_id(); auto session = Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, std::move(candidates), error);
-    REQUIRE(session); CHECK(session->Stats().encoder == "second");
-    { std::lock_guard lock1(first->mutex); std::lock_guard lock2(second->mutex); CHECK(first->open_thread != caller); CHECK(second->open_thread == first->open_thread); }
+    TempDir dir;
+    auto first = std::make_shared<FakeState>();
+    first->fail_open = true;
+    auto second = std::make_shared<FakeState>();
+    std::vector<std::unique_ptr<H264Encoder>> candidates;
+    candidates.push_back(std::make_unique<FakeEncoder>("first", first));
+    candidates.push_back(std::make_unique<FakeEncoder>("second", second));
+    std::string error;
+    const auto caller = std::this_thread::get_id();
+    auto session =
+        Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, std::move(candidates), error);
+    REQUIRE(session);
+    CHECK(session->Stats().encoder == "second");
+    {
+        std::lock_guard lock1(first->mutex);
+        std::lock_guard lock2(second->mutex);
+        CHECK(first->open_thread != caller);
+        CHECK(second->open_thread == first->open_thread);
+    }
     REQUIRE(StopBounded(session, 100000));
 }
 
 TEST_CASE("Session reports all encoder open failures", "[recording][session]") {
-    TempDir dir; const auto path = dir.path / "take.mp4"; auto first = std::make_shared<FakeState>(); auto second = std::make_shared<FakeState>(); first->fail_open = true; second->fail_open = true;
-    std::vector<std::unique_ptr<H264Encoder>> candidates; candidates.push_back(std::make_unique<FakeEncoder>("first", first)); candidates.push_back(std::make_unique<FakeEncoder>("second", second));
-    std::string error; const auto session = Session::Create({path, 64, 48, 60, 1000}, std::move(candidates), error);
-    REQUIRE_FALSE(session); CHECK(error.find("first") != std::string::npos); CHECK(error.find("second") != std::string::npos);
-    CHECK_FALSE(std::filesystem::exists(path)); CHECK_FALSE(std::filesystem::exists(Part(path)));
+    TempDir dir;
+    const auto path = dir.path / "take.mp4";
+    auto first = std::make_shared<FakeState>();
+    auto second = std::make_shared<FakeState>();
+    first->fail_open = true;
+    second->fail_open = true;
+    std::vector<std::unique_ptr<H264Encoder>> candidates;
+    candidates.push_back(std::make_unique<FakeEncoder>("first", first));
+    candidates.push_back(std::make_unique<FakeEncoder>("second", second));
+    std::string error;
+    const auto session = Session::Create({path, 64, 48, 60, 1000}, std::move(candidates), error);
+    REQUIRE_FALSE(session);
+    CHECK(error.find("first") != std::string::npos);
+    CHECK(error.find("second") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(path));
+    CHECK_FALSE(std::filesystem::exists(Part(path)));
 }
 
-TEST_CASE("Session drops under backpressure without blocking the render thread", "[recording][session]") {
-    TempDir dir; const auto path = dir.path / "take.mp4"; auto state = std::make_shared<FakeState>(); state->blocked = true; Buffers buffers; std::string error;
-    auto session = Session::Create({path, 64, 48, 60, 1000}, Candidates(state), error); REQUIRE(session); GateRelease release{state};
-    const auto first = session->BeginFrameAt(0); REQUIRE(first); REQUIRE(*first < Session::SLOT_COUNT);
+TEST_CASE("Session drops under backpressure without blocking the render thread",
+          "[recording][session]") {
+    TempDir dir;
+    const auto path = dir.path / "take.mp4";
+    auto state = std::make_shared<FakeState>();
+    state->blocked = true;
+    Buffers buffers;
+    std::string error;
+    auto session = Session::Create({path, 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+    GateRelease release{state};
+    const auto first = session->BeginFrameAt(0);
+    REQUIRE(first);
+    REQUIRE(*first < Session::SLOT_COUNT);
     Submit(session, buffers, *first, 0, 0);
-    REQUIRE(WaitUntil([&] { std::lock_guard lock(state->mutex); return state->entered; }));
+    REQUIRE(WaitUntil([&] {
+        std::lock_guard lock(state->mutex);
+        return state->entered;
+    }));
     for (int i = 1; i < 30; ++i) {
-        const auto start = std::chrono::steady_clock::now(); const auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60);
+        const auto start = std::chrono::steady_clock::now();
+        const auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60);
         CHECK(std::chrono::steady_clock::now() - start < 50ms);
-        if (i <= static_cast<int>(Session::SLOT_COUNT)) { REQUIRE(slot); }
-        if (slot) { REQUIRE(*slot < Session::SLOT_COUNT); Submit(session, buffers, *slot, static_cast<u64>(i), static_cast<u8>(i)); }
+        if (i <= static_cast<int>(Session::SLOT_COUNT)) {
+            REQUIRE(slot);
+        }
+        if (slot) {
+            REQUIRE(*slot < Session::SLOT_COUNT);
+            Submit(session, buffers, *slot, static_cast<u64>(i), static_cast<u8>(i));
+        }
     }
-    CHECK(session->Stats().dropped_frames > 0); Release(state); REQUIRE(StopBounded(session, 500000));
-    const auto stats = session->Stats(); CHECK(stats.state == SessionStats::State::Finished); CHECK(stats.frames + stats.dropped_frames == 30);
-    REQUIRE(std::filesystem::exists(path)); CHECK(SampleCount(ReadFile(path)) == stats.frames);
+    CHECK(session->Stats().dropped_frames > 0);
+    Release(state);
+    REQUIRE(StopBounded(session, 500000));
+    const auto stats = session->Stats();
+    CHECK(stats.state == SessionStats::State::Finished);
+    CHECK(stats.frames + stats.dropped_frames == 30);
+    REQUIRE(std::filesystem::exists(path));
+    CHECK(SampleCount(ReadFile(path)) == stats.frames);
 }
 
 TEST_CASE("Session completes submitted slots oldest first", "[recording][session]") {
-    TempDir dir; Buffers buffers; auto state = std::make_shared<FakeState>(); std::string error;
-    auto session = Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error); REQUIRE(session);
+    TempDir dir;
+    Buffers buffers;
+    auto state = std::make_shared<FakeState>();
+    std::string error;
+    auto session =
+        Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
     std::vector<u32> slots;
-    for (u32 i = 0; i < 3; ++i) { auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60); REQUIRE(slot); REQUIRE(*slot < Session::SLOT_COUNT); buffers.Fill(*slot, static_cast<u8>(i)); slots.push_back(*slot); session->SubmitFrame(*slot, i + 1); }
-    CHECK(session->PendingFrames() == 3); std::vector<u64> checked; std::vector<u32> completed;
-    session->CompleteFrames([&](u64 ticket) { checked.push_back(ticket); return ticket != 1; }, [&](u32 slot) { completed.push_back(slot); return buffers.View(slot); });
-    CHECK(session->PendingFrames() == 3); CHECK(completed.empty()); REQUIRE(checked.size() == 1); CHECK(checked[0] == 1);
-    session->CompleteFrames([](u64) { return true; }, [&](u32 slot) { completed.push_back(slot); return buffers.View(slot); });
-    CHECK(completed == slots); CHECK(session->PendingFrames() == 0); REQUIRE(StopBounded(session, 100000));
+    for (u32 i = 0; i < 3; ++i) {
+        auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60);
+        REQUIRE(slot);
+        REQUIRE(*slot < Session::SLOT_COUNT);
+        buffers.Fill(*slot, static_cast<u8>(i));
+        slots.push_back(*slot);
+        session->SubmitFrame(*slot, i + 1);
+    }
+    CHECK(session->PendingFrames() == 3);
+    std::vector<u64> checked;
+    std::vector<u32> completed;
+    session->CompleteFrames(
+        [&](u64 ticket) {
+            checked.push_back(ticket);
+            return ticket != 1;
+        },
+        [&](u32 slot) {
+            completed.push_back(slot);
+            return buffers.View(slot);
+        });
+    CHECK(session->PendingFrames() == 3);
+    CHECK(completed.empty());
+    REQUIRE(checked.size() == 1);
+    CHECK(checked[0] == 1);
+    session->CompleteFrames([](u64) { return true; },
+                            [&](u32 slot) {
+                                completed.push_back(slot);
+                                return buffers.View(slot);
+                            });
+    CHECK(completed == slots);
+    CHECK(session->PendingFrames() == 0);
+    REQUIRE(StopBounded(session, 100000));
 }
 
 TEST_CASE("Session cancels the file on encoder failure", "[recording][session]") {
-    TempDir dir; const auto path = dir.path / "take.mp4"; Buffers buffers; auto state = std::make_shared<FakeState>(); state->fail_frame = 10; std::string error;
-    auto session = Session::Create({path, 64, 48, 60, 1000}, Candidates(state), error); REQUIRE(session);
+    TempDir dir;
+    const auto path = dir.path / "take.mp4";
+    Buffers buffers;
+    auto state = std::make_shared<FakeState>();
+    state->fail_frame = 10;
+    std::string error;
+    auto session = Session::Create({path, 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
     for (int i = 0; i < 10; ++i) {
-        const auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60); REQUIRE(slot); REQUIRE(*slot < Session::SLOT_COUNT); Submit(session, buffers, *slot, static_cast<u64>(i), static_cast<u8>(i));
-        REQUIRE(WaitUntil([&] { return session->Stats().frames >= static_cast<u64>(i + 1) || !session->WantsFrames(); }));
+        const auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60);
+        REQUIRE(slot);
+        REQUIRE(*slot < Session::SLOT_COUNT);
+        Submit(session, buffers, *slot, static_cast<u64>(i), static_cast<u8>(i));
+        REQUIRE(WaitUntil([&] {
+            return session->Stats().frames >= static_cast<u64>(i + 1) || !session->WantsFrames();
+        }));
     }
-    REQUIRE(WaitUntil([&] { return session->Stats().state == SessionStats::State::Error; })); CHECK_FALSE(session->Stats().error.empty()); CHECK_FALSE(session->WantsFrames());
-    REQUIRE(StopBounded(session, 200000)); CHECK_FALSE(std::filesystem::exists(path)); CHECK_FALSE(std::filesystem::exists(Part(path)));
+    REQUIRE(WaitUntil([&] { return session->Stats().state == SessionStats::State::Error; }));
+    CHECK_FALSE(session->Stats().error.empty());
+    CHECK_FALSE(session->WantsFrames());
+    REQUIRE(StopBounded(session, 200000));
+    CHECK_FALSE(std::filesystem::exists(path));
+    CHECK_FALSE(std::filesystem::exists(Part(path)));
 }
 
 TEST_CASE("Session abandons unfinished GPU tickets on stop", "[recording][session]") {
-    TempDir dir; const auto path = dir.path / "take.mp4"; Buffers buffers; auto state = std::make_shared<FakeState>(); std::string error;
-    auto session = Session::Create({path, 64, 48, 60, 1000}, Candidates(state), error); REQUIRE(session);
-    auto first = session->BeginFrameAt(0); REQUIRE(first); REQUIRE(*first < Session::SLOT_COUNT); Submit(session, buffers, *first, 1, 20);
+    TempDir dir;
+    const auto path = dir.path / "take.mp4";
+    Buffers buffers;
+    auto state = std::make_shared<FakeState>();
+    std::string error;
+    auto session = Session::Create({path, 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+    auto first = session->BeginFrameAt(0);
+    REQUIRE(first);
+    REQUIRE(*first < Session::SLOT_COUNT);
+    Submit(session, buffers, *first, 1, 20);
     REQUIRE(WaitUntil([&] { return session->Stats().frames == 1; }));
-    for (int i = 1; i <= 2; ++i) { auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60); REQUIRE(slot); session->SubmitFrame(*slot, static_cast<u64>(i + 1)); }
-    REQUIRE(session->PendingFrames() == 2); REQUIRE(StopBounded(session, 100000, 1000ms));
-    CHECK(session->Stats().dropped_frames == 2); CHECK(session->Stats().state == SessionStats::State::Finished); REQUIRE(std::filesystem::exists(path)); CHECK(SampleCount(ReadFile(path)) == 1);
+    for (int i = 1; i <= 2; ++i) {
+        auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60);
+        REQUIRE(slot);
+        session->SubmitFrame(*slot, static_cast<u64>(i + 1));
+    }
+    REQUIRE(session->PendingFrames() == 2);
+    REQUIRE(StopBounded(session, 100000, 1000ms));
+    CHECK(session->Stats().dropped_frames == 2);
+    CHECK(session->Stats().state == SessionStats::State::Finished);
+    REQUIRE(std::filesystem::exists(path));
+    CHECK(SampleCount(ReadFile(path)) == 1);
 }
 
 TEST_CASE("Renderer detach waits for queued slot ownership", "[recording][session]") {
-    TempDir dir; Buffers buffers; auto state = std::make_shared<FakeState>(); state->blocked = true; std::string error;
-    auto session = Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error); REQUIRE(session); GateRelease release{state};
-    auto first = session->BeginFrameAt(0); REQUIRE(first); REQUIRE(*first < Session::SLOT_COUNT); Submit(session, buffers, *first, 1, 10);
-    REQUIRE(WaitUntil([&] { std::lock_guard lock(state->mutex); return state->entered; }));
-    auto second = session->BeginFrameAt(16667); REQUIRE(second); REQUIRE(*second < Session::SLOT_COUNT); Submit(session, buffers, *second, 2, 20);
-    auto done = std::make_shared<std::promise<void>>(); auto result = done->get_future();
-    std::thread([session, done] { session->DetachRenderer(); done->set_value(); }).detach();
+    TempDir dir;
+    Buffers buffers;
+    auto state = std::make_shared<FakeState>();
+    state->blocked = true;
+    std::string error;
+    auto session =
+        Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+    GateRelease release{state};
+    auto first = session->BeginFrameAt(0);
+    REQUIRE(first);
+    REQUIRE(*first < Session::SLOT_COUNT);
+    Submit(session, buffers, *first, 1, 10);
+    REQUIRE(WaitUntil([&] {
+        std::lock_guard lock(state->mutex);
+        return state->entered;
+    }));
+    auto second = session->BeginFrameAt(16667);
+    REQUIRE(second);
+    REQUIRE(*second < Session::SLOT_COUNT);
+    Submit(session, buffers, *second, 2, 20);
+    auto done = std::make_shared<std::promise<void>>();
+    auto result = done->get_future();
+    std::thread([session, done] {
+        session->DetachRenderer();
+        done->set_value();
+    }).detach();
     if (result.wait_for(100ms) == std::future_status::ready) {
-        for (u32 slot = 0; slot < Session::SLOT_COUNT; ++slot) { buffers.Fill(slot, 255); }
+        for (u32 slot = 0; slot < Session::SLOT_COUNT; ++slot) {
+            buffers.Fill(slot, 255);
+        }
     }
     Release(state);
-    REQUIRE(result.wait_for(2000ms) == std::future_status::ready); CHECK_FALSE(session->BeginFrameAt(33333));
-    for (u32 slot = 0; slot < Session::SLOT_COUNT; ++slot) { buffers.Fill(slot, 255); }
+    REQUIRE(result.wait_for(2000ms) == std::future_status::ready);
+    CHECK_FALSE(session->BeginFrameAt(33333));
+    for (u32 slot = 0; slot < Session::SLOT_COUNT; ++slot) {
+        buffers.Fill(slot, 255);
+    }
     REQUIRE(StopBounded(session, 100000));
     std::lock_guard lock(state->mutex);
-    REQUIRE_FALSE(state->means.empty()); CHECK(state->means[0] == 16 + (220 * 10 + 128) / 256);
-    if (state->means.size() > 1) { CHECK(state->means[1] == 16 + (220 * 20 + 128) / 256); }
+    REQUIRE_FALSE(state->means.empty());
+    CHECK(state->means[0] == 16 + (220 * 10 + 128) / 256);
+    if (state->means.size() > 1) {
+        CHECK(state->means[1] == 16 + (220 * 20 + 128) / 256);
+    }
+}
+
+namespace {
+class OutputPatternEncoder final : public H264Encoder {
+public:
+    explicit OutputPatternEncoder(bool latency_) : latency(latency_) {}
+    std::string Name() const override {
+        return latency ? "latency" : "double";
+    }
+    bool IsHardware() const override {
+        return false;
+    }
+    bool Open(const EncoderConfig&, std::string&) override {
+        return true;
+    }
+    bool Encode(const Nv12Frame&, s64 pts, const PacketSink& sink, std::string&) override {
+        if (latency) {
+            pending.push_back(pts);
+            if (pending.size() > 2) {
+                return Emit(pending.size() - 3, pending[pending.size() - 3], sink);
+            }
+            return true;
+        }
+        return Emit(0, pts, sink) && Emit(1, pts + 8333, sink);
+    }
+    bool Finish(const PacketSink& sink, std::string&) override {
+        if (!latency) {
+            return true;
+        }
+        const std::size_t start = pending.size() > 2 ? pending.size() - 2 : 0;
+        for (std::size_t i = start; i < pending.size(); ++i) {
+            if (!Emit(i, pending[i], sink)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+private:
+    static bool Emit(std::size_t index, s64 pts, const PacketSink& sink) {
+        const auto unit = AccessUnit(static_cast<int>(index), index == 0, index == 0);
+        return sink(Packet{unit, pts, index == 0});
+    }
+    bool latency;
+    std::vector<s64> pending;
+};
+std::vector<std::unique_ptr<H264Encoder>> PatternCandidates(bool latency) {
+    std::vector<std::unique_ptr<H264Encoder>> out;
+    out.push_back(std::make_unique<OutputPatternEncoder>(latency));
+    return out;
+}
+} // namespace
+
+TEST_CASE("Session cancellation returns an acquired slot without a drop", "[recording][session]") {
+    TempDir dir;
+    auto state = std::make_shared<FakeState>();
+    std::string error;
+    auto session =
+        Session::Create({dir.path / "cancel.mp4", 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+    std::vector<u32> slots;
+    for (u32 i = 0; i < Session::SLOT_COUNT; ++i) {
+        auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 60);
+        REQUIRE(slot);
+        slots.push_back(*slot);
+    }
+    session->CancelFrame(slots[2]);
+    const auto replacement =
+        session->BeginFrameAt(static_cast<s64>(Session::SLOT_COUNT) * 1000000 / 60);
+    REQUIRE(replacement);
+    CHECK(*replacement == slots[2]);
+    CHECK(session->Stats().dropped_frames == 0);
+    for (u32 slot : slots) {
+        session->CancelFrame(slot);
+    }
+    REQUIRE(StopBounded(session, 200000));
+}
+
+TEST_CASE("Session drains delayed packets with their input timestamps", "[recording][session]") {
+    TempDir dir;
+    const auto path = dir.path / "latency.mp4";
+    Buffers buffers;
+    std::string error;
+    auto session = Session::Create({path, 64, 48, 30, 1000}, PatternCandidates(true), error);
+    REQUIRE(session);
+    for (int i = 0; i < 3; ++i) {
+        const auto slot = session->BeginFrameAt(static_cast<s64>(i) * 1000000 / 30);
+        REQUIRE(slot);
+        REQUIRE(*slot < Session::SLOT_COUNT);
+        Submit(session, buffers, *slot, static_cast<u64>(i), static_cast<u8>(i));
+    }
+    REQUIRE(StopBounded(session, 100000));
+    CHECK(session->Stats().state == SessionStats::State::Finished);
+    CHECK(session->Stats().frames == 3);
+    REQUIRE(std::filesystem::exists(path));
+    const auto data = ReadFile(path);
+    CHECK(SampleCount(data) == 3);
+    CHECK(MediaDuration(data) == 9000);
+    const Box root{"root", 0, 0, data.size()};
+    const auto stts = Child(data, Stbl(data, Child(data, root, "moov")), "stts");
+    REQUIRE(U32(data, stts.payload + 4) == 1);
+    CHECK(U32(data, stts.payload + 8) == 3);
+    CHECK(U32(data, stts.payload + 12) == 3000);
+}
+
+TEST_CASE("Session writes every packet emitted by one Encode", "[recording][session]") {
+    TempDir dir;
+    const auto path = dir.path / "double.mp4";
+    Buffers buffers;
+    std::string error;
+    auto session = Session::Create({path, 64, 48, 60, 1000}, PatternCandidates(false), error);
+    REQUIRE(session);
+    const auto slot = session->BeginFrameAt(0);
+    REQUIRE(slot);
+    REQUIRE(*slot < Session::SLOT_COUNT);
+    Submit(session, buffers, *slot, 0, 40);
+    REQUIRE(StopBounded(session, 33333));
+    CHECK(session->Stats().state == SessionStats::State::Finished);
+    CHECK(session->Stats().frames == 2);
+    REQUIRE(std::filesystem::exists(path));
+    const auto data = ReadFile(path);
+    CHECK(SampleCount(data) == 2);
+    CHECK(MediaDuration(data) == 3000);
 }

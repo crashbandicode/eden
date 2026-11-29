@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 
@@ -26,12 +27,17 @@ public:
     void SetParameterSets(std::span<const u8> annexb);
     /// Strictly increasing timestamps; the first unit must be a keyframe with known SPS/PPS.
     bool AddAccessUnit(std::span<const u8> annexb, s64 pts_us, bool keyframe, std::string& error);
-    /// Publishes without replacement; an empty take fails and leaves no file.
+    /// Checks the destination immediately before rename. The check and rename are not atomic,
+    /// so another process can create the destination in between. Empty takes leave no file.
     bool Finish(s64 end_pts_us, std::string& error);
     /// Discards the temporary file; safe any time.
     void Cancel();
     [[nodiscard]] bool IsOpen() const;
     [[nodiscard]] u32 SampleCount() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
 };
 
 } // namespace VideoCore::Recording

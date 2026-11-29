@@ -123,8 +123,14 @@ add_executable(mp4-recording-tests
     video_core/recording_session.cpp
     ../video_core/recording/nv12.cpp
     ../video_core/recording/annexb.cpp
+    ../video_core/recording/encoder_factory.cpp
     ../video_core/recording/mp4_writer.cpp
     ../video_core/recording/session.cpp)
 target_include_directories(mp4-recording-tests PRIVATE ..)
 target_link_libraries(mp4-recording-tests PRIVATE Catch2::Catch2WithMain Threads::Threads)
 add_test(NAME mp4-recording-tests COMMAND mp4-recording-tests)
+
+if(WIN32)
+    target_sources(mp4-recording-tests PRIVATE video_core/recording_mf.cpp ../video_core/recording/h264_encoder_mf.cpp)
+    target_link_libraries(mp4-recording-tests PRIVATE mfplat mfuuid ole32)
+endif()

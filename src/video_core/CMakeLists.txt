@@ -111,6 +111,7 @@ add_library(video_core STATIC
     rasterizer_interface.h
     recording/annexb.cpp
     recording/annexb.h
+    recording/encoder_factory.cpp
     recording/frame_pacer.h
     recording/h264_encoder.h
     recording/mp4_writer.cpp
@@ -493,3 +494,8 @@ if (ANDROID AND ARCHITECTURE_arm64)
 endif()
 
 create_target_directory_groups(video_core)
+
+if(WIN32)
+    target_sources(video_core PRIVATE recording/h264_encoder_mf.cpp recording/h264_encoder_mf.h)
+    target_link_libraries(video_core PRIVATE mfplat mfuuid ole32)
+endif()

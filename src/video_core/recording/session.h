@@ -56,12 +56,19 @@ public:
                         const std::function<FrameView(u32)>& view_of);
     [[nodiscard]] bool WantsFrames() const;
     [[nodiscard]] u32 PendingFrames() const;
+    /// Number of currently free capture slots, for a single render-thread producer.
+    [[nodiscard]] u32 AvailableSlots() const;
     /// Waits until slot memory is no longer held and prevents further captures.
     void DetachRenderer();
     /// Waits up to 250 ms for GPU completions, abandons remaining slots, drains and joins.
     void Stop();
     void StopAt(s64 t_us);
     [[nodiscard]] SessionStats Stats() const;
+
+private:
+    explicit Session(const SessionConfig& config);
+    struct Impl;
+    std::unique_ptr<Impl> impl;
 };
 
 } // namespace VideoCore::Recording

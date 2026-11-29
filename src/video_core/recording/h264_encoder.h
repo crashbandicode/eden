@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@ struct Packet {
     bool keyframe{};
 };
 using PacketSink = std::function<bool(const Packet&)>;
+/// Open, Encode, Finish and destruction occur on the session's encoder thread.
 class H264Encoder {
 public:
     virtual ~H264Encoder() = default;
@@ -41,7 +43,12 @@ public:
                         std::string& error) = 0;
     virtual bool Finish(const PacketSink& sink, std::string& error) = 0;
     /// Out-of-band Annex-B SPS/PPS, when supplied by the encoder.
-    [[nodiscard]] virtual std::vector<u8> ParameterSets() const { return {}; }
+    [[nodiscard]] virtual std::vector<u8> ParameterSets() const {
+        return {};
+    }
 };
+
+/// Candidates in preference order; enumeration never throws and may be empty.
+std::vector<std::unique_ptr<H264Encoder>> CreateEncoderCandidates();
 
 } // namespace VideoCore::Recording

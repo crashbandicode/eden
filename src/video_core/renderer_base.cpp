@@ -9,6 +9,7 @@
 #include "common/logging.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
+#include "video_core/recording/session.h"
 #include "video_core/renderer_base.h"
 
 namespace VideoCore {
@@ -20,6 +21,10 @@ RendererBase::RendererBase(Core::Frontend::EmuWindow& window_,
 }
 
 RendererBase::~RendererBase() = default;
+
+std::shared_ptr<Recording::Session> RendererBase::RecordingSession() const {
+    return recording_target->load();
+}
 
 void RendererBase::RefreshBaseSettings() {
     UpdateCurrentFramebufferLayout();

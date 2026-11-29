@@ -109,6 +109,19 @@ add_library(video_core STATIC
     query_cache/types.h
     query_cache.h
     rasterizer_interface.h
+    recording/annexb.cpp
+    recording/annexb.h
+    recording/encoder_factory.cpp
+    recording/frame_pacer.h
+    recording/h264_encoder.h
+    recording/h264_encoder_avcodec.cpp
+    recording/h264_encoder_avcodec.h
+    recording/mp4_writer.cpp
+    recording/mp4_writer.h
+    recording/nv12.cpp
+    recording/nv12.h
+    recording/session.cpp
+    recording/session.h
     renderer_base.cpp
     renderer_base.h
 
@@ -483,3 +496,8 @@ if (ANDROID AND ARCHITECTURE_arm64)
 endif()
 
 create_target_directory_groups(video_core)
+
+if(WIN32)
+    target_sources(video_core PRIVATE recording/h264_encoder_mf.cpp recording/h264_encoder_mf.h)
+    target_link_libraries(video_core PRIVATE mfplat mfuuid ole32)
+endif()

@@ -177,6 +177,7 @@ add_executable(yuzu
     control_server.h
     gif_recorder.cpp
     gif_recorder.h
+    recording_request.h
     macro_file.cpp
     macro_file.h
     macro_recorder.cpp

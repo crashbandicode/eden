@@ -56,6 +56,44 @@ Only one recording can run at once. `stop` is idempotent.
 
 Status reports `state` (`idle`, `recording`, `finished`, or `error`), `path`,
 `frames`, `dropped_frames`, `elapsed_ms`, `duration_ms`, `fps`, `width`, `height`,
-and `error`. Check `state` and `error` after stopping or reaching the limit;
-successful acceptance of a start command does not guarantee that later disk
-writes succeed. GUI and CLI controls operate the same recording.
+`source_width`, `source_height`, `format`, `encoder`, and `error`. Check `state`
+and `error` after stopping or reaching the limit; successful acceptance of a
+start command does not guarantee that later disk writes succeed. GUI and CLI
+controls operate the same recording.
+
+## MP4 recording
+
+The control API and CLI also support H.264 MP4; the GUI menu records GIF only.
+For example:
+
+```text
+python tools/edenctl.py --socket /absolute/eden.sock recording start /absolute/clip.mp4 --format mp4 --fps 60 --width 1920 --duration-ms 30000 --bitrate-kbps 16000
+```
+
+Set `format` to `mp4` and supply an absolute `.mp4` path. MP4 `fps` is 1–60
+(default 60), `width` is even and 160–1920 (default 1920), and `duration_ms` is
+100–600000 (default 30000). `bitrate_kbps` is 500–50000 when specified; omitted
+means automatic. Height follows the configured aspect ratio, rounded down to an
+even number. Existing output files are refused.
+
+Windows tries hardware Media Foundation encoders first. On both platforms,
+libavcodec tries available hardware encoders in `h264_vaapi`, `h264_nvenc`,
+`h264_amf` order. If hardware cannot open, Windows tries its Media Foundation
+software encoder before the common `libx264` fallback. A build whose FFmpeg
+has no H.264 encoder reports an error at start if no other encoder is available.
+`format` and `encoder` in status identify the recording format and selected
+encoder; GIF reports `gif` as its encoder. Before any take, format is `gif`
+and encoder is empty.
+
+The recorder captures Eden's composed game image before the desktop sees it,
+scaling the game area to the requested dimensions. It does not capture other
+desktop windows. `source_width` x `source_height` is the size of the game
+picture in the latest completed readback (both zero before the first). On Vulkan,
+if either dimension is smaller than its output dimension, that frame was enlarged.
+OpenGL MP4 and GIF copy an offscreen picture rendered at the requested size.
+After a resize the fields describe the latest copy, not the whole take. Frame
+durations follow presentation timing up to the requested fps. The first picture covers any delay from take
+start to first presentation.
+`frames` counts written access units; `dropped_frames` counts frames accepted
+by the pacer but lost because no capture slot was free or they were abandoned
+at stop. MP4 has no audio.

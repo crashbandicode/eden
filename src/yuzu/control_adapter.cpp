@@ -21,6 +21,7 @@
 #include "qt_common/render/emu_thread.h"
 #include "yuzu/control_adapter.h"
 #include "yuzu/gif_recorder.h"
+#include "yuzu/recording_request.h"
 #include "yuzu/macro_recorder.h"
 #include "yuzu/control_input.h"
 #include "yuzu/control_server.h"
@@ -275,18 +276,12 @@ QJsonObject ControlAdapter::Handle(const QString& method, const QJsonObject& par
     }
     if (method.startsWith(QStringLiteral("recording."))) {
         if (method == QStringLiteral("recording.start")) {
-            const auto integer = [&](const QString& key, int fallback) {
-                const auto value = params.value(key);
-                if (value.isUndefined()) return fallback;
-                if (!value.isDouble() || !std::isfinite(value.toDouble()) ||
-                    value.toDouble() != std::trunc(value.toDouble()) ||
-                    value.toDouble() < 0 || value.toDouble() > 120000) return -1;
-                return value.toInt(-1);
-            };
+            const auto parsed = ParseRecordingStart(params);
+            if (const auto* message = std::get_if<QString>(&parsed)) {
+                return CS::Error(QStringLiteral("recording_failed"), *message);
+            }
             QString error;
-            if (!window.gif_recorder->Start(params.value(QStringLiteral("path")).toString(),
-                    integer(QStringLiteral("fps"), 10), integer(QStringLiteral("width"), 640),
-                    integer(QStringLiteral("duration_ms"), 30000), error)) {
+            if (!window.gif_recorder->Start(std::get<RecordingRequest>(parsed), error)) {
                 return CS::Error(QStringLiteral("recording_failed"), error);
             }
         } else if (method == QStringLiteral("recording.stop")) {

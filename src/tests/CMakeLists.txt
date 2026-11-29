@@ -111,4 +111,35 @@ if (ENABLE_QT)
     target_include_directories(borderless-window-tests PRIVATE ..)
     target_link_libraries(borderless-window-tests PRIVATE Qt6::Core Catch2::Catch2WithMain)
     add_test(NAME borderless-window-tests COMMAND borderless-window-tests)
+    add_executable(recording-request-tests yuzu/recording_request.cpp)
+    target_include_directories(recording-request-tests PRIVATE ..)
+    target_link_libraries(recording-request-tests PRIVATE Qt6::Core Catch2::Catch2WithMain)
+    add_test(NAME recording-request-tests COMMAND recording-request-tests)
+endif()
+
+add_executable(mp4-recording-tests
+    video_core/recording.cpp
+    video_core/recording_avcodec.cpp
+    video_core/recording_mp4.cpp
+    video_core/recording_session.cpp
+    ../video_core/recording/nv12.cpp
+    ../video_core/recording/annexb.cpp
+    ../video_core/recording/encoder_factory.cpp
+    ../video_core/recording/h264_encoder_avcodec.cpp
+    ../video_core/recording/mp4_writer.cpp
+    ../video_core/recording/session.cpp)
+target_include_directories(mp4-recording-tests PRIVATE .. ${FFmpeg_INCLUDE_DIR})
+target_link_libraries(mp4-recording-tests PRIVATE Catch2::Catch2WithMain Threads::Threads ${FFmpeg_LIBRARIES})
+target_link_options(mp4-recording-tests PRIVATE ${FFmpeg_LDFLAGS})
+if(LIBVA_FOUND)
+    target_link_libraries(mp4-recording-tests PRIVATE ${LIBVA_LIBRARIES})
+endif()
+if(YUZU_USE_EXTERNAL_FFMPEG)
+    add_dependencies(mp4-recording-tests ffmpeg-build)
+endif()
+add_test(NAME mp4-recording-tests COMMAND mp4-recording-tests)
+
+if(WIN32)
+    target_sources(mp4-recording-tests PRIVATE video_core/recording_mf.cpp ../video_core/recording/h264_encoder_mf.cpp)
+    target_link_libraries(mp4-recording-tests PRIVATE mfplat mfuuid ole32)
 endif()

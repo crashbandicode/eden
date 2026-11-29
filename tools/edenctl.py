@@ -108,13 +108,15 @@ def main(argv=None):
                            help="1..600000 ms (up to 10 minutes; default 5000); one hit maximum")
     trace_commands.add_parser("status")
     trace_commands.add_parser("cancel")
-    recording = commands.add_parser("recording", help="record game frames to an animated GIF")
+    recording = commands.add_parser("recording", help="record game frames to GIF or MP4")
     record_commands = recording.add_subparsers(dest="record_command", required=True)
     record_start = record_commands.add_parser("start")
-    record_start.add_argument("path", help="absolute .gif path on the Eden host (must not exist)")
-    record_start.add_argument("--fps", type=int, default=10)
-    record_start.add_argument("--width", type=int, default=640)
-    record_start.add_argument("--duration-ms", type=int, default=30000)
+    record_start.add_argument("path", help="absolute .gif or .mp4 path on the Eden host (must not exist)")
+    record_start.add_argument("--format", choices=("gif", "mp4"))
+    record_start.add_argument("--fps", type=int)
+    record_start.add_argument("--width", type=int)
+    record_start.add_argument("--duration-ms", type=int)
+    record_start.add_argument("--bitrate-kbps", type=int)
     record_commands.add_parser("stop")
     record_commands.add_parser("status")
     macro = commands.add_parser("macro", help="record, branch, and play named input macros")
@@ -245,8 +247,11 @@ def main(argv=None):
         elif args.command == "recording":
             method = "recording." + args.record_command
             if args.record_command == "start":
-                params = {"path": args.path, "fps": args.fps, "width": args.width,
-                          "duration_ms": args.duration_ms}
+                params = {"path": args.path}
+                for key in ("format", "fps", "width", "duration_ms", "bitrate_kbps"):
+                    value = getattr(args, key)
+                    if value is not None:
+                        params[key] = value
         elif args.command == "macro":
             method = "macro." + args.macro_command.replace("-", "_")
             for key in ("name", "path", "player", "countdown_ms", "marker", "new_name",

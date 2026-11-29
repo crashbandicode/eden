@@ -3,8 +3,8 @@
 #include "yuzu/gif_recorder.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <QApplication>
-#include <QFileInfo>
 #include <QImage>
 #include <QPointer>
 #include "common/settings.h"
@@ -12,9 +12,12 @@
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_common.h"
 #include "qt_common/render/emu_thread.h"
+#include "video_core/recording/h264_encoder.h"
+#include "video_core/recording/session.h"
 #include "video_core/renderer_base.h"
 #include "yuzu/bootmanager.h"
 #include "yuzu/gif_writer.h"
+#include "yuzu/recording_request.h"
 
 struct GifRecorder::Encoder {
     GifWriter writer;
@@ -46,6 +49,7 @@ GifRecorder::GifRecorder(GRenderWindow& window_, QObject* parent)
     duration_timer.setSingleShot(true);
     duration_timer.setTimerType(Qt::PreciseTimer);
     connect(&duration_timer, &QTimer::timeout, this, &GifRecorder::Stop);
+    connect(&status_timer, &QTimer::timeout, this, &GifRecorder::UpdateMp4Stats);
 }
 
 GifRecorder::~GifRecorder() {
@@ -55,56 +59,107 @@ GifRecorder::~GifRecorder() {
     worker_thread.wait();
 }
 
-bool GifRecorder::Start(const QString& output, int rate, int requested_width, int duration,
-                        QString& error) {
+void GifRecorder::OnEmulationStarting() {
+    Stop();
+    mp4_target = QtCommon::system->Renderer().RecordingTarget();
+}
+
+bool GifRecorder::Start(const RecordingRequest& request, QString& error) {
     if (IsRecording()) {
-        error = tr("A GIF recording is already active.");
+        error = tr("A recording is already active.");
         return false;
     }
     if (!QtCommon::system->IsPoweredOn() || QtCommon::system->IsShuttingDown() ||
-        !QtCommon::emu_thread ||
-        !QtCommon::emu_thread->IsRunning() || !window.IsLoadingComplete()) {
+        !QtCommon::emu_thread || !QtCommon::emu_thread->IsRunning() ||
+        !window.IsLoadingComplete()) {
         error = tr("Start a game and wait for it to finish loading before recording.");
         return false;
     }
     if (Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Null) {
-        error = tr("GIF recording requires a graphics renderer.");
+        error = tr("Recording requires a graphics renderer.");
         return false;
     }
-    if (rate < 1 || rate > 30 || requested_width < 160 || requested_width > 1280 ||
-        duration < 100 || duration > 120000 || !QFileInfo(output).isAbsolute() ||
-        !output.endsWith(QStringLiteral(".gif"), Qt::CaseInsensitive)) {
-        error = tr("Use an absolute .gif path, 1–30 fps, width 160–1280, and duration 100–120000 ms.");
-        return false;
+    const auto aspect_width =
+        UISettings::CalculateWidth(720, Settings::values.aspect_ratio.GetValue());
+    int requested_height = std::max(1, static_cast<int>(static_cast<u32>(request.width) * 720U / aspect_width));
+    const bool mp4 = request.format == RecordingRequest::Format::Mp4;
+    if (mp4) {
+        requested_height -= requested_height % 2;
+        if (requested_height < 2) {
+            error = tr("Recording height is too small for MP4.");
+            return false;
+        }
+        std::string session_error;
+        VideoCore::Recording::SessionConfig config{
+            std::filesystem::path(request.path.toStdU16String()), static_cast<u32>(request.width),
+            static_cast<u32>(requested_height), static_cast<u32>(request.fps),
+            static_cast<u32>(request.bitrate_kbps)};
+        mp4_session = VideoCore::Recording::Session::Create(
+            config, VideoCore::Recording::CreateEncoderCandidates(), session_error);
+        if (!mp4_session) {
+            error = QString::fromUtf8(session_error.c_str());
+            return false;
+        }
+        if (!VideoCore::Recording::PublishSession(mp4_target, mp4_session)) {
+            mp4_session.reset();
+            error = tr("Emulation stopped while opening the encoder.");
+            return false;
+        }
+        encoder_name = QString::fromUtf8(mp4_session->Stats().encoder.c_str());
+    } else {
+        bool opened{};
+        QMetaObject::invokeMethod(
+            worker,
+            [&] {
+                encoder->previous = {};
+                encoder->error.clear();
+                encoder->written_cs = 0;
+                encoder->frames = 0;
+                opened = encoder->writer.Open(request.path, request.width, requested_height, error);
+            },
+            Qt::BlockingQueuedConnection);
+        if (!opened)
+            return false;
+        encoder_name = QStringLiteral("gif");
     }
-    const auto aspect_width = UISettings::CalculateWidth(720, Settings::values.aspect_ratio.GetValue());
-    const int requested_height = std::max(1, static_cast<int>(requested_width * 720U / aspect_width));
-    bool opened{};
-    QMetaObject::invokeMethod(worker, [&] {
-        encoder->previous = {};
-        encoder->error.clear();
-        encoder->written_cs = 0;
-        encoder->frames = 0;
-        opened = encoder->writer.Open(output, requested_width, requested_height, error);
-    }, Qt::BlockingQueuedConnection);
-    if (!opened) return false;
-    path = output;
-    width = requested_width;
+    path = request.path;
+    width = request.width;
     height = requested_height;
-    fps = rate;
-    duration_ms = duration;
+    fps = request.fps;
+    duration_ms = request.duration_ms;
+    format = mp4 ? QStringLiteral("mp4") : QStringLiteral("gif");
     frames = dropped = 0;
     elapsed_ms = 0;
+    source_width = source_height = 0;
     failure.clear();
     busy = false;
     ++generation;
     state = QStringLiteral("recording");
     clock.start();
-    timer.start(std::max(1, 1000 / fps));
     duration_timer.start(duration_ms);
+    if (mp4) {
+        status_timer.start(100);
+    } else {
+        timer.start(std::max(1, 1000 / fps));
+    }
     emit Changed();
-    Capture();
+    if (!mp4)
+        Capture();
     return true;
+}
+
+void GifRecorder::UpdateMp4Stats() {
+    if (!IsRecording() || !mp4_session)
+        return;
+    const auto stats = mp4_session->Stats();
+    frames = static_cast<int>(stats.frames);
+    dropped = static_cast<int>(stats.dropped_frames);
+    elapsed_ms = stats.elapsed_us / 1000;
+    encoder_name = QString::fromUtf8(stats.encoder.c_str());
+    if (stats.state == VideoCore::Recording::SessionStats::State::Error || mp4_target.expired()) {
+        failure = QString::fromUtf8(stats.error.c_str());
+        Stop();
+    }
 }
 
 bool GifRecorder::IsRecording() const {
@@ -139,6 +194,8 @@ void GifRecorder::Capture() {
         QMetaObject::invokeMethod(qApp, [target, image, token, inverted] {
             if (!target || !target->IsRecording() || target->generation != token) return;
             auto* self = target.data();
+            self->source_width = image->width();
+            self->source_height = image->height();
             const auto timestamp = self->clock.elapsed();
             QMetaObject::invokeMethod(self->worker, [self, target, image, token, inverted, timestamp] {
                 auto& enc = *self->encoder;
@@ -167,6 +224,27 @@ void GifRecorder::Stop() {
     if (!IsRecording()) return;
     timer.stop();
     duration_timer.stop();
+    status_timer.stop();
+    if (mp4_session) {
+        mp4_session->Stop();
+        VideoCore::Recording::PublishSession(mp4_target, nullptr);
+        const auto stats = mp4_session->Stats();
+        frames = static_cast<int>(stats.frames);
+        dropped = static_cast<int>(stats.dropped_frames);
+        elapsed_ms = stats.elapsed_us / 1000;
+        source_width = stats.source_width;
+        source_height = stats.source_height;
+        encoder_name = QString::fromUtf8(stats.encoder.c_str());
+        if (!stats.error.empty())
+            failure = QString::fromUtf8(stats.error.c_str());
+        state =
+            stats.state == VideoCore::Recording::SessionStats::State::Finished && failure.isEmpty()
+                ? QStringLiteral("finished")
+                : QStringLiteral("error");
+        mp4_session.reset();
+        emit Changed();
+        return;
+    }
     elapsed_ms = clock.elapsed();
     state = QStringLiteral("finished");
     ++generation;
@@ -187,10 +265,26 @@ void GifRecorder::Stop() {
 }
 
 QJsonObject GifRecorder::Status() const {
+    auto current_frames = frames;
+    auto current_dropped = dropped;
+    auto current_source_width = source_width;
+    auto current_source_height = source_height;
+    qint64 current_elapsed = IsRecording() ? clock.elapsed() : elapsed_ms;
+    if (mp4_session) {
+        const auto stats = mp4_session->Stats();
+        current_frames = static_cast<int>(stats.frames);
+        current_dropped = static_cast<int>(stats.dropped_frames);
+        current_elapsed = stats.elapsed_us / 1000;
+        current_source_width = stats.source_width;
+        current_source_height = stats.source_height;
+    }
     return {{QStringLiteral("state"), state}, {QStringLiteral("path"), path},
-            {QStringLiteral("frames"), frames}, {QStringLiteral("dropped_frames"), dropped},
-            {QStringLiteral("elapsed_ms"), IsRecording() ? clock.elapsed() : elapsed_ms},
+            {QStringLiteral("frames"), current_frames}, {QStringLiteral("dropped_frames"), current_dropped},
+            {QStringLiteral("elapsed_ms"), current_elapsed},
             {QStringLiteral("duration_ms"), duration_ms}, {QStringLiteral("fps"), fps},
             {QStringLiteral("width"), width}, {QStringLiteral("height"), height},
+            {QStringLiteral("source_width"), current_source_width},
+            {QStringLiteral("source_height"), current_source_height},
+            {QStringLiteral("format"), format}, {QStringLiteral("encoder"), encoder_name},
             {QStringLiteral("error"), failure}};
 }

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,6 +24,7 @@
 #include "video_core/capture.h"
 #include "video_core/gpu.h"
 #include "video_core/present.h"
+#include "video_core/recording/session.h"
 #include "video_core/renderer_vulkan/present/util.h"
 #ifdef HAS_RESHADE
 #include "video_core/post_processing/fx_chain.h"
@@ -197,6 +199,10 @@ try
 }
 
 RendererVulkan::~RendererVulkan() {
+    if (active_recording) {
+        active_recording->DetachRenderer();
+        scheduler.Wait(record_tick);
+    }
     scheduler.RegisterOnSubmit([] {});
     void(device.GetLogical().WaitIdle());
 }
@@ -216,10 +222,12 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     Frame* frame = present_manager.GetRenderFrame();
 
     scheduler.RequestOutsideRenderPassOperationContext();
+    const auto layout = render_window.GetFramebufferLayout();
     blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,
-                               render_window.GetFramebufferLayout(),
+                               layout,
                                present_manager.SwapchainImageCount(),
                                swapchain.GetImageViewFormat());
+    RenderRecording(*frame, layout);
 
 #ifdef HAS_LSFG
     void(frame_gen.WantedGenerations(present_manager.MaxExtraFrames()));
@@ -294,6 +302,146 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
     // Copy backing image data to the capture buffer
     dst_buffer.Invalidate();
     return dst_buffer;
+}
+
+bool RendererVulkan::TryTeardownRecording() {
+    if (active_recording && !active_recording->TryDetachRenderer()) {
+        return false;
+    }
+    if (record_tick) {
+        scheduler.RefreshGpuTick();
+        if (!scheduler.IsFree(record_tick)) {
+            return false;
+        }
+    }
+    record_buffers.clear();
+    record_image = {};
+    record_tick = 0;
+    active_recording.reset();
+    return true;
+}
+
+void RendererVulkan::RenderRecording(const Frame& presented, const Layout::FramebufferLayout& layout) {
+    auto session = RecordingSession();
+    if (session != active_recording) {
+        if (!TryTeardownRecording() || !session || !session->WantsFrames()) {
+            return;
+        }
+        active_recording = std::move(session);
+    }
+    if (!active_recording) {
+        return;
+    }
+    session = active_recording;
+    if (session->PendingFrames() != 0) {
+        scheduler.RefreshGpuTick();
+    }
+    session->CompleteFrames(
+        [&](u64 tick) { return scheduler.IsFree(tick); },
+        [&](u32 slot) {
+            auto& buffer = record_buffers[slot];
+            if (!buffer.IsHostCoherent()) {
+                buffer.Invalidate();
+            }
+            return VideoCore::Recording::FrameView{buffer.Mapped().data(), session->Width() * 4, false};
+        });
+    if (!session->WantsFrames()) {
+        if (session->PendingFrames() == 0) {
+            TryTeardownRecording();
+        }
+        return;
+    }
+    const auto slot = session->BeginFrame();
+    if (!slot) {
+        return;
+    }
+    try {
+        if (record_buffers.empty()) {
+            const VkDeviceSize size = static_cast<VkDeviceSize>(session->Width()) * session->Height() * 4;
+            std::vector<vk::Buffer> buffers;
+            buffers.reserve(VideoCore::Recording::Session::SLOT_COUNT);
+            for (u32 i = 0; i < VideoCore::Recording::Session::SLOT_COUNT; ++i) {
+                buffers.push_back(CreateWrappedBuffer(memory_allocator, size, MemoryUsage::Download));
+            }
+            record_buffers = std::move(buffers);
+        }
+        const VkExtent3D extent{session->Width(), session->Height(), 1};
+        if (!record_image) {
+            record_image = memory_allocator.CreateImage({
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = VK_FORMAT_B8G8R8A8_UNORM,
+                .extent = extent,
+                .mipLevels = 1, .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            });
+        }
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Record([src = *presented.image, dst = *record_image,
+                          buffer = *record_buffers[*slot], screen = layout.screen,
+                          extent](vk::CommandBuffer cmdbuf) {
+            // Use the completed display composition, not a second DrawToFrame (which waits
+            // for descriptor reuse and may idle the entire device). All dependencies are on-GPU.
+            const auto barrier = [](VkImage image, VkImageLayout from, VkImageLayout to,
+                                    VkAccessFlags before, VkAccessFlags after) {
+                return VkImageMemoryBarrier{
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .srcAccessMask = before, .dstAccessMask = after,
+                    .oldLayout = from, .newLayout = to,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image,
+                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            };
+            constexpr auto read = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            constexpr auto write = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            constexpr VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            const std::array prepare{
+                barrier(src, VK_IMAGE_LAYOUT_GENERAL, read, VK_ACCESS_MEMORY_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_READ_BIT),
+                barrier(dst, VK_IMAGE_LAYOUT_UNDEFINED, write, 0, VK_ACCESS_TRANSFER_WRITE_BIT)};
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, transfer, 0, {}, {}, prepare);
+            const VkImageBlit region{
+                .srcSubresource = layer,
+                .srcOffsets = {{static_cast<s32>(screen.left), static_cast<s32>(screen.top), 0},
+                               {static_cast<s32>(screen.right), static_cast<s32>(screen.bottom), 1}},
+                .dstSubresource = layer,
+                .dstOffsets = {{0, 0, 0}, {static_cast<s32>(extent.width), static_cast<s32>(extent.height), 1}}};
+            cmdbuf.BlitImage(src, read, dst, write, region, VK_FILTER_LINEAR);
+            const std::array finish_blit{
+                barrier(src, read, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
+                barrier(dst, write, read, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT)};
+            cmdbuf.PipelineBarrier(transfer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {}, finish_blit);
+            const VkBufferImageCopy copy{.imageSubresource = layer, .imageExtent = extent};
+            cmdbuf.CopyImageToBuffer(dst, read, buffer, copy);
+            const VkBufferMemoryBarrier host_barrier{
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = buffer,
+                .offset = 0,
+                .size = VK_WHOLE_SIZE,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                   host_barrier);
+        });
+        // Keep GPU ownership even when Stop races SubmitFrame and abandons the ticket.
+        record_tick = scheduler.CurrentTick();
+        session->SubmitFrame(*slot, record_tick, layout.screen.GetWidth(), layout.screen.GetHeight());
+    } catch (const std::exception& error) {
+        LOG_ERROR(Render_Vulkan, "Recording capture failed: {}", error.what());
+        session->CancelFrame(*slot);
+    } catch (...) {
+        LOG_ERROR(Render_Vulkan, "Recording capture failed with an unknown exception");
+        session->CancelFrame(*slot);
+    }
 }
 
 void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {

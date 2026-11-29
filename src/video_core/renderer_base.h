@@ -15,6 +15,7 @@
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/gpu.h"
 #include "video_core/rasterizer_interface.h"
+#include "video_core/recording/session_target.h"
 
 namespace Core::Frontend {
 class EmuWindow;
@@ -98,7 +99,12 @@ public:
                            Service::Nvnflinger::LayerStackId layer_stack =
                                Service::Nvnflinger::LayerStackId::Default);
 
+    /// Obtain before starting the emulation thread. Publishing does not require a live renderer.
+    std::weak_ptr<Recording::SessionTarget> RecordingTarget() const { return recording_target; }
+
 protected:
+    [[nodiscard]] std::shared_ptr<Recording::Session> RecordingSession() const;
+
     Core::Frontend::EmuWindow& render_window; ///< Reference to the render window handle.
     std::unique_ptr<Core::Frontend::GraphicsContext> context;
     f32 m_current_fps = 0.0f; ///< Current framerate, should be set by the renderer
@@ -107,6 +113,9 @@ protected:
     RendererSettings renderer_settings;
 
 private:
+    const std::shared_ptr<Recording::SessionTarget> recording_target =
+        std::make_shared<Recording::SessionTarget>();
+
     /// Updates the framebuffer layout of the contained render window handle.
     void UpdateCurrentFramebufferLayout();
 };

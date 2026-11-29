@@ -9,6 +9,7 @@
 #endif
 
 #include <boost/algorithm/string/split.hpp>
+#include <variant>
 #include "common/fs/path_util.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -33,6 +34,7 @@
 #include "debugger/controller.h"
 #include "control_server.h"
 #include "yuzu/gif_recorder.h"
+#include "yuzu/recording_request.h"
 #include "yuzu/lan_online.h"
 #include <QScopedValueRollback>
 #include "yuzu/macro_recorder.h"
@@ -943,18 +945,21 @@ void MainWindow::WebBrowserRequestExit() {
 void MainWindow::InitializeWidgets() {
     render_window = new GRenderWindow(this, input_subsystem);
     gif_recorder = std::make_unique<GifRecorder>(*render_window);
+    connect(this, &MainWindow::EmulationStarting, gif_recorder.get(), &GifRecorder::OnEmulationStarting);
     macro_recorder = std::make_unique<MacroRecorder>(*render_window, *input_subsystem, *this);
     connect(this, &MainWindow::EmulationStopping, macro_recorder.get(), &MacroRecorder::Stop);
     connect(this, &MainWindow::EmulationStopping, gif_recorder.get(), &GifRecorder::Stop);
     connect(gif_recorder.get(), &GifRecorder::Changed, this, [this] {
         const bool recording = gif_recorder->IsRecording();
-        ui->action_Record_GIF->setText(recording ? tr("Stop GIF Recording") : tr("Record GIF…"));
+        ui->action_Record_GIF->setText(recording ? tr("Stop Recording") : tr("Record GIF…"));
         ui->action_Record_GIF->setEnabled(recording || (QtCommon::emu_thread && QtCommon::emu_thread->IsRunning()));
         const auto result = gif_recorder->Status();
+        const auto format = result.value(QStringLiteral("format")).toString() == QStringLiteral("mp4")
+                                ? QStringLiteral("MP4") : QStringLiteral("GIF");
         const auto error = result.value(QStringLiteral("error")).toString();
-        statusBar()->showMessage(recording ? tr("Recording GIF…") :
-            error.isEmpty() ? tr("GIF saved: %1").arg(result.value(QStringLiteral("path")).toString()) :
-                              tr("GIF recording failed: %1").arg(error), recording ? 0 : 10000);
+        statusBar()->showMessage(recording ? tr("Recording %1…").arg(format) :
+            error.isEmpty() ? tr("%1 saved: %2").arg(format, result.value(QStringLiteral("path")).toString()) :
+                              tr("%1 recording failed: %2").arg(format, error), recording ? 0 : 10000);
     });
     if (ControlServer::BackgroundMode()) {
         // Install these even while the render widget is a child, before a Vulkan
@@ -4138,10 +4143,14 @@ void MainWindow::OnRecordGif() {
                                                        tr("GIF Animation (*.gif)"), nullptr,
                                                        QFileDialog::DontUseNativeDialog);
     if (filename.isEmpty()) return;
+    const auto parsed = ParseRecordingStart(QJsonObject{{QStringLiteral("path"), filename}});
     QString error;
-    if (!gif_recorder->Start(filename, 10, 640, 30000, error)) {
-        QMessageBox::warning(this, tr("Record GIF"), error);
+    if (const auto* message = std::get_if<QString>(&parsed)) {
+        error = *message;
+    } else if (gif_recorder->Start(std::get<RecordingRequest>(parsed), error)) {
+        return;
     }
+    QMessageBox::warning(this, tr("Record GIF"), error);
 }
 
 void MainWindow::OnCaptureScreenshot() {

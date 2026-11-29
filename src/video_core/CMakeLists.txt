@@ -109,6 +109,16 @@ add_library(video_core STATIC
     query_cache/types.h
     query_cache.h
     rasterizer_interface.h
+    recording/annexb.cpp
+    recording/annexb.h
+    recording/frame_pacer.h
+    recording/h264_encoder.h
+    recording/mp4_writer.cpp
+    recording/mp4_writer.h
+    recording/nv12.cpp
+    recording/nv12.h
+    recording/session.cpp
+    recording/session.h
     renderer_base.cpp
     renderer_base.h
 

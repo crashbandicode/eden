@@ -94,6 +94,23 @@ struct Fixture {
 } // namespace
 
 int main() {
+    {
+        State state;
+        Require(!state.IsExplicitlyConfigured());
+        Require(!NeedsPreciseMemoryCallbackPc(state.IsExplicitlyConfigured(), false));
+        Require(NeedsPreciseMemoryCallbackPc(false, true)); // A guest tracepoint run needs exact callback PCs too.
+        state.Configure(Mode::Log);
+        Require(state.IsExplicitlyConfigured());
+        Require(NeedsPreciseMemoryCallbackPc(state.IsExplicitlyConfigured(), false));
+        state.BeginRun();
+        state.EndRun();
+        Require(!state.IsExplicitlyConfigured());
+        Require(!NeedsPreciseMemoryCallbackPc(state.IsExplicitlyConfigured(), false));
+        state.Configure(Mode::Fault);
+        Require(NeedsPreciseMemoryCallbackPc(state.IsExplicitlyConfigured(), false));
+    }
+    std::cout << "PASS precise callback PC capture is gated by trace configuration\n";
+
     const Access access{0x8, 8, AccessKind::Read};
     Fixture fixture;
     auto context = fixture.MakeContext();

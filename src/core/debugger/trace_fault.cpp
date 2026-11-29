@@ -207,6 +207,7 @@ void State::Configure(Mode value, std::vector<std::string> selected) {
     std::scoped_lock lock{mutex};
     modules = value == Mode::Fault ? std::move(selected) : std::vector<std::string>{};
     mode.store(value, std::memory_order_relaxed);
+    explicitly_configured.store(true, std::memory_order_relaxed);
 }
 
 std::vector<std::string> State::GetFaultModules() const {
@@ -232,6 +233,7 @@ void State::EndRun() {
     std::scoped_lock lock{mutex};
     modules.clear();
     mode.store(Mode::Log, std::memory_order_relaxed);
+    explicitly_configured.store(false, std::memory_order_relaxed);
 }
 
 bool State::Count() {

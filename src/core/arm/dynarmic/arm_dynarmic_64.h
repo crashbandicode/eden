@@ -42,6 +42,7 @@ public:
     Dynarmic::A64::Vector MemoryRead128(u64 vaddr) override;
     std::optional<u32> MemoryReadCode(u64 vaddr) override;
     bool IsTracepoint(u64 vaddr) override;
+    bool WantsMemoryCallbackPc() const override { return m_precise_memory_callback_pc; }
     void InstructionSynchronizationBarrierRaised() override {
         last_code_addr = u64(-1); //reset back, force refetch
     }
@@ -70,6 +71,7 @@ public:
     u64 m_tpidr_el0{};
     Kernel::KProcess* m_process{};
     const bool m_debugger_enabled{};
+    bool m_precise_memory_callback_pc{};
     static constexpr u64 MinimumRunCycles = 10000U;
 };
 
@@ -114,6 +116,7 @@ private:
     friend class DynarmicCallbacks64;
 
     void MakeJit(Common::PageTable* page_table, std::size_t address_space_bits);
+    void RefreshMemoryCallbackPc();
     std::optional<DynarmicCallbacks64> m_cb{};
     std::size_t m_core_index{};
 

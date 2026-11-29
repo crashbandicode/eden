@@ -10,6 +10,7 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QTimer>
+#include "common/scope_exit.h"
 #include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/debugger/guest_trace.h"
@@ -295,6 +296,7 @@ QJsonObject ControlTrace::Handle(const QString& method, const QJsonObject& param
                             std::move(selected));
         }
         const auto status = state.Inspect();
+        const bool trace_pc = system.WantsMemoryCallbackPc();
         const auto names = [](const std::vector<std::string>& values) {
             QJsonArray array;
             for (const auto& value : values) array.append(QString::fromStdString(value));
@@ -304,7 +306,8 @@ QJsonObject ControlTrace::Handle(const QString& method, const QJsonObject& param
             {QStringLiteral("run_mode"), status.mode == Core::TraceFault::Mode::Fault ? QStringLiteral("fault") : QStringLiteral("log")},
             {QStringLiteral("modules"), names(state.GetFaultModules())},
             {QStringLiteral("run_modules"), names(status.fault_modules)},
-            {QStringLiteral("pc_quality"), supported ? QStringLiteral("exact") : QStringLiteral("sampled_not_fault_site")},
+            {QStringLiteral("pc_quality"), !trace_pc ? QStringLiteral("unavailable") :
+                supported && (!process || process->Is64Bit()) ? QStringLiteral("exact") : QStringLiteral("sampled_not_fault_site")},
             {QStringLiteral("fault_supported"), supported},
             {QStringLiteral("fault_semantics"), QStringLiteral("diagnostic_stop_not_guest_exception")},
             {QStringLiteral("total"), QString::number(status.total)},
@@ -390,6 +393,10 @@ QJsonObject ControlTrace::Handle(const QString& method, const QJsonObject& param
     if (!config.counters_only && !output.isOpen()) return Error(QStringLiteral("trace_output"), QStringLiteral("Use trace.configure before boot to select the run directory and label"));
     if (!io_error.isEmpty()) return Error(QStringLiteral("trace_output"), io_error);
     if (config.address && process && !process->GetMemory().IsValidVirtualAddressRange(config.address, 4)) return Error(QStringLiteral("trace_unmapped"), QStringLiteral("Absolute address is unmapped"));
+    // Drain old translations before acknowledging a live arm. Each core checks
+    // the PC policy at its next Run/Step, including cores idle during this call.
+    auto stall = process ? system.StallApplication() : std::unique_lock<std::mutex>{};
+    SCOPE_EXIT { if (stall.owns_lock()) system.UnstallApplication(); };
     u64 id{};
     const auto error = trace.Arm(pid, config, id);
     if (!error.empty()) return Error(QString::fromStdString(error));

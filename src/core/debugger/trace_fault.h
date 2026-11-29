@@ -136,6 +136,7 @@ public:
     // continue as in log mode. Module matching belongs to the caller.
     void Configure(Mode value, std::vector<std::string> modules = {});
     Mode GetMode() const { return mode.load(std::memory_order_relaxed); }
+    bool IsExplicitlyConfigured() const { return explicitly_configured.load(std::memory_order_relaxed); }
     std::vector<std::string> GetFaultModules() const;
     // Read on the unmapped slow path; the selection is immutable during a run.
     std::shared_ptr<const std::vector<std::string>> RunFaultModules() const;
@@ -152,11 +153,19 @@ public:
 
 private:
     std::atomic<Mode> mode{Mode::Log};
+    std::atomic<bool> explicitly_configured{};
     mutable std::mutex mutex;
     std::vector<std::string> modules;
     std::shared_ptr<const std::vector<std::string>> run_modules{std::make_shared<const std::vector<std::string>>()};
     Status status;
     std::array<u64, 4> executing{};
 };
+
+// Precise callback PCs are needed by explicit unmapped-access traces and by
+// guest tracepoint runs that may also encounter an unmapped access.
+[[nodiscard]] constexpr bool NeedsPreciseMemoryCallbackPc(bool unmapped_access_configured,
+                                                          bool guest_tracepoints_active) noexcept {
+    return unmapped_access_configured || guest_tracepoints_active;
+}
 
 } // namespace Core::TraceFault

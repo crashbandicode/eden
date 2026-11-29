@@ -220,14 +220,19 @@ TraceFault::Context DynarmicCallbacks64::FaultContext() {
     context.user = this;
     context.sample = [](void* user, TraceFault::Context& out) {
         const auto& self = *static_cast<DynarmicCallbacks64*>(user);
-        out.pc = self.m_parent.m_jit->GetPC();
         out.lr = self.m_parent.m_jit->GetRegister(30);
         out.fp = self.m_parent.m_jit->GetRegister(29);
         out.sp = self.m_parent.m_jit->GetSP();
 #ifdef ARCHITECTURE_x86_64
-        out.pc_quality = TraceFault::Quality::Exact;
+        if (self.m_precise_memory_callback_pc && self.m_parent.m_system.WantsMemoryCallbackPc()) {
+            out.pc = self.m_parent.m_jit->GetPC();
+            out.pc_quality = TraceFault::Quality::Exact;
+        }
 #else
-        out.pc_quality = TraceFault::Quality::Sampled;
+        if (self.m_parent.m_system.WantsMemoryCallbackPc()) {
+            out.pc = self.m_parent.m_jit->GetPC();
+            out.pc_quality = TraceFault::Quality::Sampled;
+        }
 #endif
         out.registers_quality = self.m_parent.m_system.GetUnmappedAccess().GetMode() == TraceFault::Mode::Fault
             ? TraceFault::Quality::Exact : TraceFault::Quality::Sampled;
@@ -459,7 +464,7 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     }
     // Out-of-range addresses and cross-page accesses must reach the callbacks.
     config.fastmem_address_space_bits = std::uint32_t(address_space_bits);
-    config.precise_memory_callback_pc = true;
+    m_cb->m_precise_memory_callback_pc = m_system.WantsMemoryCallbackPc();
     config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
     if (m_system.GetUnmappedAccess().GetMode() == TraceFault::Mode::Fault) {
         config.check_halt_on_memory_access = true;
@@ -504,7 +509,18 @@ void ArmDynarmic64::SetWatchpointChecks(bool enabled) {
     m_jit->SetCheckHaltOnMemoryAccess(m_check_halt_base || enabled);
 }
 
+void ArmDynarmic64::RefreshMemoryCallbackPc() {
+#ifdef ARCHITECTURE_x86_64
+    const bool precise = m_system.WantsMemoryCallbackPc();
+    if (precise != m_cb->m_precise_memory_callback_pc) {
+        m_cb->m_precise_memory_callback_pc = precise;
+        m_jit->ClearCache();
+    }
+#endif
+}
+
 HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
+    RefreshMemoryCallbackPc();
     m_running_thread_id = thread->GetThreadId();
     if (m_trace_continuation != thread) m_jit->ClearExclusiveState();
     const auto reason = TranslateHaltReason(m_jit->Run());
@@ -513,6 +529,7 @@ HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
 }
 
 HaltReason ArmDynarmic64::StepTracepointThread(Kernel::KThread* thread) {
+    RefreshMemoryCallbackPc();
     m_running_thread_id = thread->GetThreadId();
     // The single-step translation deliberately omits tracepoint instrumentation.
     // Retain exclusive state across both the trap and its one-instruction resume.
@@ -523,6 +540,7 @@ HaltReason ArmDynarmic64::StepTracepointThread(Kernel::KThread* thread) {
 }
 
 HaltReason ArmDynarmic64::StepThread(Kernel::KThread* thread) {
+    RefreshMemoryCallbackPc();
     m_running_thread_id = thread->GetThreadId();
     m_trace_continuation = nullptr;
     m_jit->ClearExclusiveState();

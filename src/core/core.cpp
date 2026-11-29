@@ -10,6 +10,7 @@
 #include "game_settings.h"
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
+#include "common/gpu_write_read_trace.h"
 #include "common/logging.h"
 #include "common/adpf.h"
 #include "common/scope_exit.h"
@@ -1002,6 +1003,11 @@ Core::GuestTrace& System::GetGuestTrace() {
 
 Core::TraceFault::State& System::GetUnmappedAccess() {
     return impl->unmapped_access;
+}
+
+bool System::WantsMemoryCallbackPc() const {
+    return Common::GpuWriteReadTrace::Enabled() || Core::TraceFault::NeedsPreciseMemoryCallbackPc(
+        impl->unmapped_access.IsExplicitlyConfigured(), impl->guest_trace.HasPoints() || impl->guest_tracepoint.IsArmed());
 }
 
 Core::TraceModules& System::GetTraceModules() {

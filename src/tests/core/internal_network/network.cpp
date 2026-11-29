@@ -113,8 +113,10 @@ TEST_CASE("BSD send honors MSG_DONTWAIT and preserves descriptor mode", "[core]"
     Network::NetworkInstance network_instance;
 
     for (const bool send_to : {false, true}) {
-        for (const bool already_nonblocking : {false, true}) {
-            INFO("send_to=" << send_to << ", already_nonblocking=" << already_nonblocking);
+        for (const int mode : {0, 1, 2}) {
+            const bool already_nonblocking = mode != 0;
+            const bool alias_sets_mode = mode == 2;
+            INFO("send_to=" << send_to << ", mode=" << mode);
             Network::Socket listener;
             REQUIRE(listener.Initialize(Network::Domain::INET, Network::Type::STREAM,
                                         Network::Protocol::TCP) == Network::Errno::SUCCESS);
@@ -161,11 +163,20 @@ TEST_CASE("BSD send honors MSG_DONTWAIT and preserves descriptor mode", "[core]"
             REQUIRE(sender->SetNonBlock(already_nonblocking) == Network::Errno::SUCCESS);
 
             Service::Sockets::DescriptorTable descriptors;
-            const s32 descriptor_flags = already_nonblocking ? Network::FLAG_O_NONBLOCK : 0;
+            const s32 descriptor_flags =
+                already_nonblocking && !alias_sets_mode ? Network::FLAG_O_NONBLOCK : 0;
             const s32 fd = descriptors.Insert({sender, descriptor_flags, true});
             REQUIRE(fd >= 0);
             const auto descriptor = descriptors.Get(fd);
             REQUIRE(descriptor.has_value());
+            if (alias_sets_mode) {
+                const s32 alias = descriptors.Insert(*descriptor);
+                REQUIRE(alias != fd);
+                const auto duplicate = descriptors.Get(alias);
+                REQUIRE(duplicate.has_value());
+                REQUIRE(duplicate->socket->SetNonBlock(true) == Network::Errno::SUCCESS);
+                REQUIRE(descriptors.SetFlags(alias, duplicate->serial, Network::FLAG_O_NONBLOCK));
+            }
 
             const auto start = std::chrono::steady_clock::now();
             const auto [sent, error] = Service::Sockets::SendWithFlags(

@@ -86,7 +86,7 @@ enum class SignalType {
 struct SignalInfo {
     SignalType type;
     Kernel::KThread* thread;
-    const Kernel::DebugWatchpoint* watchpoint;
+    Kernel::DebugWatchpoint watchpoint{};
 };
 
 namespace Core {
@@ -125,7 +125,7 @@ public:
             static_cast<GDBStub*>(frontend.get())->SetDebugProcess(process);
         }
         state->active_thread = {system.Kernel(), main_thread};
-        if (!SignalLocked(SignalInfo{SignalType::Stopped, main_thread, nullptr})) {
+        if (!SignalLocked(SignalInfo{SignalType::Stopped, main_thread})) {
             // Already stopped for this client: its continue resumes the new thread with the rest.
             LOG_INFO(Debug_GDBStub, "Guest launched while the debugger is stopped; holding it");
         }
@@ -343,7 +343,7 @@ private:
 
                 if (state->info.type == SignalType::Watchpoint) {
                     frontend->Watchpoint(state->active_thread.GetPointerUnsafe(),
-                                         *state->info.watchpoint);
+                                         state->info.watchpoint);
                 } else {
                     frontend->Stopped(state->active_thread.GetPointerUnsafe());
                 }
@@ -580,17 +580,17 @@ Debugger::Debugger(Core::System& system, u16 port) {
 Debugger::~Debugger() = default;
 
 bool Debugger::NotifyThreadStopped(Kernel::KThread* thread) {
-    return impl && impl->SignalDebugger(SignalInfo{SignalType::Stopped, thread, nullptr});
+    return impl && impl->SignalDebugger(SignalInfo{SignalType::Stopped, thread});
 }
 
 bool Debugger::NotifyThreadWatchpoint(Kernel::KThread* thread,
                                       const Kernel::DebugWatchpoint& watch) {
-    return impl && impl->SignalDebugger(SignalInfo{SignalType::Watchpoint, thread, &watch});
+    return impl && impl->SignalDebugger(SignalInfo{SignalType::Watchpoint, thread, watch});
 }
 
 void Debugger::NotifyShutdown() {
     if (impl) {
-        impl->SignalDebugger(SignalInfo{SignalType::ShuttingDown, nullptr, nullptr});
+        impl->SignalDebugger(SignalInfo{SignalType::ShuttingDown, nullptr});
     }
 }
 

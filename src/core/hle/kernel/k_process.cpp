@@ -21,6 +21,7 @@
 #include "core/hle/kernel/k_thread_local_page.h"
 #include "core/hle/kernel/k_thread_queue.h"
 #include "core/hle/kernel/k_worker_task_manager.h"
+#include "core/hle/kernel/physical_core.h"
 
 #include "core/arm/dynarmic/arm_dynarmic_32.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
@@ -31,6 +32,20 @@
 namespace Kernel {
 
 namespace {
+
+auto HoldWatchpointBoundary(KernelCore& kernel, KProcess& process) {
+    for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
+        kernel.PhysicalCore(i).BeginWatchpointUpdate(process.GetArmInterface(i));
+    }
+    for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
+        kernel.PhysicalCore(i).WaitForWatchpointBoundary();
+    }
+    return ::detail::MakeScopeGuard([&kernel] {
+        for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
+            kernel.PhysicalCore(i).EndWatchpointUpdate();
+        }
+    });
+}
 
 Result TerminateChildren(KernelCore& kernel, KProcess* process, const KThread* thread_to_not_terminate) {
     // Request that all children threads terminate.
@@ -1362,6 +1377,7 @@ bool KProcess::InsertWatchpoint(KernelCore& kernel, KProcessAddress addr, u64 si
         return false;
     }
 
+    auto boundary = HoldWatchpointBoundary(kernel, *this);
     // Watched accesses must stop inside a block. The JIT emits those checks from the first watchpoint until
     // the debugger client leaves (EndWatchpointChecks): each switch recompiles every core's code.
     if (!m_watchpoint_checks) {
@@ -1396,6 +1412,7 @@ bool KProcess::RemoveWatchpoint(KernelCore& kernel, KProcessAddress addr, u64 si
         return false;
     }
 
+    auto boundary = HoldWatchpointBoundary(kernel, *this);
     watch->start_address = 0;
     watch->end_address = 0;
     watch->type = DebugWatchpointType::None;

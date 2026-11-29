@@ -290,9 +290,8 @@ bool DynarmicCallbacks64::CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWat
     }
 
     const auto match{m_parent.MatchingWatchpoint(normalized, size, type)};
-    // Until this core's code has the abort check (a watchpoint set while it was inside a block), a hit cannot
-    // stop before the access commits; let that access through rather than hand the guest a wrong value.
-    if (match && m_parent.m_jit->ChecksHaltOnMemoryAccess()) {
+    if (match) {
+        ASSERT(m_parent.m_jit->ChecksHaltOnMemoryAccess());
         m_parent.m_halted_watchpoint = match;
         m_parent.m_jit->HaltExecution(DataAbort);
         return false;

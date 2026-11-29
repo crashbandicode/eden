@@ -60,6 +60,11 @@ public:
     // Clear this core's interrupt.
     void ClearInterrupt();
 
+    // The debugger serializes updates. Exclude this process's guest code, not scheduler work.
+    void BeginWatchpointUpdate(Core::ArmInterface* interface);
+    void WaitForWatchpointBoundary();
+    void EndWatchpointUpdate();
+
     // Check if this core is interrupted.
     bool IsInterrupted() const;
 
@@ -71,6 +76,8 @@ private:
     const std::size_t m_core_index;
     std::mutex m_guard;
     std::condition_variable m_on_interrupt;
+    std::condition_variable m_watchpoint_boundary;
+    Core::ArmInterface* m_watchpoint_update{};
     Core::ArmInterface* m_arm_interface{};
     KThread* m_current_thread{};
     bool m_is_interrupted{};

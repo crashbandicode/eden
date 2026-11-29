@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -47,7 +48,10 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
     const auto EnterContext = [&]() {
         // Lock the core context.
-        std::scoped_lock lk{m_guard};
+        std::unique_lock lk{m_guard};
+        if (m_watchpoint_update == interface) {
+            m_watchpoint_boundary.wait(lk, [&] { return m_watchpoint_update != interface; });
+        }
 
         // Check if we are already interrupted. If we are, we can just stop immediately.
         if (m_is_interrupted) {
@@ -83,6 +87,9 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
         // On exit, we no longer are running.
         m_arm_interface = nullptr;
         m_current_thread = nullptr;
+        if (m_watchpoint_update == interface) {
+            m_watchpoint_boundary.notify_all();
+        }
     };
 
     while (true) {
@@ -103,6 +110,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
         // Otherwise, run the thread.
         Core::HaltReason hr{};
+        std::optional<DebugWatchpoint> watch_hit;
         const bool trace_step = thread->IsTracepointStepPending();
         {
             // If we were interrupted, exit immediately.
@@ -135,6 +143,12 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
                 hr = interface->RunThread(thread);
             }
 
+            if (True(hr & Core::HaltReason::DataAbort) && !True(hr & Core::HaltReason::UnmappedStop) &&
+                system.DebuggerEnabled()) {
+                if (const auto* hit = interface->HaltedWatchpoint()) {
+                    watch_hit = *hit;
+                }
+            }
             ExitContext();
         }
 
@@ -236,8 +250,8 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
         // Notify the debugger and go to sleep on data abort.
         if (data_abort) {
-            if (system.DebuggerEnabled()) {
-                system.GetDebugger().NotifyThreadWatchpoint(thread, *interface->HaltedWatchpoint());
+            if (watch_hit) {
+                system.GetDebugger().NotifyThreadWatchpoint(thread, *watch_hit);
             }
             thread->RequestSuspend(kernel, SuspendType::Debug);
             return;
@@ -356,6 +370,25 @@ void PhysicalCore::Interrupt() {
 void PhysicalCore::ClearInterrupt() {
     std::scoped_lock lk{m_guard};
     m_is_interrupted = false;
+}
+
+void PhysicalCore::BeginWatchpointUpdate(Core::ArmInterface* interface) {
+    std::scoped_lock lk{m_guard};
+    m_watchpoint_update = interface;
+    if (interface && m_arm_interface == interface) {
+        interface->SignalInterrupt(m_current_thread);
+    }
+}
+
+void PhysicalCore::WaitForWatchpointBoundary() {
+    std::unique_lock lk{m_guard};
+    m_watchpoint_boundary.wait(lk, [&] { return !m_watchpoint_update || m_arm_interface != m_watchpoint_update; });
+}
+
+void PhysicalCore::EndWatchpointUpdate() {
+    std::scoped_lock lk{m_guard};
+    m_watchpoint_update = nullptr;
+    m_watchpoint_boundary.notify_all();
 }
 
 } // namespace Kernel

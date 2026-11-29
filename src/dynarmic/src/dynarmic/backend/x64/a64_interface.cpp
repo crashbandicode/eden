@@ -262,8 +262,7 @@ private:
         constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
         if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
             // Immediately evacuate cache
-            invalidate_entire_cache = true;
-            PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
+            PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation, true);
         }
         block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
 
@@ -279,18 +278,18 @@ private:
         return emitter.Emit(ir_block).entrypoint;
     }
 
-    void PerformRequestedCacheInvalidation(HaltReason hr) {
+    void PerformRequestedCacheInvalidation(HaltReason hr, bool evacuate = false) {
         if (Has(hr, HaltReason::CacheInvalidation)) {
             std::unique_lock lock{invalidation_mutex};
 
             ClearHalt(HaltReason::CacheInvalidation);
 
-            if (!invalidate_entire_cache && invalid_cache_ranges.empty()) {
+            if (!evacuate && !invalidate_entire_cache && invalid_cache_ranges.empty()) {
                 return;
             }
 
             jit_state.ResetRSB();
-            if (invalidate_entire_cache) {
+            if (evacuate || invalidate_entire_cache) {
                 if (conf.check_halt_on_memory_access != requested_check_halt) {
                     conf.check_halt_on_memory_access = requested_check_halt;
                     emitter.SetCheckHaltOnMemoryAccess(requested_check_halt);

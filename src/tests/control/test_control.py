@@ -5,6 +5,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -419,6 +420,37 @@ class XcbCapture(LiveControl):
         if self._testMethodName != "test_window_pixels_are_real":
             return result
         return super().run(result)
+
+
+class GameStopDispatchContract(unittest.TestCase):
+    """Keep the control stop route separate from the interactive GUI confirmation."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[3]
+        cls.adapter = (root / "src/yuzu/control_adapter.cpp").read_text(encoding="utf-8")
+        cls.main_window = (root / "src/yuzu/main_window.cpp").read_text(encoding="utf-8")
+
+    def test_control_stop_uses_noninteractive_stop_entry_point(self):
+        start = self.adapter.index('if (method == QStringLiteral("game.pause")')
+        end = self.adapter.index('return CS::Error(QStringLiteral("unknown_method")', start)
+        stop_route = self.adapter[start:end]
+        self.assertIn("window.StopGame(false);", stop_route)
+        self.assertNotIn("window.OnStopGame();", stop_route)
+
+    def test_only_control_stop_bypasses_confirmation(self):
+        self.assertIsNotNone(
+            re.search(
+                r"void MainWindow::StopGame\(bool confirm\)\s*\{\s*"
+                r"if \(!confirm \|\| ConfirmShutdownGame\(\)\)",
+                self.main_window,
+            ),
+            "stop helper must gate the prompt on its explicit confirmation flag",
+        )
+        self.assertIsNotNone(
+            re.search(r"void MainWindow::OnStopGame\(\)\s*\{\s*StopGame\(true\);\s*\}", self.main_window),
+            "the interactive GUI stop must retain its confirmation",
+        )
 
 
 if __name__ == "__main__":

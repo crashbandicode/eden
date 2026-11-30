@@ -3109,7 +3109,11 @@ void MainWindow::OnPauseContinueGame() {
 }
 
 void MainWindow::OnStopGame() {
-    if (ConfirmShutdownGame()) {
+    StopGame(true);
+}
+
+void MainWindow::StopGame(bool confirm) {
+    if (!confirm || ConfirmShutdownGame()) {
         play_time_manager->Stop();
         // Update game list to show new play time
         game_list->PopulateAsync(UISettings::values.game_dirs);

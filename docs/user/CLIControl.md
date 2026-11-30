@@ -124,7 +124,9 @@ inspect the job before retrying. The server retains at most 128 jobs, with at mo
 /usr/bin/python3 tools/edenctl.py call settings.save
 ```
 
-Profile selection, load failures and shutdown confirmation can open dialogs.
+Profile selection and load failures can open dialogs. The explicit `game.stop`
+control request skips the interactive stop confirmation; the GUI Stop action
+continues to honor the configured confirmation setting.
 `status` reports running/loading/shutdown state, FPS, shader work and the age of
 the latest sampled frame. These values are telemetry, not a guarantee that a
 guest is making useful progress.

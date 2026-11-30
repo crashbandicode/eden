@@ -488,7 +488,10 @@ QJsonObject ControlAdapter::Handle(const QString& method, const QJsonObject& par
                     if (!QtCommon::emu_thread->IsRunning()) window.OnStartGame();
                 } else {
                     input->Reset();
-                    window.OnStopGame();
+                    // An explicit control request is already confirmation to stop. The GUI
+                    // action keeps its interactive confirmation, but automation must not wait
+                    // indefinitely for a person to dismiss that dialog.
+                    window.StopGame(false);
                 }
                 return Handle(QStringLiteral("status"), {});
             });

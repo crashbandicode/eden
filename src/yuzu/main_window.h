@@ -482,6 +482,7 @@ private:
      * @returns true if the player confirmed or the settings do no require it
      */
     bool ConfirmShutdownGame();
+    void StopGame(bool confirm);
 
     QString GetTasStateDescription() const;
     bool CreateShortcutMessagesGUI(QWidget* parent, int imsg, const QString& game_title);

@@ -6,11 +6,13 @@
 #include <QElapsedTimer>
 #include <QJsonObject>
 #include <QObject>
+#include <QPointer>
 #include <QThread>
 #include <QTimer>
 #include "video_core/recording/session_target.h"
 
 class GRenderWindow;
+class QtSoftwareKeyboardDialog;
 struct RecordingRequest;
 
 // All public methods run on the GUI thread. Encoding and file I/O run off the GUI thread.
@@ -19,6 +21,7 @@ class GifRecorder final : public QObject {
 public:
     explicit GifRecorder(GRenderWindow& window, QObject* parent = nullptr);
     ~GifRecorder() override;
+    void SetKeyboardDialog(QtSoftwareKeyboardDialog* dialog);
     void OnEmulationStarting();
     bool Start(const RecordingRequest& request, QString& error);
     void Stop();
@@ -30,6 +33,8 @@ signals:
 
 private:
     void Capture();
+    void CaptureKeyboardOverlay();
+    void OnKeyboardVisibilityChanged(bool visible);
     void UpdateMp4Stats();
     struct Encoder;
     GRenderWindow& window;
@@ -39,6 +44,8 @@ private:
     QTimer timer;
     QTimer duration_timer;
     QTimer status_timer;
+    QTimer overlay_timer;
+    QPointer<QtSoftwareKeyboardDialog> keyboard_dialog;
     QElapsedTimer clock;
     QString state{QStringLiteral("idle")};
     QString path;

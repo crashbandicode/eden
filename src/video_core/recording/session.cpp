@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <future>
 #include <mutex>
@@ -27,6 +29,7 @@ struct Session::Impl {
         u32 source_width{}, source_height{};
         s64 pts{};
         FrameView view{};
+        std::shared_ptr<const FrameOverlay> overlay;
     };
     explicit Impl(const SessionConfig& config_)
         : config(config_), pacer(config.fps), start(Clock::now()) {
@@ -43,6 +46,8 @@ struct Session::Impl {
     std::deque<u32> pending;
     std::deque<u32> queue;
     SessionStats stats;
+    std::atomic<std::shared_ptr<const FrameOverlay>> overlay;
+    std::atomic<bool> overlay_active{};
     bool accepting{true};
     bool attached{true};
     bool stop_started{};
@@ -59,6 +64,7 @@ struct Session::Impl {
                 ++stats.dropped_frames;
                 slot.state = SlotState::Free;
             }
+            slot.overlay.reset();
         }
         pending.clear();
         queue.clear();
@@ -131,6 +137,7 @@ struct Session::Impl {
             notified = true;
             const std::size_t pixels = static_cast<std::size_t>(config.width) * config.height;
             std::vector<u8> nv12(pixels + pixels / 2);
+            std::vector<u8> composited;
             std::string sink_error;
             const PacketSink sink = [&](const Packet& packet) {
                 // Hold the first picture from take start; keep subsequent presentation times.
@@ -147,6 +154,7 @@ struct Session::Impl {
             for (;;) {
                 u32 index{};
                 FrameView view;
+                std::shared_ptr<const FrameOverlay> frame_overlay;
                 s64 pts{};
                 {
                     std::unique_lock lock(mutex);
@@ -163,7 +171,21 @@ struct Session::Impl {
                     index = queue.front();
                     queue.pop_front();
                     view = slots[index].view;
+                    frame_overlay = std::move(slots[index].overlay);
                     pts = slots[index].pts;
+                }
+                if (frame_overlay) {
+                    const auto byte_count = static_cast<std::size_t>(view.stride) * config.height;
+                    composited.resize(byte_count);
+                    std::memcpy(composited.data(), view.data, byte_count);
+                    if (CompositeOverlay(composited.data(), config.width, config.height,
+                                         view.stride, view.bottom_up, frame_overlay.get())) {
+                        view.data = composited.data();
+                    } else {
+                        composited.clear();
+                    }
+                } else if (composited.capacity() != 0) {
+                    std::vector<u8>{}.swap(composited);
                 }
                 BgraToNv12(view.data, view.stride, view.bottom_up, config.width, config.height,
                            nv12.data(), config.width, nv12.data() + pixels, config.width);
@@ -326,10 +348,24 @@ void Session::SubmitFrame(u32 slot, u64 ticket, u32 source_width, u32 source_hei
         return;
     }
     impl->slots[slot].state = Impl::SlotState::Submitted;
+    if (impl->overlay_active.load(std::memory_order_acquire)) {
+        impl->slots[slot].overlay = impl->overlay.load(std::memory_order_acquire);
+    } else {
+        impl->slots[slot].overlay.reset();
+    }
     impl->slots[slot].ticket = ticket;
     impl->slots[slot].source_width = source_width;
     impl->slots[slot].source_height = source_height;
     impl->pending.push_back(slot);
+}
+void Session::SetOverlay(std::shared_ptr<const FrameOverlay> overlay) {
+    if (!overlay) {
+        impl->overlay_active.store(false, std::memory_order_release);
+        impl->overlay.store(nullptr, std::memory_order_release);
+        return;
+    }
+    impl->overlay.store(std::move(overlay), std::memory_order_release);
+    impl->overlay_active.store(true, std::memory_order_release);
 }
 void Session::CancelFrame(u32 slot) {
     std::lock_guard lock(impl->mutex);
@@ -412,6 +448,7 @@ void Session::DetachRenderer() {
     for (auto& slot : impl->slots) {
         if (slot.state == Impl::SlotState::Acquired || slot.state == Impl::SlotState::Submitted) {
             slot.state = Impl::SlotState::Free;
+            slot.overlay.reset();
             ++impl->stats.dropped_frames;
         }
     }

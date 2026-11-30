@@ -122,6 +122,8 @@ add_library(video_core STATIC
     recording/nv12.h
     recording/session.cpp
     recording/session.h
+    recording/frame_overlay.cpp
+    recording/frame_overlay.h
     renderer_base.cpp
     renderer_base.h
 

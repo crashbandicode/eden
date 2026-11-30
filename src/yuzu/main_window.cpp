@@ -687,6 +687,7 @@ void MainWindow::SoftwareKeyboardInitialize(
 
     software_keyboard = new QtSoftwareKeyboardDialog(render_window, *QtCommon::system, is_inline,
                                                      std::move(initialize_parameters));
+    gif_recorder->SetKeyboardDialog(software_keyboard);
 
     if (is_inline) {
         connect(

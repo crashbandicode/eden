@@ -127,7 +127,8 @@ add_executable(mp4-recording-tests
     ../video_core/recording/encoder_factory.cpp
     ../video_core/recording/h264_encoder_avcodec.cpp
     ../video_core/recording/mp4_writer.cpp
-    ../video_core/recording/session.cpp)
+    ../video_core/recording/session.cpp
+    ../video_core/recording/frame_overlay.cpp)
 target_include_directories(mp4-recording-tests PRIVATE .. ${FFmpeg_INCLUDE_DIR})
 target_link_libraries(mp4-recording-tests PRIVATE Catch2::Catch2WithMain Threads::Threads ${FFmpeg_LIBRARIES})
 target_link_options(mp4-recording-tests PRIVATE ${FFmpeg_LDFLAGS})

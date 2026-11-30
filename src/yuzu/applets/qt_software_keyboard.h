@@ -17,6 +17,8 @@
 
 class InputInterpreter;
 class InlineKeyboardText;
+class QHideEvent;
+class QShowEvent;
 
 namespace Core {
 class System;
@@ -60,6 +62,7 @@ signals:
 
     void SubmitInlineText(Service::AM::Frontend::SwkbdReplyType reply_type,
                           std::u16string submitted_text, s32 cursor_position) const;
+    void VisibilityChanged(bool visible);
 
 public slots:
     void open() override;
@@ -68,6 +71,8 @@ public slots:
 protected:
     /// We override the keyPressEvent for inputting text into the inline software keyboard.
     void keyPressEvent(QKeyEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
 
 private:
     enum class Direction {

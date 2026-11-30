@@ -3,19 +3,23 @@
 #include "yuzu/gif_recorder.h"
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <QApplication>
 #include <QImage>
 #include <QPointer>
+#include <QPixmap>
 #include "common/settings.h"
 #include "core/core.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_common.h"
 #include "qt_common/render/emu_thread.h"
 #include "video_core/recording/h264_encoder.h"
+#include "video_core/recording/frame_overlay.h"
 #include "video_core/recording/session.h"
 #include "video_core/renderer_base.h"
 #include "yuzu/bootmanager.h"
+#include "yuzu/applets/qt_software_keyboard.h"
 #include "yuzu/gif_writer.h"
 #include "yuzu/recording_request.h"
 
@@ -50,6 +54,9 @@ GifRecorder::GifRecorder(GRenderWindow& window_, QObject* parent)
     duration_timer.setTimerType(Qt::PreciseTimer);
     connect(&duration_timer, &QTimer::timeout, this, &GifRecorder::Stop);
     connect(&status_timer, &QTimer::timeout, this, &GifRecorder::UpdateMp4Stats);
+    overlay_timer.setTimerType(Qt::PreciseTimer);
+    overlay_timer.setInterval(16);
+    connect(&overlay_timer, &QTimer::timeout, this, &GifRecorder::CaptureKeyboardOverlay);
 }
 
 GifRecorder::~GifRecorder() {
@@ -57,6 +64,21 @@ GifRecorder::~GifRecorder() {
     QMetaObject::invokeMethod(worker, [this] { encoder.reset(); }, Qt::BlockingQueuedConnection);
     worker_thread.quit();
     worker_thread.wait();
+}
+
+void GifRecorder::SetKeyboardDialog(QtSoftwareKeyboardDialog* dialog) {
+    if (keyboard_dialog) {
+        disconnect(keyboard_dialog, &QtSoftwareKeyboardDialog::VisibilityChanged, this,
+                   &GifRecorder::OnKeyboardVisibilityChanged);
+    }
+    keyboard_dialog = dialog;
+    if (keyboard_dialog) {
+        connect(keyboard_dialog, &QtSoftwareKeyboardDialog::VisibilityChanged, this,
+                &GifRecorder::OnKeyboardVisibilityChanged);
+        if (keyboard_dialog->isVisible()) {
+            OnKeyboardVisibilityChanged(true);
+        }
+    }
 }
 
 void GifRecorder::OnEmulationStarting() {
@@ -99,6 +121,9 @@ bool GifRecorder::Start(const RecordingRequest& request, QString& error) {
         if (!mp4_session) {
             error = QString::fromUtf8(session_error.c_str());
             return false;
+        }
+        if (keyboard_dialog && keyboard_dialog->isVisible()) {
+            CaptureKeyboardOverlay();
         }
         if (!VideoCore::Recording::PublishSession(mp4_target, mp4_session)) {
             mp4_session.reset();
@@ -143,6 +168,9 @@ bool GifRecorder::Start(const RecordingRequest& request, QString& error) {
         timer.start(std::max(1, 1000 / fps));
     }
     emit Changed();
+    if (mp4 && keyboard_dialog && keyboard_dialog->isVisible()) {
+        OnKeyboardVisibilityChanged(true);
+    }
     if (!mp4)
         Capture();
     return true;
@@ -225,7 +253,9 @@ void GifRecorder::Stop() {
     timer.stop();
     duration_timer.stop();
     status_timer.stop();
+    overlay_timer.stop();
     if (mp4_session) {
+        mp4_session->SetOverlay(nullptr);
         mp4_session->Stop();
         VideoCore::Recording::PublishSession(mp4_target, nullptr);
         const auto stats = mp4_session->Stats();
@@ -262,6 +292,67 @@ void GifRecorder::Stop() {
     if (!failure.isEmpty()) state = QStringLiteral("error");
     busy = false;
     emit Changed();
+}
+
+void GifRecorder::OnKeyboardVisibilityChanged(bool visible) {
+    if (!IsRecording() || format != QStringLiteral("mp4") || !mp4_session || !visible) {
+        overlay_timer.stop();
+        if (mp4_session) {
+            mp4_session->SetOverlay(nullptr);
+        }
+        return;
+    }
+    overlay_timer.start();
+    QTimer::singleShot(0, this, &GifRecorder::CaptureKeyboardOverlay);
+}
+
+void GifRecorder::CaptureKeyboardOverlay() {
+    if (!mp4_session || !keyboard_dialog || !keyboard_dialog->isVisible()) {
+        if (mp4_session) {
+            mp4_session->SetOverlay(nullptr);
+        }
+        return;
+    }
+
+    const QPixmap pixmap = keyboard_dialog->grab();
+    if (pixmap.isNull()) {
+        mp4_session->SetOverlay(nullptr);
+        return;
+    }
+    const QImage image = pixmap.toImage().convertToFormat(QImage::Format_RGBA8888);
+    if (image.isNull() || image.width() <= 0 || image.height() <= 0) {
+        mp4_session->SetOverlay(nullptr);
+        return;
+    }
+
+    const auto& screen = window.GetFramebufferLayout().screen;
+    const qreal pixel_ratio = window.windowPixelRatio();
+    if (pixel_ratio <= 0.0) {
+        mp4_session->SetOverlay(nullptr);
+        return;
+    }
+    const int viewport_left = qRound(screen.left / pixel_ratio);
+    const int viewport_top = qRound(screen.top / pixel_ratio);
+    const int viewport_width = qMax(1, qRound(screen.GetWidth() / pixel_ratio));
+    const int viewport_height = qMax(1, qRound(screen.GetHeight() / pixel_ratio));
+    const QPoint keyboard_origin = window.mapFromGlobal(keyboard_dialog->mapToGlobal(QPoint(0, 0)));
+
+    auto overlay = std::make_shared<VideoCore::Recording::FrameOverlay>();
+    overlay->width = static_cast<u32>(image.width());
+    overlay->height = static_cast<u32>(image.height());
+    overlay->stride = overlay->width * 4;
+    overlay->rgba.resize(static_cast<std::size_t>(overlay->stride) * overlay->height);
+    for (int row = 0; row < image.height(); ++row) {
+        std::memcpy(overlay->rgba.data() + static_cast<std::size_t>(row) * overlay->stride,
+                    image.constScanLine(row), overlay->stride);
+    }
+    overlay->x = keyboard_origin.x() - viewport_left;
+    overlay->y = keyboard_origin.y() - viewport_top;
+    overlay->rect_width = static_cast<u32>(keyboard_dialog->width());
+    overlay->rect_height = static_cast<u32>(keyboard_dialog->height());
+    overlay->viewport_width = static_cast<u32>(viewport_width);
+    overlay->viewport_height = static_cast<u32>(viewport_height);
+    mp4_session->SetOverlay(std::move(overlay));
 }
 
 QJsonObject GifRecorder::Status() const {

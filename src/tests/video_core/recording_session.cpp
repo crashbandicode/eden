@@ -16,6 +16,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "recording_test_util.h"
+#include "video_core/recording/frame_overlay.h"
 #include "video_core/recording/session.h"
 #include "video_core/recording/session_target.h"
 
@@ -188,6 +189,137 @@ TEST_CASE("Session reports the source picture size", "[recording][session]") {
     CHECK(stats.state == SessionStats::State::Finished);
     CHECK(stats.source_width == 1920);
     CHECK(stats.source_height == 1080);
+}
+
+static void SoftwareKeyboardOverlayPositionAndScale() {
+    constexpr u32 frame_width = 8;
+    constexpr u32 frame_height = 8;
+    constexpr u32 frame_stride = frame_width * 4;
+    std::vector<u8> frame(frame_stride * frame_height);
+    for (std::size_t offset = 0; offset < frame.size(); offset += 4) {
+        frame[offset] = 20;     // B
+        frame[offset + 1] = 40; // G
+        frame[offset + 2] = 60; // R
+        frame[offset + 3] = 255;
+    }
+    FrameOverlay overlay{
+        .rgba = {200, 100, 50, 128},
+        .width = 1,
+        .height = 1,
+        .stride = 4,
+        .x = 1,
+        .y = 1,
+        .rect_width = 2,
+        .rect_height = 2,
+        .viewport_width = 4,
+        .viewport_height = 4,
+    };
+
+    REQUIRE(CompositeOverlay(frame.data(), frame_width, frame_height, frame_stride, false, &overlay));
+
+    const auto pixel = [&](u32 x, u32 y, u32 channel) {
+        return frame[static_cast<std::size_t>(y) * frame_stride + x * 4 + channel];
+    };
+    CHECK(pixel(1, 2, 0) == 20);
+    CHECK(pixel(2, 2, 0) == 35);
+    CHECK(pixel(2, 2, 1) == 70);
+    CHECK(pixel(2, 2, 2) == 130);
+    CHECK(pixel(5, 6, 0) == 20);
+    CHECK(pixel(6, 2, 2) == 60);
+}
+
+TEST_CASE("Software keyboard overlay is positioned and scaled into the recorded frame",
+          "[recording][overlay]") {
+    SoftwareKeyboardOverlayPositionAndScale();
+}
+
+static void SoftwareKeyboardOverlayRespectsFrameOrientation() {
+    constexpr u32 frame_width = 2;
+    constexpr u32 frame_height = 2;
+    constexpr u32 frame_stride = frame_width * 4;
+    std::vector<u8> frame(frame_stride * frame_height, 20);
+    FrameOverlay overlay{
+        .rgba = {255, 255, 255, 255},
+        .width = 1,
+        .height = 1,
+        .stride = 4,
+        .x = 0,
+        .y = 0,
+        .rect_width = 1,
+        .rect_height = 1,
+        .viewport_width = 2,
+        .viewport_height = 2,
+    };
+
+    REQUIRE(CompositeOverlay(frame.data(), frame_width, frame_height, frame_stride, true, &overlay));
+
+    CHECK(frame[0] == 20);
+    CHECK(frame[frame_stride] == 255);
+}
+
+TEST_CASE("Software keyboard overlay follows the source frame orientation", "[recording][overlay]") {
+    SoftwareKeyboardOverlayRespectsFrameOrientation();
+}
+
+static void NoKeyboardFrameByteIdentity() {
+    constexpr u32 frame_width = 4;
+    constexpr u32 frame_height = 3;
+    constexpr u32 frame_stride = frame_width * 4;
+    std::vector<u8> frame(frame_stride * frame_height);
+    for (std::size_t i = 0; i < frame.size(); ++i) {
+        frame[i] = static_cast<u8>((i * 31) & 0xff);
+    }
+    const auto original = frame;
+
+    CHECK_FALSE(CompositeOverlay(frame.data(), frame_width, frame_height, frame_stride, false,
+                                 nullptr));
+    CHECK(frame == original);
+}
+
+TEST_CASE("No software keyboard leaves captured frame byte-identical", "[recording][overlay]") {
+    NoKeyboardFrameByteIdentity();
+}
+
+static void SessionSnapshotsKeyboardOverlayAtSubmit() {
+    TempDir dir;
+    auto state = std::make_shared<FakeState>();
+    Buffers buffers;
+    std::string error;
+    auto session =
+        Session::Create({dir.path / "take.mp4", 64, 48, 60, 1000}, Candidates(state), error);
+    REQUIRE(session);
+
+    auto overlay = std::make_shared<FrameOverlay>(FrameOverlay{
+        .rgba = {255, 255, 255, 255},
+        .width = 1,
+        .height = 1,
+        .stride = 4,
+        .x = 0,
+        .y = 0,
+        .rect_width = 64,
+        .rect_height = 48,
+        .viewport_width = 64,
+        .viewport_height = 48,
+    });
+    session->SetOverlay(overlay);
+    const auto slot = session->BeginFrameAt(0);
+    REQUIRE(slot);
+    buffers.Fill(*slot, 100);
+    session->SubmitFrame(*slot, 0, 64, 48);
+    session->SetOverlay(nullptr);
+    session->CompleteFrames([](u64) { return true; },
+                            [&](u32 index) { return buffers.View(index); });
+
+    REQUIRE(WaitUntil([&] { return session->Stats().frames == 1; }));
+    REQUIRE(StopBounded(session, 100000));
+    std::lock_guard lock(state->mutex);
+    REQUIRE(state->means.size() == 1);
+    CHECK(state->means.front() > 200);
+}
+
+TEST_CASE("Session snapshots the keyboard overlay when a frame is submitted",
+          "[recording][overlay][session]") {
+    SessionSnapshotsKeyboardOverlayAtSubmit();
 }
 
 TEST_CASE("Session retains the source picture size after encoder error", "[recording][session]") {

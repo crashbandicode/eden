@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/recording/frame_overlay.h"
 #include "video_core/recording/h264_encoder.h"
 
 namespace VideoCore::Recording {
@@ -53,6 +54,8 @@ public:
     /// Submit the queued GPU readback ticket, or cancel an unsubmitted slot.
     void SubmitFrame(u32 slot, u64 ticket, u32 source_width, u32 source_height);
     void CancelFrame(u32 slot);
+    /// GUI thread: publish the most recently captured software-keyboard overlay.
+    void SetOverlay(std::shared_ptr<const FrameOverlay> overlay);
     /// Render thread: complete ready tickets oldest first without blocking.
     void CompleteFrames(const std::function<bool(u64)>& is_done,
                         const std::function<FrameView(u32)>& view_of);

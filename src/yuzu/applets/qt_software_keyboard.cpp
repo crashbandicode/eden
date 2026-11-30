@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <QCursor>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QScreen>
+#include <QShowEvent>
 
 #include "common/logging.h"
 #include "common/settings.h"
@@ -522,6 +524,16 @@ void QtSoftwareKeyboardDialog::reject() {
     // Pressing the ESC key in a dialog calls QDialog::reject().
     // We will override this behavior to the "Cancel" action on the software keyboard.
     TranslateButtonPress(Core::HID::NpadButton::X);
+}
+
+void QtSoftwareKeyboardDialog::showEvent(QShowEvent* event) {
+    QDialog::showEvent(event);
+    emit VisibilityChanged(true);
+}
+
+void QtSoftwareKeyboardDialog::hideEvent(QHideEvent* event) {
+    QDialog::hideEvent(event);
+    emit VisibilityChanged(false);
 }
 
 void QtSoftwareKeyboardDialog::keyPressEvent(QKeyEvent* event) {

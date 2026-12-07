@@ -5,3 +5,7 @@ dist/languages/* linguist-vendored
 dist/qt_themes/* linguist-vendored
 externals/* linguist-vendored
 *.h linguist-language=cpp
+
+# Release-page "Source code" downloads are built with `git archive`. Leave the
+# documentation clips out of them. They stay in the repository.
+*.mp4 export-ignore

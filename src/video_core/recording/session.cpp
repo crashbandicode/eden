@@ -17,6 +17,7 @@
 #include "video_core/recording/mp4_writer.h"
 #include "video_core/recording/nv12.h"
 #include "video_core/recording/session.h"
+#include "video_core/recording/session_target.h"
 
 namespace VideoCore::Recording {
 using Clock = std::chrono::steady_clock;
@@ -46,7 +47,7 @@ struct Session::Impl {
     std::deque<u32> pending;
     std::deque<u32> queue;
     SessionStats stats;
-    std::atomic<std::shared_ptr<const FrameOverlay>> overlay;
+    AtomicSharedPtr<const FrameOverlay> overlay;
     std::atomic<bool> overlay_active{};
     bool accepting{true};
     bool attached{true};

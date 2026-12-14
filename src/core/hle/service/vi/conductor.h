@@ -7,6 +7,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include "common/container/unordered_map.h"
 
 #include "common/common_types.h"
@@ -50,6 +51,10 @@ private:
     Core::System& m_system;
     Container& m_container;
     ::Common::unordered_map<u64, VsyncManager> m_vsync_managers;
+    // Guards every VsyncManager's event set. The VSyncThread signals the linked events while service
+    // threads link and unlink them (an applet's display service unlinks and then destroys its event when
+    // the applet exits), so iteration, insertion and erasure must not overlap.
+    std::mutex m_vsync_lock;
     std::shared_ptr<Core::Timing::EventType> m_event;
     Common::Event m_signal;
     std::jthread m_thread;

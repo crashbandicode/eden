@@ -458,6 +458,13 @@ struct System::Impl {
         ldn_mitm.Stop();
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
+        // The AudioManager thread calls back into the AudioOut/AudioIn Managers through the
+        // callbacks they register in LinkToManager, which are never unregistered. Those Managers
+        // are owned by the audio services and die with the servers below (CloseServices,
+        // services.reset), while audio_core.reset() only comes later. Stop the thread first.
+        if (audio_core) {
+            audio_core->Shutdown();
+        }
         kernel.CloseServices();
         kernel.ShutdownCores();
         services.reset();

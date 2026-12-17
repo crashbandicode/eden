@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "core/internal_network/nso_lan.h"
-
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -11,6 +9,9 @@
 #include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
+
+// Textual standard headers must precede the module imports in nso_lan.h (libc++ ODR checks).
+#include "core/internal_network/nso_lan.h"
 
 namespace Network::NsoLan {
 namespace {

@@ -1,7 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "core/internal_network/nso_lan_socket.h"
+
+// Textual headers must precede the module imports in the project headers (libc++ ODR checks).
+#ifdef __linux__
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <nlohmann/json.hpp>
+#endif // __linux__
 
 #include <algorithm>
+
+#include "core/internal_network/nso_lan_socket.h"
 
 namespace Network {
 
@@ -93,24 +115,6 @@ bool IsAllowedPeerAddress(const IPv4Address& address) {
 } // namespace Network
 
 #ifdef __linux__
-
-#include <atomic>
-#include <cerrno>
-#include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <random>
-#include <vector>
-
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <sys/un.h>
-#include <unistd.h>
-
-#include <nlohmann/json.hpp>
 
 #include "common/logging.h"
 

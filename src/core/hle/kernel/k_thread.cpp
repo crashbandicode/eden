@@ -439,14 +439,21 @@ namespace Kernel {
             }
         }
 
-        // Acquire the scheduler lock.
-        KScopedSchedulerLock sl{kernel};
+        {
+            // Acquire the scheduler lock.
+            KScopedSchedulerLock sl{kernel};
 
-        // Signal.
-        m_signaled = true;
-        KSynchronizationObject::NotifyAvailable(kernel);
+            // Signal.
+            m_signaled = true;
+            KSynchronizationObject::NotifyAvailable(kernel);
+        }
 
-        // Close the thread.
+        // Close the thread only after releasing the scheduler lock. If this drops the last
+        // reference, Destroy() runs Finalize() here, and Finalize() unregisters the thread under
+        // the owner process's KLightLock list lock. That lock must be able to block: under the
+        // recursive scheduler lock a contended KLightLock::LockSlowPath cannot wait, returns as
+        // if the lock were acquired, and leaves this thread queued as a waiter with a wait queue
+        // on a dead stack frame, which the real owner's unlock later calls into.
         this->Close(kernel);
     }
 

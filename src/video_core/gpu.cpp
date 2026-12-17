@@ -62,7 +62,15 @@ struct GPU::Impl {
         , is_async{is_async_}
     {}
 
-    ~Impl() = default;
+    ~Impl() {
+        // Destroy the renderer first, while the channels it was bound to are still alive.
+        // The rasterizer keeps raw pointers into the bound channel's state (the Vulkan
+        // StateTracker points at that channel's Maxwell3D dirty flags), and
+        // ~RasterizerVulkan still submits work through them. The scheduler and channels
+        // that own those ChannelStates are declared after the renderer, so implicit
+        // member destruction freed them before the renderer ran.
+        renderer.reset();
+    }
 
     std::shared_ptr<Control::ChannelState> CreateChannel(s32 channel_id) {
         auto channel_state = std::make_shared<Tegra::Control::ChannelState>(channel_id);

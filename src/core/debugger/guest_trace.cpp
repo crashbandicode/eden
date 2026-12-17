@@ -56,7 +56,7 @@ struct GuestTrace::Impl {
         });
     }
 
-    void RecordHit(Entry& entry, u64 thread_id, u32 core_id, u64 frame,
+    void RecordHit(Entry& entry, u64 thread_id, u32 core_id, u64 frame_number,
                    const Registers& registers, const MemoryReader& read,
                    Clock::time_point now, bool returning, const Describer& describe) {
         auto& point = entry.point;
@@ -76,7 +76,7 @@ struct GuestTrace::Impl {
         record.process_id = point.process_id;
         record.thread_id = thread_id;
         record.core_id = core_id;
-        record.frame = frame;
+        record.frame = frame_number;
         record.wall_time_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
         record.returning = returning;

@@ -45,7 +45,7 @@ import common.settings;
 import common.scm;
 import network;
 
-static void PrintHelp(const char* argv0) {
+static void PrintHelp(const std::string& invocation) {
     LOG_INFO(Network,
              "Usage: {}"
              " [options] <filename>\n"
@@ -63,7 +63,7 @@ static void PrintHelp(const char* argv0) {
              "-l, --log-file          The file for storing the room log\n"
              "-h, --help              Display this help and exit\n"
              "-v, --version           Output version information and exit\n",
-             argv0);
+             invocation);
 }
 
 static void PrintVersion() {
@@ -140,9 +140,9 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
     int option_index = 0;
     char* endarg;
 
-    char* new_argv0 = argv[0];
+    std::string invocation{argv[0]};
     if (called_by_option) {
-        strncat(new_argv0, " --room", 8);
+        invocation += " --room";
     }
 
     std::string room_name;
@@ -225,7 +225,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
                 log_file.assign(optarg);
                 break;
             case 'h':
-                PrintHelp(argv[0]);
+                PrintHelp(invocation);
                 std::exit(0);
             case 'v':
                 PrintVersion();
@@ -238,12 +238,12 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
 
     if (room_name.empty()) {
         LOG_ERROR(Network, "Room name is empty!");
-        PrintHelp(argv[0]);
+        PrintHelp(invocation);
         std::exit(-1);
     }
     if (preferred_game.empty()) {
         LOG_ERROR(Network, "Preferred game is empty!");
-        PrintHelp(argv[0]);
+        PrintHelp(invocation);
         std::exit(-1);
     }
     if (preferred_game_id == 0) {
@@ -255,7 +255,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
         LOG_ERROR(Network,
                   "max_members needs to be in the range 2 - {}!",
                   Network::MaxConcurrentConnections);
-        PrintHelp(argv[0]);
+        PrintHelp(invocation);
         std::exit(-1);
     }
     if (bind_address.empty()) {
@@ -263,7 +263,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
     }
     if (port > UINT16_MAX) {
         LOG_ERROR(Network, "Port needs to be in the range 0 - 65535!");
-        PrintHelp(argv[0]);
+        PrintHelp(invocation);
         std::exit(-1);
     }
     if (ban_list_file.empty()) {

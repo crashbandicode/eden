@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -79,8 +80,7 @@ private:
     Counters counts;
     Address sequence{};
     bool io_error{};
-    const std::int64_t start_ns;
-    std::int64_t last_summary_ns;
+    std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()}, last_summary{start};
 };
 
 // The off gate does not construct a recorder or open a file. Environment is immutable per run.

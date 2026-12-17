@@ -8,11 +8,12 @@
 
 #include "core/core.h"
 #include "core/file_sys/registered_cache.h"
-#include "core/frontend/emu_window.h"
 
 #include "qt_common/render/emu_thread.h"
 
 #include "core/file_sys/vfs/vfs_real.h"
+
+import common.frontend;
 
 enum class StartGameType {
     Normal, // Can use custom configuration
@@ -39,8 +40,14 @@ Core::Frontend::EmuWindow::WindowSystemInfo GetWindowSystemInfo(QWindow* window)
 
 void Init(QWidget* root);
 
+// Destroys the global core state. Must be called before static destructors run.
+void Shutdown();
+
 void SetupContentProviders();
 void SetupHID();
+
+// setup env vars, scaling, and app attributes
+void SetupApplication();
 
 const QString tr(const char* str);
 const QString tr(const std::string& str);

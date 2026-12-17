@@ -6,10 +6,11 @@
 
 #include <cstring>
 
-#include "common/settings.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/rasterizer_interface.h"
+
+import common.settings;
 
 namespace Tegra::Engines {
 
@@ -96,9 +97,11 @@ void Maxwell3D::DrawManager::DrawArrayInstanced(Maxwell3D& maxwell3d, Maxwell3D:
         draw_state.instance_count = 1;
     }
     draw_state.base_instance = draw_state.instance_count - 1;
-    draw_state.draw_mode = DrawMode::Instance;
     draw_state.instance_count++;
     ProcessDraw(maxwell3d, false, 1);
+    // The instance was drawn here: leaving the deferred instance mode on made the next draw
+    // begin draw this range again with all the instances counted so far
+    draw_state.draw_mode = DrawMode::General;
 }
 
 void Maxwell3D::DrawManager::DrawIndex(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count, u32 base_index, u32 base_instance, u32 num_instances) {

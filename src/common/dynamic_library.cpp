@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: 2019 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+module;
+
 #include <string>
 
 #ifndef _WIN32
@@ -12,15 +14,23 @@
 
 #include <utility>
 
-#include <fmt/ranges.h>
-
-#include "common/dynamic_library.h"
+#include <format>
 
 #ifdef _WIN32
+
+// broken GCC workaround(?)
+#if defined(__MINGW32__) && defined(ARCHITECTURE_x86_64)
+#include <immintrin.h>
+#endif
+
 #include <windows.h>
 #else
 #include <dlfcn.h>
 #endif
+
+module common;
+
+import :dynamic_library;
 
 namespace Common {
 
@@ -58,27 +68,27 @@ std::string DynamicLibrary::GetUnprefixedFilename(const char* filename) {
 std::string DynamicLibrary::GetVersionedFilename(const char* libname, int major, int minor) {
 #if defined(_WIN32)
     if (major >= 0 && minor >= 0)
-        return fmt::format("{}-{}-{}.dll", libname, major, minor);
+        return std::format("{}-{}-{}.dll", libname, major, minor);
     else if (major >= 0)
-        return fmt::format("{}-{}.dll", libname, major);
+        return std::format("{}-{}.dll", libname, major);
     else
-        return fmt::format("{}.dll", libname);
+        return std::format("{}.dll", libname);
 #elif defined(__APPLE__)
     const char* prefix = std::strncmp(libname, "lib", 3) ? "lib" : "";
     if (major >= 0 && minor >= 0)
-        return fmt::format("{}{}.{}.{}.dylib", prefix, libname, major, minor);
+        return std::format("{}{}.{}.{}.dylib", prefix, libname, major, minor);
     else if (major >= 0)
-        return fmt::format("{}{}.{}.dylib", prefix, libname, major);
+        return std::format("{}{}.{}.dylib", prefix, libname, major);
     else
-        return fmt::format("{}{}.dylib", prefix, libname);
+        return std::format("{}{}.dylib", prefix, libname);
 #else
     const char* prefix = std::strncmp(libname, "lib", 3) ? "lib" : "";
     if (major >= 0 && minor >= 0)
-        return fmt::format("{}{}.so.{}.{}", prefix, libname, major, minor);
+        return std::format("{}{}.so.{}.{}", prefix, libname, major, minor);
     else if (major >= 0)
-        return fmt::format("{}{}.so.{}", prefix, libname, major);
+        return std::format("{}{}.so.{}", prefix, libname, major);
     else
-        return fmt::format("{}{}.so", prefix, libname);
+        return std::format("{}{}.so", prefix, libname);
 #endif
 }
 

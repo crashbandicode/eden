@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-FileCopyrightText: Copyright 2007 The Android Open Source Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -9,8 +12,9 @@
 #include <memory>
 
 #include "common/common_funcs.h"
-#include "common/common_types.h"
-#include "core/hle/service/nvnflinger/pixel_format.h"
+
+import common.types;
+import common.nvnflinger;
 
 namespace Service::Nvidia::NvCore {
 class NvMap;

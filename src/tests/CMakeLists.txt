@@ -17,6 +17,9 @@ add_executable(tests
     common/undefined_fix.cpp
     common/unique_function.cpp
     core/core_timing.cpp
+    core/file_sys/nca_metadata.cpp
+    core/file_sys/program_metadata.cpp
+    core/loader/extracted_nsp.cpp
     core/internal_network/network.cpp
     video_core/memory_tracker.cpp
     video_core/nv01_timer.cpp
@@ -26,12 +29,19 @@ add_executable(tests
 
 create_target_directory_groups(tests)
 
-target_link_libraries(tests PRIVATE common core input_common video_core)
-target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
+target_link_libraries(tests PRIVATE common core input_common network video_core)
+target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain
+    Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 
 add_test(NAME tests COMMAND tests)
 
 if (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../tests/nso_lan_fixture nso_lan_fixture)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../tests/nso_lan_socket nso_lan_socket)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../tests/nso_lan_lifetime nso_lan_lifetime)
+    endif()
+
     add_executable(host-memory-fault-tests common/host_memory_fault.cpp)
     target_link_libraries(host-memory-fault-tests PRIVATE common Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})
     add_test(NAME host-memory-fault-tests COMMAND host-memory-fault-tests)
@@ -49,20 +59,20 @@ add_executable(guest-tracepoint-tests
     core/guest_tracepoint.cpp
     ../core/debugger/guest_tracepoint.cpp)
 target_include_directories(guest-tracepoint-tests PRIVATE ..)
-target_link_libraries(guest-tracepoint-tests PRIVATE Threads::Threads)
+target_link_libraries(guest-tracepoint-tests PRIVATE common_types Threads::Threads)
 add_test(NAME guest-tracepoint-tests COMMAND guest-tracepoint-tests)
 
 add_executable(guest-trace-tests core/guest_trace.cpp
     ../core/debugger/guest_trace.cpp ../core/debugger/trace_expression.cpp)
 target_include_directories(guest-trace-tests PRIVATE ..)
-target_link_libraries(guest-trace-tests PRIVATE Threads::Threads)
+target_link_libraries(guest-trace-tests PRIVATE common_types Threads::Threads)
 add_test(NAME guest-trace-tests COMMAND guest-trace-tests)
 
 foreach(component IN ITEMS expression modules fault)
     add_executable(trace-${component}-tests core/trace_${component}.cpp
         ../core/debugger/trace_${component}.cpp)
     target_include_directories(trace-${component}-tests PRIVATE ..)
-    target_link_libraries(trace-${component}-tests PRIVATE Threads::Threads)
+    target_link_libraries(trace-${component}-tests PRIVATE common_types Threads::Threads)
     add_test(NAME trace-${component}-tests COMMAND trace-${component}-tests)
 endforeach()
 target_link_libraries(trace-modules-tests PRIVATE OpenSSL::Crypto ${PLATFORM_LIBRARIES})
@@ -99,12 +109,6 @@ if(WIN32)
 endif()
 add_test(NAME ldn-mitm-runtime-tests COMMAND ldn-mitm-runtime-tests)
 
-# The firmware version gate of guest service requests (header only).
-add_executable(version-gate-tests core/version_gate.cpp)
-target_include_directories(version-gate-tests PRIVATE ..)
-target_link_libraries(version-gate-tests PRIVATE Catch2::Catch2WithMain)
-add_test(NAME version-gate-tests COMMAND version-gate-tests)
-
 # The window flags of the borderless fullscreen window (header only; Qt's flag types).
 if (ENABLE_QT)
     add_executable(borderless-window-tests yuzu/borderless_window.cpp)
@@ -130,12 +134,12 @@ add_executable(mp4-recording-tests
     ../video_core/recording/session.cpp
     ../video_core/recording/frame_overlay.cpp)
 target_include_directories(mp4-recording-tests PRIVATE .. ${FFmpeg_INCLUDE_DIR})
-target_link_libraries(mp4-recording-tests PRIVATE Catch2::Catch2WithMain Threads::Threads ${FFmpeg_LIBRARIES})
+target_link_libraries(mp4-recording-tests PRIVATE common_types Catch2::Catch2WithMain Threads::Threads ${FFmpeg_LIBRARIES})
 target_link_options(mp4-recording-tests PRIVATE ${FFmpeg_LDFLAGS})
 if(LIBVA_FOUND)
     target_link_libraries(mp4-recording-tests PRIVATE ${LIBVA_LIBRARIES})
 endif()
-if(YUZU_USE_EXTERNAL_FFMPEG)
+if(TARGET ffmpeg-build)
     add_dependencies(mp4-recording-tests ffmpeg-build)
 endif()
 add_test(NAME mp4-recording-tests COMMAND mp4-recording-tests)

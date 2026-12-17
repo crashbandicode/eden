@@ -1,26 +1,45 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2017 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+module;
+
 #ifdef _WIN32
+
+// broken GCC workaround(?)
+#if defined(__MINGW32__) && defined(ARCHITECTURE_x86_64)
+#include <immintrin.h>
+#endif
+
 #include <winsock2.h>
 #else
 #include <arpa/inet.h>
 #endif
+
 #include <cstring>
 #include <string>
-#include "network/packet.h"
+
+module network;
+
+import :packet;
+
+import common.types;
+
+import common.types;
 
 namespace Network {
 
 #ifndef htonll
 static u64 htonll(u64 x) {
-    return ((1 == htonl(1)) ? (x) : ((uint64_t)htonl((x)&0xFFFFFFFF) << 32) | htonl((x) >> 32));
+    return ((u64) htonl((x)&0xFFFFFFFF) << 32) | htonl((x) >> 32);
 }
 #endif
 
 #ifndef ntohll
 static u64 ntohll(u64 x) {
-    return ((1 == ntohl(1)) ? (x) : ((uint64_t)ntohl((x)&0xFFFFFFFF) << 32) | ntohl((x) >> 32));
+    return ((u64) ntohl((x)&0xFFFFFFFF) << 32) | ntohl((x) >> 32);
 }
 #endif
 

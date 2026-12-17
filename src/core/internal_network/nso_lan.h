@@ -6,7 +6,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#include "common/socket_types.h"
+import common.types;
+import network;
 
 namespace Network::NsoLan {
 

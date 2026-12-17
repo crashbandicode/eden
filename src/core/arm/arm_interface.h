@@ -1,22 +1,24 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "common/common_funcs.h"
-#include "common/common_types.h"
 #include "core/hardware_properties.h"
 
 #include "core/hle/kernel/svc_types.h"
 
-namespace Common {
-struct PageTable;
-}
+import common;
+import common.types;
 
 namespace Kernel {
 enum class DebugWatchpointType : u8;
@@ -37,7 +39,7 @@ enum class HaltReason : u64 {
     InstructionBreakpoint = 0x08000000,
     Tracepoint = 0x10000000,
     PrefetchAbort = 0x20000000,
-    UnmappedStop = 0x40000000,
+    UnmappedStop = 0x80000000,
 };
 DECLARE_ENUM_FLAG_OPERATORS(HaltReason);
 
@@ -47,16 +49,19 @@ enum class Architecture {
 };
 
 /// Generic ARMv8 CPU interface
-class ArmInterface {
-public:
-    YUZU_NON_COPYABLE(ArmInterface);
-    YUZU_NON_MOVEABLE(ArmInterface);
+struct StallGate {
+    std::atomic<u32> stalls{0};
+};
 
+class ArmInterface : Common::NonCopyable, Common::NonMoveable {
+public:
     explicit ArmInterface(bool uses_wall_clock) : m_uses_wall_clock{uses_wall_clock} {}
     virtual ~ArmInterface() = default;
 
     // Perform any backend-specific initialization.
     virtual void Initialize() {}
+
+    virtual void RequestStallHalt() {}
 
     // Runs the CPU until an event happens.
     virtual HaltReason RunThread(Kernel::KThread* thread) = 0;

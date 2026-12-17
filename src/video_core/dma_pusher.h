@@ -13,15 +13,14 @@
 #include <boost/container/small_vector.hpp>
 #include <queue>
 
-#include "common/bit_field.h"
-#include "common/common_types.h"
-#include "common/scratch_buffer.h"
 #include "video_core/engines/engine_interface.h"
 #include "video_core/engines/puller.h"
+#include "video_core/host.h"
 
-namespace Core {
-class System;
-}
+import common.bit;
+import common.memory;
+import common.types;
+import common;
 
 namespace Tegra {
 
@@ -123,7 +122,7 @@ struct CommandList final {
 /// details on this implementation.
 class DmaPusher final {
 public:
-    explicit DmaPusher(Core::System& system_, MemoryManager& memory_manager_, Control::ChannelState& channel_state_);
+    explicit DmaPusher(VideoCore::Host& system_, MemoryManager& memory_manager_, Control::ChannelState& channel_state_);
     ~DmaPusher();
 
     void Push(CommandList&& entries) {
@@ -169,7 +168,7 @@ public:
         bool is_last_call;
     };
 
-    Core::System& system;
+    VideoCore::Host& system;
     MemoryManager& memory_manager;
     Control::ChannelState& channel_state;
 

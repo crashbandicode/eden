@@ -21,10 +21,7 @@
 #include <QSaveFile>
 #include <QShortcut>
 
-#include "common/fs/fs_util.h"
-#include "common/fs/path_util.h"
 #include "common/logging.h"
-#include "common/settings_input.h"
 #include "core/core.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
@@ -36,6 +33,9 @@
 #include "yuzu/bootmanager.h"
 #include "yuzu/borderless_window.h"
 #include "yuzu/control_server.h"
+
+import common.fs;
+import common.settings;
 
 namespace {
 

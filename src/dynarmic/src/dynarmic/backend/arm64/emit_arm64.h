@@ -13,13 +13,14 @@
 #include <memory>
 #include <vector>
 
-#include "common/common_types.h"
-#include "common/container/unordered_map.h"
 
 #include "dynarmic/backend/arm64/fastmem.h"
 #include "dynarmic/interface/A32/coprocessor.h"
 #include "dynarmic/interface/optimization_flags.h"
 #include "dynarmic/ir/location_descriptor.h"
+
+import common.types;
+import common.container;
 
 namespace oaknut {
 struct CodeGenerator;
@@ -169,7 +170,10 @@ struct EmitConfig {
     bool very_verbose_debugging_output;
 };
 
-EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager);
+// Thrown by EmitArm64 when the block would not fit in max_size bytes of code buffer.
+struct CodeBufferExhausted {};
+
+EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager, std::size_t max_size);
 
 template<IR::Opcode op>
 void EmitIR(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst);

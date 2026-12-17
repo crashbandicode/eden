@@ -9,7 +9,6 @@
 #include <QImage>
 #include <QPointer>
 #include <QPixmap>
-#include "common/settings.h"
 #include "core/core.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_common.h"
@@ -22,6 +21,8 @@
 #include "yuzu/applets/qt_software_keyboard.h"
 #include "yuzu/gif_writer.h"
 #include "yuzu/recording_request.h"
+
+import common.settings;
 
 struct GifRecorder::Encoder {
     GifWriter writer;

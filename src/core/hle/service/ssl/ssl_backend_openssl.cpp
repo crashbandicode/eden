@@ -5,15 +5,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <mutex>
+#include <filesystem>
+#include <functional>
+#include <cstring>
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
-
-#include "common/fs/file.h"
-#include "common/hex_util.h"
-#include "common/string_util.h"
 
 #include "core/hle/service/ssl/ssl_backend.h"
 #include "core/internal_network/network.h"
@@ -22,6 +21,8 @@
 #ifdef YUZU_BUNDLED_OPENSSL
 #include <openssl/cert.h>
 #endif
+
+import common.fs;
 
 using namespace Common::FS;
 
@@ -159,15 +160,17 @@ public:
 
     Result SetHostName(const char* hostname) override {
         if (!skip_cert_verification) {
-            if (!SSL_set1_host(ssl, hostname)) {
+            if (!SSL_set1_dnsname(ssl, hostname)) {
                 LOG_ERROR(Service_SSL, "SSL_set1_host({}) failed", hostname);
                 return CheckOpenSSLErrors();
             }
         }
+
         if (!SSL_set_tlsext_host_name(ssl, hostname)) { // hostname for SNI
             LOG_ERROR(Service_SSL, "SSL_set_tlsext_host_name({}) failed", hostname);
             return CheckOpenSSLErrors();
         }
+
         R_SUCCEED();
     }
 
@@ -189,7 +192,8 @@ public:
                     skip_cert_verification);
         if (skip_cert_verification) {
             SSL_set_verify(ssl, SSL_VERIFY_NONE, nullptr);
-            SSL_set1_host(ssl, nullptr);
+            SSL_set1_ipaddr(ssl, nullptr);
+            SSL_set1_dnsname(ssl, nullptr);
             SSL_set_hostflags(ssl, 0);
         } else {
             SSL_set_verify(ssl, SSL_VERIFY_PEER, nullptr);

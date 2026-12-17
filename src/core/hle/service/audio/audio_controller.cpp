@@ -1,94 +1,91 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
-// SPDX-License-Identifier: GPL-3.0-or-later
-
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "audio_core/audio_core.h"
-#include "core/hle/service/audio/audio_controller.h"
-#include "core/hle/service/audio/audio_out_manager.h"
-#include "core/core.h"
-#include "core/hle/service/cmif_serialization.h"
-#include "core/hle/service/ipc_helpers.h"
-#include "core/hle/service/set/system_settings_server.h"
-#include "core/hle/service/sm/sm.h"
-#include "common/settings.h"
+#include <cmath>
 #include <algorithm>
+
+#include "core/hle/service/audio/audio_controller.h"
+#include "core/hle/kernel/k_event.h"
+#include "core/hle/service/cmif_serialization.h"
+#include "common/result.h"
+
+import common.settings;
 
 namespace Service::Audio {
 
-std::optional<ServiceFrameworkBase::FunctionInfoBase> IAudioController::FindRequest(u32 key) {
-    static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, D<&IAudioController::GetTargetVolume>, "GetTargetVolume"},
-        FunctionInfo{1, D<&IAudioController::SetTargetVolume>, "SetTargetVolume"},
-        FunctionInfo{2, D<&IAudioController::GetTargetVolumeMin>, "GetTargetVolumeMin"},
-        FunctionInfo{3, D<&IAudioController::GetTargetVolumeMax>, "GetTargetVolumeMax"},
-        FunctionInfo{4, D<&IAudioController::IsTargetMute>, "IsTargetMute"},
-        FunctionInfo{5, D<&IAudioController::SetTargetMute>, "SetTargetMute"},
-        FunctionInfo{6, nullptr, "IsTargetConnected", MakeVersionGate({20,0,0})},
-        FunctionInfo{7, nullptr, "SetDefaultTarget"},
-        FunctionInfo{8, nullptr, "GetDefaultTarget"},
-        FunctionInfo{9, D<&IAudioController::GetAudioOutputMode>, "GetAudioOutputMode"},
-        FunctionInfo{10, D<&IAudioController::SetAudioOutputMode>, "SetAudioOutputMode"},
-        FunctionInfo{11, nullptr, "SetForceMutePolicy"},
-        FunctionInfo{12, D<&IAudioController::GetForceMutePolicy>, "GetForceMutePolicy"},
-        FunctionInfo{13, D<&IAudioController::GetOutputModeSetting>, "GetOutputModeSetting"},
-        FunctionInfo{14, D<&IAudioController::SetOutputModeSetting>, "SetOutputModeSetting"},
-        FunctionInfo{15, nullptr, "SetOutputTarget"},
-        FunctionInfo{16, nullptr, "SetInputTargetForceEnabled"},
-        FunctionInfo{17, D<&IAudioController::SetHeadphoneOutputLevelMode>, "SetHeadphoneOutputLevelMode"},
-        FunctionInfo{18, D<&IAudioController::GetHeadphoneOutputLevelMode>, "GetHeadphoneOutputLevelMode"},
-        FunctionInfo{19, nullptr, "AcquireAudioVolumeUpdateEventForPlayReport"},
-        FunctionInfo{20, nullptr, "AcquireAudioOutputDeviceUpdateEventForPlayReport"},
-        FunctionInfo{21, nullptr, "GetAudioOutputTargetForPlayReport"},
-        FunctionInfo{22, D<&IAudioController::NotifyHeadphoneVolumeWarningDisplayedEvent>, "NotifyHeadphoneVolumeWarningDisplayedEvent"},
-        FunctionInfo{23, nullptr, "SetSystemOutputMasterVolume"},
-        FunctionInfo{24, nullptr, "GetSystemOutputMasterVolume"},
-        FunctionInfo{25, nullptr, "GetAudioVolumeDataForPlayReport"},
-        FunctionInfo{26, nullptr, "UpdateHeadphoneSettings"},
-        FunctionInfo{27, nullptr, "SetVolumeMappingTableForDev"},
-        FunctionInfo{28, nullptr, "GetAudioOutputChannelCountForPlayReport"},
-        FunctionInfo{29, nullptr, "BindAudioOutputChannelCountUpdateEventForPlayReport"},
-        FunctionInfo{30, D<&IAudioController::SetSpeakerAutoMuteEnabled>, "SetSpeakerAutoMuteEnabled"},
-        FunctionInfo{31, D<&IAudioController::IsSpeakerAutoMuteEnabled>, "IsSpeakerAutoMuteEnabled"},
-        FunctionInfo{32, D<&IAudioController::GetActiveOutputTarget>, "GetActiveOutputTarget"},
-        FunctionInfo{33, nullptr, "GetTargetDeviceInfo"},
-        FunctionInfo{34, D<&IAudioController::AcquireTargetNotification>, "AcquireTargetNotification"},
-        FunctionInfo{35, nullptr, "SetHearingProtectionSafeguardTimerRemainingTimeForDebug"},
-        FunctionInfo{36, nullptr, "GetHearingProtectionSafeguardTimerRemainingTimeForDebug"},
-        FunctionInfo{37, nullptr, "SetHearingProtectionSafeguardEnabled"},
-        FunctionInfo{38, nullptr, "IsHearingProtectionSafeguardEnabled"},
-        FunctionInfo{39, nullptr, "IsHearingProtectionSafeguardMonitoringOutputForDebug"},
-        FunctionInfo{40, nullptr, "GetSystemInformationForDebug"},
-        FunctionInfo{41, nullptr, "SetVolumeButtonLongPressTime"},
-        FunctionInfo{42, nullptr, "SetNativeVolumeForDebug"},
-        FunctionInfo{43, nullptr, "Unknown43", MakeVersionGate({21,0,0})},
-        FunctionInfo{5000, D<&IAudioController::Unknown5000>, "Unknown5000", MakeVersionGate({19,0,0})},
-        FunctionInfo{10000, nullptr, "NotifyAudioOutputTargetForPlayReport"},
-        FunctionInfo{10001, nullptr, "NotifyAudioOutputChannelCountForPlayReport"},
-        FunctionInfo{10002, nullptr, "NotifyUnsupportedUsbOutputDeviceAttachedForPlayReport"},
-        FunctionInfo{10100, nullptr, "GetAudioVolumeDataForPlayReport"},
-        FunctionInfo{10101, nullptr, "BindAudioVolumeUpdateEventForPlayReport"},
-        FunctionInfo{10102, nullptr, "BindAudioOutputTargetUpdateEventForPlayReport"},
-        FunctionInfo{10103, nullptr, "GetAudioOutputTargetForPlayReport"},
-        FunctionInfo{10104, nullptr, "GetAudioOutputChannelCountForPlayReport"},
-        FunctionInfo{10105, nullptr, "BindAudioOutputChannelCountUpdateEventForPlayReport", MakeVersionGate({14,0,0}, {19,0,1})},
-        FunctionInfo{10106, nullptr, "GetDefaultAudioOutputTargetForPlayReport", MakeVersionGate({14,0,0}, {19,0,1})},
-        FunctionInfo{10200, nullptr, "Unknown10200", MakeVersionGate({20,0,0})},
-        FunctionInfo{50000, nullptr, "SetAnalogInputBoostGainForPrototyping", MakeVersionGate({15,0,0}, {18,1,0})},
-        FunctionInfo{50001, nullptr, "OverrideDefaultTargetForDebug", MakeVersionGate({19,0,0}, {19,0,1})},
-        FunctionInfo{50003, nullptr, "SetForceOverrideExternalDeviceNameForDebug", MakeVersionGate({19,0,0})},
-        FunctionInfo{50004, nullptr, "ClearForceOverrideExternalDeviceNameForDebug", MakeVersionGate({19,0,0})}
-    });
-    return HandlerTableGenerateWithFind(key, functions);
-}
-
 IAudioController::IAudioController(Core::System& system_)
     : ServiceFramework{system_, "audctl"}, service_context{system, "audctl"} {
-    m_set_sys = system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>("set:sys", true);
+    // clang-format off
+    static const FunctionInfo functions[] = {
+        {0, D<&IAudioController::GetTargetVolume>, "GetTargetVolume"},
+        {1, D<&IAudioController::SetTargetVolume>, "SetTargetVolume"},
+        {2, D<&IAudioController::GetTargetVolumeMin>, "GetTargetVolumeMin"},
+        {3, D<&IAudioController::GetTargetVolumeMax>, "GetTargetVolumeMax"},
+        {4, D<&IAudioController::IsTargetMute>, "IsTargetMute"},
+        {5, D<&IAudioController::SetTargetMute>, "SetTargetMute"},
+        {6, nullptr, "IsTargetConnected"}, //20.0.0+
+        {7, nullptr, "SetDefaultTarget"},
+        {8, nullptr, "GetDefaultTarget"},
+        {9, D<&IAudioController::GetAudioOutputMode>, "GetAudioOutputMode"},
+        {10, D<&IAudioController::SetAudioOutputMode>, "SetAudioOutputMode"},
+        {11, nullptr, "SetForceMutePolicy"},
+        {12, D<&IAudioController::GetForceMutePolicy>, "GetForceMutePolicy"},
+        {13, D<&IAudioController::GetOutputModeSetting>, "GetOutputModeSetting"},
+        {14, D<&IAudioController::SetOutputModeSetting>, "SetOutputModeSetting"},
+        {15, nullptr, "SetOutputTarget"},
+        {16, nullptr, "SetInputTargetForceEnabled"},
+        {17, D<&IAudioController::SetHeadphoneOutputLevelMode>, "SetHeadphoneOutputLevelMode"},
+        {18, D<&IAudioController::GetHeadphoneOutputLevelMode>, "GetHeadphoneOutputLevelMode"},
+        {19, nullptr, "AcquireAudioVolumeUpdateEventForPlayReport"},
+        {20, nullptr, "AcquireAudioOutputDeviceUpdateEventForPlayReport"},
+        {21, nullptr, "GetAudioOutputTargetForPlayReport"},
+        {22, D<&IAudioController::NotifyHeadphoneVolumeWarningDisplayedEvent>, "NotifyHeadphoneVolumeWarningDisplayedEvent"},
+        {23, nullptr, "SetSystemOutputMasterVolume"},
+        {24, nullptr, "GetSystemOutputMasterVolume"},
+        {25, nullptr, "GetAudioVolumeDataForPlayReport"},
+        {26, nullptr, "UpdateHeadphoneSettings"},
+        {27, nullptr, "SetVolumeMappingTableForDev"},
+        {28, nullptr, "GetAudioOutputChannelCountForPlayReport"},
+        {29, nullptr, "BindAudioOutputChannelCountUpdateEventForPlayReport"},
+        {30, D<&IAudioController::SetSpeakerAutoMuteEnabled>, "SetSpeakerAutoMuteEnabled"},
+        {31, D<&IAudioController::IsSpeakerAutoMuteEnabled>, "IsSpeakerAutoMuteEnabled"},
+        {32, D<&IAudioController::GetActiveOutputTarget>, "GetActiveOutputTarget"},
+        {33, nullptr, "GetTargetDeviceInfo"},
+        {34, D<&IAudioController::AcquireTargetNotification>, "AcquireTargetNotification"},
+        {35, nullptr, "SetHearingProtectionSafeguardTimerRemainingTimeForDebug"},
+        {36, nullptr, "GetHearingProtectionSafeguardTimerRemainingTimeForDebug"},
+        {37, nullptr, "SetHearingProtectionSafeguardEnabled"},
+        {38, nullptr, "IsHearingProtectionSafeguardEnabled"},
+        {39, nullptr, "IsHearingProtectionSafeguardMonitoringOutputForDebug"},
+        {40, nullptr, "GetSystemInformationForDebug"},
+        {41, nullptr, "SetVolumeButtonLongPressTime"},
+        {42, nullptr, "SetNativeVolumeForDebug"},
+        {43, nullptr, "Unknown43"}, //21.0.0+
+        {5000, D<&IAudioController::Unknown5000>, "Unknown5000"}, //19.0.0+
+        {10000, nullptr, "NotifyAudioOutputTargetForPlayReport"},
+        {10001, nullptr, "NotifyAudioOutputChannelCountForPlayReport"},
+        {10002, nullptr, "NotifyUnsupportedUsbOutputDeviceAttachedForPlayReport"},
+        {10100, nullptr, "GetAudioVolumeDataForPlayReport"},
+        {10101, nullptr, "BindAudioVolumeUpdateEventForPlayReport"},
+        {10102, nullptr, "BindAudioOutputTargetUpdateEventForPlayReport"},
+        {10103, nullptr, "GetAudioOutputTargetForPlayReport"},
+        {10104, nullptr, "GetAudioOutputChannelCountForPlayReport"},
+        {10105, nullptr, "BindAudioOutputChannelCountUpdateEventForPlayReport"}, //14.0.0-19.0.1
+        {10106, nullptr, "GetDefaultAudioOutputTargetForPlayReport"}, //14.0.0-19.0.1
+        {10200, nullptr, "Unknown10200"}, //20.0.0+
+        {50000, nullptr, "SetAnalogInputBoostGainForPrototyping"}, //15.0.0-18.1.0
+        {50001, nullptr, "OverrideDefaultTargetForDebug"}, //19.0.0-19.0.1
+        {50003, nullptr, "SetForceOverrideExternalDeviceNameForDebug"}, //19.0.0+
+        {50004, nullptr, "ClearForceOverrideExternalDeviceNameForDebug"} //19.0.0+
+    };
+    // clang-format on
+
+    RegisterHandlers(functions);
+
+    InitializeSystemSettings();
     notification_event = service_context.CreateEvent("IAudioController:NotificationEvent");
 
     // Probably shouldn't do this in constructor?
@@ -107,17 +104,7 @@ IAudioController::IAudioController(Core::System& system_)
 
         if (!muted && active_idx < m_target_volumes.size()) {
             const float vol_f = static_cast<float>(m_target_volumes[active_idx]) / 15.0f;
-            try {
-                auto& sink = system.AudioCore().GetOutputSink();
-                sink.SetSystemVolume(vol_f);
-                sink.SetDeviceVolume(vol_f);
-            } catch (...) {
-                LOG_WARNING(Audio, "Failed to apply initial sink volume from settings");
-            }
-
-            if (auto audout_mgr = system.ServiceManager().GetService<Service::Audio::IAudioOutManager>("audout:u")) {
-                audout_mgr->SetAllAudioOutVolume(static_cast<float>(m_target_volumes[active_idx]) / 15.0f);
-            }
+            ApplyOutputVolume(vol_f, "Failed to apply initial sink volume from settings");
         }
     } catch (...) {
         // Catch if something fails, since this is constructor
@@ -144,21 +131,6 @@ Result IAudioController::GetTargetVolumeMax(Out<s32> out_target_max_volume) {
     // actual console to this value (as of 8.0.0).
     *out_target_max_volume = 15;
     R_SUCCEED();
-}
-
-Result IAudioController::GetAudioOutputMode(Out<Set::AudioOutputMode> out_output_mode,
-                                            Set::AudioOutputModeTarget target) {
-    const auto result = m_set_sys->GetAudioOutputMode(out_output_mode, target);
-
-    LOG_INFO(Service_SET, "called, target={}, output_mode={}", target, *out_output_mode);
-    R_RETURN(result);
-}
-
-Result IAudioController::SetAudioOutputMode(Set::AudioOutputModeTarget target,
-                                            Set::AudioOutputMode output_mode) {
-    LOG_INFO(Service_SET, "called, target={}, output_mode={}", target, output_mode);
-
-    R_RETURN(m_set_sys->SetAudioOutputMode(target, output_mode));
 }
 
 Result IAudioController::GetForceMutePolicy(Out<ForceMutePolicy> out_mute_policy) {
@@ -201,19 +173,6 @@ Result IAudioController::NotifyHeadphoneVolumeWarningDisplayedEvent() {
     R_SUCCEED();
 }
 
-Result IAudioController::SetSpeakerAutoMuteEnabled(bool is_speaker_auto_mute_enabled) {
-    LOG_INFO(Audio, "called, is_speaker_auto_mute_enabled={}", is_speaker_auto_mute_enabled);
-
-    R_RETURN(m_set_sys->SetSpeakerAutoMuteFlag(is_speaker_auto_mute_enabled));
-}
-
-Result IAudioController::IsSpeakerAutoMuteEnabled(Out<bool> out_is_speaker_auto_mute_enabled) {
-    const auto result = m_set_sys->GetSpeakerAutoMuteFlag(out_is_speaker_auto_mute_enabled);
-
-    LOG_INFO(Audio, "called, is_speaker_auto_mute_enabled={}", *out_is_speaker_auto_mute_enabled);
-    R_RETURN(result);
-}
-
 Result IAudioController::AcquireTargetNotification(
     OutCopyHandle<Kernel::KReadableEvent> out_notification_event) {
     LOG_WARNING(Service_AM, "(STUBBED) called");
@@ -236,7 +195,7 @@ Result IAudioController::GetTargetVolume(Out<s32> out_target_volume, Set::AudioO
     const auto idx = static_cast<size_t>(target);
     if (idx >= m_target_volumes.size()) {
         LOG_ERROR(Audio, "GetTargetVolume invalid target {}", idx);
-        R_THROW(ResultInvalidArgument);
+        R_THROW(Kernel::ResultInvalidArgument);
     }
 
     *out_target_volume = m_target_volumes[idx];
@@ -249,7 +208,7 @@ Result IAudioController::SetTargetVolume(Set::AudioOutputModeTarget target, s32 
     const auto idx = static_cast<size_t>(target);
     if (idx >= m_target_volumes.size()) {
         LOG_ERROR(Audio, "SetTargetVolume invalid target {}", idx);
-        R_THROW(ResultInvalidArgument);
+        R_THROW(Kernel::ResultInvalidArgument);
     }
 
     if (target_volume < 0) {
@@ -262,19 +221,7 @@ Result IAudioController::SetTargetVolume(Set::AudioOutputModeTarget target, s32 
 
     if (m_active_target == target && !m_target_muted[idx]) {
         const float vol = static_cast<float>(target_volume) / 15.0f;
-        // try catch this, as we don't know how it handles it when no output is set.
-        // we already have audio issues when no output is set, so catch.
-        try {
-            auto& sink = system.AudioCore().GetOutputSink();
-            sink.SetSystemVolume(vol);
-            sink.SetDeviceVolume(vol);
-        } catch (...) {
-            LOG_WARNING(Audio, "Failed to set sink system volume");
-        }
-
-        if (auto audout_mgr = system.ServiceManager().GetService<IAudioOutManager>("audout:u")) {
-            audout_mgr->SetAllAudioOutVolume(vol);
-        }
+        ApplyOutputVolume(vol, "Failed to set sink system volume");
     }
 
     if (m_active_target == target) {
@@ -291,7 +238,7 @@ Result IAudioController::IsTargetMute(Out<bool> out_is_target_muted, Set::AudioO
     const auto idx = static_cast<size_t>(target);
     if (idx >= m_target_muted.size()) {
         LOG_ERROR(Audio, "invalid target {}", idx);
-        R_THROW(ResultInvalidArgument);
+        R_THROW(Kernel::ResultInvalidArgument);
     }
 
     *out_is_target_muted = m_target_muted[idx];
@@ -304,35 +251,14 @@ Result IAudioController::SetTargetMute(bool is_muted, Set::AudioOutputModeTarget
     const auto idx = static_cast<size_t>(target);
     if (idx >= m_target_muted.size()) {
         LOG_ERROR(Audio, "invalid target {}", idx);
-        R_THROW(ResultInvalidArgument);
+        R_THROW(Kernel::ResultInvalidArgument);
     }
 
     m_target_muted[idx] = is_muted;
 
     if (m_active_target == target) {
-        try {
-            auto& sink = system.AudioCore().GetOutputSink();
-            if (is_muted) {
-                sink.SetSystemVolume(0.0f);
-                sink.SetDeviceVolume(0.0f);
-            } else {
-                const float vol = static_cast<float>(m_target_volumes[idx]) / 15.0f;
-                sink.SetSystemVolume(vol);
-                sink.SetDeviceVolume(vol);
-            }
-        } catch (...) {
-            LOG_WARNING(Audio, "Failed to set sink system volume on mute change");
-        }
-
-        // Also update any open audout sessions via the audout:u service.
-        if (auto audout_mgr = system.ServiceManager().GetService<IAudioOutManager>("audout:u")) {
-            if (is_muted) {
-                audout_mgr->SetAllAudioOutVolume(0.0f);
-            } else {
-                const float vol = static_cast<float>(m_target_volumes[idx]) / 15.0f;
-                audout_mgr->SetAllAudioOutVolume(vol);
-            }
-        }
+        const float vol = is_muted ? 0.0f : static_cast<float>(m_target_volumes[idx]) / 15.0f;
+        ApplyOutputVolume(vol, "Failed to set sink system volume on mute change");
     }
 
     Settings::values.audio_muted.SetValue(is_muted);

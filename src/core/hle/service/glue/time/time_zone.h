@@ -17,6 +17,8 @@
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
 
+import common.container;
+
 namespace Core {
 class System;
 }
@@ -80,7 +82,6 @@ public:
                                  const Service::PSC::Time::CalendarTime& calendar_time);
 
 private:
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
     std::shared_ptr<Service::Set::ISystemSettingsServer> m_set_sys;
     bool m_can_write_timezone_device_location;
     FileTimestampWorker& m_file_timestamp_worker;

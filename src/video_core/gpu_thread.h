@@ -13,10 +13,12 @@
 #include <thread>
 #include <variant>
 
-#include "common/bounded_threadsafe_queue.h"
-#include "common/polyfill_thread.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/host.h"
+
+import common.thread;
+import common.frontend;
 
 namespace Tegra {
 struct FramebufferConfig;
@@ -24,13 +26,6 @@ namespace Control {
 class Scheduler;
 }
 } // namespace Tegra
-
-namespace Core {
-namespace Frontend {
-class GraphicsContext;
-}
-class System;
-} // namespace Core
 
 namespace VideoCore {
 class RasterizerInterface;
@@ -76,9 +71,16 @@ struct FlushAndInvalidateRegionCommand final {
 /// Command to make the gpu look into pending requests
 struct GPUTickCommand final {};
 
+/// Command to release a channel the guest closed, after the commands it already submitted
+struct ReleaseChannelCommand final {
+    explicit constexpr ReleaseChannelCommand(s32 channel_) : channel{channel_} {}
+
+    s32 channel;
+};
+
 using CommandData =
     std::variant<std::monostate, SubmitListCommand, FlushRegionCommand, InvalidateRegionCommand,
-                 FlushAndInvalidateRegionCommand, GPUTickCommand>;
+                 FlushAndInvalidateRegionCommand, GPUTickCommand, ReleaseChannelCommand>;
 
 struct CommandDataContainer {
     CommandDataContainer() = default;
@@ -93,7 +95,7 @@ struct CommandDataContainer {
 
 /// Struct used to synchronize the GPU thread
 struct SynchState final {
-    using CommandQueue = Common::SPSCQueue<CommandDataContainer>;
+    using CommandQueue = Common::BoundedSPSCQueue<CommandDataContainer>;
     std::mutex write_lock;
     CommandQueue queue;
     u64 last_fence{};
@@ -104,7 +106,7 @@ struct SynchState final {
 /// Class used to manage the GPU thread
 class ThreadManager final {
 public:
-    explicit ThreadManager(Core::System& system_);
+    explicit ThreadManager(VideoCore::Host& system_);
     ~ThreadManager();
 
     /// Creates and starts the GPU thread.
@@ -125,13 +127,16 @@ public:
 
     void TickGPU(bool is_async);
 
+    /// Releases a channel the guest closed, on the GPU thread after its submitted commands
+    void ReleaseChannel(s32 channel, bool is_async);
+
     void NotifyShutdown();
 
 private:
     /// Pushes a command to be executed by the GPU thread
     u64 PushCommand(CommandData&& command_data, bool block, bool is_async);
 
-    Core::System& system;
+    VideoCore::Host& system;
     VideoCore::RasterizerInterface* rasterizer = nullptr;
     SynchState state;
     std::jthread thread;

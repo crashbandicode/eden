@@ -6,11 +6,12 @@
 
 #pragma once
 
-#include "common/math_util.h"
 #include "core/hle/service/cmif_types.h"
-#include "core/hle/service/nvnflinger/ui/fence.h"
 #include "core/hle/service/service.h"
 #include "core/hle/service/vi/shared_buffer_manager.h"
+
+import common;
+import common.nvnflinger;
 
 namespace Service::VI {
 struct DisplayMode;
@@ -47,7 +48,6 @@ private:
     Result CancelSharedFrameBuffer(u64 layer_id, s64 slot);
 
 private:
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
     const std::shared_ptr<Container> m_container;
 };
 

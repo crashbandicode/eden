@@ -8,7 +8,6 @@
 #include <cstring>
 
 #include "common/assert.h"
-#include "common/common_types.h"
 #include "common/logging.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
@@ -20,6 +19,8 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/memory_manager.h"
 #include "video_core/renderer_base.h"
+
+import common.types;
 
 namespace Service::Nvidia::Devices {
 
@@ -110,10 +111,9 @@ NvResult nvhost_nvdec_common::Submit(IoctlSubmit& params, std::span<u8> data, De
     for (const auto& cmd_buffer : command_buffers) {
         const auto object = nvmap.GetHandle(cmd_buffer.memory_id);
         ASSERT_OR_EXECUTE(object, return NvResult::InvalidState;);
-        Core::Memory::CpuGuestMemory<Tegra::ChCommandHeader,
-                                     Core::Memory::GuestMemoryFlags::SafeRead>
-            cmdlist(session->process->GetMemory(), object->address + cmd_buffer.offset,
-                    cmd_buffer.word_count);
+        Tegra::ChCommandHeaderList cmdlist(session->process->GetMemory(),
+                                           object->address + cmd_buffer.offset,
+                                           cmd_buffer.word_count);
         host1x.PushEntries(fd, std::move(cmdlist));
     }
 

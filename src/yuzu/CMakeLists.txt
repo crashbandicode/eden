@@ -25,6 +25,7 @@ add_executable(yuzu
     applets/qt_amiibo_settings.h
     applets/qt_amiibo_settings.ui
     applets/qt_controller.cpp
+    applets/qt_controller_selector.cpp
     applets/qt_controller.h
     applets/qt_controller.ui
     applets/qt_error.cpp
@@ -41,12 +42,16 @@ add_executable(yuzu
     borderless_window.h
     bootmanager.cpp
     bootmanager.h
+    cheat_overlay.cpp
+    cheat_overlay.h
     configuration/configuration_shared.cpp
     configuration/configuration_shared.h
     configuration/configure.ui
     configuration/configure_applets.cpp
     configuration/configure_applets.h
     configuration/configure_applets.ui
+    configuration/configure_modern_per_game.cpp
+    configuration/configure_modern_per_game.h
     configuration/configure_audio.cpp
     configuration/configure_audio.h
     configuration/configure_audio.ui
@@ -94,6 +99,8 @@ add_executable(yuzu
     configuration/configure_input_advanced.cpp
     configuration/configure_input_advanced.h
     configuration/configure_input_advanced.ui
+    configuration/configure_player_assignment.cpp
+    configuration/configure_player_assignment.h
     configuration/configure_input_per_game.cpp
     configuration/configure_input_per_game.h
     configuration/configure_input_per_game.ui
@@ -194,6 +201,8 @@ add_executable(yuzu
     control_trace.h
     control_input.cpp
     control_input.h
+    memory_scanner.cpp
+    memory_scanner.h
 
     multiplayer/chat_room.cpp
     multiplayer/chat_room.h
@@ -219,6 +228,8 @@ add_executable(yuzu
     multiplayer/state.cpp
     multiplayer/state.h
     multiplayer/validation.h
+    overlay_panel.cpp
+    overlay_panel.h
     startup_checks.cpp
     startup_checks.h
     set_play_time_dialog.cpp
@@ -229,13 +240,15 @@ add_executable(yuzu
     util/controller_navigation.h
     util/limitable_input_dialog.cpp
     util/limitable_input_dialog.h
+    util/gamescope.cpp
+    util/gamescope.h
     util/overlay_dialog.cpp
     util/overlay_dialog.h
     util/overlay_dialog.ui
+    util/runtime_cheat_menu.cpp
+    util/runtime_cheat_menu.h
     util/sequence_dialog/sequence_dialog.cpp
     util/sequence_dialog/sequence_dialog.h
-    util/url_request_interceptor.cpp
-    util/url_request_interceptor.h
     util/util.cpp
     util/util.h
 
@@ -252,14 +265,13 @@ add_executable(yuzu
     data_dialog.h data_dialog.cpp data_dialog.ui
     data_widget.ui
     ryujinx_dialog.h ryujinx_dialog.cpp ryujinx_dialog.ui
-    main_window.h main_window.cpp main.ui
+    main_window.h main_window.cpp main_window_status.cpp main.ui
 
     configuration/system/new_user_dialog.h configuration/system/new_user_dialog.cpp configuration/system/new_user_dialog.ui
     configuration/system/profile_avatar_dialog.h configuration/system/profile_avatar_dialog.cpp
     configuration/addon/mod_select_dialog.h configuration/addon/mod_select_dialog.cpp configuration/addon/mod_select_dialog.ui
 
     render/performance_overlay.h render/performance_overlay.cpp render/performance_overlay.ui
-    updater/update_dialog.h updater/update_dialog.cpp updater/update_dialog.ui
     game/common.h
     game/carousel.h game/carousel.cpp
 )
@@ -291,6 +303,9 @@ file(GLOB_RECURSE THEMES ${PROJECT_SOURCE_DIR}/dist/qt_themes/*)
 
 if (ENABLE_UPDATE_CHECKER)
     target_compile_definitions(yuzu PUBLIC ENABLE_UPDATE_CHECKER)
+    target_sources(yuzu PRIVATE
+        updater/update_dialog.h updater/update_dialog.cpp updater/update_dialog.ui)
+    target_link_libraries(yuzu PRIVATE QuaZip::QuaZip)
 endif()
 
 if (ENABLE_QT_TRANSLATION)
@@ -426,8 +441,11 @@ elseif(WIN32)
     endif()
 endif()
 
-target_link_libraries(yuzu PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(yuzu PRIVATE hydro::carbon jacinth::jacinth)
 target_link_libraries(yuzu PRIVATE common core input_common frontend_common network video_core qt_common)
+if (ENABLE_WEB_SERVICE)
+    target_link_libraries(yuzu PRIVATE web_service)
+endif()
 target_link_libraries(yuzu PRIVATE Boost::headers Qt6::Widgets Qt6::Charts Qt6::Concurrent Qt6::Network)
 target_link_libraries(yuzu PRIVATE ${PLATFORM_LIBRARIES} Threads::Threads)
 if (ENABLE_OPENGL)
@@ -448,6 +466,10 @@ if (YUZU_USE_QT_MULTIMEDIA)
 endif ()
 
 if (YUZU_USE_QT_WEB_ENGINE)
+    target_sources(yuzu PRIVATE
+        util/url_request_interceptor.cpp
+        util/url_request_interceptor.h)
+
     target_link_libraries(yuzu PRIVATE Qt6::WebEngineCore Qt6::WebEngineWidgets)
     target_compile_definitions(yuzu PRIVATE YUZU_USE_QT_WEB_ENGINE)
 endif ()
@@ -482,3 +504,30 @@ endif()
 target_link_libraries(yuzu PRIVATE OpenSSL::SSL OpenSSL::Crypto SDL3::SDL3)
 
 create_target_directory_groups(yuzu)
+
+# Small updater shim.
+if (WIN32 AND ENABLE_UPDATE_CHECKER)
+    add_executable(updater updater/updater.cpp)
+    set_target_properties(updater PROPERTIES OUTPUT_NAME "eden-updater")
+    target_link_libraries(updater PRIVATE Boost::process ws2_32)
+
+    if (BOOST_NO_HEADERS)
+        target_link_libraries(updater PRIVATE Boost::asio)
+    else()
+        target_link_libraries(updater PRIVATE Boost::headers)
+    endif()
+
+    RemovePGO(updater)
+
+    # need to link to stdc++exp (on glibc++ only) for std::print on mingw
+    if (MINGW)
+        include(CheckCXXSymbolExists)
+
+        check_cxx_symbol_exists(__GLIBCXX__ "version" HAS_LIBSTDCXX)
+
+        if(HAS_LIBSTDCXX)
+            message(STATUS "MinGW libstdc++ needs stdc++exp")
+            target_link_libraries(updater PUBLIC stdc++exp)
+        endif()
+    endif()
+endif()

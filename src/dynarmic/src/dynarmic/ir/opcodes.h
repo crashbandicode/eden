@@ -10,8 +10,9 @@
 
 #include <string>
 
-#include <fmt/format.h>
-#include "common/common_types.h"
+#include <format>
+
+import common.types;
 
 namespace Dynarmic::IR {
 
@@ -656,7 +657,7 @@ constexpr bool MayGetNZCVFromOp(const Opcode op) noexcept {
 }  // namespace Dynarmic::IR
 
 template<>
-struct fmt::formatter<Dynarmic::IR::Opcode> : fmt::formatter<std::string_view> {
+struct std::formatter<Dynarmic::IR::Opcode> : std::formatter<std::string_view> {
     template<typename FormatContext>
     auto format(Dynarmic::IR::Opcode op, FormatContext& ctx) const {
         return formatter<std::string_view>::format(GetNameOf(op), ctx);

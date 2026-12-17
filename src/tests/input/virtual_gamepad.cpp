@@ -3,7 +3,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "common/settings_input.h"
+import common.settings;
 #include "input_common/drivers/virtual_gamepad.h"
 
 namespace {

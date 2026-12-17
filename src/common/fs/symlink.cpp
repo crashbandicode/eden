@@ -1,14 +1,26 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "symlink.h"
+module;
+
+#include <filesystem>
 
 #ifdef _WIN32
-#include <fmt/format.h>
+
+// broken GCC workaround(?)
+#if defined(__MINGW32__) && defined(ARCHITECTURE_x86_64)
+#include <immintrin.h>
+#endif
+
+#include <format>
 #include <windows.h>
 #endif
 
 #include <boost/filesystem.hpp>
+
+module common.fs;
+
+import :symlink;
 
 namespace fs = std::filesystem;
 
@@ -38,7 +50,7 @@ bool CreateSymlink(fs::path from, fs::path to)
     fs::create_directory_symlink(from, to, ec);
 #ifdef _WIN32
     if (ec) {
-        const std::string command = fmt::format("mklink /J \"{}\" \"{}\"",
+        const std::string command = std::format("mklink /J \"{}\" \"{}\"",
                                                 to.string(),
                                                 from.string());
         return system(command.c_str()) == 0;

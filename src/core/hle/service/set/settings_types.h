@@ -9,11 +9,14 @@
 #include <array>
 #include <type_traits>
 
-#include "common/bit_field.h"
 #include "common/common_funcs.h"
-#include "common/common_types.h"
-#include "common/uuid.h"
 #include "core/hle/service/psc/time/common.h"
+
+import common;
+import common.time;
+import common.bit;
+import common.uuid;
+import common.types;
 
 namespace Service::Set {
 using SettingItemName = std::array<u8, 0x48>;
@@ -447,7 +450,7 @@ struct FirmwareVersionFormat {
     std::array<char, 0x80> display_title;
 };
 static_assert(sizeof(FirmwareVersionFormat) == 0x100, "FirmwareVersionFormat is an invalid size");
-static_assert(std::is_trivial_v<FirmwareVersionFormat>,
+static_assert(std::is_trivially_default_constructible_v<FirmwareVersionFormat> && std::is_trivially_copyable_v<FirmwareVersionFormat>,
               "FirmwareVersionFormat type must be trivially copyable.");
 
 /// This is nn::settings::system::HomeMenuScheme

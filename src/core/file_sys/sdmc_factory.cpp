@@ -5,12 +5,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <memory>
-#include "common/alignment.h"
-#include "common/literals.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/sdmc_factory.h"
 #include "core/file_sys/vfs/vfs.h"
+#include "core/file_sys/vfs/vfs_overlay.h"
 #include "core/file_sys/xts_archive.h"
+
+import common;
+import common.alignment;
 
 namespace FileSys {
 
@@ -30,12 +32,16 @@ VirtualDir SDMCFactory::Open() const {
     return sd_dir;
 }
 
+VirtualDir SDMCFactory::CreateSessionOverlay(const VirtualFile& rom) const {
+    return OverlayVfsDirectory::CreateForRom(sd_dir, rom);
+}
+
 VirtualDir SDMCFactory::GetSDMCModificationLoadRoot(u64 title_id) const {
     // LayeredFS doesn't work on updates and title id-less homebrew
     if (title_id == 0 || (title_id & 0xFFF) == 0x800) {
         return nullptr;
     }
-    return GetOrCreateDirectoryRelative(sd_mod_dir, fmt::format("/{:016X}", title_id));
+    return GetOrCreateDirectoryRelative(sd_mod_dir, std::format("/{:016X}", title_id));
 }
 
 VirtualDir SDMCFactory::GetSDMCContentDirectory() const {

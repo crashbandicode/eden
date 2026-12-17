@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
@@ -13,17 +13,15 @@
 #include <mutex>
 #include <span>
 #include <vector>
+#include <condition_variable>
 
 #include "audio_core/common/common.h"
-#include "common/bounded_threadsafe_queue.h"
-#include "common/common_types.h"
-#include "common/polyfill_thread.h"
-#include "common/ring_buffer.h"
-#include "common/thread.h"
+#include "audio_core/host.h"
 
-namespace Core {
-class System;
-} // namespace Core
+import common.container;
+import common.thread;
+import common.types;
+import common;
 
 namespace AudioCore::Sink {
 
@@ -58,7 +56,7 @@ struct SinkBuffer {
  */
 class SinkStream {
 public:
-    explicit SinkStream(Core::System& system_, StreamType type_) : system{system_}, type{type_} {}
+    explicit SinkStream(Host& system_, StreamType type_) : system{system_}, type{type_} {}
     virtual ~SinkStream() {}
 
     /**
@@ -224,7 +222,7 @@ protected:
 
 protected:
     /// Core system
-    Core::System& system;
+    Host& system;
     /// Type of this stream
     StreamType type;
     /// Set by the audio render/in/out system which uses this stream
@@ -240,7 +238,7 @@ private:
     /// Ring buffer of the samples waiting to be played or consumed
     Common::RingBuffer<s16, 0x10000> samples_buffer;
     /// Audio buffers queued and waiting to play
-    Common::SPSCQueue<SinkBuffer, 0x10000> queue;
+    Common::BoundedSPSCQueue<SinkBuffer, 0x10000> queue;
     /// The currently-playing audio buffer
     SinkBuffer playing_buffer{};
     /// The last played (or received) frame of audio, used when the callback underruns

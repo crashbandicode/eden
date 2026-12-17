@@ -10,27 +10,27 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
-#include "common/polyfill_thread.h"
-#include "common/uuid.h"
-#include "core/hle/result.h"
+#include "common/result.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/psc/time/common.h"
 #include "core/hle/service/service.h"
+#include "core/hle/service/set/firmware_version.h"
 #include "core/hle/service/set/setting_formats/appln_settings.h"
 #include "core/hle/service/set/setting_formats/device_settings.h"
 #include "core/hle/service/set/setting_formats/private_settings.h"
 #include "core/hle/service/set/setting_formats/system_settings.h"
 #include "core/hle/service/set/settings_types.h"
 
+import common;
+import common.uuid;
+
 namespace Core {
 class System;
 }
 
 namespace Service::Set {
-
-Result GetFirmwareVersionImpl(FirmwareVersionFormat& out_firmware, Core::System& system,
-                              GetFirmwareVersionType type);
 
 class ISystemSettingsServer final : public ServiceFramework<ISystemSettingsServer> {
 public:
@@ -179,7 +179,7 @@ private:
     void StoreSettings();
     void SetSaveNeeded();
 
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
+    Core::System& m_system;
     SystemSettings m_system_settings{};
     PrivateSettings m_private_settings{};
     DeviceSettings m_device_settings{};

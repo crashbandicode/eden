@@ -5,13 +5,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
-#include <fmt/ranges.h>
+#include <format>
 #include <math.h>
 
-#include "common/param_package.h"
-#include "common/settings.h"
-#include "common/steady_clock.h"
 #include "input_common/drivers/mouse.h"
+
+import common.time;
+import common.uuid;
+import common.settings;
+import common;
 
 namespace InputCommon {
 constexpr float default_panning_sensitivity = 0.0010f;

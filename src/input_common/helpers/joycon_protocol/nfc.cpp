@@ -4,9 +4,12 @@
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/input.h"
+#include <format>
+
 #include "common/logging.h"
 #include "input_common/helpers/joycon_protocol/nfc.h"
+
+import common;
 
 namespace InputCommon::Joycon {
 
@@ -142,7 +145,7 @@ Common::Input::DriverResult NfcProtocol::GetTagInfo(Joycon::TagInfo& tag_info) {
 
         std::string uuid_string;
         for (auto& content : tag_data.uuid) {
-            uuid_string += fmt::format(" {:02x}", content);
+            uuid_string += std::format(" {:02x}", content);
         }
         LOG_INFO(Input, "Tag detected, type={}, uuid={}", tag_data.type, uuid_string);
     }

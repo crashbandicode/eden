@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
@@ -13,15 +13,11 @@
 #include <string>
 #include <vector>
 
-#include "common/scratch_buffer.h"
-#include "common/typed_address.h"
-#include "core/guest_memory.h"
-#include "core/hle/result.h"
+#include "common/result.h"
 
-namespace Common {
-enum class MemoryPermission : u32;
-struct PageTable;
-} // namespace Common
+import common.memory;
+import common.types;
+import common;
 
 namespace Core {
 class System;
@@ -38,13 +34,11 @@ class MemoryManager;
 
 namespace Core::Memory {
 
-/**
- * Page size used by the ARM architecture. This is the smallest granularity with which memory can
- * be mapped.
- */
-constexpr std::size_t YUZU_PAGEBITS = 12;
-constexpr u64 YUZU_PAGESIZE = 1ULL << YUZU_PAGEBITS;
-constexpr u64 YUZU_PAGEMASK = YUZU_PAGESIZE - 1;
+enum class NCEAccessFaultAction {
+    Unmapped,
+    Retry,
+    Instruction,
+};
 
 /// Virtual user-space memory regions
 enum : u64 {
@@ -56,7 +50,7 @@ enum : u64 {
 };
 
 /// Central class that handles all memory operations and state.
-class Memory {
+class Memory final : public GuestMemoryAccess {
 public:
     explicit Memory(Core::System& system);
     ~Memory();
@@ -146,7 +140,7 @@ public:
      *          If the address is not valid, nullptr will be returned.
      */
     u8* GetPointer(Common::ProcessAddress vaddr);
-    u8* GetPointerSilent(Common::ProcessAddress vaddr);
+    u8* GetPointerSilent(Common::ProcessAddress vaddr) override;
 
     template <typename T>
     T* GetPointer(Common::ProcessAddress vaddr) {
@@ -239,7 +233,7 @@ public:
      *
      * @post The memory range [addr, sizeof(data)) contains the given data value.
      */
-    void Write32(Common::ProcessAddress addr, u32 data);
+    void Write32(Common::ProcessAddress addr, u32 data) override;
 
     /**
      * Writes a 64-bit unsigned integer to the given virtual address in
@@ -350,7 +344,7 @@ public:
      * @post The range [dest_buffer, size) contains the read bytes from the
      *       current process' address space.
      */
-    bool ReadBlock(Common::ProcessAddress src_addr, void* dest_buffer, std::size_t size);
+    bool ReadBlock(Common::ProcessAddress src_addr, void* dest_buffer, std::size_t size) override;
 
     /**
      * Reads a contiguous block of bytes from the current process' address space.
@@ -369,7 +363,7 @@ public:
      * @post The range [dest_buffer, size) contains the read bytes from the
      *       current process' address space.
      */
-    bool ReadBlockUnsafe(Common::ProcessAddress src_addr, void* dest_buffer, std::size_t size);
+    bool ReadBlockUnsafe(Common::ProcessAddress src_addr, void* dest_buffer, std::size_t size) override;
 
     static constexpr std::size_t MaxDiagnosticReadBytes = 256;
     // Bounded, CPU-visible observation for fault frame records. No address masking,
@@ -380,7 +374,7 @@ public:
                                              std::span<u8> output) const;
 
     const u8* GetSpan(const VAddr src_addr, const std::size_t size) const;
-    u8* GetSpan(const VAddr src_addr, const std::size_t size);
+    u8* GetSpan(const VAddr src_addr, const std::size_t size) override;
 
     /**
      * Writes a range of bytes into the current process' address space at the specified
@@ -401,7 +395,7 @@ public:
      *       and will mark that region as invalidated to caches that the active
      *       graphics backend may be maintaining over the course of execution.
      */
-    bool WriteBlock(Common::ProcessAddress dest_addr, const void* src_buffer, std::size_t size);
+    bool WriteBlock(Common::ProcessAddress dest_addr, const void* src_buffer, std::size_t size) override;
 
     /**
      * Writes a range of bytes into the current process' address space at the specified
@@ -420,7 +414,7 @@ public:
      *
      */
     bool WriteBlockUnsafe(Common::ProcessAddress dest_addr, const void* src_buffer,
-                          std::size_t size);
+                          std::size_t size) override;
 
     /**
      * Copies data within a process' address space to another location within the
@@ -446,7 +440,7 @@ public:
      * @post The range [dest_addr, size) within the process' address space contains the
      *       value 0.
      */
-    bool ZeroBlock(Common::ProcessAddress dest_addr, std::size_t size);
+    bool ZeroBlock(Common::ProcessAddress dest_addr, std::size_t size) override;
 
     /**
      * Invalidates a range of bytes within the current process' address space at the specified
@@ -486,7 +480,7 @@ public:
      * @param cached Whether or not any pages within the address range should be
      *               marked as cached or uncached.
      */
-    void RasterizerMarkRegionCached(Common::ProcessAddress vaddr, u64 size, bool cached);
+    void RasterizerMarkRegionCached(Common::ProcessAddress vaddr, u64 size, bool cached) override;
 
     /**
      * Marks each page within the specified address range as debug or non-debug.
@@ -501,7 +495,7 @@ public:
 
     void SetGPUDirtyManagers(std::span<Core::GPUDirtyMemoryManager> managers);
 
-    bool InvalidateNCE(Common::ProcessAddress vaddr, size_t size);
+    NCEAccessFaultAction InvalidateNCE(Common::ProcessAddress vaddr, size_t size);
 
     bool InvalidateSeparateHeap(void* fault_address);
 

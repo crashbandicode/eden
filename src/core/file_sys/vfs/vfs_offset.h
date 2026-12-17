@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -22,6 +25,7 @@ public:
     std::string GetName() const override;
     std::size_t GetSize() const override;
     bool Resize(std::size_t new_size) override;
+    bool Flush() override;
     VirtualDir GetContainingDirectory() const override;
     bool IsWritable() const override;
     bool IsReadable() const override;
@@ -36,6 +40,10 @@ public:
     bool Rename(std::string_view new_name) override;
 
     std::size_t GetOffset() const;
+
+    bool HasDecryptedSections() const override {
+        return file && file->HasDecryptedSections();
+    }
 
 private:
     std::size_t TrimToFit(std::size_t r_size, std::size_t r_offset) const;

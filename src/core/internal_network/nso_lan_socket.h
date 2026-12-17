@@ -11,10 +11,11 @@
 #include <string_view>
 #include <utility>
 
-#include "common/common_types.h"
-#include "common/socket_types.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/sockets.h"
+
+import common.types;
+import network;
 
 namespace Network {
 

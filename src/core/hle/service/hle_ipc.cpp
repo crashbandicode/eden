@@ -12,10 +12,8 @@
 
 #include "common/assert.h"
 #include "common/common_funcs.h"
-#include "common/common_types.h"
 #include "common/logging.h"
-#include "common/scratch_buffer.h"
-#include "core/guest_memory.h"
+
 #include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/kernel/k_handle_table.h"
 #include "core/hle/kernel/k_process.h"
@@ -26,6 +24,10 @@
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/memory.h"
+
+import common.memory;
+import common.types;
+import common;
 
 namespace Service {
 
@@ -477,7 +479,6 @@ std::size_t HLERequestContext::GetWriteBufferSize(std::size_t buffer_index) cons
             "BufferDescriptorC invalid buffer_index {}", buffer_index);
         return BufferDescriptorC()[buffer_index].Size();
     }
-    return 0;
 }
 
 bool HLERequestContext::CanReadBuffer(std::size_t buffer_index) const {

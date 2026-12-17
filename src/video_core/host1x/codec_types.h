@@ -10,9 +10,10 @@
 #include <vector>
 #include <type_traits>
 
-#include "common/bit_field.h"
 #include "common/common_funcs.h"
-#include "common/common_types.h"
+
+import common.bit;
+import common.types;
 
 namespace Tegra {
 
@@ -26,7 +27,7 @@ struct Offset {
 private:
     u32 offset;
 };
-static_assert(std::is_trivial_v<Offset>, "Offset must be trivial");
+static_assert(std::is_trivially_default_constructible_v<Offset> && std::is_trivially_copyable_v<Offset>, "Offset must be trivial");
 static_assert(sizeof(Offset) == 0x4, "Offset has the wrong size!");
 
 struct H264ParameterSet {
@@ -312,6 +313,10 @@ struct Vp9PictureInfo {
     bool allow_high_precision_mv;
     bool segment_enabled;
     bool mode_ref_delta_enabled;
+
+    Segmentation segmentation;
+    std::array<u8, 7> seg_tree_probs;
+    std::array<u8, 3> seg_pred_probs;
 };
 
 struct Vp9FrameContainer {
@@ -377,6 +382,10 @@ struct PictureInfo {
             .allow_high_precision_mv = allow_high_precision_mv != 0,
             .segment_enabled = segmentation.enabled != 0,
             .mode_ref_delta_enabled = loop_filter.mode_ref_delta_enabled != 0,
+
+            .segmentation = segmentation,
+            .seg_tree_probs = {},
+            .seg_pred_probs = {},
         };
     }
 };

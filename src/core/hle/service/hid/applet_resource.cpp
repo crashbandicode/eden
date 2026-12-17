@@ -8,21 +8,18 @@
 #include "core/hle/kernel/k_shared_memory.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/hid/applet_resource.h"
-#include "hid_core/resource_manager.h"
+#include "core/hle/service/hid/resource_manager.h"
 
 namespace Service::HID {
-
-std::optional<ServiceFrameworkBase::FunctionInfoBase> IAppletResource::FindRequest(u32 key) {
-    static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, C<&IAppletResource::GetSharedMemoryHandle>, "GetSharedMemoryHandle"}
-    });
-    return HandlerTableGenerateWithFind(key, functions);
-}
 
 IAppletResource::IAppletResource(Core::System& system_, std::shared_ptr<ResourceManager> resource,
                                  u64 applet_resource_user_id)
     : ServiceFramework{system_, "IAppletResource"}, aruid{applet_resource_user_id},
       resource_manager{resource} {
+    static const FunctionInfo functions[] = {
+        {0, C<&IAppletResource::GetSharedMemoryHandle>, "GetSharedMemoryHandle"},
+    };
+    RegisterHandlers(functions);
 }
 
 IAppletResource::~IAppletResource() {

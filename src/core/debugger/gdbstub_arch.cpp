@@ -4,9 +4,12 @@
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/hex_util.h"
+#include <format>
+
 #include "core/debugger/gdbstub_arch.h"
 #include "core/hle/kernel/k_thread.h"
+
+import common;
 
 namespace Core {
 
@@ -253,7 +256,7 @@ void GDBStubA64::WriteRegisters(Kernel::KThread* thread, std::string_view regist
 }
 
 std::string GDBStubA64::ThreadStatus(const Kernel::KThread* thread, u8 signal) const {
-    return fmt::format("T{:02x}{:02x}:{};{:02x}:{};{:02x}:{};thread:{:x};", signal, PC_REGISTER,
+    return std::format("T{:02x}{:02x}:{};{:02x}:{};{:02x}:{};thread:{:x};", signal, PC_REGISTER,
                        RegRead(thread, PC_REGISTER), SP_REGISTER, RegRead(thread, SP_REGISTER),
                        LR_REGISTER, RegRead(thread, LR_REGISTER), thread->GetThreadId());
 }
@@ -462,7 +465,7 @@ void GDBStubA32::WriteRegisters(Kernel::KThread* thread, std::string_view regist
 }
 
 std::string GDBStubA32::ThreadStatus(const Kernel::KThread* thread, u8 signal) const {
-    return fmt::format("T{:02x}{:02x}:{};{:02x}:{};{:02x}:{};thread:{:x};", signal, PC_REGISTER,
+    return std::format("T{:02x}{:02x}:{};{:02x}:{};{:02x}:{};thread:{:x};", signal, PC_REGISTER,
                        RegRead(thread, PC_REGISTER), SP_REGISTER, RegRead(thread, SP_REGISTER),
                        LR_REGISTER, RegRead(thread, LR_REGISTER), thread->GetThreadId());
 }

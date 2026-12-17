@@ -7,18 +7,16 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <thread>
-#include "common/container/unordered_map.h"
-#include "common/container/unordered_set.h"
 #include <utility>
 
 #include "common/assert.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
-#include "common/thread.h"
-#include "common/thread_worker.h"
 #include "core/arm/arm_interface.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
@@ -44,12 +42,40 @@
 #include "core/hle/kernel/k_worker_task_manager.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
-#include "core/hle/result.h"
+#include "common/result.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/memory.h"
 
+import common.alignment;
+import common.thread;
+import common.container;
+
 namespace Kernel {
+
+struct KernelCore::SlabHeapContainer {
+    KSlabHeap<KClientSession> client_session;
+    KSlabHeap<KEvent> event;
+    KSlabHeap<KPort> port;
+    KSlabHeap<KProcess> process;
+    KSlabHeap<KResourceLimit> resource_limit;
+    KSlabHeap<KSession> session;
+    KSlabHeap<KLightSession> light_session;
+    KSlabHeap<KSharedMemory> shared_memory;
+    KSlabHeap<KSharedMemoryInfo> shared_memory_info;
+    KSlabHeap<KThread> thread;
+    KSlabHeap<KTransferMemory> transfer_memory;
+    KSlabHeap<KCodeMemory> code_memory;
+    KSlabHeap<KDeviceAddressSpace> device_address_space;
+    KSlabHeap<KPageBuffer> page_buffer;
+    KSlabHeap<KThreadLocalPage> thread_local_page;
+    KSlabHeap<KObjectName> object_name;
+    KSlabHeap<KSessionRequest> session_request;
+    KSlabHeap<KSecureSystemResource> secure_system_resource;
+    KSlabHeap<KThread::LockWithPriorityInheritanceInfo> lock_info;
+    KSlabHeap<KEventInfo> event_info;
+    KSlabHeap<KDebug> debug;
+};
 
 // Can only be used by a single implementation PER THREAD
 struct ThreadLocalData {
@@ -207,8 +233,20 @@ struct KernelCore::Impl {
 
     void CloseServices() {
         // Ensures all servers gracefully shutdown.
-        std::scoped_lock lk{server_lock};
-        server_managers.clear();
+        {
+            std::scoped_lock lk{server_lock};
+            server_managers.clear();
+        }
+
+        // Wait for the service functions to return. They may still own objects after their
+        // server has stopped (e.g. AM's WindowSystem holds the application process), and those
+        // are only released if the function finishes before the cores are shut down.
+        std::unique_lock lk{service_function_lock};
+        if (!service_function_cv.wait_for(lk, std::chrono::seconds(5),
+                                          [this] { return num_service_functions == 0; })) {
+            LOG_WARNING(Kernel, "{} service functions did not return on shutdown",
+                        num_service_functions);
+        }
     }
 
     void InitializePhysicalCores() {
@@ -304,9 +342,7 @@ struct KernelCore::Impl {
 
         // Setup the slab managers.
         KDynamicPageManager* const app_dynamic_page_manager = nullptr;
-        KDynamicPageManager* const sys_dynamic_page_manager =
-            /*KTargetSystem::IsDynamicResourceLimitsEnabled()*/ true
-            ? std::addressof(*resource_manager_page_manager) : nullptr;
+        KDynamicPageManager* const sys_dynamic_page_manager = std::addressof(*resource_manager_page_manager);
         app_memory_block_manager.emplace();
         sys_memory_block_manager.emplace();
         app_block_info_manager.emplace();
@@ -462,9 +498,7 @@ struct KernelCore::Impl {
         constexpr KVirtualAddress kernel_region_start =
             Common::AlignDown(GetInteger(code_start_virt_addr), KernelRegionAlign);
         size_t kernel_region_size = KernelRegionSize;
-        if (!(kernel_region_start + KernelRegionSize - 1 <= KernelVirtualAddressSpaceLast)) {
-            kernel_region_size = KernelVirtualAddressSpaceEnd - GetInteger(kernel_region_start);
-        }
+
         ASSERT(memory_layout->GetVirtualMemoryRegionTree().Insert(
             GetInteger(kernel_region_start), kernel_region_size, KMemoryRegionType_Kernel));
 
@@ -799,6 +833,10 @@ struct KernelCore::Impl {
     ::Common::unordered_set<KAutoObject*> registered_in_use_objects;
 
     std::mutex server_lock;
+
+    std::mutex service_function_lock;
+    std::condition_variable service_function_cv;
+    size_t num_service_functions{};
     std::vector<std::unique_ptr<Service::ServerManager>> server_managers;
 
     std::array<std::optional<Kernel::PhysicalCore>, Core::Hardware::NUM_CPU_CORES> cores;
@@ -1126,8 +1164,23 @@ void KernelCore::RunOnGuestCoreProcess(std::string&& process_name, std::function
 
     // Initialize the thread.
     KThread* thread = KThread::Create(*this);
+    {
+        std::scoped_lock lk{impl->service_function_lock};
+        impl->num_service_functions++;
+    }
+    auto wrapped_func = [this, _func = std::move(func)] {
+        _func();
+
+        std::scoped_lock lk{impl->service_function_lock};
+        impl->num_service_functions--;
+        impl->service_function_cv.notify_all();
+    };
+    SCOPE_EXIT {
+        // Running the thread opens its own reference, so close the one from Create.
+        thread->Close(*this);
+    };
     ASSERT(R_SUCCEEDED(KThread::InitializeServiceThread(
-        System(), thread, std::move(func), ServiceThreadPriority, ServiceThreadCore, process)));
+        System(), thread, std::move(wrapped_func), ServiceThreadPriority, ServiceThreadCore, process)));
 
     // Commit the thread reservation.
     thread_reservation.Commit();
@@ -1311,30 +1364,6 @@ Core::System& KernelCore::System() {
 const Core::System& KernelCore::System() const {
     return impl->system;
 }
-
-struct KernelCore::SlabHeapContainer {
-    KSlabHeap<KClientSession> client_session;
-    KSlabHeap<KEvent> event;
-    KSlabHeap<KPort> port;
-    KSlabHeap<KProcess> process;
-    KSlabHeap<KResourceLimit> resource_limit;
-    KSlabHeap<KSession> session;
-    KSlabHeap<KLightSession> light_session;
-    KSlabHeap<KSharedMemory> shared_memory;
-    KSlabHeap<KSharedMemoryInfo> shared_memory_info;
-    KSlabHeap<KThread> thread;
-    KSlabHeap<KTransferMemory> transfer_memory;
-    KSlabHeap<KCodeMemory> code_memory;
-    KSlabHeap<KDeviceAddressSpace> device_address_space;
-    KSlabHeap<KPageBuffer> page_buffer;
-    KSlabHeap<KThreadLocalPage> thread_local_page;
-    KSlabHeap<KObjectName> object_name;
-    KSlabHeap<KSessionRequest> session_request;
-    KSlabHeap<KSecureSystemResource> secure_system_resource;
-    KSlabHeap<KThread::LockWithPriorityInheritanceInfo> lock_info;
-    KSlabHeap<KEventInfo> event_info;
-    KSlabHeap<KDebug> debug;
-};
 
 template <typename T>
 KSlabHeap<T>& KernelCore::SlabHeap() {

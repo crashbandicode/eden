@@ -4,8 +4,6 @@
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/settings.h"
-#include "common/uuid.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/service/acc/profile_manager.h"
@@ -19,6 +17,10 @@
 #include "core/hle/service/am/window_system.h"
 #include "hid_core/hid_types.h"
 #include "core/hle/service/am/process_creation.h"
+
+import common;
+import common.uuid;
+import common.settings;
 
 namespace Service::AM {
 
@@ -246,6 +248,14 @@ void AppletManager::RequestExit() {
     if (m_window_system) {
         m_window_system->OnExitRequested();
     }
+}
+
+void AppletManager::Reset() {
+    std::scoped_lock lk{m_lock};
+
+    // A process that am has not taken yet (emulation stopped before it ran) still refers to
+    // its kernel process, so it has to go before the kernel shuts down.
+    m_pending_process.reset();
 }
 
 void AppletManager::OperationModeChanged() {

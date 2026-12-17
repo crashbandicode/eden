@@ -14,8 +14,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#include "common/fs/file.h"
+import common.fs;
 #endif
+
+import common.uuid;
 
 QFont GetMonospaceFont() {
     QFont font(QStringLiteral("monospace"));
@@ -69,5 +71,5 @@ std::string GetProfileIDString() {
 
     auto user_id = uuid->AsU128();
 
-    return fmt::format("{:016X}{:016X}", user_id[1], user_id[0]);
+    return std::format("{:016X}{:016X}", user_id[1], user_id[0]);
 }

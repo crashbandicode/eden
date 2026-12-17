@@ -6,26 +6,30 @@
 
 add_library(network STATIC
     announce_multiplayer_session.cpp
-    announce_multiplayer_session.h
     network.cpp
-    network.h
     packet.cpp
-    packet.h
     room.cpp
-    room.h
-    room_member.cpp
-    room_member.h
-    verify_user.cpp
-    verify_user.h
-)
+    room_member.cpp)
+
+# module sources
+target_sources(network PUBLIC FILE_SET network_modules
+    TYPE CXX_MODULES FILES
+    module.ixx
+
+    announce_multiplayer_room.ixx
+    announce_multiplayer_session.ixx
+    network.ixx
+    packet.ixx
+    room.ixx
+    room_member.ixx
+    web_result.ixx
+    socket_types.ixx)
+
+ModulePCH(network)
 
 create_target_directory_groups(network)
 
 target_link_libraries(network PRIVATE common enet::enet Boost::headers)
-if (ENABLE_WEB_SERVICE)
-    target_compile_definitions(network PRIVATE ENABLE_WEB_SERVICE)
-    target_link_libraries(network PRIVATE web_service)
-endif()
 
 # Solaris uses /lib/amd64/libsocket.so and /lib/amd64/libnsl.so
 if (SOLARIS)

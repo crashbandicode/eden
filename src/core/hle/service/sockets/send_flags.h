@@ -6,9 +6,10 @@
 #include <span>
 #include <utility>
 
-#include "common/common_types.h"
 #include "core/hle/service/sockets/descriptor_table.h"
 #include "core/internal_network/network.h"
+
+import common.types;
 
 namespace Service::Sockets {
 

@@ -8,7 +8,7 @@
 #include <span>
 #include <string>
 
-#include "common/common_types.h"
+import common.types;
 
 namespace VideoCore::Recording {
 

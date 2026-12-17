@@ -12,11 +12,9 @@
 #include <optional>
 #include <utility>
 
-#include <fmt/format.h>
-#include <fmt/ostream.h>
+#include <format>
 #include "common/assert.h"
 #include "dynarmic/mcl/bit.hpp"
-#include "common/common_types.h"
 #include <boost/container/static_vector.hpp>
 
 #include "dynarmic/backend/x64/a32_jitstate.h"
@@ -33,6 +31,8 @@
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
+
+import common.types;
 
 // TODO: Have ARM flags in host flags and not have them use up GPR registers unless necessary.
 // TODO: Actually implement that proper instruction selector you've always wanted to sweetheart.
@@ -1132,7 +1132,7 @@ void A32EmitX64::EmitA32CoprocStoreWords(A32EmitContext& ctx, IR::Inst* inst) {
 
 std::string A32EmitX64::LocationDescriptorToFriendlyName(const IR::LocationDescriptor& ir_descriptor) const {
     const A32::LocationDescriptor descriptor{ir_descriptor};
-    return fmt::format("a32_{}{:08X}_{}_fpcr{:08X}",
+    return std::format("a32_{}{:08X}_{}_fpcr{:08X}",
                        descriptor.TFlag() ? "t" : "a",
                        descriptor.PC(),
                        descriptor.EFlag() ? "be" : "le",

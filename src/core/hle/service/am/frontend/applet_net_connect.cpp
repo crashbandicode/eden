@@ -2,16 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "common/assert.h"
-#include "common/hex_util.h"
 #include "common/logging.h"
+
 #include "core/core.h"
 #include "core/frontend/applets/net_connect.h"
-#include "core/hle/result.h"
+#include "common/result.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/frontend/applet_net_connect.h"
 #include "core/hle/service/am/service/storage.h"
 #include "core/reporter.h"
+
+import common;
 
 namespace Service::AM::Frontend {
 

@@ -23,6 +23,8 @@ import org.yuzu.yuzu_emu.fragments.CoreErrorDialogFragment
 import org.yuzu.yuzu_emu.utils.DocumentsTree
 import org.yuzu.yuzu_emu.utils.FileUtil
 import org.yuzu.yuzu_emu.utils.Log
+import org.yuzu.yuzu_emu.utils.SafDocumentEntry
+import org.yuzu.yuzu_emu.utils.SafDocuments
 import org.yuzu.yuzu_emu.model.InstallResult
 import org.yuzu.yuzu_emu.model.Patch
 import org.yuzu.yuzu_emu.model.GameVerificationResult
@@ -34,6 +36,22 @@ import org.yuzu.yuzu_emu.applets.web.WebBrowser
  * with the native side of the Yuzu code.
  */
 object NativeLibrary {
+    @Keep
+    class RuntimeCheat(
+        val id: Int,
+        val name: String,
+        val enabled: Boolean,
+        val isMaster: Boolean,
+        val type: Int,
+        val parentId: Int
+    ) {
+        companion object {
+            const val CHEAT = 0
+            const val SUBMENU = 1
+            const val ROOT = -1
+        }
+    }
+
     @Keep
     data class UpdateResult(
         var tag: String = "",
@@ -106,8 +124,17 @@ object NativeLibrary {
         if (DocumentsTree.isNativePath(path)) {
             YuzuApplication.documentsTree!!.getParentDirectory(path)
         } else {
-            path
+            SafDocuments.getParent(Uri.parse(path))?.toString() ?: ""
         }
+
+    @Keep
+    @JvmStatic
+    fun getDocumentEntry(path: String): SafDocumentEntry? = SafDocuments.getEntry(Uri.parse(path))
+
+    @Keep
+    @JvmStatic
+    fun getDocumentChildren(path: String): Array<SafDocumentEntry>? =
+        SafDocuments.listChildren(Uri.parse(path))
 
     @Keep
     @JvmStatic
@@ -196,6 +223,13 @@ object NativeLibrary {
      * Returns true if emulation is paused.
      */
     external fun isPaused(): Boolean
+
+    external fun getRuntimeCheats(): Array<RuntimeCheat>
+
+    /**
+     * Toggles a cheat, or every regular cheat in a group or in the whole list ([RuntimeCheat.ROOT]).
+     */
+    external fun setRuntimeCheatEnabled(id: Int, enabled: Boolean): Boolean
 
     /**
      * Returns the performance stats for the current game

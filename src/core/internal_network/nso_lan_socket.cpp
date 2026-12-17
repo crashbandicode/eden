@@ -112,8 +112,9 @@ bool IsAllowedPeerAddress(const IPv4Address& address) {
 
 #include <nlohmann/json.hpp>
 
-#include "common/error.h"
 #include "common/logging.h"
+
+import common;
 
 namespace Network {
 

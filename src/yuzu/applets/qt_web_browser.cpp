@@ -21,7 +21,7 @@
 #include <QWebEngineSettings>
 #include <QWebEngineUrlScheme>
 
-#include "hid_core/frontend/input_interpreter.h"
+#include "core/hle/service/hid/input_interpreter.h"
 #include "yuzu/applets/qt_web_browser_scripts.h"
 #endif
 
@@ -30,7 +30,7 @@
 
 #ifdef YUZU_USE_QT_WEB_ENGINE
 
-#include "common/fs/path_util.h"
+import common.fs;
 #include "core/core.h"
 #include "input_common/drivers/keyboard.h"
 #include "yuzu/util/url_request_interceptor.h"

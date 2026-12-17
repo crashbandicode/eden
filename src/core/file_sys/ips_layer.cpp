@@ -8,13 +8,15 @@
 #include <utility>
 #include <span>
 #include <cctype>
-#include "common/container/unordered_map.h"
+#include <format>
 
-#include "common/hex_util.h"
 #include "common/logging.h"
-#include "common/swap.h"
 #include "core/file_sys/ips_layer.h"
 #include "core/file_sys/vfs/vfs_vector.h"
+
+import common;
+import common.container;
+import common.endian;
 
 namespace FileSys {
 
@@ -162,7 +164,7 @@ void IPSwitchCompiler::Parse(std::span<u8 const> bytes) {
             // yes, @nsobid too -- NSO Build ID Specifier
             case 'n':
             case 'N':
-                nso_build_id = Common::HexStringToArray<0x20>(fmt::format("{:0<64}", line.substr(8)));
+                nso_build_id = Common::HexStringToArray<0x20>(std::format("{:0<64}", line.substr(8)));
                 break;
             // @stop
             case 's':

@@ -22,9 +22,6 @@
 #include <qtreeview.h>
 
 #include "common/assert.h"
-#include "common/fs/path_util.h"
-#include "common/settings.h"
-#include "common/string_util.h"
 #include "configuration/system/new_user_dialog.h"
 #include "core/constants.h"
 #include "core/core.h"
@@ -34,12 +31,17 @@
 #include "yuzu/configuration/configure_profile_manager.h"
 #include "yuzu/util/limitable_input_dialog.h"
 
+import common.uuid;
+import common.fs;
+import common;
+import common.settings;
+
 namespace {
 
 QString GetImagePath(const Common::UUID& uuid) {
     const auto path =
         Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
-        fmt::format("system/save/8000000000000010/su/avators/{}.jpg", uuid.FormattedString());
+        std::format("system/save/8000000000000010/su/avators/{}.jpg", uuid.FormattedString());
     return QString::fromStdString(Common::FS::PathToUTF8String(path));
 }
 

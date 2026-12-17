@@ -19,7 +19,8 @@ constexpr Dynarmic::HaltReason SupervisorCall = Dynarmic::HaltReason::UserDefine
 constexpr Dynarmic::HaltReason InstructionBreakpoint = Dynarmic::HaltReason::UserDefined4;
 constexpr Dynarmic::HaltReason Tracepoint = Dynarmic::HaltReason::UserDefined5;
 constexpr Dynarmic::HaltReason PrefetchAbort = Dynarmic::HaltReason::UserDefined6;
-constexpr Dynarmic::HaltReason UnmappedStop = Dynarmic::HaltReason::UserDefined7;
+constexpr Dynarmic::HaltReason StallHalt = Dynarmic::HaltReason::UserDefined7;
+constexpr Dynarmic::HaltReason UnmappedStop = Dynarmic::HaltReason::UserDefined8;
 
 constexpr HaltReason TranslateHaltReason(Dynarmic::HaltReason hr) {
     static_assert(u64(HaltReason::StepThread) == u64(StepThread));
@@ -29,6 +30,7 @@ constexpr HaltReason TranslateHaltReason(Dynarmic::HaltReason hr) {
     static_assert(u64(HaltReason::InstructionBreakpoint) == u64(InstructionBreakpoint));
     static_assert(u64(HaltReason::Tracepoint) == u64(Tracepoint));
     static_assert(u64(HaltReason::PrefetchAbort) == u64(PrefetchAbort));
+    static_assert(u64(HaltReason::UnmappedStop) == u64(UnmappedStop));
     return HaltReason(hr);
 }
 

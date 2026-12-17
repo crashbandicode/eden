@@ -485,9 +485,10 @@ class System;
 
 #include <span>
 
-#include "common/common_types.h"
 #include "core/hle/kernel/svc_types.h"
 #include "core/hle/result.h"
+
+import common.types;
 
 namespace Kernel::Svc {
 """
@@ -526,11 +527,12 @@ void Call(Core::System& system, u32 imm);
 PROLOGUE_CPP = """
 #include <type_traits>
 
-#include "common/settings.h"
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/svc.h"
+
+import common.settings;
 
 namespace Kernel::Svc {
 
@@ -553,7 +555,7 @@ static void SetArg64(std::span<uint64_t, 8> args, int n, uint64_t result) {
 // Like bit_cast, but handles the case when the source and dest
 // are differently-sized.
 template <typename To, typename From>
-    requires(std::is_trivial_v<To> && std::is_trivially_copyable_v<From>)
+    requires(std::is_trivially_default_constructible_v<To> && std::is_trivially_copyable_v<To> && std::is_trivially_copyable_v<From>)
 static To Convert(const From& from) {
     To to{};
     if constexpr (sizeof(To) >= sizeof(From))

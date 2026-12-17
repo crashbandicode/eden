@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: 2022 yuzu Emulator Project
 // SPDX-FileCopyrightText: 2022 Skyline Team and Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -8,8 +11,8 @@
 #include <atomic>
 #include <mutex>
 
-#include "common/common_types.h"
-#include "core/hle/service/nvdrv/nvdata.h"
+import common.types;
+import common.nvnflinger;
 
 namespace Tegra::Host1x {
 class Host1x;

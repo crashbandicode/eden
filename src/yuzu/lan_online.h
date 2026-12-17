@@ -2,7 +2,7 @@
 #pragma once
 
 #include <QString>
-#include "common/common_types.h"
+import common.types;
 
 class QWidget;
 

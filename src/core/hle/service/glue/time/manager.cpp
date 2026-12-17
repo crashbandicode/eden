@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
@@ -9,8 +9,6 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 
-#include "common/settings.h"
-#include "common/time_zone.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/hle/kernel/svc.h"
 #include "core/hle/service/glue/time/manager.h"
@@ -20,6 +18,11 @@
 #include "core/hle/service/psc/time/time_zone_service.h"
 #include "core/hle/service/set/system_settings_server.h"
 #include "core/hle/service/sm/sm.h"
+
+import common;
+import common.time;
+import common.uuid;
+import common.settings;
 
 namespace Service::Glue::Time {
 

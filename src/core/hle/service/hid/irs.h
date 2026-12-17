@@ -11,7 +11,7 @@
 #include "core/hle/service/service.h"
 #include "hid_core/hid_types.h"
 #include "hid_core/irsensor/irs_types.h"
-#include "hid_core/irsensor/processor_base.h"
+#include "core/hle/service/hid/irsensor/processor_base.h"
 
 namespace Core::HID {
 class EmulatedController;
@@ -157,8 +157,6 @@ private:
         return static_cast<T&>(*processors[index]);
     }
 
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
-
     Core::HID::EmulatedController* npad_device = nullptr;
     StatusManager* shared_memory = nullptr;
     std::array<std::unique_ptr<ProcessorBase>, 9> processors{};
@@ -168,16 +166,6 @@ class IRS_SYS final : public ServiceFramework<IRS_SYS> {
 public:
     explicit IRS_SYS(Core::System& system);
     ~IRS_SYS() override;
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override {
-        return HandlerTableGenerateWithFind(key, functions);
-    }
-    inline static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{500, nullptr, "SetAppletResourceUserId"},
-        FunctionInfo{501, nullptr, "RegisterAppletResourceUserId"},
-        FunctionInfo{502, nullptr, "UnregisterAppletResourceUserId"},
-        FunctionInfo{503, nullptr, "EnableAppletToGetInput"}
-    });
 };
 
 } // namespace Service::IRS

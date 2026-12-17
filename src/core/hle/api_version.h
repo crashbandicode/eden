@@ -7,8 +7,9 @@
 #pragma once
 
 #include <string_view>
-#include <fmt/format.h>
-#include "common/common_types.h"
+#include <format>
+
+import common.types;
 
 // This file contains yuzu's HLE API version constants.
 

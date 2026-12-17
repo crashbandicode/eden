@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "audio_core/sink/sink.h"
 #include "audio_core/sink/sink_details.h"
 #ifdef HAVE_CUBEB
 #include "audio_core/sink/cubeb_sink.h"
@@ -18,7 +19,8 @@
 #endif
 #include "audio_core/sink/null_sink.h"
 #include "common/logging.h"
-#include "common/settings_enums.h"
+
+import common.settings;
 
 namespace AudioCore::Sink {
 namespace {

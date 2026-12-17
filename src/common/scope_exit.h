@@ -1,21 +1,25 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
 #include <utility>
-#include "common/common_funcs.h"
 
 namespace detail {
 template <class F>
 class ScopeGuard {
-    YUZU_NON_COPYABLE(ScopeGuard);
 
 private:
     F f;
     bool active;
 
 public:
+    ScopeGuard(const ScopeGuard&) = delete;
+    ScopeGuard& operator=(const ScopeGuard&) = delete;
+
     constexpr ScopeGuard(F f_) : f(std::move(f_)), active(true) {}
     constexpr ~ScopeGuard() {
         if (active) {

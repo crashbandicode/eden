@@ -1,22 +1,24 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
-#include "common/alignment.h"
-#include "common/common_funcs.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fs_memory_management.h"
 #include "core/file_sys/fs_path_utility.h"
 #include "core/file_sys/fs_string_util.h"
-#include "core/hle/result.h"
+#include "common/result.h"
+
+import common;
+import common.alignment;
 
 namespace FileSys {
 class DirectoryPathParser;
 
-class Path {
-    YUZU_NON_COPYABLE(Path);
-    YUZU_NON_MOVEABLE(Path);
+class Path : Common::NonCopyable, Common::NonMoveable {
 
 private:
     static constexpr const char* EmptyPath = "";
@@ -26,8 +28,7 @@ private:
     friend class DirectoryPathParser;
 
 public:
-    class WriteBuffer {
-        YUZU_NON_COPYABLE(WriteBuffer);
+    class WriteBuffer : Common::NonCopyable {
 
     private:
         char* m_buffer;

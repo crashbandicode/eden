@@ -9,12 +9,13 @@
 #include <ctime>
 #include <vector>
 #include "common/logging.h"
-#include "common/settings.h"
 #include "core/hle/api_version.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/spl/spl.h"
 #include "core/hle/service/spl/spl_module.h"
+
+import common.settings;
 
 namespace Service::SPL {
 
@@ -204,15 +205,14 @@ Result Module::Interface::GetConfigImpl(u64* out_config, ConfigItem config_item)
 
 class CSRNG final : public Module::Interface {
 public:
-    explicit CSRNG(Core::System& system_, std::shared_ptr<Module> module_) : Interface(system_, std::move(module_), "csrng") {}
-    ~CSRNG() override = default;
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override {
-        return HandlerTableGenerateWithFind(key, functions);
+    explicit CSRNG(Core::System& system_, std::shared_ptr<Module> module_)
+        : Interface(system_, std::move(module_), "csrng") {
+        static const FunctionInfo functions[] = {
+            {0, &CSRNG::GenerateRandomBytes, "GenerateRandomBytes"},
+        };
+        RegisterHandlers(functions);
     }
-    inline static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, &CSRNG::GenerateRandomBytes, "GenerateRandomBytes"}
-    });
+    ~CSRNG() override = default;
 };
 
 void LoopProcess(Core::System& system) {

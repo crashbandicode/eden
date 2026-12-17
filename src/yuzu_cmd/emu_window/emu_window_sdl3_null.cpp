@@ -8,10 +8,9 @@
 #include <memory>
 #include <string>
 
-#include <fmt/ranges.h>
+#include <format>
 
 #include "common/logging.h"
-#include "common/scm_rev.h"
 #include "video_core/renderer_null/renderer_null.h"
 #include "yuzu_cmd/emu_window/emu_window_sdl3_null.h"
 
@@ -23,11 +22,14 @@
 
 #include <SDL3/SDL.h>
 
+import common.scm;
+
 EmuWindow_SDL3_Null::EmuWindow_SDL3_Null(InputCommon::InputSubsystem* input_subsystem_,
                                          Core::System& system_, bool fullscreen)
     : EmuWindow_SDL3{input_subsystem_, system_} {
-    const std::string window_title = fmt::format("Eden {} | {}-{} (Vulkan)", Common::g_build_name,
-                                                 Common::g_scm_branch, Common::g_scm_desc);
+    const std::string window_title =
+        std::format("Eden {} | {}-{} (Vulkan)", std::string_view{Common::g_build_name},
+                    std::string_view{Common::g_scm_branch}, std::string_view{Common::g_scm_desc});
     render_window =
         SDL_CreateWindow(window_title.c_str(), Layout::ScreenUndocked::Width,
                          Layout::ScreenUndocked::Height,
@@ -43,8 +45,8 @@ EmuWindow_SDL3_Null::EmuWindow_SDL3_Null(InputCommon::InputSubsystem* input_subs
     OnResize();
     OnMinimalClientAreaChangeRequest(GetActiveConfig().min_client_area_size);
     SDL_PumpEvents();
-    LOG_INFO(Frontend, "Eden Version: {} | {}-{} (Null)", Common::g_build_name,
-             Common::g_scm_branch, Common::g_scm_desc);
+    LOG_INFO(Frontend, "Eden Version: {} | {}-{} (Null)", std::string_view{Common::g_build_name},
+             std::string_view{Common::g_scm_branch}, std::string_view{Common::g_scm_desc});
 }
 
 EmuWindow_SDL3_Null::~EmuWindow_SDL3_Null() = default;

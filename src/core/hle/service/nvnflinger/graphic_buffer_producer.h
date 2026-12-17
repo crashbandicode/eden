@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-FileCopyrightText: Copyright 2010 The Android Open Source Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -6,11 +9,11 @@
 
 #pragma once
 
-#include "common/common_funcs.h"
-#include "common/common_types.h"
-#include "common/math_util.h"
-#include "core/hle/service/nvnflinger/ui/fence.h"
 #include "core/hle/service/nvnflinger/window.h"
+
+import common.types;
+import common;
+import common.nvnflinger;
 
 namespace Service::android {
 

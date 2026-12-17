@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -6,9 +9,11 @@
 #include <array>
 
 #include "common/common_funcs.h"
-#include "common/common_types.h"
-#include "common/uuid.h"
 #include "core/hle/service/mii/types/char_info.h"
+
+import common;
+import common.uuid;
+import common.types;
 
 namespace Service::AM::Frontend {
 

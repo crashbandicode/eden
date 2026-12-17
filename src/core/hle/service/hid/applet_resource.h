@@ -8,9 +8,10 @@
 
 #include <memory>
 
-#include "common/common_types.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/service.h"
+
+import common.types;
 
 namespace Core {
 class System;
@@ -32,7 +33,6 @@ public:
 private:
     Result GetSharedMemoryHandle(OutCopyHandle<Kernel::KSharedMemory> out_shared_memory_handle);
 
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
     u64 aruid{};
     std::shared_ptr<ResourceManager> resource_manager;
 };

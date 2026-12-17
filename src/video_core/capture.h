@@ -1,13 +1,17 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
-#include "common/alignment.h"
-#include "common/bit_util.h"
-#include "common/common_types.h"
-#include "core/frontend/framebuffer_layout.h"
 #include "video_core/surface.h"
+
+import common.alignment;
+import common.bit;
+import common.types;
+import common.frontend;
 
 namespace VideoCore::Capture {
 

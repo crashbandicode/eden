@@ -16,19 +16,12 @@
 #include <span>
 #include <vector>
 
-#include "common/container/unordered_map.h"
 #include <boost/container/static_vector.hpp>
 #include <boost/container/small_vector.hpp>
 
-#include "common/common_types.h"
-#include "common/div_ceil.h"
 #include "common/gpu_write_read_trace.h"
-#include "common/literals.h"
-#include "common/lru_cache.h"
-#include "common/range_sets.h"
 #include "common/scope_exit.h"
-#include "common/settings.h"
-#include "common/slot_vector.h"
+
 #include "video_core/buffer_cache/buffer_base.h"
 #include "video_core/buffer_cache/virtual_range_cache.h"
 #include "video_core/control/channel_state_cache.h"
@@ -40,6 +33,12 @@
 #include "video_core/memory_manager.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/types.h"
+
+import common.memory;
+import common.range;
+import common.types;
+import common.container;
+import common;
 
 namespace VideoCommon {
 
@@ -259,6 +258,23 @@ public:
     void BindHostStageBuffers(size_t stage);
 
     void BindHostComputeBuffers();
+
+    /// Calls func(buffer, offset, device_addr, size) for each storage buffer the current compute
+    /// dispatch writes through a single host buffer
+    template <typename Func>
+    void ForEachWrittenComputeStorageBuffer(Func&& func) {
+        const u32 written = channel_state->enabled_compute_storage_buffers &
+                            channel_state->written_compute_storage_buffers;
+        ForEachEnabledBit(written, [&](u32 index) {
+            const Binding& binding = channel_state->compute_storage_buffers[index];
+            if (binding.buffer_id == NULL_BUFFER_ID || binding.segment_count != 0 ||
+                binding.size == 0) {
+                return;
+            }
+            Buffer& buffer = slot_buffers[binding.buffer_id];
+            func(buffer, buffer.Offset(binding.device_addr), binding.device_addr, binding.size);
+        });
+    }
 
     void SetUniformBuffersState(const std::array<u32, NUM_STAGES>& mask,
                                 const UniformBufferSizes* sizes);

@@ -17,13 +17,12 @@
 #include <optional>
 #include <shared_mutex>
 
-#include "common/container/unordered_map.h"
-#include <fmt/format.h>
+#include <format>
+#include <print>
 #include <sys/mman.h>
 
 #include "common/assert.h"
 #include "common/logging.h"
-#include "common/common_types.h"
 #include "dynarmic/backend/exception_handler.h"
 #include "dynarmic/common/context.h"
 #if defined(ARCHITECTURE_x86_64)
@@ -38,6 +37,10 @@
 #else
 #    error "Invalid architecture"
 #endif
+
+import common.types;
+import common.container;
+import common.signal;
 
 namespace Dynarmic::Backend {
 
@@ -71,7 +74,7 @@ public:
         signal_stack.ss_size = stack_size;
         signal_stack.ss_flags = 0;
         if (sigaltstack(&signal_stack, nullptr) != 0) {
-            fmt::print(stderr, "dynarmic: POSIX SigHandler: init failure at sigaltstack\n");
+            std::print(stderr, "dynarmic: POSIX SigHandler: init failure at sigaltstack\n");
             supports_fast_mem = false;
             return;
         }
@@ -82,13 +85,13 @@ public:
         sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
         sigemptyset(&sa.sa_mask);
         if (sigaction(SIGSEGV, &sa, &old_sa_segv) != 0) {
-            fmt::print(stderr, "dynarmic: POSIX SigHandler: could not set SIGSEGV handler\n");
+            std::print(stderr, "dynarmic: POSIX SigHandler: could not set SIGSEGV handler\n");
             supports_fast_mem = false;
             return;
         }
 #if defined(__APPLE__)
         if (sigaction(SIGBUS, &sa, &old_sa_bus) != 0) {
-            fmt::print(stderr, "dynarmic: POSIX SigHandler: could not set SIGBUS handler\n");
+            std::print(stderr, "dynarmic: POSIX SigHandler: could not set SIGBUS handler\n");
             supports_fast_mem = false;
             return;
         }

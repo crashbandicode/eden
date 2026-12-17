@@ -44,9 +44,10 @@
 
 #include <nlohmann/json.hpp>
 
-#include "common/error.h"
 #include "common/logging.h"
 #include "core/internal_network/nso_lan_platform.h"
+
+import common;
 
 namespace Network {
 

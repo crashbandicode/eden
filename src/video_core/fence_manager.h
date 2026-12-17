@@ -15,14 +15,15 @@
 #include <thread>
 #include <queue>
 
-#include "common/common_types.h"
-#include "common/settings.h"
-#include "common/thread.h"
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/gpu.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/rasterizer_interface.h"
+
+import common.thread;
+import common.types;
+import common.settings;
 
 namespace VideoCommon {
 
@@ -108,6 +109,12 @@ public:
     }
 
     void WaitPendingFences([[maybe_unused]] bool force) {
+        // Counter reports only reach guest memory once a later fence is signalled, but the guest
+        // may wait for them before it submits anything else. Fence the ones a command list
+        // leaves behind so they cannot wait forever.
+        if (!force && query_cache.HasUnfencedReports()) {
+            SignalReference();
+        }
         if constexpr (!can_async_check) {
             TryReleasePendingFences<true>();
         } else {

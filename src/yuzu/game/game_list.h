@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QList>
+#include <QPointer>
 #include <QPushButton>
 #include <QStandardItemModel>
 #include <QString>
@@ -16,12 +17,13 @@
 #include <QVector>
 #include <QWidget>
 
-#include "common/common_types.h"
 #include "core/core.h"
-#include "frontend_common/play_time_manager.h"
+#include "core/play_time_manager.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/model.h"
 #include "qt_common/util/game.h"
+
+import common.types;
 
 class QVariantAnimation;
 
@@ -40,6 +42,7 @@ enum class StartGameType;
 class GameCarousel;
 
 class QAbstractItemView;
+class QMenu;
 namespace Core {
 class System;
 }
@@ -80,7 +83,7 @@ public:
     void SaveInterfaceLayout();
     void LoadInterfaceLayout();
 
-    QStandardItemModel* GetModel() const;
+    GameListModel* GetModel() const;
 
     /// Disables events from the emulated controller
     void UnloadController();
@@ -155,6 +158,7 @@ private:
     Settings::GameListMode game_list_mode;
 
     ControllerNavigation* controller_navigation = nullptr;
+    QPointer<QMenu> controller_context_menu;
 
     QVariantAnimation* vertical_scroll = nullptr;
     QVariantAnimation* horizontal_scroll = nullptr;

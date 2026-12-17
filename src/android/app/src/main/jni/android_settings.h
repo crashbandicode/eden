@@ -6,13 +6,14 @@
 
 #pragma once
 
-#include <common/settings_common.h>
-#include "common/common_types.h"
-#include "common/settings_setting.h"
-#include "common/settings_enums.h"
+#include <string>
+#include <vector>
+#include <utility>
+
+import common.types;
+import common.settings;
 
 namespace AndroidSettings {
-
     struct GameDir {
         std::string path;
         bool deep_scan = false;
@@ -75,6 +76,15 @@ namespace AndroidSettings {
                                              Settings::Category::Overlay};
         Settings::Setting<s32> overlay_opacity{linkage, 100, "control_opacity",
                                                Settings::Category::Overlay};
+        // Overlay base color; 0 means follow the app theme ([OverlayColors.FOLLOW_APP_THEME]).
+        Settings::Setting<s32> overlay_color{linkage, 0, "overlay_color",
+                                             Settings::Category::Overlay,
+                                             Settings::Specialization::Default, true, true};
+        // Per-control tints, "id=AARRGGBB,id=AARRGGBB". Empty means every control uses the base color.
+        Settings::Setting<std::string> overlay_control_colors{linkage, "", "overlay_control_colors",
+                                                              Settings::Category::Overlay,
+                                                              Settings::Specialization::Default, true,
+                                                              true};
 
         Settings::Setting<bool> joystick_rel_center{linkage, true, "joystick_rel_center",
                                                     Settings::Category::Overlay};

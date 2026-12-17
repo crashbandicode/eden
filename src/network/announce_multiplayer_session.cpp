@@ -4,29 +4,57 @@
 // SPDX-FileCopyrightText: Copyright 2017 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+module;
+
+#include <thread>
+#include <string>
 #include <chrono>
 #include <future>
+#include <utility>
 #include <vector>
-#include "announce_multiplayer_session.h"
-#include "common/announce_multiplayer_room.h"
-#include "common/assert.h"
-#include "common/settings.h"
-#include "network/network.h"
+#include <functional>
 
-#ifdef ENABLE_WEB_SERVICE
-#include "web_service/announce_room_json.h"
-#endif
+#include "common/assert.h"
+
+module network;
+
+import :session;
+import :announce;
+import :network;
+
+import common;
+import common.types;
+
+namespace AnnounceMultiplayerRoom {
+namespace {
+
+// Discards announcements when no web backend is available.
+class NullBackend final : public Backend {
+public:
+    void SetRoomInformation(const std::string&, const std::string&, u16, u32, u32, bool,
+                            const GameInfo&) override {}
+    void AddPlayer(const Member&) override {}
+    WebService::WebResult Update() override {
+        return {WebService::WebResult::Code::NoWebservice, "WebService is missing", ""};
+    }
+    WebService::WebResult Register() override {
+        return {WebService::WebResult::Code::NoWebservice, "WebService is missing", ""};
+    }
+    void ClearPlayers() override {}
+    RoomList GetRoomList() override {
+        return {};
+    }
+    void Delete() override {}
+};
+
+} // namespace
+} // namespace AnnounceMultiplayerRoom
 
 namespace Core {
 
-AnnounceMultiplayerSession::AnnounceMultiplayerSession() {
-#ifdef ENABLE_WEB_SERVICE
-    backend = std::make_unique<WebService::RoomJson>(Settings::values.web_api_url.GetValue(),
-                                                     Settings::values.eden_username.GetValue(),
-                                                     Settings::values.eden_token.GetValue());
-#else
-    backend = std::make_unique<AnnounceMultiplayerRoom::NullBackend>();
-#endif
+AnnounceMultiplayerSession::AnnounceMultiplayerSession(BackendFactory factory)
+    : backend_factory{std::move(factory)} {
+    UpdateCredentials();
 }
 
 WebService::WebResult AnnounceMultiplayerSession::Register() {
@@ -144,13 +172,11 @@ AnnounceMultiplayerRoom::RoomList AnnounceMultiplayerSession::GetRoomList() {
 
 void AnnounceMultiplayerSession::UpdateCredentials() {
     ASSERT_MSG(!IsRunning(), "Credentials can only be updated when session is not running");
-#ifdef ENABLE_WEB_SERVICE
-    backend = std::make_unique<WebService::RoomJson>(Settings::values.web_api_url.GetValue(),
-                                                     Settings::values.eden_username.GetValue(),
-                                                     Settings::values.eden_token.GetValue());
-#else
-    backend = std::make_unique<AnnounceMultiplayerRoom::NullBackend>();
-#endif
+    if (backend_factory) {
+        backend = backend_factory();
+    } else {
+        backend = std::make_unique<AnnounceMultiplayerRoom::NullBackend>();
+    }
 }
 
 } // namespace Core

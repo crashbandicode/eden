@@ -10,13 +10,14 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include "common/container/unordered_map.h"
 #include <concepts>
 
 #include "core/hle/kernel/k_port.h"
 #include "core/hle/kernel/svc.h"
-#include "core/hle/result.h"
+#include "common/result.h"
 #include "core/hle/service/service.h"
+
+import common.container;
 
 namespace Core {
 class System;
@@ -33,7 +34,29 @@ class SessionRequestHandler;
 namespace Service::SM {
 
 class Controller;
-class SM;
+
+/// Interface to "sm:" service
+class SM final : public ServiceFramework<SM> {
+public:
+    explicit SM(ServiceManager& service_manager_, Core::System& system_);
+    ~SM() override;
+
+private:
+    void Initialize(HLERequestContext& ctx);
+    void GetServiceCmif(HLERequestContext& ctx);
+    void GetServiceTipc(HLERequestContext& ctx);
+    void RegisterServiceCmif(HLERequestContext& ctx);
+    void RegisterServiceTipc(HLERequestContext& ctx);
+    void UnregisterService(HLERequestContext& ctx);
+    void AtmosphereHasService(HLERequestContext& ctx);
+
+    Result GetServiceImpl(Kernel::KClientSession** out_client_session, HLERequestContext& ctx);
+    void RegisterServiceImpl(HLERequestContext& ctx, std::string name, u32 max_session_count,
+                             bool is_light);
+
+    ServiceManager& service_manager;
+    Kernel::KernelCore& kernel;
+};
 
 class ServiceManager {
 public:

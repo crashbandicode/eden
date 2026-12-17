@@ -10,17 +10,15 @@
 
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/find.hpp>
-#include <fmt/ranges.h>
+#include <format>
 
-#include "common/fs/file.h"
-#include "common/fs/fs.h"
-#include "common/fs/fs_types.h"
-#include "common/fs/path_util.h"
-#include "common/fs/symlink.h"
-#include "common/settings.h"
-#include "common/string_util.h"
 #include "core/file_sys/savedata_factory.h"
 #include "core/hle/service/acc/profile_manager.h"
+
+import common.uuid;
+import common.fs;
+import common;
+import common.settings;
 
 namespace Service::Account {
 
@@ -507,7 +505,7 @@ std::vector<std::string> ProfileManager::FindExistingProfileStrings()
 
     for (const UUID &uuid : uuids) {
         auto user_id = uuid.AsU128();
-        uuid_strings.emplace_back(fmt::format("{:016X}{:016X}", user_id[1], user_id[0]));
+        uuid_strings.emplace_back(std::format("{:016X}{:016X}", user_id[1], user_id[0]));
     }
 
     return uuid_strings;

@@ -6,15 +6,18 @@
 
 #include <array>
 #include <cstring>
+#include <utility>
 #include "common/assert.h"
 #include "common/logging.h"
-#include "common/string_util.h"
+
 #include "core/core.h"
 #include "core/frontend/applets/error.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/am/frontend/applet_error.h"
 #include "core/hle/service/am/service/storage.h"
 #include "core/reporter.h"
+
+import common;
 
 namespace Service::AM::Frontend {
 
@@ -198,7 +201,7 @@ void Error::Execute() {
     case ErrorAppletMode::ShowErrorPctl:
     case ErrorAppletMode::ShowErrorRecord:
         reporter.SaveErrorReport(title_id, error_code,
-                                 fmt::format("{:016X}", args->error_record.posix_time));
+                                 std::format("{:016X}", args->error_record.posix_time));
         frontend.ShowErrorWithTimestamp(
             error_code, std::chrono::seconds{args->error_record.posix_time}, callback);
         break;

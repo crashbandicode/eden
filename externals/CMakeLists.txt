@@ -15,6 +15,10 @@ option(DYNARMIC_TESTS "Build tests" ${BUILD_TESTING})
 # some of its variables, which is only possible in 3.13+
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
 
+# None of our externals have modules (yet)
+# Jacinth does, but that is defined in src so it inherits compiler flags
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
 # Disable tests/tools in all externals supporting the standard option name
 set(BUILD_TESTING OFF)
 
@@ -49,9 +53,9 @@ if (NOT TARGET stb::headers)
 endif()
 
 AddJsonPackage(NAME zbic DOWNLOAD_ONLY)
-set(ZBIC_INCLUDE_DIR
-    "${zbic_SOURCE_DIR}/src"
-    PARENT_SCOPE)
+add_library(zbic INTERFACE)
+target_include_directories(zbic INTERFACE ${zbic_SOURCE_DIR}/src)
+add_library(zbic::zbic ALIAS zbic)
 
 # ItaniumDemangle (Windows only)
 if (WIN32 AND NOT TARGET LLVM::Demangle)
@@ -62,12 +66,6 @@ if (WIN32 AND NOT TARGET LLVM::Demangle)
     endif()
     add_library(LLVM::Demangle ALIAS demangle)
 endif()
-
-# httplib
-if (IOS)
-    set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF)
-endif()
-AddJsonPackage(httplib)
 
 if (YUZU_STATIC_ROOM)
     return()
@@ -91,9 +89,6 @@ endif()
 # Vulkan stuff
 AddDependentPackages(vulkan-headers vulkan-utility-libraries)
 
-# frozen
-AddJsonPackage(frozen)
-
 # DiscordRPC
 if (USE_DISCORD_PRESENCE)
     if (ARCHITECTURE_arm64)
@@ -105,6 +100,10 @@ if (USE_DISCORD_PRESENCE)
     if (DiscordRPC_ADDED)
         target_include_directories(discord-rpc INTERFACE ${DiscordRPC_SOURCE_DIR}/include)
         add_library(DiscordRPC::discord-rpc ALIAS discord-rpc)
+
+        if (NOT CXX_CL)
+            target_compile_options(discord-rpc PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-w>)
+        endif()
     endif()
 endif()
 
@@ -133,6 +132,10 @@ if(ENABLE_CUBEB)
                 /wd4456
                 /wd4458
             )
+        endif()
+
+        if (NOT CXX_CL)
+            target_compile_options(cubeb PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-w>)
         endif()
     endif()
 
@@ -277,23 +280,16 @@ if (VulkanMemoryAllocator_ADDED)
     endif()
 endif()
 
-# cpp-jwt
-if (ENABLE_WEB_SERVICE OR ENABLE_UPDATE_CHECKER)
-    AddJsonPackage(cpp-jwt)
-endif()
+# ffmpeg
+add_subdirectory(ffmpeg)
 
-# FFMpeg
-if (YUZU_USE_EXTERNAL_FFMPEG OR YUZU_USE_BUNDLED_FFMPEG)
-    add_subdirectory(ffmpeg)
+set(FFmpeg_PATH "${FFmpeg_PATH}" PARENT_SCOPE)
+set(FFmpeg_LDFLAGS "${FFmpeg_LDFLAGS}" PARENT_SCOPE)
+set(FFmpeg_LIBRARIES "${FFmpeg_LIBRARIES}" PARENT_SCOPE)
+set(FFmpeg_LIBRARY_DIR "${FFmpeg_LIBRARY_DIR}" PARENT_SCOPE)
+set(FFmpeg_INCLUDE_DIR "${FFmpeg_INCLUDE_DIR}" PARENT_SCOPE)
 
-    set(FFmpeg_PATH "${FFmpeg_PATH}" PARENT_SCOPE)
-    set(FFmpeg_LDFLAGS "${FFmpeg_LDFLAGS}" PARENT_SCOPE)
-    set(FFmpeg_LIBRARIES "${FFmpeg_LIBRARIES}" PARENT_SCOPE)
-    set(FFmpeg_LIBRARY_DIR "${FFmpeg_LIBRARY_DIR}" PARENT_SCOPE)
-    set(FFmpeg_INCLUDE_DIR "${FFmpeg_INCLUDE_DIR}" PARENT_SCOPE)
-
-    message(STATUS "FFmpeg Libraries: ${FFmpeg_LIBRARIES}")
-endif()
+message(STATUS "FFmpeg Libraries: ${FFmpeg_LIBRARIES}")
 
 # TZDB (Time Zone Database)
 add_subdirectory(nx_tzdb)
@@ -312,6 +308,11 @@ endif()
 
 if (ANDROID AND ARCHITECTURE_arm64)
     AddJsonPackage(libadrenotools)
+
+    # internal adrenotools targets
+    foreach(target gsl_alloc_hook file_redirect_hook main_hook hook_impl adrenotools linkernsbypass)
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-w>)
+    endforeach()
 endif()
 
 AddJsonPackage(gamemode)

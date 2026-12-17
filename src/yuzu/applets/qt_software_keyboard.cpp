@@ -10,11 +10,9 @@
 #include <QShowEvent>
 
 #include "common/logging.h"
-#include "common/settings.h"
-#include "common/string_util.h"
 #include "core/core.h"
 #include "hid_core/frontend/emulated_controller.h"
-#include "hid_core/frontend/input_interpreter.h"
+#include "core/hle/service/hid/input_interpreter.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
 #include "ui_qt_software_keyboard.h"
@@ -22,6 +20,10 @@
 #include "yuzu/applets/qt_software_keyboard.h"
 #include "yuzu/main_window.h"
 #include "yuzu/util/overlay_dialog.h"
+#include "yuzu/util/gamescope.h"
+
+import common;
+import common.settings;
 
 namespace {
 
@@ -45,8 +47,12 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
       is_inline{is_inline_}, initialize_parameters{std::move(initialize_parameters_)} {
     ui->setupUi(this);
 
+    // Under gamescope only one normal window shows at a time: a window bypassing the window
+    // manager is drawn over the game instead of in its place
+    const bool gamescope = Gamescope::IsRunningUnder();
     setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowTitleHint |
-                   Qt::WindowSystemMenuHint | Qt::CustomizeWindowHint);
+                   Qt::WindowSystemMenuHint | Qt::CustomizeWindowHint |
+                   (gamescope ? Qt::X11BypassWindowManagerHint : Qt::WindowFlags{}));
     setWindowModality(Qt::WindowModal);
     setAttribute(Qt::WA_DeleteOnClose);
     setAttribute(Qt::WA_TranslucentBackground);

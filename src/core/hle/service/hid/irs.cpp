@@ -20,41 +20,41 @@
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_result.h"
 #include "hid_core/hid_util.h"
-#include "hid_core/irsensor/clustering_processor.h"
-#include "hid_core/irsensor/image_transfer_processor.h"
-#include "hid_core/irsensor/ir_led_processor.h"
-#include "hid_core/irsensor/moment_processor.h"
-#include "hid_core/irsensor/pointing_processor.h"
-#include "hid_core/irsensor/tera_plugin_processor.h"
+#include "core/hle/service/hid/irsensor/clustering_processor.h"
+#include "core/hle/service/hid/irsensor/image_transfer_processor.h"
+#include "core/hle/service/hid/irsensor/ir_led_processor.h"
+#include "core/hle/service/hid/irsensor/moment_processor.h"
+#include "core/hle/service/hid/irsensor/pointing_processor.h"
+#include "core/hle/service/hid/irsensor/tera_plugin_processor.h"
 
 namespace Service::IRS {
 
-std::optional<ServiceFrameworkBase::FunctionInfoBase> IRS::FindRequest(u32 key) {
-    static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{302, C<&IRS::ActivateIrsensor>, "ActivateIrsensor"},
-        FunctionInfo{303, C<&IRS::DeactivateIrsensor>, "DeactivateIrsensor"},
-        FunctionInfo{304, C<&IRS::GetIrsensorSharedMemoryHandle>, "GetIrsensorSharedMemoryHandle"},
-        FunctionInfo{305, C<&IRS::StopImageProcessor>, "StopImageProcessor"},
-        FunctionInfo{306, C<&IRS::RunMomentProcessor>, "RunMomentProcessor"},
-        FunctionInfo{307, C<&IRS::RunClusteringProcessor>, "RunClusteringProcessor"},
-        FunctionInfo{308, C<&IRS::RunImageTransferProcessor>, "RunImageTransferProcessor"},
-        FunctionInfo{309, C<&IRS::GetImageTransferProcessorState>, "GetImageTransferProcessorState"},
-        FunctionInfo{310, C<&IRS::RunTeraPluginProcessor>, "RunTeraPluginProcessor"},
-        FunctionInfo{311, C<&IRS::GetNpadIrCameraHandle>, "GetNpadIrCameraHandle"},
-        FunctionInfo{312, C<&IRS::RunPointingProcessor>, "RunPointingProcessor"},
-        FunctionInfo{313, C<&IRS::SuspendImageProcessor>, "SuspendImageProcessor"},
-        FunctionInfo{314, C<&IRS::CheckFirmwareVersion>, "CheckFirmwareVersion"},
-        FunctionInfo{315, C<&IRS::SetFunctionLevel>, "SetFunctionLevel"},
-        FunctionInfo{316, C<&IRS::RunImageTransferExProcessor>, "RunImageTransferExProcessor"},
-        FunctionInfo{317, C<&IRS::RunIrLedProcessor>, "RunIrLedProcessor"},
-        FunctionInfo{318, C<&IRS::StopImageProcessorAsync>, "StopImageProcessorAsync"},
-        FunctionInfo{319, C<&IRS::ActivateIrsensorWithFunctionLevel>, "ActivateIrsensorWithFunctionLevel"}
-    });
-    return HandlerTableGenerateWithFind(key, functions);
-}
-
 IRS::IRS(Core::System& system_) : ServiceFramework{system_, "irs"} {
+    // clang-format off
+    static const FunctionInfo functions[] = {
+        {302, C<&IRS::ActivateIrsensor>, "ActivateIrsensor"},
+        {303, C<&IRS::DeactivateIrsensor>, "DeactivateIrsensor"},
+        {304, C<&IRS::GetIrsensorSharedMemoryHandle>, "GetIrsensorSharedMemoryHandle"},
+        {305, C<&IRS::StopImageProcessor>, "StopImageProcessor"},
+        {306, C<&IRS::RunMomentProcessor>, "RunMomentProcessor"},
+        {307, C<&IRS::RunClusteringProcessor>, "RunClusteringProcessor"},
+        {308, C<&IRS::RunImageTransferProcessor>, "RunImageTransferProcessor"},
+        {309, C<&IRS::GetImageTransferProcessorState>, "GetImageTransferProcessorState"},
+        {310, C<&IRS::RunTeraPluginProcessor>, "RunTeraPluginProcessor"},
+        {311, C<&IRS::GetNpadIrCameraHandle>, "GetNpadIrCameraHandle"},
+        {312, C<&IRS::RunPointingProcessor>, "RunPointingProcessor"},
+        {313, C<&IRS::SuspendImageProcessor>, "SuspendImageProcessor"},
+        {314, C<&IRS::CheckFirmwareVersion>, "CheckFirmwareVersion"},
+        {315, C<&IRS::SetFunctionLevel>, "SetFunctionLevel"},
+        {316, C<&IRS::RunImageTransferExProcessor>, "RunImageTransferExProcessor"},
+        {317, C<&IRS::RunIrLedProcessor>, "RunIrLedProcessor"},
+        {318, C<&IRS::StopImageProcessorAsync>, "StopImageProcessorAsync"},
+        {319, C<&IRS::ActivateIrsensorWithFunctionLevel>, "ActivateIrsensorWithFunctionLevel"},
+    };
+    // clang-format on
+
     u8* raw_shared_memory = system.Kernel().GetIrsSharedMem().GetPointer();
+    RegisterHandlers(functions);
     shared_memory = std::construct_at(reinterpret_cast<StatusManager*>(raw_shared_memory));
 
     npad_device = system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
@@ -369,6 +369,16 @@ Core::IrSensor::DeviceFormat& IRS::GetIrCameraSharedMemoryDeviceEntry(
 }
 
 IRS_SYS::IRS_SYS(Core::System& system_) : ServiceFramework{system_, "irs:sys"} {
+    // clang-format off
+    static const FunctionInfo functions[] = {
+        {500, nullptr, "SetAppletResourceUserId"},
+        {501, nullptr, "RegisterAppletResourceUserId"},
+        {502, nullptr, "UnregisterAppletResourceUserId"},
+        {503, nullptr, "EnableAppletToGetInput"},
+    };
+    // clang-format on
+
+    RegisterHandlers(functions);
 }
 
 IRS_SYS::~IRS_SYS() = default;

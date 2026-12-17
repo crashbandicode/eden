@@ -32,7 +32,7 @@
 #include <unistd.h>
 #endif
 
-#include "common/common_types.h"
+import common.types;
 
 namespace RecordingIntegration {
 

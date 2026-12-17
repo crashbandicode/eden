@@ -6,8 +6,6 @@
 
 #include <memory>
 #include "common/logging.h"
-#include "common/settings.h"
-#include "common/settings_enums.h"
 #include "core/core.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
@@ -31,6 +29,8 @@
 #include "yuzu/configuration/configure_ui.h"
 #include "yuzu/configuration/configure_web.h"
 #include "yuzu/hotkeys.h"
+
+import common.settings;
 
 ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
                                  InputCommon::InputSubsystem* input_subsystem,
@@ -120,6 +120,23 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
 ConfigureDialog::~ConfigureDialog() = default;
 
 void ConfigureDialog::SetConfiguration() {}
+
+void ConfigureDialog::OpenPlayerTab(int player) {
+    QWidget* tab = input_tab->PlayerTab(player);
+    if (!tab) {
+        return;
+    }
+    // Controls is the page whose tabs are the input tab's
+    for (int row = 0; row < ui->selectorList->count(); ++row) {
+        const auto tabs =
+            qvariant_cast<QList<QWidget*>>(ui->selectorList->item(row)->data(Qt::UserRole));
+        if (tabs.contains(tab)) {
+            ui->selectorList->setCurrentRow(row);
+            ui->tabWidget->setCurrentWidget(tab);
+            return;
+        }
+    }
+}
 
 void ConfigureDialog::ApplyConfiguration() {
     general_tab->ApplyConfiguration();

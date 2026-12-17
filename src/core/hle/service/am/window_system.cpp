@@ -6,7 +6,6 @@
 
 #include <utility>
 
-#include "common/settings.h"
 #include "core/core.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/am/am_results.h"
@@ -15,6 +14,8 @@
 #include "core/hle/service/am/event_observer.h"
 #include "core/hle/service/am/process_creation.h"
 #include "core/hle/service/am/window_system.h"
+
+import common.settings;
 
 namespace Service::AM {
 
@@ -406,6 +407,9 @@ bool WindowSystem::RestartAppletProcessLocked(Applet* applet) {
     applet->launch_reason.flag = 1;
 
     m_event_observer->TrackAppletProcess(*applet);
+
+    // The application process must not keep pointing at the terminated process.
+    this->UpdateCurrentApplicationLocked();
     return true;
 }
 

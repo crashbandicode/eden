@@ -8,16 +8,14 @@
 
 #include <memory>
 
-#include "common/bit_field.h"
-#include "common/common_types.h"
-#include "core/hle/service/nvdrv/nvdata.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/host.h"
 #include "video_core/rasterizer_download_area.h"
 
-namespace Core {
-class System;
-} // namespace Core
+import common.bit;
+import common.types;
+import common.nvnflinger;
 
 namespace VideoCore {
 class RendererBase;
@@ -137,7 +135,7 @@ class MemoryManager;
 
 class GPU final {
 public:
-    explicit GPU(Core::System& system, bool is_async, bool use_nvdec);
+    explicit GPU(VideoCore::Host& system, bool is_async, bool use_nvdec);
     ~GPU();
 
     /// Binds a renderer to the GPU.
@@ -157,6 +155,9 @@ public:
     void BindChannel(s32 channel_id);
 
     void ReleaseChannel(Control::ChannelState& to_release);
+
+    /// Releases a channel the guest closed (GPU thread only, see ReleaseChannel)
+    void ReleaseChannelOnGPUThread(s32 channel_id);
 
     void InitAddressSpace(Tegra::MemoryManager& memory_manager);
 
@@ -248,11 +249,14 @@ public:
     void FlushRegion(DAddr addr, u64 size);
 
     /// Notify rasterizer that any caches of the specified region should be invalidated
-    void InvalidateRegion(DAddr addr, u64 size, bool preserve_gpu_writes = false);
+    void InvalidateRegion(DAddr addr, u64 size);
 
     /// Notify rasterizer that CPU is trying to write this area. It returns true if the area is
     /// sensible, false otherwise, addr and size must be a valid combination
     bool OnCPUWrite(DAddr addr, u64 size);
+
+    /// Check whether this range still has GPU writes that must be flushed to CPU memory.
+    bool MustFlushRegion(DAddr addr, u64 size);
 
     /// Notify rasterizer that any caches of the specified region should be flushed and invalidated
     void FlushAndInvalidateRegion(DAddr addr, u64 size);

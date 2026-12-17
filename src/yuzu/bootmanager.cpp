@@ -6,13 +6,13 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include "hid_core/hid_core.h"
 
 #ifdef HAS_OPENGL
 #include <glad/glad.h>
 #endif
 
 #include <QtCore/qglobal.h>
-#include "common/settings_enums.h"
 
 #include "qt_common/config/uisettings.h"
 #include "qt_common/abstract/frontend.h"
@@ -47,13 +47,9 @@
 #include <QOpenGLContext>
 #endif
 
-#include "common/scm_rev.h"
-#include "common/settings.h"
-#include "common/settings_input.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
-#include "core/frontend/framebuffer_layout.h"
-#include "core/frontend/graphics_context.h"
+
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/drivers/tas_input.h"
@@ -67,6 +63,10 @@
 
 #include "qt_common/render/context.h"
 #include "qt_common/render/emu_thread.h"
+
+import common.settings;
+import common.scm;
+import common.frontend;
 
 class QObject;
 class QPaintEngine;
@@ -131,7 +131,8 @@ GRenderWindow::GRenderWindow(MainWindow* parent,
     strict_context_required = QGuiApplication::platformName() == QStringLiteral("wayland") ||
                               QGuiApplication::platformName() == QStringLiteral("wayland-egl");
 
-    connect(this, &GRenderWindow::FirstFrameDisplayed, parent, &MainWindow::OnLoadComplete);
+    connect(this, &GRenderWindow::FirstFrameDisplayed, parent, &MainWindow::OnLoadComplete,
+            Qt::QueuedConnection);
     connect(this, &GRenderWindow::ExecuteProgramSignal, parent, &MainWindow::OnExecuteProgram,
             Qt::QueuedConnection);
     connect(this, &GRenderWindow::ExitSignal, parent, &MainWindow::OnExit, Qt::QueuedConnection);
@@ -154,6 +155,9 @@ void GRenderWindow::Exit() {
 }
 
 GRenderWindow::~GRenderWindow() {
+    if (QtCommon::system)
+        QtCommon::system->HIDCore().UnloadInputDevices();
+
     input_subsystem->Shutdown();
 }
 
@@ -187,11 +191,6 @@ bool GRenderWindow::IsShown() const {
     return !isMinimized();
 }
 
-// On Qt 5.0+, this correctly gets the size of the framebuffer (pixels).
-//
-// Older versions get the window size (density independent pixels),
-// and hence, do not support DPI scaling ("retina" displays).
-// The result will be a viewport that is smaller than the extent of the window.
 void GRenderWindow::OnFramebufferSizeChanged() {
     // Screen changes potentially incur a change in screen DPI, hence we should update the
     // framebuffer size

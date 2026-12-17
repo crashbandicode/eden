@@ -4,15 +4,18 @@
 // SPDX-FileCopyrightText: 2014 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <fmt/ranges.h>
+#include <format>
 #include <libusb.h>
+#include <cmath>
 
 #include "common/logging.h"
-#include "common/param_package.h"
-#include "common/polyfill_thread.h"
-#include "common/settings_input.h"
-#include "common/thread.h"
+
 #include "input_common/drivers/gc_adapter.h"
+
+import common;
+import common.thread;
+import common.uuid;
+import common.settings;
 
 namespace InputCommon {
 
@@ -407,7 +410,7 @@ std::vector<Common::ParamPackage> GCAdapter::GetInputDevices() const {
         }
         Common::ParamPackage identifier{};
         identifier.Set("engine", GetEngineName());
-        identifier.Set("display", fmt::format("Gamecube Controller {}", port + 1));
+        identifier.Set("display", std::format("Gamecube Controller {}", port + 1));
         identifier.Set("port", static_cast<int>(port));
         devices.emplace_back(identifier);
     }

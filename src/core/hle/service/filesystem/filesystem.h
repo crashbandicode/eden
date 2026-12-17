@@ -8,11 +8,12 @@
 
 #include <memory>
 #include <mutex>
-#include "common/common_types.h"
 #include "core/file_sys/fs_directory.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/vfs/vfs.h"
-#include "core/hle/result.h"
+#include "common/result.h"
+
+import common.types;
 
 namespace Core {
 class System;
@@ -129,6 +130,8 @@ public:
 
     void InitTempStorage();
 
+    void SetSDMCSessionOverlay(const FileSys::VirtualFile& rom);
+
     void Reset();
 
 private:
@@ -144,6 +147,7 @@ private:
     std::map<ProcessId, Registration> registrations;
 
     std::unique_ptr<FileSys::SDMCFactory> sdmc_factory;
+    FileSys::VirtualDir session_sdmc;
     std::unique_ptr<FileSys::BISFactory> bis_factory;
 
     std::unique_ptr<FileSys::ExternalContentProvider> external_provider;

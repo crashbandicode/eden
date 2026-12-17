@@ -7,7 +7,7 @@
 
 #include <utility>
 
-#include <fmt/ranges.h>
+#include <format>
 #include "core/core.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -28,7 +28,7 @@
 #include "core/hle/service/nvdrv/nvmemp.h"
 #include "core/hle/service/nvnflinger/nvnflinger.h"
 #include "core/hle/service/server_manager.h"
-#include "frontend_common/firmware_manager.h"
+#include "core/hle/service/set/system_settings_server.h"
 #include "video_core/gpu.h"
 
 namespace Service::Nvidia {
@@ -50,61 +50,55 @@ class NVGEM_C final : public ServiceFramework<NVGEM_C> {
 public:
     explicit NVGEM_C(Core::System& system_)
         : ServiceFramework{system_, "nvgem:c"}
-    {}
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override {
-        return HandlerTableGenerateWithFind(key, functions);
+    {
+        static const FunctionInfo functions[] = {
+            {0, nullptr, "Initialize"},
+            {1, nullptr, "GetEventHandle"},
+            {2, nullptr, "ControlNotification"},
+            {3, nullptr, "SetNotificationPerm"},
+            {4, nullptr, "SetCoreDumpPerm"},
+            {5, nullptr, "GetAruid"},
+            {6, nullptr, "Reset"},
+            {7, nullptr, "GetAruid2"},
+        };
+        RegisterHandlers(functions);
     }
-    inline static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, nullptr, "Initialize"},
-        FunctionInfo{1, nullptr, "GetEventHandle"},
-        FunctionInfo{2, nullptr, "ControlNotification"},
-        FunctionInfo{3, nullptr, "SetNotificationPerm"},
-        FunctionInfo{4, nullptr, "SetCoreDumpPerm"},
-        FunctionInfo{5, nullptr, "GetAruid"},
-        FunctionInfo{6, nullptr, "Reset"},
-        FunctionInfo{7, nullptr, "GetAruid2"}
-    });
 };
 
 class NVGEM_CD final : public ServiceFramework<NVGEM_CD> {
 public:
     explicit NVGEM_CD(Core::System& system_)
         : ServiceFramework{system_, "nvgem:cd"}
-    {}
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override {
-        return HandlerTableGenerateWithFind(key, functions);
+    {
+        static const FunctionInfo functions[] = {
+            {0, nullptr, "Initialize"},
+            {1, nullptr, "GetAruid"},
+            {2, nullptr, "ReadNextBlock"},
+            {3, nullptr, "GetNextBlockSize"},
+            {4, nullptr, "ReadNextBlock2"},
+        };
+        RegisterHandlers(functions);
     }
-    inline static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, nullptr, "Initialize"},
-        FunctionInfo{1, nullptr, "GetAruid"},
-        FunctionInfo{2, nullptr, "ReadNextBlock"},
-        FunctionInfo{3, nullptr, "GetNextBlockSize"},
-        FunctionInfo{4, nullptr, "ReadNextBlock2"}
-    });
 };
 
 class NVDBG_D final : public ServiceFramework<NVDBG_D> {
 public:
     explicit NVDBG_D(Core::System& system_)
         : ServiceFramework{system_, "nvdbg:d"}
-    {}
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override {
-        return HandlerTableGenerateWithFind(key, functions);
+    {
+        static const FunctionInfo functions[] = {
+            {0, nullptr, "Open"},
+            {1, nullptr, "Ioctl"},
+            {2, nullptr, "Close"},
+            {4, nullptr, "QueryEvent"},
+            {9, nullptr, "DumpStatus"},
+            {10, nullptr, "InitializeDevtools"},
+            {11, nullptr, "Ioctl2"},
+            {12, nullptr, "Ioctl3"},
+            {13, nullptr, "SetConfiguration"},
+        };
+        RegisterHandlers(functions);
     }
-    inline static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, nullptr, "Open"},
-        FunctionInfo{1, nullptr, "Ioctl"},
-        FunctionInfo{2, nullptr, "Close"},
-        FunctionInfo{4, nullptr, "QueryEvent"},
-        FunctionInfo{9, nullptr, "DumpStatus"},
-        FunctionInfo{10, nullptr, "InitializeDevtools"},
-        FunctionInfo{11, nullptr, "Ioctl2"},
-        FunctionInfo{12, nullptr, "Ioctl3"},
-        FunctionInfo{13, nullptr, "SetConfiguration"}
-    });
 };
 
 void LoopProcess(Core::System& system) {
@@ -123,7 +117,7 @@ void LoopProcess(Core::System& system) {
     server_manager->RegisterNamedService("nvgem:c", std::make_shared<NVGEM_C>(system));
     server_manager->RegisterNamedService("nvgem:cd", std::make_shared<NVGEM_CD>(system));
     // +10.0.0
-    if (FirmwareManager::GetFirmwareVersion(system).first.major >= 10) {
+    if (Service::Set::GetInstalledFirmwareVersion(system).first.major >= 10) {
         server_manager->RegisterNamedService("nvdbg:d", std::make_shared<NVDBG_D>(system));
     }
     ServerManager::RunServer(std::move(server_manager));

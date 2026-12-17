@@ -14,8 +14,6 @@
 #include <type_traits>
 #include <vector>
 
-#include "common/common_funcs.h"
-#include "common/common_types.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/vfs/vfs_types.h"
 
@@ -24,6 +22,9 @@
 #undef MoveFile
 #undef DeleteFile
 #undef CreateDirectory
+
+import common;
+import common.types;
 
 namespace FileSys {
 
@@ -37,11 +38,8 @@ enum class VfsEntryType {
 // A class representing an abstract filesystem. A default implementation given the root VirtualDir
 // is provided for convenience, but if the Vfs implementation has any additional state or
 // functionality, they will need to override.
-class VfsFilesystem {
+class VfsFilesystem : Common::NonCopyable, Common::NonMoveable{
 public:
-    YUZU_NON_COPYABLE(VfsFilesystem);
-    YUZU_NON_MOVEABLE(VfsFilesystem);
-
     explicit VfsFilesystem(VirtualDir root);
     virtual ~VfsFilesystem();
 
@@ -88,11 +86,8 @@ protected:
 };
 
 // A class representing a file in an abstract filesystem.
-class VfsFile {
+class VfsFile : Common::NonCopyable, Common::NonMoveable {
 public:
-    YUZU_NON_COPYABLE(VfsFile);
-    YUZU_NON_MOVEABLE(VfsFile);
-
     VfsFile() = default;
     virtual ~VfsFile();
 
@@ -104,6 +99,8 @@ public:
     virtual std::size_t GetSize() const = 0;
     // Resizes the file to new_size. Returns whether or not the operation was successful.
     virtual bool Resize(std::size_t new_size) = 0;
+    // Flushes buffered writes. Implementations without buffering need no action.
+    virtual bool Flush();
     // Gets a pointer to the directory containing this file, returning nullptr if there is none.
     virtual VirtualDir GetContainingDirectory() const = 0;
 
@@ -111,6 +108,9 @@ public:
     virtual bool IsWritable() const = 0;
     // Returns whether or not the file can be read from.
     virtual bool IsReadable() const = 0;
+
+    // Returns true if this file serves NCA body data that is already decrypted (e.g. NCZ).
+    virtual bool HasDecryptedSections() const { return false; }
 
     // The primary method of reading from the file. Reads length bytes into data starting at offset
     // into file. Returns number of bytes successfully read.
@@ -191,11 +191,8 @@ public:
 };
 
 // A class representing a directory in an abstract filesystem.
-class VfsDirectory {
+class VfsDirectory : Common::NonCopyable, Common::NonMoveable {
 public:
-    YUZU_NON_COPYABLE(VfsDirectory);
-    YUZU_NON_MOVEABLE(VfsDirectory);
-
     VfsDirectory() = default;
     virtual ~VfsDirectory();
 
@@ -225,6 +222,12 @@ public:
     // Returns the directory with name matching name. Returns nullptr if directory doesn't have a
     // directory with name.
     virtual VirtualDir GetSubdirectory(std::string_view name) const;
+
+    // Whether a backing entry is a symbolic link (or an unsafe host reparse point).
+    virtual bool IsSymlink(std::string_view name) const;
+
+    // Canonical host backing identity, when available, for detecting overlapping trees.
+    virtual std::optional<std::string> GetCanonicalHostPath() const;
 
     // Returns whether or not the directory can be written to.
     virtual bool IsWritable() const = 0;
@@ -282,6 +285,15 @@ public:
 
     // Returns whether or not this directory was renamed to name.
     virtual bool Rename(std::string_view name) = 0;
+
+    // Atomically moves an entry within this tree. File replacement is supported where possible.
+    // Failure must leave both names unchanged. The default supports same-directory moves only.
+    virtual bool RenameFile(std::string_view src, std::string_view dest);
+    virtual bool RenameDirectory(std::string_view src, std::string_view dest);
+
+    // A virtual tree may need to handle filesystem renames before the service's legacy fallback.
+    virtual std::optional<bool> RenameEntry(std::string_view src, std::string_view dest,
+                                          VfsEntryType type);
 
     // Returns whether or not the file with name src was successfully copied to a new file with name
     // dest.

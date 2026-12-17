@@ -1,15 +1,18 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/demangle.h"
+#include <format>
+
 #include "core/arm/debug.h"
 #include "core/arm/symbols.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/memory.h"
+
+import common;
 
 namespace Core {
 
@@ -208,7 +211,7 @@ std::string GetThreadState(const Kernel::KThread* thread) {
     case Kernel::ThreadState::Initialized:
         return "Initialized";
     case Kernel::ThreadState::Waiting:
-        return fmt::format("Waiting ({})", GetThreadWaitReason(thread));
+        return std::format("Waiting ({})", GetThreadWaitReason(thread));
     case Kernel::ThreadState::Runnable:
         return "Runnable";
     case Kernel::ThreadState::Terminated:

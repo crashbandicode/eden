@@ -21,9 +21,6 @@
 #include <unistd.h>
 #endif
 
-#include "common/fs/path_util.h"
-#include "common/settings.h"
-#include "common/uuid.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/internal_network/nso_lan.h"
 #ifdef _WIN32
@@ -31,6 +28,10 @@
 #endif
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_common.h"
+
+import common.settings;
+import common.fs;
+import common.uuid;
 
 namespace LanOnline {
 namespace {

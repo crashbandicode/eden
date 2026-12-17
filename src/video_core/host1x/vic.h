@@ -9,10 +9,12 @@
 #include <memory>
 #include <type_traits>
 
-#include "common/common_types.h"
-#include "common/scratch_buffer.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/host1x/ffmpeg.h"
+
+import common;
+import common.memory;
+import common.types;
 
 namespace Tegra::Host1x {
 class Host1x;
@@ -114,7 +116,7 @@ struct Offset {
 private:
     u32 offset;
 };
-static_assert(std::is_trivial_v<Offset>, "Offset must be trivial");
+static_assert(std::is_trivially_default_constructible_v<Offset> && std::is_trivially_copyable_v<Offset>, "Offset must be trivial");
 static_assert(sizeof(Offset) == 0x4, "Offset has the wrong size!");
 
 struct PlaneOffsets {

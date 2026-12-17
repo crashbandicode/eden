@@ -6,12 +6,14 @@
 
 #pragma once
 
-#include "common/container/unordered_map.h"
 
-#include "common/uuid.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/olsc/stopper_object.h"
 #include "core/hle/service/service.h"
+
+import common;
+import common.uuid;
+import common.container;
 
 namespace Service::OLSC {
 
@@ -37,8 +39,6 @@ private:
     Result StopAutonomyTaskExecution(Out<SharedPointer<IStopperObject>> out_stopper);
 
     Result GetAutonomyTaskStatus(Out<u8> out_status, Common::UUID user_id);
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
 
     // Internal in-memory state to back the above APIs
     struct AppKey {

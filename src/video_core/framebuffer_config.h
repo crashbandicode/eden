@@ -9,12 +9,9 @@
 #include <span>
 #include <vector>
 
-#include "common/common_types.h"
-#include "common/math_util.h"
-#include "core/hle/service/nvnflinger/buffer_transform_flags.h"
-#include "core/hle/service/nvnflinger/hwc_layer.h"
-#include "core/hle/service/nvnflinger/pixel_format.h"
-#include "core/hle/service/nvnflinger/ui/fence.h"
+import common.types;
+import common;
+import common.nvnflinger;
 
 namespace Tegra {
 

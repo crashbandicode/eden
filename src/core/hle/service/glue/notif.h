@@ -9,9 +9,11 @@
 #include <array>
 #include <vector>
 
-#include "common/uuid.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/service.h"
+
+import common;
+import common.uuid;
 
 namespace Core {
 class System;
@@ -101,7 +103,6 @@ private:
     Result DeleteAlarmSetting(AlarmSettingId alarm_setting_id);
     Result Initialize(ClientAppletResourceUserId aruid);
 
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
     NotificationServiceImpl impl;
 };
 
@@ -131,7 +132,6 @@ private:
         Out<NotificationPresentationSetting> out_notification_presentation_setting,
         NotificationChannel notification_channel);
 
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
     NotificationServiceImpl impl;
 };
 } // namespace Service::Glue

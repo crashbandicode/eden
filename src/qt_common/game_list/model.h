@@ -9,9 +9,10 @@
 #include <QStringList>
 #include <QVector>
 
-#include "common/common_types.h"
-#include "frontend_common/play_time_manager.h"
+#include "core/play_time_manager.h"
 #include "qt_common/config/uisettings.h"
+
+import common.types;
 
 namespace Core {
 class System;
@@ -65,6 +66,7 @@ public:
     QFileSystemWatcher* GetWatcher() const;
 
     void SetFlat(bool flat);
+    bool IsFlat() const;
 
 signals:
     void ShowList(bool show);

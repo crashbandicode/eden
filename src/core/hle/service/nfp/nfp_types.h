@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
@@ -8,11 +8,12 @@
 
 #include <array>
 
-#include "common/swap.h"
 #include "core/hle/service/mii/types/char_info.h"
 #include "core/hle/service/mii/types/store_data.h"
 #include "core/hle/service/mii/types/ver3_store_data.h"
 #include "core/hle/service/nfc/nfc_types.h"
+
+import common;
 
 namespace Service::NFP {
 static constexpr std::size_t amiibo_name_length = 0xA;

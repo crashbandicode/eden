@@ -11,27 +11,28 @@
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/decoder/a64.h"
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
+#include "dynarmic/interface/A64/config.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/terminal.h"
 
 namespace Dynarmic::A64 {
 
-void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
+void Translate(IR::Block& block, LocationDescriptor descriptor, A64::UserConfig const& conf,
+               bool check_tracepoints) {
     const bool single_step = descriptor.SingleStepping();
-    const auto is_tracepoint = std::move(options.is_tracepoint);
-    TranslatorVisitor visitor{block, descriptor, std::move(options)};
+    TranslatorVisitor visitor{block, descriptor, conf};
 
     bool should_continue = true;
     do {
         const u64 pc = visitor.ir.current_location->PC();
-        if (const auto instruction = memory_read_code(pc)) {
-            if (!single_step && is_tracepoint && is_tracepoint(pc)) {
-                should_continue = visitor.RaiseException(Exception::Tracepoint);
-                // Include this address in the invalidation range, but do not
-                // charge a guest instruction that has not executed.
+        if (const auto instruction = conf.callbacks->MemoryReadCode(pc)) {
+            if (check_tracepoints && !single_step && conf.callbacks->IsTracepoint(pc)) {
+                visitor.RaiseException(Exception::Tracepoint);
+                // Invalidate the paused instruction with this block without charging its cycle.
                 visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
                 break;
-            } else if (auto decoder = Decode<TranslatorVisitor, bool>(visitor, *instruction)) {
+            }
+            if (auto decoder = Decode<TranslatorVisitor, bool>(visitor, *instruction)) {
                 should_continue = *decoder;
             } else {
                 should_continue = visitor.RaiseException(Exception::UnallocatedEncoding);

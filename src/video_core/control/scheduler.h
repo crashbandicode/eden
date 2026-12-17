@@ -8,9 +8,10 @@
 
 #include <memory>
 #include <mutex>
-#include "common/container/unordered_map.h"
 
 #include "video_core/dma_pusher.h"
+
+import common.container;
 
 namespace Tegra {
 
@@ -25,6 +26,8 @@ public:
     void Push(GPU& gpu, s32 channel, CommandList&& entries);
 
     void DeclareChannel(std::shared_ptr<ChannelState> new_channel);
+
+    void RemoveChannel(s32 channel);
 
 private:
     ::Common::unordered_map<s32, std::shared_ptr<ChannelState>> channels;

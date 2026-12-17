@@ -10,12 +10,12 @@
 #include <array>
 #include <type_traits>
 
-#include "common/bit_field.h"
 #include "common/common_funcs.h"
-#include "common/common_types.h"
-#include "common/point.h"
-#include "common/uuid.h"
-#include "common/vector_math.h"
+
+import common;
+import common.bit;
+import common.types;
+import common.endian;
 
 namespace Core::HID {
 
@@ -576,7 +576,8 @@ struct SixAxisSensorCalibrationParameter {
 };
 static_assert(sizeof(SixAxisSensorCalibrationParameter) == 0x744,
               "SixAxisSensorCalibrationParameter is an invalid size");
-static_assert(std::is_trivial_v<SixAxisSensorCalibrationParameter>,
+static_assert(std::is_trivially_default_constructible_v<SixAxisSensorCalibrationParameter> &&
+                  std::is_trivially_copyable_v<SixAxisSensorCalibrationParameter>,
               "SixAxisSensorCalibrationParameter must be trivial.");
 
 // This is nn::hid::SixAxisSensorIcInformation
@@ -592,7 +593,7 @@ struct SixAxisSensorIcInformation {
 };
 static_assert(sizeof(SixAxisSensorIcInformation) == 0xC8,
               "SixAxisSensorIcInformation is an invalid size");
-static_assert(std::is_trivial_v<SixAxisSensorIcInformation>,
+static_assert(std::is_trivially_default_constructible_v<SixAxisSensorIcInformation> && std::is_trivially_copyable_v<SixAxisSensorIcInformation>,
               "SixAxisSensorIcInformation must be trivial.");
 
 // This is nn::hid::SixAxisSensorAttribute

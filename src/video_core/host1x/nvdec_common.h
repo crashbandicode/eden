@@ -10,9 +10,10 @@
 #include <cstddef>
 #include <type_traits>
 
-#include "common/bit_field.h"
 #include "common/common_funcs.h"
-#include "common/common_types.h"
+
+import common.bit;
+import common.types;
 
 namespace Tegra::Host1x::NvdecCommon {
 
@@ -32,7 +33,7 @@ struct Offset {
 private:
     u64 offset;
 };
-static_assert(std::is_trivial_v<Offset>, "Offset must be trivial");
+static_assert(std::is_trivially_default_constructible_v<Offset> && std::is_trivially_copyable_v<Offset>, "Offset must be trivial");
 static_assert(sizeof(Offset) == 0x8, "Offset has the wrong size!");
 
 // NVDEC should use a 32-bit address space, but is mapped to 64-bit,

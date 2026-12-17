@@ -1,13 +1,14 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
 
-#include "common/common_types.h"
 #include <mutex>
 #include <optional>
 #include <string_view>
 #include <vector>
+
+import common.types;
 
 namespace Service::News {
 

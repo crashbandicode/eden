@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <ranges>
 #include "core/file_sys/card_image.h"
 #include "qt_common/util/content.h"
 #include "qt_common/util/game.h"
 
-#include "common/fs/fs.h"
 #include "core/hle/service/acc/profile_manager.h"
+#include "core/hle/service/set/system_settings_server.h"
 #include "frontend_common/content_manager.h"
 #include "frontend_common/data_manager.h"
 #include "frontend_common/firmware_manager.h"
@@ -20,6 +21,8 @@
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
+
+import common.fs;
 
 namespace QtCommon::Content {
 
@@ -158,19 +161,24 @@ void InstallFirmware(const QString& location, bool recursive) {
                                                            VerifyFirmwareCallback, true);
 
     if (results.size() > 0) {
-        const auto failed_names =
-            QString::fromStdString(fmt::format("{}", fmt::join(results, "\n")));
+        std::string failed_names;
+        for (const auto& r : results) {
+            if (!failed_names.empty()) {
+                failed_names += '\n';
+            }
+            failed_names += r;
+        }
         progress->close();
         QtCommon::Frontend::Critical(
             tr("Firmware integrity verification failed!"),
-            tr("Verification failed for the following files:\n\n%1").arg(failed_names));
+            tr("Verification failed for the following files:\n\n%1").arg(QString::fromStdString(failed_names)));
         return;
     }
 
     progress->close();
     QGuiApplication::processEvents();
 
-    const auto pair = FirmwareManager::GetFirmwareVersion(*system);
+    const auto pair = Service::Set::GetInstalledFirmwareVersion(*system);
     const auto firmware_data = pair.first;
     const std::string display_version(firmware_data.display_version.data());
 
@@ -281,11 +289,17 @@ void VerifyInstalledContents() {
         QtCommon::Frontend::Information(tr("Integrity verification succeeded!"),
                                         tr("The operation completed successfully."));
     } else {
-        const auto failed_names =
-            QString::fromStdString(fmt::format("{}", fmt::join(result, "\n")));
+        std::string failed_names;
+        for (const auto& r : result) {
+            if (!failed_names.empty()) {
+                failed_names += '\n';
+            }
+            failed_names += r;
+        }
+
         QtCommon::Frontend::Critical(
             tr("Integrity verification failed!"),
-            tr("Verification failed for the following files:\n\n%1").arg(failed_names));
+            tr("Verification failed for the following files:\n\n%1").arg(QString::fromStdString(failed_names)));
     }
 }
 

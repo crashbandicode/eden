@@ -16,6 +16,8 @@
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
 
+import common.uuid;
+
 namespace Core {
 class System;
 }
@@ -64,8 +66,6 @@ private:
     void CheckAndSetupServicesSAndP();
     void SetupSAndP();
     Result GetStaticService(OutInterface<StaticService> out_service, StaticServiceSetupInfo setup_info, const char* name);
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
 
     std::shared_ptr<TimeManager> m_time;
     ServerManager& m_server_manager;

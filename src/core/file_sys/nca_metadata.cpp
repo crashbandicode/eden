@@ -5,11 +5,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstring>
-#include "common/common_types.h"
+#include <algorithm>
+
 #include "common/logging.h"
-#include "common/swap.h"
 #include "core/file_sys/nca_metadata.h"
 #include "core/file_sys/vfs/vfs.h"
+
+import common.types;
+import common;
 
 namespace FileSys {
 
@@ -35,6 +38,7 @@ CNMT::CNMT(VirtualFile file) {
     for (u16 i = 0; i < header.number_meta_entries; ++i) {
         auto& next = meta_records.emplace_back(MetaRecord{});
         if (file->ReadObject(&next, sizeof(CNMTHeader) + i * sizeof(MetaRecord) +
+                                        header.number_content_entries * sizeof(ContentRecord) +
                                         header.table_offset) != sizeof(MetaRecord)) {
             meta_records.erase(meta_records.end() - 1);
         }
@@ -64,6 +68,10 @@ TitleType CNMT::GetType() const {
     return header.type;
 }
 
+ContentMetaPlatform CNMT::GetPlatform() const {
+    return ContentMetaPlatform(header.reserved);
+}
+
 const std::vector<ContentRecord>& CNMT::GetContentRecords() const {
     return content_records;
 }
@@ -73,9 +81,13 @@ const std::vector<MetaRecord>& CNMT::GetMetaRecords() const {
 }
 
 bool CNMT::UnionRecords(const CNMT& other) {
+    if (GetPlatform() != other.GetPlatform()) {
+        return false;
+    }
+
     bool change = false;
     for (const auto& rec : other.content_records) {
-        const auto iter = std::find_if(content_records.begin(), content_records.end(),
+        const auto iter = std::ranges::find_if(content_records,
                                        [&rec](const ContentRecord& r) {
                                            return r.nca_id == rec.nca_id && r.type == rec.type;
                                        });

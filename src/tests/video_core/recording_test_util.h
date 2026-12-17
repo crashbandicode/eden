@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/common_types.h"
+import common.types;
 #include "video_core/recording/session.h"
 
 namespace RecordingTest {

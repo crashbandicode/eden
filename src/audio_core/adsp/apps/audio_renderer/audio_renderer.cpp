@@ -10,15 +10,15 @@
 #include "audio_core/adsp/apps/audio_renderer/audio_renderer.h"
 #include "audio_core/audio_core.h"
 #include "audio_core/common/common.h"
+#include "audio_core/host.h"
 #include "audio_core/sink/sink.h"
 #include "common/logging.h"
-#include "common/thread.h"
-#include "core/core.h"
-#include "core/core_timing.h"
+
+import common.thread;
 
 namespace AudioCore::ADSP::AudioRenderer {
 
-AudioRenderer::AudioRenderer(Core::System& system_, Sink::Sink& sink_)
+AudioRenderer::AudioRenderer(Host& system_, Sink::Sink& sink_)
     : system{system_}, sink{sink_} {}
 
 AudioRenderer::~AudioRenderer() {
@@ -65,7 +65,7 @@ void AudioRenderer::Stop() {
 }
 
 void AudioRenderer::Signal() {
-    signalled_tick = system.CoreTiming().GetGlobalTimeNs().count();
+    signalled_tick = system.GlobalTimeNs().count();
     Send(Direction::DSP, Message::Render);
 }
 
@@ -122,7 +122,7 @@ u64 AudioRenderer::GetRenderingStartTick(s32 session_id) const noexcept {
 void AudioRenderer::CreateSinkStreams() {
     u32 channels{sink.GetDeviceChannels()};
     for (u32 i = 0; i < MaxRendererSessions; i++) {
-        std::string name{fmt::format("ADSP_RenderStream-{}", i)};
+        std::string name{std::format("ADSP_RenderStream-{}", i)};
         streams[i] =
             sink.AcquireSinkStream(system, channels, name, ::AudioCore::Sink::StreamType::Render);
         streams[i]->SetRingSize(4);
@@ -161,7 +161,7 @@ void AudioRenderer::Main(std::stop_token stop_token) {
             }
             std::array<bool, MaxRendererSessions> buffers_reset{};
             std::array<u64, MaxRendererSessions> render_times_taken{};
-            const auto start_time{system.CoreTiming().GetGlobalTimeUs().count()};
+            const auto start_time{system.GlobalTimeUs().count()};
 
             for (u32 index = 0; index < MaxRendererSessions; index++) {
                 auto& command_buffer{command_buffers[index]};
@@ -204,7 +204,7 @@ void AudioRenderer::Main(std::stop_token stop_token) {
                             command_list_processor.Process(index) - start_time;
                     }
 
-                    const auto end_time{system.CoreTiming().GetGlobalTimeUs().count()};
+                    const auto end_time{system.GlobalTimeUs().count()};
 
                     command_buffer.remaining_command_count =
                         command_list_processor.GetRemainingCommandCount();

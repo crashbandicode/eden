@@ -7,11 +7,8 @@
 # Enable modules to include each other's files
 include_directories(.)
 
-# Dynarmic
-if ((ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64) AND NOT YUZU_STATIC_ROOM)
-    add_subdirectory(dynarmic)
-    add_library(dynarmic::dynarmic ALIAS dynarmic)
-endif()
+# Stuff in here may or may not use modules.
+set(CMAKE_CXX_SCAN_FOR_MODULES ON)
 
 # CMake seems to only define _DEBUG on Windows
 set_property(DIRECTORY APPEND PROPERTY
@@ -54,7 +51,7 @@ if (NOT BUILD_ID)
     endif()
 endif()
 
-add_compile_definitions(BUILD_ID="${BUILD_ID}")
+add_compile_definitions(EDEN_BUILD_ID="${BUILD_ID}")
 
 # Set compilation flags
 if (MSVC AND NOT CXX_CLANG)
@@ -91,7 +88,6 @@ if (MSVC AND NOT CXX_CLANG)
         /Zo
         /permissive-
         /EHsc
-        /std:c++20
         /utf-8
         /volatile:iso
         /Zc:externConstexpr
@@ -153,6 +149,8 @@ else()
             $<$<COMPILE_LANGUAGE:C,CXX>:-pipe>
             # Disable RTTI (C++ only)
             $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+    else()
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/GR->)
     endif()
 
     if (ENABLE_WERROR)
@@ -169,22 +167,28 @@ else()
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wmissing-declarations>
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wshadow>
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wunused>
-            # Some compilers could particularly misbehave :)
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-error-all>)
     endif()
+
     add_compile_options(
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-attributes>
-        $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-invalid-offsetof>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wno-invalid-offsetof>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-parameter>
-        $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>)
+        $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>
+        $<$<CXX_COMPILER_ID:GNU>:-Wno-psabi>)
 
     if (CXX_CLANG OR CXX_ICC OR CXX_APPLE) # Clang, AppleClang, or Intel C++
         if (NOT MSVC)
             add_compile_options(
                 $<$<COMPILE_LANGUAGE:C,CXX>:-Wshadow-uncaptured-local>
                 $<$<COMPILE_LANGUAGE:C,CXX>:-Wimplicit-fallthrough>
-                $<$<COMPILE_LANGUAGE:C,CXX>:-Wtype-limits>)
+                $<$<COMPILE_LANGUAGE:C,CXX>:-Wtype-limits>
+
+                # Fixes an ICE in qt_common due to Qt passing thise flag everywhere
+                # and Generates conflicting module maps
+                $<$<COMPILE_LANGUAGE:C,CXX>:-fno-direct-access-external-data>)
         endif()
+
         add_compile_options(
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-braced-scalar-init>
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-private-field>
@@ -198,18 +202,36 @@ else()
         endif()
     endif()
 
-    if (APPLE AND CXX_CLANG)
-        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-stdlib=libc++>)
+    if (APPLE AND CXX_CLANG AND NOT CMAKE_CROSSCOMPILING)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>)
+    endif()
+
+    if ((APPLE OR MINGW) AND ENABLE_QT AND TARGET Qt6::Core)
+        # Qt forces these flags onto consumers so must match otherwise the compiler will poop
+        get_target_property(qt_core_compile_options Qt6::Core INTERFACE_COMPILE_OPTIONS)
+
+        if (qt_core_compile_options MATCHES "-ffunction-sections;-fdata-sections")
+            add_compile_options(
+                $<$<COMPILE_LANGUAGE:C,CXX>:-ffunction-sections>
+                $<$<COMPILE_LANGUAGE:C,CXX>:-fdata-sections>)
+        endif()
     endif()
 
     # GCC bugs
-    if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "11" AND CXX_GCC)
+    if (CXX_GCC)
         # These diagnostics would be great if they worked, but are just completely broken
         # and produce bogus errors on external libraries like fmt.
         add_compile_options(
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-array-bounds>
             $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-stringop-overread>
-            $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-stringop-overflow>)
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-stringop-overflow>
+            # Particularly bugged on GCC 16
+            $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-maybe-uninitialized>)
+
+        if (ARCHITECTURE_x86_64)
+            # Same deal as earlier Clang ICE
+            add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mno-direct-extern-access>)
+        endif()
     endif()
 
     # Set file offset size to 64 bits.
@@ -248,7 +270,57 @@ else()
     endif()
 endif()
 
+# These externals need their compiler flags to match the rest of the world
+# C++20 modules are sad sometimes
+
+# Jacinth (json)
+AddJsonPackage(jacinth)
+
+# Hydrocarbon (http)
+AddJsonPackage(hydrocarbon)
+
+# Disable rtti, enable fwrapv, link POSIX threads
+macro(fix_modules target type)
+    if (MSVC)
+        set(flags /GR-)
+    else()
+        set(flags -fno-rtti -fwrapv)
+    endif()
+
+    target_link_libraries(${target} ${type} Threads::Threads)
+
+    # apply to imported modules
+    if (type STREQUAL INTERFACE)
+        set_property(TARGET ${target} PROPERTY
+            IMPORTED_CXX_MODULES_COMPILE_OPTIONS ${flags})
+    else()
+        # apply to compile target
+        target_compile_options(${target} ${type} ${flags})
+    endif()
+endmacro()
+
+# enable POSIX threads
+if (jacinth_ADDED)
+    fix_modules(jacinth PRIVATE)
+else()
+    fix_modules(jacinth::jacinth INTERFACE)
+endif()
+
+# ditto, hydrocarbon
+if (hydrocarbon_ADDED)
+    fix_modules(hydrocarbon PRIVATE)
+else()
+    fix_modules(hydro::carbon INTERFACE)
+endif()
+
 add_subdirectory(common)
+
+# Dynarmic
+if ((ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64) AND NOT YUZU_STATIC_ROOM)
+    add_subdirectory(dynarmic SYSTEM)
+    add_library(dynarmic::dynarmic ALIAS dynarmic)
+endif()
+
 add_subdirectory(network)
 
 if (YUZU_ROOM)

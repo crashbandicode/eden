@@ -6,12 +6,14 @@
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
-#include "common/string_util.h"
+
 #include "core/file_sys/vfs/vfs_types.h"
 #include "core/hle/service/bcat/bcat_result.h"
 #include "core/hle/service/bcat/bcat_util.h"
 #include "core/hle/service/bcat/delivery_cache_directory_service.h"
 #include "core/hle/service/cmif_serialization.h"
+
+import common;
 
 namespace Service::BCAT {
 
@@ -27,18 +29,18 @@ static BcatDigest DigestFile(const FileSys::VirtualFile& file) {
     return out;
 }
 
-std::optional<ServiceFrameworkBase::FunctionInfoBase> IDeliveryCacheDirectoryService::FindRequest(u32 key) {
-    static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, D<&IDeliveryCacheDirectoryService::Open>, "Open"},
-        FunctionInfo{1, D<&IDeliveryCacheDirectoryService::Read>, "Read"},
-        FunctionInfo{2, D<&IDeliveryCacheDirectoryService::GetCount>, "GetCount"}
-    });
-    return HandlerTableGenerateWithFind(key, functions);
-}
-
 IDeliveryCacheDirectoryService::IDeliveryCacheDirectoryService(Core::System& system_,
                                                                FileSys::VirtualDir root_)
     : ServiceFramework{system_, "IDeliveryCacheDirectoryService"}, root(std::move(root_)) {
+    // clang-format off
+    static const FunctionInfo functions[] = {
+        {0, D<&IDeliveryCacheDirectoryService::Open>, "Open"},
+        {1, D<&IDeliveryCacheDirectoryService::Read>, "Read"},
+        {2, D<&IDeliveryCacheDirectoryService::GetCount>, "GetCount"},
+    };
+    // clang-format on
+
+    RegisterHandlers(functions);
 }
 
 IDeliveryCacheDirectoryService::~IDeliveryCacheDirectoryService() = default;

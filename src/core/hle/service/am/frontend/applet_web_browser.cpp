@@ -6,12 +6,7 @@
 
 #include "applet_web_browser_types.h"
 #include "common/assert.h"
-#include "common/fs/file.h"
-#include "common/fs/fs.h"
-#include "common/fs/path_util.h"
 #include "common/logging.h"
-#include "common/settings.h"
-#include "common/string_util.h"
 #include "core/core.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/fs_filesystem.h"
@@ -22,13 +17,17 @@
 #include "core/file_sys/system_archive/system_archive.h"
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/frontend/applets/web_browser.h"
-#include "core/hle/result.h"
+#include "common/result.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/am/frontend/applet_web_browser.h"
 #include "core/hle/service/am/service/storage.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/ns/platform_service_manager.h"
 #include "core/loader/loader.h"
+
+import common.fs;
+import common;
+import common.settings;
 
 namespace Service::AM::Frontend {
 
@@ -528,11 +527,11 @@ void WebBrowser::InitializeOffline() {
     };
 
     offline_cache_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) /
-                        fmt::format("offline_web_applet_{}/{:016X}",
+                        std::format("offline_web_applet_{}/{:016X}",
                                     RESOURCE_TYPES[static_cast<u32>(document_kind) - 1], title_id);
 
     offline_document = Common::FS::ConcatPathSafe(
-        offline_cache_dir, fmt::format("{}/{}", additional_paths, document_path));
+        offline_cache_dir, std::format("{}/{}", additional_paths, document_path));
 }
 
 void WebBrowser::InitializeShare() {}

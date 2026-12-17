@@ -8,17 +8,19 @@
 #include <utility>
 #include <vector>
 
-#include <fmt/ranges.h>
+#include <format>
 
-#include "common/alignment.h"
 #include "common/assert.h"
-#include "common/bit_util.h"
-#include "common/common_types.h"
-#include "common/literals.h"
+
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+
+import common.alignment;
+import common.bit;
+import common.types;
+import common;
 
 namespace Vulkan {
 namespace {
@@ -225,7 +227,7 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
     vk::Buffer buffer = memory_allocator.CreateBuffer(buffer_ci, usage);
     if (device.HasDebuggingToolAttached()) {
         ++buffer_index;
-        buffer.SetObjectNameEXT(fmt::format("Staging Buffer {}", buffer_index).c_str());
+        buffer.SetObjectNameEXT(std::format("Staging Buffer {}", buffer_index).c_str());
     }
     const std::span<u8> mapped_span = buffer.Mapped();
     const VkDeviceAddress buffer_address =

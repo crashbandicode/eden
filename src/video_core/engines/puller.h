@@ -9,14 +9,11 @@
 #include <array>
 #include <cstddef>
 #include <vector>
-#include "common/bit_field.h"
 #include "common/common_funcs.h"
-#include "common/common_types.h"
 #include "video_core/engines/engine_interface.h"
 
-namespace Core {
-class System;
-}
+import common.bit;
+import common.types;
 
 namespace Tegra {
 class MemoryManager;

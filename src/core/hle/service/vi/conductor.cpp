@@ -7,8 +7,6 @@
 #include <algorithm>
 
 #include "common/adpf.h"
-#include "common/settings.h"
-#include "common/thread.h"
 #include "core/core.h"
 #include "core/debugger/guest_trace.h"
 #include "core/core_timing.h"
@@ -16,6 +14,9 @@
 #include "core/hle/service/vi/container.h"
 #include "core/hle/service/vi/display_list.h"
 #include "core/hle/service/vi/vsync_manager.h"
+
+import common.thread;
+import common.settings;
 
 constexpr auto FrameNs = std::chrono::nanoseconds{1000000000 / 60};
 

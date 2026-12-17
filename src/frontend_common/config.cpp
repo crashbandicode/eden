@@ -6,21 +6,18 @@
 
 #include <algorithm>
 #include <array>
-#include "common/fs/fs.h"
-#include "common/fs/path_util.h"
-#include "common/logging.h"
-#include "common/settings.h"
-#include "common/settings_common.h"
-#include "common/settings_enums.h"
-#include "config.h"
+#include <filesystem>
 
-#ifdef _WIN32
-#include "common/string_util.h"
-#endif
+#include "common/logging.h"
+#include "config.h"
 
 #include <boost/algorithm/string/replace.hpp>
 
 #include "common/assert.h"
+
+import common.fs;
+import common;
+import common.settings;
 
 namespace FS = Common::FS;
 
@@ -29,7 +26,7 @@ Config::Config(const ConfigType config_type)
 
 void Config::Initialize(const std::string& config_name) {
     const std::filesystem::path fs_config_loc = FS::GetEdenPath(FS::EdenPath::ConfigDir);
-    const auto config_file = fmt::format("{}.ini", config_name);
+    const auto config_file = std::format("{}.ini", config_name);
 
     switch (type) {
     case ConfigType::GlobalConfig:

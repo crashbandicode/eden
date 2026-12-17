@@ -8,11 +8,12 @@
 
 #include <boost/container/static_vector.hpp>
 
-#include "common/common_funcs.h"
-#include "common/common_types.h"
-#include "common/container/unordered_map.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+
+import common;
+import common.types;
+import common.container;
 
 namespace Vulkan {
 
@@ -39,14 +40,12 @@ struct MultiRangeRef {
     bool needs_gather{};
 };
 
-class MultiRangeBufferCache final {
+class MultiRangeBufferCache final : Common::NonCopyable {
 public:
     static constexpr VkDeviceSize DEFAULT_BLOCK_SIZE = 64 * 1024;
     static constexpr size_t MAX_RETIRED = 256;
 
     explicit MultiRangeBufferCache(const Device& device);
-
-    YUZU_NON_COPYABLE(MultiRangeBufferCache);
 
     [[nodiscard]] MultiRangeRef Get(const Device& device, Scheduler& scheduler,
                                     MemoryAllocator& memory_allocator, u64 key,

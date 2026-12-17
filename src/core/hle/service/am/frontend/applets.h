@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
@@ -9,9 +9,10 @@
 #include <memory>
 #include <queue>
 
-#include "common/swap.h"
 #include "core/hle/service/am/applet.h"
 #include "core/frontend/applets/net_connect.h"
+
+import common;
 
 union Result;
 

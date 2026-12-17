@@ -7,10 +7,7 @@
 #include <utility>
 
 #include "common/assert.h"
-#include "common/fs/fs.h"
-#include "common/fs/path_util.h"
 #include "common/logging.h"
-#include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/bis_factory.h"
 #include "core/file_sys/card_image.h"
@@ -31,6 +28,9 @@
 #include "core/hle/service/filesystem/save_data_controller.h"
 #include "core/hle/service/server_manager.h"
 #include "core/loader/loader.h"
+
+import common.fs;
+import common.settings;
 
 namespace Service::FileSystem {
 
@@ -118,7 +118,7 @@ Result VfsDirectoryServiceWrapper::CreateDirectory(const std::string& path_) con
     const auto components = Common::FS::SplitPathComponents(path);
     std::string relative_path;
     for (const auto& component : components) {
-        relative_path = Common::FS::SanitizePath(fmt::format("{}/{}", relative_path, component));
+        relative_path = Common::FS::SanitizePath(std::format("{}/{}", relative_path, component));
         auto new_dir = backing->CreateSubdirectory(relative_path);
         if (new_dir == nullptr) {
             // TODO(DarkLordZach): Find a better error code for this
@@ -181,6 +181,9 @@ Result VfsDirectoryServiceWrapper::CleanDirectoryRecursively(const std::string& 
 
 Result VfsDirectoryServiceWrapper::RenameFile(const std::string& src_path_,
                                               const std::string& dest_path_) const {
+    if (const auto renamed = backing->RenameEntry(src_path_, dest_path_, FileSys::VfsEntryType::File)) {
+        return *renamed ? ResultSuccess : ResultUnknown;
+    }
     std::string src_path(Common::FS::SanitizePath(src_path_));
     std::string dest_path(Common::FS::SanitizePath(dest_path_));
     auto src = backing->GetFileRelative(src_path);
@@ -224,6 +227,10 @@ Result VfsDirectoryServiceWrapper::RenameFile(const std::string& src_path_,
 
 Result VfsDirectoryServiceWrapper::RenameDirectory(const std::string& src_path_,
                                                    const std::string& dest_path_) const {
+    if (const auto renamed =
+            backing->RenameEntry(src_path_, dest_path_, FileSys::VfsEntryType::Directory)) {
+        return *renamed ? ResultSuccess : ResultUnknown;
+    }
     std::string src_path(Common::FS::SanitizePath(src_path_));
     std::string dest_path(Common::FS::SanitizePath(dest_path_));
     auto src = GetDirectoryRelativeWrapped(backing, src_path);
@@ -396,11 +403,11 @@ std::shared_ptr<FileSys::SaveDataFactory> FileSystemController::CreateSaveDataFa
 Result FileSystemController::OpenSDMC(FileSys::VirtualDir* out_sdmc) const {
     LOG_TRACE(Service_FS, "Opening SDMC");
 
-    if (sdmc_factory == nullptr) {
+    if (!session_sdmc && !sdmc_factory) {
         return FileSys::ResultPortSdCardNoDevice;
     }
 
-    auto sdmc = sdmc_factory->Open();
+    auto sdmc = session_sdmc ? session_sdmc : sdmc_factory->Open();
     if (sdmc == nullptr) {
         return FileSys::ResultPortSdCardNoDevice;
     }
@@ -797,6 +804,18 @@ void FileSystemController::InitTempStorage() {
 void FileSystemController::Reset() {
     std::scoped_lock lk{registration_lock};
     registrations.clear();
+    if (session_sdmc) {
+        LOG_DEBUG(Service_FS, "Released SDMC session overlay");
+        session_sdmc.reset();
+    }
+}
+
+void FileSystemController::SetSDMCSessionOverlay(const FileSys::VirtualFile& rom) {
+    session_sdmc.reset();
+    if (!sdmc_factory) {
+        CreateFactories(*system.GetFilesystem(), false);
+    }
+    session_sdmc = sdmc_factory->CreateSessionOverlay(rom);
 }
 
 void LoopProcess(Core::System& system) {

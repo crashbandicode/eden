@@ -18,8 +18,9 @@
 #include <aclapi.h>
 #include <sddl.h>
 
-#include "common/common_types.h"
 #include "common/logging.h"
+
+import common.types;
 
 namespace Network::NsoLan {
 

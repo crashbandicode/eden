@@ -9,8 +9,6 @@
 #include <QTimer>
 
 #include "common/logging.h"
-#include "common/scm_rev.h"
-#include "common/settings.h"
 #include "core/core.h"
 #include "core/debugger/guest_tracepoint.h"
 #include "core/hle/service/am/applet_manager.h"
@@ -30,6 +28,9 @@
 #include "yuzu/main_window.h"
 #include "yuzu/bootmanager.h"
 #include "video_core/shader_notify.h"
+
+import common.scm;
+import common.settings;
 
 namespace {
 using CS = ControlServer;

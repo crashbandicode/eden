@@ -4,13 +4,23 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/fs/file.h"
-#include "common/fs/fs.h"
-#ifdef __ANDROID__
-#include "common/fs/fs_android.h"
-#endif
-#include "common/fs/path_util.h"
+module;
+
+#include <filesystem>
+
 #include "common/logging.h"
+
+module common.fs;
+
+import common.types;
+
+import :file;
+import :fs;
+import :path_util;
+
+#ifdef __ANDROID__
+import :android;
+#endif
 
 namespace Common::FS {
 
@@ -154,14 +164,14 @@ std::shared_ptr<IOFile> FileOpen(const fs::path& path, FileAccessMode mode, File
 
         LOG_ERROR(Common_Filesystem,
                   "Failed to open the file at path={} with mode={}, type={}, flag={}",
-                  PathToUTF8String(path), mode, type, flag);
+                  PathToUTF8String(path), s64(mode), s64(type), s64(flag));
 
         return nullptr;
     }
 
     LOG_DEBUG(Common_Filesystem,
               "Successfully opened the file at path={} with mode={}, type={}, flag={}",
-              PathToUTF8String(path), mode, type, flag);
+              PathToUTF8String(path), s64(mode), s64(type), s64(flag));
 
     return io_file;
 }

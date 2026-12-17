@@ -8,10 +8,9 @@
 
 #include "dynarmic/common/fp/op/FPToFixed.h"
 
-#include <fmt/format.h>
+#include <format>
 #include "common/assert.h"
 #include "dynarmic/mcl/bit.hpp"
-#include "common/common_types.h"
 
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/common/fp/fpsr.h"
@@ -20,6 +19,8 @@
 #include "dynarmic/common/fp/rounding_mode.h"
 #include "dynarmic/common/fp/unpacked.h"
 #include "dynarmic/common/safe_ops.h"
+
+import common.types;
 
 namespace Dynarmic::FP {
 

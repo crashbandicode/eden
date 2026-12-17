@@ -9,7 +9,10 @@
 #include <string_view>
 
 #include "common/gpu_write_read_trace.h"
-#include "common/settings.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
@@ -20,6 +23,9 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "dynarmic/interface/A64/config.h"
+
+import common.memory;
+import common.settings;
 
 namespace Core {
 
@@ -523,7 +529,7 @@ HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
     RefreshMemoryCallbackPc();
     m_running_thread_id = thread->GetThreadId();
     if (m_trace_continuation != thread) m_jit->ClearExclusiveState();
-    const auto reason = TranslateHaltReason(m_jit->Run());
+    const auto reason = ExecuteJit(false);
     m_trace_continuation = reason == HaltReason::Tracepoint ? thread : nullptr;
     return reason;
 }
@@ -534,9 +540,54 @@ HaltReason ArmDynarmic64::StepTracepointThread(Kernel::KThread* thread) {
     // The single-step translation deliberately omits tracepoint instrumentation.
     // Retain exclusive state across both the trap and its one-instruction resume.
     if (m_trace_continuation != thread) m_jit->ClearExclusiveState();
-    const auto reason = TranslateHaltReason(m_jit->Step());
+    const auto reason = ExecuteJit(true);
     m_trace_continuation = reason == HaltReason::StepThread ? thread : nullptr;
     return reason;
+}
+
+HaltReason ArmDynarmic64::ExecuteJit(bool step) {
+    const auto execute = [&] { return step ? m_jit->Step() : m_jit->Run(); };
+    if (m_gate == nullptr) {
+        return TranslateHaltReason(execute());
+    }
+    while (true) {
+        while (m_gate->stalls.load(std::memory_order_acquire) != 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
+        const Dynarmic::HaltReason hr = execute();
+        if (hr != StallHalt) {
+            return TranslateHaltReason(hr & ~StallHalt);
+        }
+    }
+}
+
+void DynarmicCallbacks64::CompileBegin() {
+    StallGate* gate = m_parent.m_gate;
+    if (gate == nullptr) {
+        return;
+    }
+    gate->stalls.fetch_add(1, std::memory_order_acq_rel);
+    for (std::size_t core = 0; core < Core::Hardware::NUM_CPU_CORES; ++core) {
+        if (core != m_parent.m_core_index) {
+            if (auto* arm = m_process->GetArmInterface(core)) {
+                arm->RequestStallHalt();
+            }
+        }
+    }
+}
+
+void DynarmicCallbacks64::CompileEnd() {
+    if (StallGate* gate = m_parent.m_gate) {
+        gate->stalls.fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
+void ArmDynarmic64::RequestStallHalt() {
+    if (m_gate != nullptr) {
+        m_jit->HaltExecution(StallHalt);
+    }
 }
 
 HaltReason ArmDynarmic64::StepThread(Kernel::KThread* thread) {
@@ -544,7 +595,7 @@ HaltReason ArmDynarmic64::StepThread(Kernel::KThread* thread) {
     m_running_thread_id = thread->GetThreadId();
     m_trace_continuation = nullptr;
     m_jit->ClearExclusiveState();
-    return TranslateHaltReason(m_jit->Step());
+    return ExecuteJit(true);
 }
 
 u32 ArmDynarmic64::GetSvcNumber() const {
@@ -582,6 +633,9 @@ ArmDynarmic64::ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProc
     , m_cb(std::make_optional<DynarmicCallbacks64>(*this, process))
     , m_core_index{core_index}
 {
+    if (uses_wall_clock && process->IsApplication()) {
+        m_gate = &process->GetStallGate();
+    }
     auto& page_table = process->GetPageTable().GetBasePageTable();
     auto& page_table_impl = page_table.GetImpl();
     MakeJit(&page_table_impl, page_table.GetAddressSpaceWidth());
@@ -639,6 +693,7 @@ void ArmDynarmic64::ClearInstructionCache() {
 }
 
 void ArmDynarmic64::InvalidateCacheRange(u64 addr, std::size_t size) {
+    m_cb->last_code_addr = u64(-1);
     m_jit->InvalidateCacheRange(addr, size);
 }
 

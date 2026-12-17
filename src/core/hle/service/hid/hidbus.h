@@ -12,7 +12,7 @@
 #include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/service.h"
 #include "hid_core/hid_types.h"
-#include "hid_core/hidbus/hidbus_base.h"
+#include "core/hle/service/hid/hidbus/hidbus_base.h"
 
 namespace Core::Timing {
 struct EventType;
@@ -146,8 +146,6 @@ private:
             devices[device_index.value()].device = std::make_unique<T>(system, service_context);
         }
     }
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
 
     bool is_hidbus_enabled{false};
     HidbusStatusManager hidbus_status{};

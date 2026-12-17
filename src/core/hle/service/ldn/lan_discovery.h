@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -16,15 +19,16 @@
 #include <random>
 #include <span>
 #include <thread>
-#include "common/container/unordered_map.h"
 
 #include "common/logging.h"
-#include "common/socket_types.h"
-#include "core/hle/result.h"
+#include "common/result.h"
 #include "core/hle/service/ldn/ldn_results.h"
 #include "core/hle/service/ldn/ldn_types.h"
 #include "core/hle/service/ldn/ldn_mitm_runtime.h"
-#include "network/network.h"
+
+import common.container;
+
+import network;
 
 namespace Service::LDN {
 

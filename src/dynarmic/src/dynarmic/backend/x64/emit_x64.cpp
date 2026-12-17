@@ -13,9 +13,6 @@
 #include "common/assert.h"
 #include <boost/variant/detail/apply_visitor_binary.hpp>
 #include "dynarmic/mcl/bit.hpp"
-#include "common/common_types.h"
-#include "common/container/unordered_map.h"
-#include "common/container/unordered_set.h"
 
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/nzcv_util.h"
@@ -25,6 +22,9 @@
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
+
+import common.types;
+import common.container;
 
 // TODO: Have ARM flags in host flags and not have them use up GPR registers unless necessary.
 // TODO: Actually implement that proper instruction selector you've always wanted to sweetheart.
@@ -56,7 +56,7 @@ std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescr
     return iter->second;
 }
 
-void EmitX64::EmitInvalid(EmitContext&, IR::Inst* inst) {
+void EmitX64::EmitInvalid(EmitContext&, IR::Inst* /*inst*/) {
     UNREACHABLE();
 }
 
@@ -448,7 +448,7 @@ void EmitX64::ReleaseInvalidatedCode() {
     const auto dead = [this](u32 entry) {
         return entry != 0 && boost::icl::contains(invalidated_code, entry >> 2);
     };
-    boost::unordered::erase_if(patch_information, [&](auto& item) {
+    ::Common::erase_if(patch_information, [&](auto& item) {
         PatchInformation& info = item.second;
         for (u32& slot : info.first) {
             if (dead(slot)) {

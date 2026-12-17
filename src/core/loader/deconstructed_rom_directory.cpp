@@ -6,8 +6,6 @@
 
 #include <cstring>
 #include "common/logging.h"
-#include "common/random.h"
-#include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
@@ -22,6 +20,9 @@
 #ifdef HAS_NCE
 #include "core/arm/nce/patcher.h"
 #endif
+
+import common.settings;
+import common;
 
 #ifndef HAS_NCE
 namespace Core::NCE {
@@ -181,6 +182,12 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
         return {result2, {}};
     }
     metadata.Print();
+
+    if (metadata.GetPlatform() == FileSys::ContentMetaPlatform::Ounce) {
+        LOG_CRITICAL(Loader, "Cannot execute Switch 2 program {:016X}: CPU pointer authentication "
+                            "and Switch 2 runtime support are not implemented", metadata.GetTitleID());
+        return {ResultStatus::ErrorUnsupportedSwitch2, {}};
+    }
 
     // Enable NCE only for applications with 39-bit address space.
     const bool is_39bit =

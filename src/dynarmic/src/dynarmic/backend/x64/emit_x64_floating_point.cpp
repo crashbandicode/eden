@@ -11,7 +11,6 @@
 #include <utility>
 
 #include "common/assert.h"
-#include "common/common_types.h"
 #include "dynarmic/mcl/integer_of_size.hpp"
 #include "dynarmic/backend/x64/xbyak.h"
 
@@ -31,6 +30,8 @@
 
 #define FCODE(NAME) [&](auto... args) { if (fsize == 32) code.NAME##s(args...); else code.NAME##d(args...); }
 #define ICODE(NAME) [&](auto... args) { if (fsize == 32) code.NAME##d(args...); else code.NAME##q(args...); }
+
+import common.types;
 
 namespace Dynarmic::Backend::X64 {
 
@@ -1054,8 +1055,8 @@ void EmitX64::EmitFPRecipStepFused64(EmitContext& ctx, IR::Inst* inst) {
 /// 8-15   exact (!= 0)
 template<typename FPT>
 static u64 EmitFPRoundThunk(u64 input, FP::FPSR& fpsr, FP::FPCR fpcr, u32 extra_args) {
-    auto const exact = ((extra_args >> 16) & 0xff) != 0;
-    auto const rounding_mode = FP::RoundingMode((extra_args >> 8) & 0xff);
+    auto const exact = ((extra_args >> 8) & 0xff) != 0;
+    auto const rounding_mode = FP::RoundingMode((extra_args >> 0) & 0xff);
     return FP::FPRoundInt<FPT>(FPT(input), fpcr, rounding_mode, exact, fpsr);
 }
 

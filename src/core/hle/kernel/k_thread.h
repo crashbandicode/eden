@@ -15,10 +15,6 @@
 #include <utility>
 #include <vector>
 
-#include "common/intrusive_list.h"
-
-#include "common/intrusive_red_black_tree.h"
-#include "common/scratch_buffer.h"
 #include "core/arm/arm_interface.h"
 #include "core/hle/kernel/k_affinity_mask.h"
 #include "core/hle/kernel/k_light_lock.h"
@@ -30,11 +26,11 @@
 #include "core/hle/kernel/slab_helpers.h"
 #include "core/hle/kernel/svc_common.h"
 #include "core/hle/kernel/svc_types.h"
-#include "core/hle/result.h"
+#include "common/result.h"
 
-namespace Common {
-class Fiber;
-}
+import common.container;
+import common.thread;
+import common;
 
 namespace Core {
 namespace Memory {

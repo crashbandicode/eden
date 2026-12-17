@@ -11,6 +11,8 @@
 #include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/service.h"
 
+import common.memory;
+
 namespace Service::Audio {
 
 class IAudioIn final : public ServiceFramework<IAudioIn> {
@@ -46,7 +48,6 @@ public:
     Result FlushAudioInBuffers(Out<bool> out_flushed);
 
 private:
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
     Kernel::KProcess* process;
     KernelHelpers::ServiceContext service_context;
     Kernel::KEvent* event;

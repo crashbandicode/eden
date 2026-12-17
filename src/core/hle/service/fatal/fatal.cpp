@@ -7,15 +7,20 @@
 #include <array>
 #include <cstring>
 #include <ctime>
-#include <fmt/chrono.h>
+#include <format>
+
 #include "common/logging.h"
-#include "common/scm_rev.h"
-#include "common/swap.h"
+
 #include "core/core.h"
 #include "core/hle/service/fatal/fatal.h"
+#include "core/hle/service/fatal/fatal_p.h"
+#include "core/hle/service/fatal/fatal_u.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/server_manager.h"
 #include "core/reporter.h"
+
+import common;
+import common.scm;
 
 namespace Service::Fatal {
 
@@ -66,37 +71,37 @@ enum class FatalType : u32 {
 
 static void GenerateErrorReport(Core::System& system, Result error_code, const FatalInfo& info) {
     const auto title_id = system.GetApplicationProcessProgramID();
-    std::string crash_report = fmt::format(
+    std::string crash_report = std::format(
         "Eden {}-{} crash report\n"
         "Title ID:                        {:016x}\n"
         "Result:                          {:#x} ({:04}-{:04d})\n"
         "Set flags:                       {:#16X}\n"
         "Program entry point:             {:#16X}\n"
         "\n",
-        Common::g_scm_branch, Common::g_scm_desc, title_id, error_code.raw,
+        std::string_view{Common::g_scm_branch}, std::string_view{Common::g_scm_desc}, title_id, error_code.raw,
         2000 + static_cast<u32>(error_code.GetModule()),
         static_cast<u32>(error_code.GetDescription()), info.set_flags, info.program_entry_point);
     if (info.backtrace_size != 0x0) {
         crash_report += "Registers:\n";
         for (size_t i = 0; i < info.registers.size(); i++) {
             crash_report +=
-                fmt::format("    X[{:02d}]:                       {:016x}\n", i, info.registers[i]);
+                std::format("    X[{:02d}]:                       {:016x}\n", i, info.registers[i]);
         }
-        crash_report += fmt::format("    SP:                          {:016x}\n", info.sp);
-        crash_report += fmt::format("    PC:                          {:016x}\n", info.pc);
-        crash_report += fmt::format("    PSTATE:                      {:016x}\n", info.pstate);
-        crash_report += fmt::format("    AFSR0:                       {:016x}\n", info.afsr0);
-        crash_report += fmt::format("    AFSR1:                       {:016x}\n", info.afsr1);
-        crash_report += fmt::format("    ESR:                         {:016x}\n", info.esr);
-        crash_report += fmt::format("    FAR:                         {:016x}\n", info.far);
+        crash_report += std::format("    SP:                          {:016x}\n", info.sp);
+        crash_report += std::format("    PC:                          {:016x}\n", info.pc);
+        crash_report += std::format("    PSTATE:                      {:016x}\n", info.pstate);
+        crash_report += std::format("    AFSR0:                       {:016x}\n", info.afsr0);
+        crash_report += std::format("    AFSR1:                       {:016x}\n", info.afsr1);
+        crash_report += std::format("    ESR:                         {:016x}\n", info.esr);
+        crash_report += std::format("    FAR:                         {:016x}\n", info.far);
         crash_report += "\nBacktrace:\n";
         for (u32 i = 0; i < std::min<u32>(info.backtrace_size, 32); i++) {
             crash_report +=
-                fmt::format("    Backtrace[{:02d}]:               {:016x}\n", i, info.backtrace[i]);
+                std::format("    Backtrace[{:02d}]:               {:016x}\n", i, info.backtrace[i]);
         }
 
-        crash_report += fmt::format("Architecture:                    {}\n", info.ArchAsString());
-        crash_report += fmt::format("Unknown 10:                      {:#016x}\n", info.unk10);
+        crash_report += std::format("Architecture:                    {}\n", info.ArchAsString());
+        crash_report += std::format("Unknown 10:                      {:#016x}\n", info.unk10);
     }
 
     LOG_ERROR(Service_Fatal, "{}", crash_report);
@@ -164,35 +169,6 @@ void Module::Interface::ThrowFatalWithCpuContext(HLERequestContext& ctx) {
     IPC::ResponseBuilder rb{ctx, 2};
     rb.Push(ResultSuccess);
 }
-
-class Fatal_P final : public Module::Interface {
-public:
-    explicit Fatal_P(std::shared_ptr<Module> module_, Core::System& system_) : Interface(std::move(module_), system_, "fatal:p") {}
-    ~Fatal_P() override = default;
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override {
-        return HandlerTableGenerateWithFind(key, functions);
-    }
-    inline static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, nullptr, "GetFatalEvent"},
-        FunctionInfo{10, nullptr, "GetFatalContext"}
-    });
-};
-
-class Fatal_U final : public Module::Interface {
-public:
-    explicit Fatal_U(std::shared_ptr<Module> module_, Core::System& system_) : Interface(std::move(module_), system_, "fatal:u") {}
-    ~Fatal_U() override = default;
-
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override {
-        return HandlerTableGenerateWithFind(key, functions);
-    }
-    inline static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, &Fatal_U::ThrowFatal, "ThrowFatal"},
-        FunctionInfo{1, &Fatal_U::ThrowFatalWithPolicy, "ThrowFatalWithPolicy"},
-        FunctionInfo{2, &Fatal_U::ThrowFatalWithCpuContext, "ThrowFatalWithCpuContext"}
-    });
-};
 
 void LoopProcess(Core::System& system) {
     auto server_manager = std::make_unique<ServerManager>(system);

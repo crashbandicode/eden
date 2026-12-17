@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <format>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -24,8 +25,6 @@
 #endif
 
 #include "common/logging.h"
-#include "common/polyfill_thread.h"
-#include "common/thread.h"
 #include "core/core.h"
 #include "core/debugger/debugger.h"
 #include "core/debugger/debugger_interface.h"
@@ -35,11 +34,13 @@
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
 
+import common.thread;
+
 /// Reads until an error; `c` gets the data, `on_error` the error that ended the loop (end of file
 /// included). The callbacks may close `r`: the loop then ends with an error instead of reading again.
 template <typename Readable, typename Buffer, typename Callback, typename ErrorCallback>
 static void AsyncReceiveInto(Readable& r, Buffer& buffer, Callback&& c, ErrorCallback&& on_error) {
-    static_assert(std::is_trivial_v<Buffer>);
+    static_assert(std::is_trivially_default_constructible_v<Buffer> && std::is_trivially_copyable_v<Buffer>);
     auto boost_buffer{boost::asio::buffer(&buffer, sizeof(Buffer))};
     r.async_read_some(boost_buffer, [&, c, on_error](const boost::system::error_code& error,
                                                      size_t bytes_read) {
@@ -139,7 +140,7 @@ public:
         auto boost_buffer{boost::asio::buffer(state->client_data)};
         const size_t bytes_read = state->client_socket.read_some(boost_buffer, error);
         if (error.failed()) {
-            throw ClientConnectionError(fmt::format("read: {}", error.message()));
+            throw ClientConnectionError(std::format("read: {}", error.message()));
         }
         return {state->client_data.data(), bytes_read};
     }
@@ -149,7 +150,7 @@ public:
         boost::asio::write(state->client_socket, boost::asio::buffer(data.data(), data.size_bytes()),
                            error);
         if (error.failed()) {
-            throw ClientConnectionError(fmt::format("write: {}", error.message()));
+            throw ClientConnectionError(std::format("write: {}", error.message()));
         }
     }
 

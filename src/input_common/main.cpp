@@ -5,8 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <memory>
-#include "common/input.h"
-#include "common/param_package.h"
+
 #include "input_common/drivers/camera.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
@@ -33,6 +32,9 @@
 #ifdef __ANDROID__
 #include "input_common/drivers/android.h"
 #endif
+
+import common.uuid;
+import common;
 
 namespace InputCommon {
 
@@ -440,6 +442,23 @@ const VirtualGamepad* InputSubsystem::GetVirtualGamepad() const {
 
 std::vector<Common::ParamPackage> InputSubsystem::GetInputDevices() const {
     return impl->GetInputDevices();
+}
+
+std::optional<std::pair<std::string, int>> InputSubsystem::GetSDLBinding(u32 sdl_instance) const {
+#ifdef HAVE_SDL3
+    return impl->sdl->GetBindingForSDLID(static_cast<SDL_JoystickID>(sdl_instance));
+#else
+    return std::nullopt;
+#endif
+}
+
+std::optional<std::chrono::steady_clock::time_point> InputSubsystem::GetSDLLastActivity(
+    u32 sdl_instance) const {
+#ifdef HAVE_SDL3
+    return impl->sdl->GetLastActivity(static_cast<SDL_JoystickID>(sdl_instance));
+#else
+    return std::nullopt;
+#endif
 }
 
 AnalogMapping InputSubsystem::GetAnalogMappingForDevice(const Common::ParamPackage& device) const {

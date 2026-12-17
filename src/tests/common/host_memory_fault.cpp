@@ -6,7 +6,8 @@
 #include <fstream>
 #include <sstream>
 #include <string>
-#include "common/host_memory.h"
+import common.memory;
+import common.types;
 
 #ifdef _WIN32
 #include <windows.h>

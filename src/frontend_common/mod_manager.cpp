@@ -3,12 +3,12 @@
 
 #include <algorithm>
 #include <filesystem>
-#include <fmt/format.h>
-#include "common/fs/fs.h"
-#include "common/fs/fs_types.h"
+#include <format>
 #include "common/logging.h"
 #include "frontend_common/data_manager.h"
 #include "mod_manager.h"
+
+import common.fs;
 
 namespace FrontendCommon {
 
@@ -39,9 +39,10 @@ std::vector<std::filesystem::path> GetModFolder(const std::string& root) {
     return paths;
 }
 
-ModInstallResult InstallMod(const std::filesystem::path& path, const u64 program_id, const bool copy) {
-    const auto program_id_string = fmt::format("{:016X}", program_id);
-    const auto mod_name = path.filename();
+ModInstallResult InstallMod(const std::filesystem::path& path, const u64 program_id, const bool copy,
+                            const std::string& name) {
+    const auto program_id_string = std::format("{:016X}", program_id);
+    const auto mod_name = name.empty() ? path.filename() : std::filesystem::path{name};
     const auto mod_dir =
         DataManager::GetDataDir(DataManager::DataDir::Mods) / program_id_string / mod_name;
 

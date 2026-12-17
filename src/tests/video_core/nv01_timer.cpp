@@ -44,7 +44,7 @@ CommandHeader Argument(u32 value) {
 struct Fixture {
     Core::System system;
     Core::DeviceMemory device_memory;
-    Tegra::MaxwellDeviceMemoryManager device_manager{device_memory};
+    Tegra::MaxwellDeviceMemoryManager device_manager{device_memory.buffer.BackingBasePointer()};
     Tegra::MemoryManager memory{system, device_manager, 32, 1ULL << 32, 16, 16};
     // Channel payload contains large engine register arrays; keep it off the stack.
     std::unique_ptr<Tegra::Control::ChannelState> channel =

@@ -12,20 +12,20 @@
 #include <utility>
 
 #include "common/assert.h"
-#include "common/cityhash.h"
-#include "common/common_types.h"
-#include "common/div_ceil.h"
-#include "common/fs/fs.h"
-#include "common/fs/path_util.h"
 #include "common/logging.h"
-#include "common/settings.h"
-#include <ranges>
+
 #include "shader_recompiler/environment.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/memory_manager.h"
 #include "video_core/shader_environment.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/textures/texture.h"
+
+import common.hash;
+import common.types;
+import common.fs;
+import common.settings;
+import common;
 
 namespace VideoCommon {
 
@@ -102,7 +102,7 @@ static void DumpImpl(u64 /*pipeline_hash*/, u64 shader_hash, std::span<const u64
     }
     const auto prefix = StageToPrefix(stage);
     const auto name{dump_dir /
-                    fmt::format("{:016x}_{:016x}_{}.ash",
+                    std::format("{:016x}_{:016x}_{}.ash",
                                 Settings::GetCurrentProgramID(), shader_hash, prefix)};
     std::fstream shader_file(name, std::ios::out | std::ios::binary);
     ASSERT(initial_offset % sizeof(u64) == 0);

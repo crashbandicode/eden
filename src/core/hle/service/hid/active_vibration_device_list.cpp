@@ -9,21 +9,21 @@
 #include "core/hle/service/hid/active_vibration_device_list.h"
 #include "hid_core/hid_result.h"
 #include "hid_core/hid_util.h"
-#include "hid_core/resource_manager.h"
-#include "hid_core/resources/vibration/vibration_device.h"
+#include "core/hle/service/hid/resource_manager.h"
+#include "core/hle/service/hid/resources/vibration/vibration_device.h"
 
 namespace Service::HID {
-
-std::optional<ServiceFrameworkBase::FunctionInfoBase> IActiveVibrationDeviceList::FindRequest(u32 key) {
-    static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, C<&IActiveVibrationDeviceList::ActivateVibrationDevice>, "ActivateVibrationDevice"}
-    });
-    return HandlerTableGenerateWithFind(key, functions);
-}
 
 IActiveVibrationDeviceList::IActiveVibrationDeviceList(Core::System& system_,
                                                        std::shared_ptr<ResourceManager> resource)
     : ServiceFramework{system_, "IActiveVibrationDeviceList"}, resource_manager(resource) {
+    // clang-format off
+        static const FunctionInfo functions[] = {
+            {0, C<&IActiveVibrationDeviceList::ActivateVibrationDevice>, "ActivateVibrationDevice"},
+        };
+    // clang-format on
+
+    RegisterHandlers(functions);
 }
 
 IActiveVibrationDeviceList::~IActiveVibrationDeviceList() = default;

@@ -8,7 +8,6 @@
 
 #include <atomic>
 
-#include "common/common_types.h"
 #include "core/hle/kernel/global_scheduler_context.h"
 #include "core/hle/kernel/k_priority_queue.h"
 #include "core/hle/kernel/k_scheduler_lock.h"
@@ -16,9 +15,9 @@
 #include "core/hle/kernel/k_spin_lock.h"
 #include "core/hle/kernel/k_thread.h"
 
-namespace Common {
-class Fiber;
-}
+import common;
+import common.thread;
+import common.types;
 
 namespace Core {
 class System;
@@ -34,11 +33,8 @@ class KScopedDisableDispatch;
 class KScopedSchedulerLock;
 class KScopedSchedulerLockAndSleep;
 
-class KScheduler final {
+class KScheduler final : Common::NonCopyable, Common::NonMoveable {
 public:
-    YUZU_NON_COPYABLE(KScheduler);
-    YUZU_NON_MOVEABLE(KScheduler);
-
     using LockType = KAbstractSchedulerLock<KScheduler>;
 
     explicit KScheduler(KernelCore& kernel);

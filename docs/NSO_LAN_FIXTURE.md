@@ -159,14 +159,23 @@ rollout and broader reliability remain separate from this acceptance.
 
 ## Standalone regression probes
 
-These compile only fixture helpers, not the emulator. They need a C++20 compiler,
-CMake, Python 3, OpenSSL Crypto and nlohmann_json development packages:
+The fixture, socket and descriptor-lifetime probes use Eden's production C++ modules.
+Use the desktop build's C++23 compiler, CMake 3.31 or newer, Ninja (or Visual Studio),
+and dependency settings. From the repository root, the standalone entry point configures
+the Eden build and compiles the fixture probes and their dependencies.
 
 ```text
-cmake -S tests/nso_lan_fixture -B /path/to/probe-build
-cmake --build /path/to/probe-build --parallel 1
+cmake -S tests/nso_lan_fixture -B /path/to/probe-build -G Ninja
+cmake --build /path/to/probe-build --target probes
 ctest --test-dir /path/to/probe-build --output-on-failure
 ```
+
+Use `tests/nso_lan_socket` for socket regressions. On Linux, configure it with
+`-DNSO_LAN_RUNTIME_BINARY=/path/to/nsolan` to include the live Go interoperability test.
+Use `tests/nso_lan_lifetime` on Linux for the descriptor-lifetime probe, with optional
+`-DNSO_LAN_LIFETIME_ASAN=ON` for AddressSanitizer. An existing desktop build configured
+with `-DYUZU_TESTS=ON` can run the same cases with `ctest -R nso_lan_ --output-on-failure`
+after building the test targets.
 
 Alternatively pass built probe paths to
 `python3 tests/nso_lan_fixture/run_probes.py --config-probe <exe> --token-probe <exe>`.

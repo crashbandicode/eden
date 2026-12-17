@@ -8,11 +8,12 @@
 
 #include <cstddef>
 #include <type_traits>
-#include <fmt/ranges.h>
+#include <format>
 
 #include "common/common_funcs.h"
-#include "common/common_types.h"
-#include "network/network.h"
+
+import network;
+import common.types;
 
 namespace Service::LDN {
 
@@ -285,7 +286,7 @@ static_assert(offsetof(LdnNetworkInfo, nodes) == 0x18);
 static_assert(offsetof(LdnNetworkInfo, advertise_data_size) == 0x21a);
 static_assert(offsetof(LdnNetworkInfo, advertise_data) == 0x21c);
 
-static_assert(std::is_trivial_v<NetworkInfo>, "NetworkInfo type must be trivially copyable.");
+static_assert(std::is_trivially_default_constructible_v<NetworkInfo> && std::is_trivially_copyable_v<NetworkInfo>, "NetworkInfo type must be trivially copyable.");
 
 struct SecurityConfig {
     SecurityMode security_mode;

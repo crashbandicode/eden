@@ -5,7 +5,7 @@
 #include <QFile>
 #include <QJsonObject>
 #include <QObject>
-#include "common/common_types.h"
+import common.types;
 
 namespace Core { class System; }
 namespace Kernel { class KProcess; }

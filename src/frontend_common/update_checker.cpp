@@ -5,28 +5,30 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <string>
+
 #ifdef NIGHTLY_BUILD
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/split.hpp>
 #endif
 
-#include <fmt/format.h>
-#include "common/net/net.h"
-#include "common/scm_rev.h"
 #include "update_checker.h"
 
 #include "common/logging.h"
+
+import common.net;
+import common.scm;
 
 std::optional<Common::Net::Release> UpdateChecker::GetUpdate() {
     const auto latest = Common::Net::GetLatestRelease();
     if (!latest) return std::nullopt;
 
-    LOG_INFO(Frontend, "Received update {}", latest->title);
+    LOG_INFO(Frontend, "Received update {}", latest->name);
 
 #ifdef NIGHTLY_BUILD
     std::vector<std::string> result;
 
-    boost::split(result, latest->tag, boost::is_any_of("."));
+    boost::split(result, latest->tag_name, boost::is_any_of("."));
     if (result.size() != 2)
         return std::nullopt;
 
@@ -38,7 +40,7 @@ std::optional<Common::Net::Release> UpdateChecker::GetUpdate() {
 
     const std::string build = result[0];
 #else
-    const std::string tag = latest->tag;
+    const std::string tag = latest->tag_name;
     const std::string build = Common::g_build_version;
 #endif
 

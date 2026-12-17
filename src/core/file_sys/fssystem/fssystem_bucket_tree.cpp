@@ -4,10 +4,14 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <type_traits>
+
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fssystem/fssystem_bucket_tree.h"
 #include "core/file_sys/fssystem/fssystem_bucket_tree_utils.h"
+
+import common.alignment;
 
 namespace FileSys {
 
@@ -15,7 +19,7 @@ namespace {
 
 using Node = impl::BucketTreeNode<const s64*>;
 static_assert(sizeof(Node) == sizeof(BucketTree::NodeHeader));
-static_assert(std::is_trivial_v<Node>);
+static_assert(std::is_trivially_default_constructible_v<Node> && std::is_trivially_copyable_v<Node>);
 
 constexpr inline s32 NodeHeaderSize = sizeof(BucketTree::NodeHeader);
 

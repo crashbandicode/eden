@@ -8,7 +8,9 @@
 
 #include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/kernel/k_thread.h"
-#include "core/hle/result.h"
+#include "common/result.h"
+
+import common.container;
 
 namespace Kernel {
 

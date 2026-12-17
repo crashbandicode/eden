@@ -11,8 +11,9 @@
 #include <algorithm>
 
 #include <boost/icl/interval_set.hpp>
-#include "common/common_types.h"
-#include "common/container/unordered_set.h"
+
+import common.types;
+import common.container;
 
 namespace Dynarmic::Backend {
 

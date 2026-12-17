@@ -10,14 +10,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include "common/container/unordered_map.h"
 #include <vector>
 
-#include "common/common_types.h"
-#include "common/input.h"
-#include "common/param_package.h"
-#include "common/settings.h"
 #include "hid_core/hid_types.h"
+
+import common;
+import common.types;
+import common.settings;
+import common.container;
 
 namespace Core::HID {
 using KeyboardDevices = std::array<std::unique_ptr<Common::Input::InputDevice>,
@@ -75,7 +75,7 @@ struct InterfaceUpdateCallback {
     std::function<void(DeviceTriggerType)> on_change;
 };
 
-class EmulatedDevices {
+class EmulatedDevices : Common::NonCopyable, Common::NonMoveable {
 public:
     /**
      * Contains all input data related to external devices that aren't necessarily a controller
@@ -83,9 +83,6 @@ public:
      */
     explicit EmulatedDevices();
     ~EmulatedDevices();
-
-    YUZU_NON_COPYABLE(EmulatedDevices);
-    YUZU_NON_MOVEABLE(EmulatedDevices);
 
     /// Removes all callbacks created from input devices
     void UnloadInput();

@@ -11,12 +11,7 @@
 #include <vector>
 
 #include "common/common_funcs.h"
-#include "common/hex_util.h"
 #include "common/logging.h"
-#include "common/lz4_compression.h"
-#include "common/zbic_compression.h"
-#include "common/settings.h"
-#include "common/swap.h"
 #include "core/core.h"
 #include "core/debugger/trace_modules.h"
 #include "core/file_sys/patch_manager.h"
@@ -30,6 +25,12 @@
 #ifdef HAS_NCE
 #include "core/arm/nce/patcher.h"
 #endif
+
+import common.memory;
+import common.zbic;
+import common.compression;
+import common;
+import common.settings;
 
 namespace Loader {
 namespace {
@@ -76,8 +77,6 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
     if (sizeof(NSOHeader) != nso_file.ReadObject(&nso_header))
         return std::nullopt;
     if (nso_header.magic != Common::MakeMagic('N', 'S', 'O', '0'))
-        return std::nullopt;
-    if (nso_header.segments.empty())
         return std::nullopt;
 
     // Allocate some space at the beginning if we are patching in PreText mode.
@@ -242,9 +241,10 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         if (name == "main")
             system.SetApplicationProcessBuildID(nso_header.build_id);
 
-        const auto cheats = pm->CreateCheatList(nso_header.build_id);
-        if (!cheats.empty()) {
-            system.RegisterCheatList(cheats, nso_header.build_id, load_base, image_size);
+        auto cheat_list = pm->CreateCheatList(nso_header.build_id);
+        if (!cheat_list.cheats.empty()) {
+            system.RegisterCheatList(process, std::move(cheat_list), nso_header.build_id, load_base,
+                                     image_size);
         }
     }
 

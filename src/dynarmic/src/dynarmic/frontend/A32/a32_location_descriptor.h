@@ -12,13 +12,14 @@
 #include <string>
 #include <tuple>
 
-#include <fmt/format.h>
-#include "common/common_types.h"
+#include <format>
 
 #include "dynarmic/frontend/A32/FPSCR.h"
 #include "dynarmic/frontend/A32/ITState.h"
 #include "dynarmic/frontend/A32/PSR.h"
 #include "dynarmic/ir/location_descriptor.h"
+
+import common.types;
 
 namespace Dynarmic::A32 {
 
@@ -157,7 +158,7 @@ struct hash<Dynarmic::A32::LocationDescriptor> {
 }  // namespace std
 
 template<>
-struct fmt::formatter<Dynarmic::A32::LocationDescriptor> : fmt::formatter<std::string> {
+struct std::formatter<Dynarmic::A32::LocationDescriptor> : std::formatter<std::string> {
     template<typename FormatContext>
     auto format(Dynarmic::A32::LocationDescriptor descriptor, FormatContext& ctx) const {
         return formatter<std::string>::format(Dynarmic::A32::ToString(descriptor), ctx);

@@ -11,9 +11,10 @@
 #include <vector>
 
 #include <boost/icl/interval_set.hpp>
-#include "common/container/unordered_set.h"
 
 #include "dynarmic/ir/location_descriptor.h"
+
+import common.container;
 
 namespace Dynarmic::Backend {
 

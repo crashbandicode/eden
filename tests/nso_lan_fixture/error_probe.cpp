@@ -12,10 +12,6 @@
 #include "core/internal_network/nso_lan.h"
 #include "core/internal_network/sockets.h"
 
-namespace Common::Log {
-void FmtLogMessageImpl(Class, Level, const char*, unsigned int, const char*,
-                       fmt::string_view, const fmt::format_args&) {}
-}
 void AssertFailSoftImpl() { std::abort(); }
 [[noreturn]] void AssertFatalImpl() { std::abort(); }
 

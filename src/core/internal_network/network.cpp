@@ -10,8 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "common/error.h"
-
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -27,13 +25,16 @@
 #endif
 
 #include "common/assert.h"
-#include "common/common_types.h"
 #include "common/logging.h"
 #include "core/internal_network/network.h"
-#include "common/settings.h"
 #include "core/internal_network/network_interface.h"
 #include "core/internal_network/nso_lan.h"
 #include "core/internal_network/sockets.h"
+
+import common;
+import common.types;
+import common.settings;
+import network;
 
 namespace Network {
 

@@ -4,27 +4,28 @@
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "common/string_util.h"
 #include "core/hle/service/bcat/bcat_result.h"
 #include "core/hle/service/bcat/bcat_util.h"
 #include "core/hle/service/bcat/delivery_cache_file_service.h"
 #include "core/hle/service/cmif_serialization.h"
 
-namespace Service::BCAT {
+import common;
 
-std::optional<ServiceFrameworkBase::FunctionInfoBase> IDeliveryCacheFileService::FindRequest(u32 key) {
-    static EDEN_SERVICE_TABLE auto functions = CreateStaticMapFromArray({
-        FunctionInfo{0, D<&IDeliveryCacheFileService::Open>, "Open"},
-        FunctionInfo{1, D<&IDeliveryCacheFileService::Read>, "Read"},
-        FunctionInfo{2, D<&IDeliveryCacheFileService::GetSize>, "GetSize"},
-        FunctionInfo{3, D<&IDeliveryCacheFileService::GetDigest>, "GetDigest"}
-    });
-    return HandlerTableGenerateWithFind(key, functions);
-}
+namespace Service::BCAT {
 
 IDeliveryCacheFileService::IDeliveryCacheFileService(Core::System& system_,
                                                      FileSys::VirtualDir root_)
     : ServiceFramework{system_, "IDeliveryCacheFileService"}, root(std::move(root_)) {
+    // clang-format off
+    static const FunctionInfo functions[] = {
+        {0, D<&IDeliveryCacheFileService::Open>, "Open"},
+        {1, D<&IDeliveryCacheFileService::Read>, "Read"},
+        {2, D<&IDeliveryCacheFileService::GetSize>, "GetSize"},
+        {3, D<&IDeliveryCacheFileService::GetDigest>, "GetDigest"},
+    };
+    // clang-format on
+
+    RegisterHandlers(functions);
 }
 
 IDeliveryCacheFileService::~IDeliveryCacheFileService() = default;
@@ -39,7 +40,7 @@ Result IDeliveryCacheFileService::Open(const DirectoryName& dir_name_raw,
     LOG_DEBUG(Service_BCAT, "called, dir_name={}, file_name={}", dir_name, file_name);
 
     R_TRY(VerifyNameValidDir(dir_name_raw));
-    R_TRY(VerifyNameValidDir(file_name_raw));
+    R_TRY(VerifyNameValidFile(file_name_raw));
     R_UNLESS(current_file == nullptr, ResultEntityAlreadyOpen);
 
     const auto dir = root->GetSubdirectory(dir_name);

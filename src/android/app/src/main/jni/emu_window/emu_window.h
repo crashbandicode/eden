@@ -11,9 +11,9 @@
 #include <memory>
 #include <span>
 
-#include "core/frontend/emu_window.h"
-#include "core/frontend/graphics_context.h"
 #include "input_common/main.h"
+
+import common.frontend;
 
 struct ANativeWindow;
 

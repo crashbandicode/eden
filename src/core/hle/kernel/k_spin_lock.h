@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -5,17 +8,15 @@
 
 #include <mutex>
 
-#include "common/common_funcs.h"
 #include "core/hle/kernel/k_scoped_lock.h"
+
+import common;
 
 namespace Kernel {
 
-class KSpinLock {
+class KSpinLock : Common::NonCopyable, Common::NonMoveable {
 public:
     explicit KSpinLock() = default;
-
-    YUZU_NON_COPYABLE(KSpinLock);
-    YUZU_NON_MOVEABLE(KSpinLock);
 
     void Lock();
     void Unlock();

@@ -2,9 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
-#include "common/common_types.h"
-#include "common/fs/path_util.h"
-#include "common/uuid.h"
 #include "configuration/system/profile_avatar_dialog.h"
 #include "core/constants.h"
 #include "core/file_sys/content_archive.h"
@@ -18,10 +15,14 @@
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QStyle>
-#include <fmt/format.h>
-#include <qnamespace.h>
-#include <qregularexpression.h>
-#include <qvalidator.h>
+#include <format>
+#include <QRegularExpression>
+#include <QValidator>
+
+import common;
+import common.uuid;
+import common.types;
+import common.fs;
 
 QPixmap NewUserDialog::DefaultAvatar() {
     QPixmap icon;
@@ -36,7 +37,7 @@ QPixmap NewUserDialog::DefaultAvatar() {
 QString NewUserDialog::GetImagePath(const Common::UUID& uuid) {
     const auto path =
         Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
-        fmt::format("system/save/8000000000000010/su/avators/{}.jpg", uuid.FormattedString());
+        std::format("system/save/8000000000000010/su/avators/{}.jpg", uuid.FormattedString());
     return QString::fromStdString(Common::FS::PathToUTF8String(path));
 }
 

@@ -14,10 +14,11 @@
 #include <utility>
 #include <vector>
 
-#include "common/common_funcs.h"
-#include "common/common_types.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/vfs/vfs.h"
+
+import common;
+import common.types;
 
 namespace Core {
 class System;
@@ -42,7 +43,9 @@ enum class FileType {
     NRO,
     NCA,
     NSP,
+    NSZ,
     XCI,
+    XCZ,
     NAX,
     KIP,
     DeconstructedRomDirectory,
@@ -155,17 +158,15 @@ enum class ResultStatus : u16 {
     ErrorINITooManyKIPs,
     ErrorIntegrityVerificationNotImplemented,
     ErrorIntegrityVerificationFailed,
+    ErrorUnsupportedSwitch2,
 };
 
 std::string GetResultStatusString(ResultStatus status);
 std::ostream& operator<<(std::ostream& os, ResultStatus status);
 
 /// Interface for loading an application
-class AppLoader {
+class AppLoader : Common::NonCopyable, Common::NonMoveable {
 public:
-    YUZU_NON_COPYABLE(AppLoader);
-    YUZU_NON_MOVEABLE(AppLoader);
-
     struct LoadParameters {
         s32 main_thread_priority;
         u64 main_thread_stack_size;

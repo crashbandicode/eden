@@ -17,15 +17,10 @@
 #pragma warning(pop)
 #endif
 
-#include <fmt/ranges.h>
+#include <format>
 
-#include "common/fs/file.h"
-#include "common/fs/fs.h"
-#include "common/fs/path_util.h"
-#include "common/input.h"
 #include "common/logging.h"
-#include "common/string_util.h"
-#include "common/tiny_mt.h"
+
 #include "core/core.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -39,6 +34,10 @@
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
+
+import common;
+import common.time;
+import common.fs;
 
 namespace Service::NFC {
 NfcDevice::NfcDevice(Core::HID::NpadIdType npad_id_, Core::System& system_,
@@ -1265,9 +1264,14 @@ Result NfcDevice::HasBackup(const UniqueSerialNumber& uid, std::size_t uuid_size
     ASSERT_MSG(uuid_size < sizeof(UniqueSerialNumber), "Invalid UUID size");
     constexpr auto backup_dir = "backup";
     const auto yuzu_amiibo_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::AmiiboDir);
-    const auto file_name =
-        fmt::format("{0:02x}.bin", fmt::join(uid.begin(), uid.begin() + uuid_size, ""));
 
+    std::string hex_uid;
+    hex_uid.reserve(uuid_size * 2);
+    for (std::size_t i = 0; i < uuid_size; ++i) {
+        std::format_to(std::back_inserter(hex_uid), "{:02x}", uid[i]);
+    }
+
+    const auto file_name = std::format("{}.bin", hex_uid);
     if (!Common::FS::Exists(yuzu_amiibo_dir / backup_dir / file_name)) {
         return ResultUnableToAccessBackupFile;
     }
@@ -1286,8 +1290,14 @@ Result NfcDevice::ReadBackupData(const UniqueSerialNumber& uid, std::size_t uuid
     ASSERT_MSG(uuid_size < sizeof(UniqueSerialNumber), "Invalid UUID size");
     constexpr auto backup_dir = "backup";
     const auto yuzu_amiibo_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::AmiiboDir);
-    const auto file_name =
-        fmt::format("{0:02x}.bin", fmt::join(uid.begin(), uid.begin() + uuid_size, ""));
+
+    std::string hex_uid;
+    hex_uid.reserve(uuid_size * 2);
+    for (std::size_t i = 0; i < uuid_size; ++i) {
+        std::format_to(std::back_inserter(hex_uid), "{:02x}", uid[i]);
+    }
+
+    const auto file_name = std::format("{}.bin", hex_uid);
 
     const Common::FS::IOFile keys_file{yuzu_amiibo_dir / backup_dir / file_name,
                                        Common::FS::FileAccessMode::Read,
@@ -1317,8 +1327,14 @@ Result NfcDevice::WriteBackupData(const UniqueSerialNumber& uid, std::size_t uui
     ASSERT_MSG(uuid_size < sizeof(UniqueSerialNumber), "Invalid UUID size");
     constexpr auto backup_dir = "backup";
     const auto yuzu_amiibo_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::AmiiboDir);
-    const auto file_name =
-        fmt::format("{0:02x}.bin", fmt::join(uid.begin(), uid.begin() + uuid_size, ""));
+
+    std::string hex_uid;
+    hex_uid.reserve(uuid_size * 2);
+    for (std::size_t i = 0; i < uuid_size; ++i) {
+        std::format_to(std::back_inserter(hex_uid), "{:02x}", uid[i]);
+    }
+
+    const auto file_name = std::format("{}.bin", hex_uid);
 
     if (HasBackup(uid, uuid_size).IsError()) {
         if (!Common::FS::CreateDir(yuzu_amiibo_dir / backup_dir)) {

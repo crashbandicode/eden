@@ -8,12 +8,12 @@
 #include <optional>
 #include <random>
 #include "common/scope_exit.h"
-#include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
 #include "core/core.h"
 #include "core/debugger/guest_trace.h"
 #include "core/debugger/trace_modules.h"
+#include "core/gpu_dirty_memory_manager.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_shared_memory.h"
@@ -28,6 +28,10 @@
 #ifdef HAS_NCE
 #include "core/arm/nce/arm_nce.h"
 #endif
+
+import common.alignment;
+import common.memory;
+import common.settings;
 
 namespace Kernel {
 

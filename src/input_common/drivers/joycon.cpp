@@ -1,19 +1,29 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <fmt/ranges.h>
+#include <format>
+#include <algorithm>
+#include <thread>
+#include <vector>
+#include <memory>
+#include <cstddef>
+#include <tuple>
+#include <array>
+#include <string>
 
-#include "common/param_package.h"
-#include <ranges>
-#include "common/polyfill_thread.h"
-#include "common/settings.h"
-#include "common/thread.h"
+#include "common/logging.h"
+
 #include "input_common/drivers/joycon.h"
 #include "input_common/helpers/joycon_driver.h"
 #include "input_common/helpers/joycon_protocol/joycon_types.h"
+
+import common.thread;
+import common.uuid;
+import common.settings;
+import common;
 
 namespace InputCommon {
 
@@ -595,7 +605,7 @@ std::vector<Common::ParamPackage> Joycons::GetInputDevices() const {
             return;
         }
         auto param = GetParamPackage(device->GetDevicePort(), device->GetHandleDeviceType());
-        std::string name = fmt::format("{} {}", JoyconName(device->GetHandleDeviceType()),
+        std::string name = std::format("{} {}", JoyconName(device->GetHandleDeviceType()),
                                        device->GetDevicePort() + 1);
         param.Set("display", std::move(name));
         devices.emplace_back(param);
@@ -622,7 +632,7 @@ std::vector<Common::ParamPackage> Joycons::GetInputDevices() const {
         auto main_param = GetParamPackage(i, left_joycons[i]->GetHandleDeviceType());
         const auto second_param = GetParamPackage(i, right_joycons[i]->GetHandleDeviceType());
         const auto type = Joycon::ControllerType::Dual;
-        std::string name = fmt::format("{} {}", JoyconName(type), i + 1);
+        std::string name = std::format("{} {}", JoyconName(type), i + 1);
 
         main_param.Set("display", std::move(name));
         main_param.Set("guid2", second_param.Get("guid", ""));

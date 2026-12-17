@@ -6,7 +6,8 @@
 #include <filesystem>
 #include <optional>
 #include <vector>
-#include "common/common_types.h"
+
+import common.types;
 
 namespace FrontendCommon {
 
@@ -18,5 +19,7 @@ enum ModInstallResult {
 
 std::vector<std::filesystem::path> GetModFolder(const std::string& root);
 
-ModInstallResult InstallMod(const std::filesystem::path &path, const u64 program_id, const bool copy = true);
+// If name is empty, the mod is named after its folder.
+ModInstallResult InstallMod(const std::filesystem::path &path, const u64 program_id, const bool copy = true,
+                            const std::string& name = {});
 }

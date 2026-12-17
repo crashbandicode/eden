@@ -4,15 +4,13 @@
 // SPDX-FileCopyrightText: 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <common/fs/fs.h>
-#include <common/fs/path_util.h>
-#include <common/settings.h>
+#include <format>
+#include <thread>
+
 #include <hid_core/hid_types.h>
 #include <jni.h>
 
 #include "android_config.h"
-#include "common/android/android_common.h"
-#include "common/android/id_cache.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "input_common/drivers/android.h"
@@ -20,6 +18,10 @@
 #include "input_common/drivers/virtual_amiibo.h"
 #include "input_common/drivers/virtual_gamepad.h"
 #include "native.h"
+
+import common.fs;
+import common.settings;
+import common.android;
 
 ::Common::unordered_map<std::string, std::unique_ptr<AndroidConfig>> map_profiles;
 
@@ -48,7 +50,7 @@ bool IsProfileNameValid(std::string_view profile_name) {
 
 bool ProfileExistsInFilesystem(std::string_view profile_name) {
     return Common::FS::Exists(Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "input" /
-                              fmt::format("{}.ini", profile_name));
+                              std::format("{}.ini", profile_name));
 }
 
 bool ProfileExistsInMap(const std::string& profile_name) {

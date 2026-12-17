@@ -6,13 +6,15 @@
 
 #pragma once
 
-#include "common/uuid.h"
 #include "core/hle/service/am/am_types.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/ns/ns_types.h"
 #include "core/hle/service/service.h"
 
 #include <memory>
+
+import common;
+import common.uuid;
 
 namespace PlayTime {
 class PlayTimeManager;
@@ -62,7 +64,6 @@ private:
         OutArray<ApplicationPlayStatistics, BufferAttr_HipcMapAlias> out_stats,
         InArray<u64, BufferAttr_HipcMapAlias> application_ids);
 
-    std::optional<FunctionInfoBase> FindRequest(u32 key) override;
     std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
 };
 

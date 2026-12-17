@@ -14,16 +14,15 @@
 #include <vector>
 #include <atomic>
 
-#include "common/container/unordered_map.h"
-
-#include "common/common_types.h"
-#include "common/input.h"
-#include "common/param_package.h"
-#include "common/settings.h"
-#include "common/vector_math.h"
 #include "hid_core/frontend/motion_input.h"
 #include "hid_core/hid_types.h"
 #include "hid_core/irsensor/irs_types.h"
+
+import common;
+import common.uuid;
+import common.types;
+import common.settings;
+import common.container;
 
 namespace Core::HID {
 const std::size_t max_emulated_controllers = 2;
@@ -183,7 +182,7 @@ struct MappedInputSnapshot {
     std::array<Common::Input::MotionStatus, Settings::NativeMotion::NumMotions> motion{};
 };
 
-class EmulatedController {
+class EmulatedController : Common::NonCopyable, Common::NonMoveable {
 public:
     /**
      * Contains all input data (buttons, joysticks, vibration, and motion) within this controller.
@@ -191,9 +190,6 @@ public:
      */
     explicit EmulatedController(NpadIdType npad_id_type_);
     ~EmulatedController();
-
-    YUZU_NON_COPYABLE(EmulatedController);
-    YUZU_NON_MOVEABLE(EmulatedController);
 
     /// Converts the controller type from settings to npad type
     static NpadStyleIndex MapSettingsTypeToNPad(Settings::ControllerType type);

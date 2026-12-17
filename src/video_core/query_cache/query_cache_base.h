@@ -10,16 +10,17 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include "common/container/unordered_map.h"
 #include <utility>
 
 #include "common/assert.h"
-#include "common/bit_field.h"
-#include "common/common_types.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/query_cache/query_base.h"
 #include "video_core/query_cache/types.h"
+
+import common.bit;
+import common.types;
+import common.container;
 
 namespace VideoCore {
 class RasterizerInterface;
@@ -108,6 +109,9 @@ public:
     void CommitAsyncFlushes();
 
     bool HasUncommittedFlushes() const;
+
+    /// Returns true when counter reports are queued that no fence has picked up yet
+    bool HasUnfencedReports() const;
 
     bool ShouldWaitAsyncFlushes();
 

@@ -9,8 +9,6 @@
 #include <string>
 #include <vector>
 
-#include <fmt/format.h>
-
 #include "common/assert.h"
 #include "common/logging.h"
 #include "core/internal_network/network_interface.h"
@@ -31,9 +29,7 @@ std::size_t soft_asserts = 0;
 
 namespace Common::Log {
 
-void FmtLogMessageImpl(Class, Level level, const char*, unsigned int, const char*,
-                       fmt::string_view format, const fmt::format_args& args) {
-    std::string text = fmt::vformat(format, args);
+void RecordProbeMessage(Level level, std::string text) {
     std::lock_guard lock{log_mutex};
     log_entries.push_back({level, std::move(text)});
 }

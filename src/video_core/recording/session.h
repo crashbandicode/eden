@@ -10,9 +10,10 @@
 #include <string>
 #include <vector>
 
-#include "common/common_types.h"
 #include "video_core/recording/frame_overlay.h"
 #include "video_core/recording/h264_encoder.h"
+
+import common.types;
 
 namespace VideoCore::Recording {
 

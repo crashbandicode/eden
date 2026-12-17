@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "common/common_types.h"
+import common.types;
 
 namespace Dynarmic::Backend::X64 {
 
@@ -66,5 +66,8 @@ constexpr HostFeature operator|=(HostFeature& result, HostFeature f) {
 constexpr HostFeature operator&=(HostFeature& result, HostFeature f) {
     return result = (result & f);
 }
+
+/// What the JIT uses: the host's features, less any that DYNARMIC_HOST_FEATURES hides.
+HostFeature GetHostFeatures();
 
 }  // namespace Dynarmic::Backend::X64

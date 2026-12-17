@@ -6,7 +6,6 @@
 #include <QJsonArray>
 #include <QStringList>
 
-#include "common/settings.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_util.h"
@@ -16,6 +15,8 @@
 #include "qt_common/qt_common.h"
 #include "yuzu/control_input.h"
 #include "yuzu/control_server.h"
+
+import common.settings;
 
 namespace {
 using CS = ControlServer;

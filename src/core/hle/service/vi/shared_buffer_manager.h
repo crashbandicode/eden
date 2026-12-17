@@ -8,19 +8,15 @@
 
 #include <map>
 
-#include "common/math_util.h"
 #include "core/hle/service/nvdrv/core/container.h"
-#include "core/hle/service/nvdrv/nvdata.h"
-#include "core/hle/service/nvnflinger/ui/fence.h"
+
+import common;
+import common.nvnflinger;
 
 namespace Kernel {
 class KPageGroup;
 class KReadableEvent;
 } // namespace Kernel
-
-namespace Core {
-class System;
-}
 
 namespace Service::android {
 class BufferQueueProducer;

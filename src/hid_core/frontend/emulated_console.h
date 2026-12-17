@@ -11,16 +11,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include "common/container/unordered_map.h"
 
-#include "common/common_funcs.h"
-#include "common/common_types.h"
-#include "common/input.h"
-#include "common/param_package.h"
-#include "common/point.h"
-#include "common/vector_math.h"
 #include "hid_core/frontend/motion_input.h"
 #include "hid_core/hid_types.h"
+
+import common;
+import common.types;
+import common.container;
 
 namespace Core::HID {
 static constexpr std::size_t MaxTouchDevices = 32;
@@ -74,16 +71,13 @@ struct ConsoleUpdateCallback {
     std::function<void(ConsoleTriggerType)> on_change;
 };
 
-class EmulatedConsole {
+class EmulatedConsole : Common::NonCopyable, Common::NonMoveable {
 public:
     /**
      * Contains all input data within the emulated switch console tablet such as touch and motion
      */
     explicit EmulatedConsole();
     ~EmulatedConsole();
-
-    YUZU_NON_COPYABLE(EmulatedConsole);
-    YUZU_NON_MOVEABLE(EmulatedConsole);
 
     /// Removes all callbacks created from input devices
     void UnloadInput();

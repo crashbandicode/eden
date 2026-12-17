@@ -4,6 +4,7 @@
 #include "common/gpu_write_read_trace.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
@@ -14,6 +15,12 @@
 namespace Common::GpuWriteReadTrace {
 namespace {
 std::unique_ptr<Recorder> recorder;
+
+std::int64_t SteadyTimeNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 std::string Number(std::string_view key, Address value) {
     return ",\"" + std::string(key) + "\":" + std::to_string(value);
 }
@@ -40,7 +47,8 @@ const char* Name(Origin origin) {
 }
 
 Recorder::Recorder(std::FILE* output_, std::size_t max_intervals_, Address max_bytes_)
-    : output{output_}, max_intervals{max_intervals_}, max_bytes{max_bytes_} {
+    : output{output_}, max_intervals{max_intervals_}, max_bytes{max_bytes_},
+      start_ns{SteadyTimeNs()}, last_summary_ns{start_ns} {
     Emit("\"type\":\"startup\",\"schema\":1,\"target_hash\":\"c478aab12efe386f\","
          "\"slot\":2,\"range_evidence\":\"declared_binding_not_actual_written_bytes\","
          "\"generation_kind\":\"writable_binding_observation_not_value_provenance\","
@@ -61,7 +69,7 @@ Recorder::~Recorder() {
 
 void Recorder::Emit(std::string_view fields, bool final) {
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - start).count();
+        std::chrono::nanoseconds{SteadyTimeNs() - start_ns}).count();
     const std::string line = "{\"seq\":" + std::to_string(++sequence) +
                              ",\"host_us\":" + std::to_string(elapsed) + "," +
                              std::string(fields) + "}\n";
@@ -263,11 +271,11 @@ void Recorder::Gap(std::string_view reason) {
 
 void Recorder::Summary(std::string_view phase, bool force) {
     std::scoped_lock lock{mutex};
-    const auto now = std::chrono::steady_clock::now();
-    if (!force && now - last_summary < std::chrono::seconds{5}) {
+    const auto now_ns = SteadyTimeNs();
+    if (!force && std::chrono::nanoseconds{now_ns - last_summary_ns} < std::chrono::seconds{5}) {
         return;
     }
-    last_summary = now;
+    last_summary_ns = now_ns;
     Emit("\"type\":\"summary\",\"phase\":\"" + std::string(phase) + '"' +
          Number("guest_callbacks", guest_callbacks.load(std::memory_order_relaxed)) +
          Number("generations", counts.generations) + Number("live_intervals", intervals.size()) +

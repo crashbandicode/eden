@@ -32,13 +32,5 @@
 
 
 #ifndef LOGGING_IMPL
-#if defined(__clang__)
-#include <version>
-#ifdef __GLIBCXX__
-// Parse libstdc++'s format declarations before Clang imports them through logging.
-// Later standard headers such as <thread> also use the formatter internals.
-#include <format>
-#endif
-#endif
 import common.logging;
 #endif

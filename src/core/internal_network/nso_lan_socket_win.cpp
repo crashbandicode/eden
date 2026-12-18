@@ -14,8 +14,6 @@
 // polls: POLLIN means a whole datagram (or EOF) is ready. Recv pops frames and consumes bytes
 // one for one; Shutdown(RD) and Close enqueue EOF and signal it, which wakes blocked receivers
 // (condition variable) and pollers (the byte) without relying on Winsock shutdown behaviour.
-#include "core/internal_network/nso_lan_socket.h"
-
 #ifdef _WIN32
 
 #include <algorithm>
@@ -46,6 +44,7 @@
 
 #include "common/logging.h"
 #include "core/internal_network/nso_lan_platform.h"
+#include "core/internal_network/nso_lan_socket.h"
 
 import common;
 

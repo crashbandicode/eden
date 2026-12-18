@@ -29,10 +29,12 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+// The mock broker includes JSON and <ranges> textually. Read it before Eden module imports.
+#include "mock_broker.h"
+
 #include "core/internal_network/network.h"
 #include "core/internal_network/nso_lan_socket.h"
 #include "core/internal_network/sockets.h"
-#include "mock_broker.h"
 #include "test_support.h"
 
 using namespace Network;

@@ -105,10 +105,10 @@ TEST_CASE("Timer dispatch preserves another engine's deferred command ordering",
         RecordingEngine() {
             execution_mask.set(0x80);
         }
-        void CallMethod(Core::System&, u32 method, u32 value, bool) override {
+        void CallMethod(VideoCore::Host&, u32 method, u32 value, bool) override {
             received.emplace_back(method, value);
         }
-        void CallMultiMethod(Core::System& system, u32 method, const u32* values, u32 count,
+        void CallMultiMethod(VideoCore::Host& system, u32 method, const u32* values, u32 count,
                              u32) override {
             for (u32 i = 0; i < count; ++i) {
                 CallMethod(system, method, values[i], true);

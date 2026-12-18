@@ -8,6 +8,12 @@
 
 #include <atomic>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <span>
+#include <utility>
+#include <vector>
 
 #include "core/arm/arm_interface.h"
 #include "core/file_sys/program_metadata.h"
@@ -84,6 +90,12 @@ private:
     std::map<KProcessAddress, u64> m_debug_page_refcounts{};
 #ifdef HAS_NCE
     ::Common::unordered_map<u64, u64> m_post_handlers{};
+    // Post-SVC trampolines of NROs mapped at runtime (ldr:ro). Unlike m_post_handlers, which is
+    // filled before any guest thread runs, this changes while cores are executing, so it is
+    // guarded and only consulted once a runtime NRO with patched SVCs has been loaded.
+    mutable std::shared_mutex m_runtime_post_handlers_lock;
+    ::Common::unordered_map<u64, u64> m_runtime_post_handlers{};
+    std::atomic<bool> m_has_runtime_post_handlers{false};
 #endif
     std::unique_ptr<Core::ExclusiveMonitor> m_exclusive_monitor;
     Core::Memory::Memory m_memory;
@@ -506,6 +518,47 @@ public:
 #ifdef HAS_NCE
     ::Common::unordered_map<u64, u64>& GetPostHandlers() noexcept {
         return m_post_handlers;
+    }
+
+    /// Registers post-SVC trampolines (guest pc after the SVC -> trampoline address) for an NRO
+    /// mapped at runtime.
+    void AddRuntimePostHandlers(std::span<const std::pair<u64, u64>> handlers) {
+        if (handlers.empty()) {
+            return;
+        }
+        std::unique_lock lock{m_runtime_post_handlers_lock};
+        for (const auto& [pc, trampoline] : handlers) {
+            m_runtime_post_handlers.insert_or_assign(pc, trampoline);
+        }
+        m_has_runtime_post_handlers.store(true, std::memory_order_release);
+    }
+
+    /// Drops the runtime post-SVC trampolines whose guest pc lies in [begin, end).
+    void RemoveRuntimePostHandlers(u64 begin, u64 end) {
+        if (!m_has_runtime_post_handlers.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::unique_lock lock{m_runtime_post_handlers_lock};
+        std::vector<u64> stale;
+        for (const auto& [pc, trampoline] : m_runtime_post_handlers) {
+            if (pc >= begin && pc < end) {
+                stale.push_back(pc);
+            }
+        }
+        for (const u64 pc : stale) {
+            m_runtime_post_handlers.erase(pc);
+        }
+    }
+
+    std::optional<u64> FindRuntimePostHandler(u64 pc) const {
+        if (!m_has_runtime_post_handlers.load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
+        std::shared_lock lock{m_runtime_post_handlers_lock};
+        if (const auto it = m_runtime_post_handlers.find(pc); it != m_runtime_post_handlers.end()) {
+            return it->second;
+        }
+        return std::nullopt;
     }
 #endif
 

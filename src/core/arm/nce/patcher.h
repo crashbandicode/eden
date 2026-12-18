@@ -67,7 +67,14 @@ public:
     ~Patcher();
     bool PatchText(std::span<const u8> program_image, const Kernel::CodeSet::Segment& code);
     bool RelocateAndCopy(Common::ProcessAddress load_base, const Kernel::CodeSet::Segment& code, std::vector<u8>& program_image, EntryTrampolines* out_trampolines);
-    std::span<const u32> RelocateRuntimeTls(s64 patch_offset, std::vector<InstructionPatch>& out_patches);
+    /// Relocates the patch section of an NRO mapped at runtime (see Patcher(std::span)).
+    /// patch_offset is the patch section's address relative to module_base. Fills out_patches with
+    /// the branches to write into the module text and out_trampolines with
+    /// (module offset of the instruction after an SVC, patch section offset of its post-SVC
+    /// trampoline). Returns the patch section, or an empty span if a branch is out of range.
+    std::span<const u32> RelocateRuntime(s64 patch_offset, u64 module_base,
+                                         std::vector<InstructionPatch>& out_patches,
+                                         std::vector<std::pair<u64, u64>>& out_trampolines);
     size_t GetSectionSize() const noexcept;
     size_t GetPreSectionSize() const noexcept;
 

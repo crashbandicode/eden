@@ -449,10 +449,11 @@ public:
                 Kernel::KSharedMemory::Register(kernel, patch_memory);
                 const std::array<s64, 2> offsets{static_cast<s64>(total_size + Kernel::PageSize),-static_cast<s64>(patch_size + Kernel::PageSize)};
                 std::vector<Core::NCE::InstructionPatch> tls_patches;
+                std::vector<std::pair<u64, u64>> trampolines;
                 std::span<const u32> instructions;
                 u64 patch_address = 0;
                 for (const s64 offset : offsets) {
-                    instructions = patch.RelocateRuntimeTls(offset, tls_patches);
+                    instructions = patch.RelocateRuntime(offset, nro_info->base_address, tls_patches, trampolines);
                     if (instructions.empty()) {continue;}
                     const u64 address = static_cast<u64>(static_cast<s64>(nro_info->base_address) + offset);
                     if (R_FAILED(patch_memory->Map(*process, address, patch_size, permission))) {continue;}
@@ -468,11 +469,21 @@ public:
                 std::memcpy(patch_memory->GetPointer(), instructions.data(), instructions.size_bytes());
                 auto* ptr = reinterpret_cast<char*>(patch_address);
                 __builtin___clear_cache(ptr, ptr + instructions.size_bytes());
+                // Register the post-SVC trampolines before any patched SVC can be reached.
+                std::vector<std::pair<u64, u64>> post_handlers;
+                post_handlers.reserve(trampolines.size());
+                for (const auto& [module_offset, trampoline_offset] : trampolines) {
+                    post_handlers.emplace_back(nro_info->base_address + module_offset, patch_address + trampoline_offset);
+                }
+                process->AddRuntimePostHandlers(post_handlers);
                 for (const auto& instruction : tls_patches) {
                     const u64 address = nro_info->base_address + instruction.offset;
                     memory.Write32(address, instruction.replacement);
                     ptr = reinterpret_cast<char*>(address);
                     __builtin___clear_cache(ptr, ptr + sizeof(u32));
+                }
+                if (!trampolines.empty()) {
+                    LOG_INFO(Service_LDR, "NCE: patched {} SVC(s) in runtime NRO at {:#x}", trampolines.size(), nro_info->base_address);
                 }
             }
         }
@@ -507,6 +518,10 @@ public:
             // Nintendo does this unconditionally, whether or not the actual unmap succeeds.
             context->SetNroInfoInUse(nro_info, false);
             kernel.System().GetTraceModules().Unregister(context->GetProcessId(), nro_backup.base_address);
+#ifdef HAS_NCE
+            context->GetProcess()->RemoveRuntimePostHandlers(
+                nro_backup.base_address, nro_backup.base_address + nro_backup.code_size);
+#endif
             std::memset(nro_info, 0, sizeof(*nro_info));
         }
         R_RETURN(UnmapNro(context->GetProcess(), nro_backup.base_address,

@@ -228,11 +228,13 @@ HaltReason ArmNce::RunThread(Kernel::KThread* thread) {
     std::atomic_thread_fence(std::memory_order_release);
     thread_params->is_running = true;
 
-    // TODO: finding and creating the post handler needs to be locked
-    // to deal with dynamic loading of NROs.
+    // Post handlers of the main modules are fixed before any guest thread runs; NROs mapped at
+    // runtime keep theirs in a separate, locked table (KProcess::FindRuntimePostHandler).
     const auto& post_handlers = process->GetPostHandlers();
     if (auto it = post_handlers.find(m_guest_ctx.pc); it != post_handlers.end()) {
         hr = ReturnToRunCodeByTrampoline(thread_params, &m_guest_ctx, it->second);
+    } else if (const auto runtime = process->FindRuntimePostHandler(m_guest_ctx.pc)) {
+        hr = ReturnToRunCodeByTrampoline(thread_params, &m_guest_ctx, *runtime);
     } else {
         hr = ReturnToRunCodeByExceptionLevelChange(m_thread_id, thread_params);  // Android: Use "process handle SIGUSR2 -n true -p true -s false" (and SIGURG) in LLDB when debugging
     }

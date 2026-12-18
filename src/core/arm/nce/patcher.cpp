@@ -51,6 +51,10 @@ Patcher::Patcher() : c(m_patch_instructions), c_pre(m_patch_instructions_pre) {
 Patcher::Patcher(std::span<const u8> text) : c(m_patch_instructions), c_pre(m_patch_instructions_pre) {
     modules.emplace_back();
     curr_patch = &modules.back();
+    // The context save/load helpers are only needed by SVC trampolines; emit them on the first
+    // SVC so modules without any keep a TLS-only (or empty) patch section. Every handler ends in a
+    // branch back to the module, so the helpers can sit between handlers.
+    bool context_helpers_written = false;
     const auto words = std::span<const u32>{reinterpret_cast<const u32*>(text.data()), text.size() / sizeof(u32)};
     for (u32 i = ModuleCodeIndex; i < static_cast<u32>(words.size()); ++i) {
         const uintptr_t offset = i * sizeof(u32);
@@ -61,6 +65,19 @@ Patcher::Patcher(std::span<const u8> text) : c(m_patch_instructions), c_pre(m_pa
         } else if (auto msr = MSR{words[i]}; msr.Verify() && msr.GetSystemReg() == TpidrEl0) {
             BranchToPatch(offset);
             WriteMsrHandler(offset + sizeof(u32), oaknut::XReg{static_cast<int>(msr.GetRt())});
+        } else if (auto svc = SVC{words[i]}; svc.Verify()) {
+            // A raw SVC left in place would run natively as a host syscall (SIGSYS under the
+            // Android seccomp filter, or an unrelated host call). Route it to the kernel like
+            // PatchText does for the main modules.
+            if (!context_helpers_written) {
+                context_helpers_written = true;
+                c.l(m_save_context);
+                WriteSaveContext();
+                c.l(m_load_context);
+                WriteLoadContext();
+            }
+            BranchToPatch(offset);
+            WriteSvcTrampoline(offset + sizeof(u32), svc.GetValue());
         }
     }
 }
@@ -202,9 +219,20 @@ bool Patcher::PatchText(std::span<const u8> program_image, const Kernel::CodeSet
     return true;
 }
 
-std::span<const u32> Patcher::RelocateRuntimeTls(
-    s64 patch_offset, std::vector<InstructionPatch>& out_patches) {
+std::span<const u32> Patcher::RelocateRuntime(s64 patch_offset, u64 module_base,
+                                              std::vector<InstructionPatch>& out_patches,
+                                              std::vector<std::pair<u64, u64>>& out_trampolines) {
     const auto& patch = modules.front();
+    // Absolute guest pc after each SVC, read by the SVC trampoline (independent of patch_offset).
+    for (const auto& rel : patch.m_write_module_pc_relocations) {
+        oaknut::CodeGenerator rc{m_patch_instructions.data() + rel.patch_offset / sizeof(u32)};
+        rc.dx(module_base + rel.module_offset);
+    }
+    out_trampolines.clear();
+    out_trampolines.reserve(patch.m_trampolines.size());
+    for (const auto& t : patch.m_trampolines) {
+        out_trampolines.emplace_back(static_cast<u64>(t.module_offset), static_cast<u64>(t.patch_offset));
+    }
     const auto can_branch = [](s64 offset) {
         return offset % 4 == 0 && offset >= -static_cast<s64>(MaxRelativeBranch) && offset < static_cast<s64>(MaxRelativeBranch);
     };

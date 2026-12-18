@@ -952,18 +952,10 @@ Errno Socket::Listen(s32 backlog) {
     return GetAndLogLastError();
 }
 
-Errno Socket::ListenLoopback(s32 backlog) {
+Errno Socket::ListenHost(s32 backlog) {
     std::scoped_lock lock{close_mutex};
     if (fd == INVALID_SOCKET) {
         return Errno::BADF;
-    }
-    const auto [endpoint, error] = Socket::GetSockName();
-    if (error != Errno::SUCCESS) {
-        return error;
-    }
-    // An unbound socket can implicitly bind to INADDR_ANY on listen().
-    if (!NsoLan::IsBoundLoopback(endpoint)) {
-        return Errno::INVAL;
     }
     return Socket::Listen(backlog);
 }

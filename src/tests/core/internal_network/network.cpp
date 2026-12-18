@@ -28,6 +28,8 @@
 #include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
 
+import common.settings;
+
 namespace {
 class SendProbe final : public Network::Socket {
 public:
@@ -75,7 +77,7 @@ TEST_CASE("Network::Errors", "[core]") {
     REQUIRE(socks[1].Recv(0, message).second == Network::Errno::NOTCONN);
 }
 
-TEST_CASE("Automatic LAN Online guest TCP listen requires a host loopback bind", "[core][bsd-listen]") {
+TEST_CASE("Automatic LAN Online guest TCP listen uses host sockets", "[core][bsd-listen]") {
     using Network::Domain;
     using Network::Errno;
     using Network::Protocol;
@@ -85,29 +87,13 @@ TEST_CASE("Automatic LAN Online guest TCP listen requires a host loopback bind",
     REQUIRE(listener->Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
     Service::Sockets::DescriptorTable::Entry entry{.socket = listener, .is_connection_based = true};
 
-    SECTION("an unbound socket can bind loopback after a refused listen") {
-        REQUIRE(entry.Listen(1, true) == Errno::INVAL);
-        REQUIRE(listener->Bind({Domain::INET, {127, 0, 0, 1}, 0}) == Errno::SUCCESS);
+    SECTION("a wildcard bind listens on the host and accepts a local peer") {
+        REQUIRE(listener->Bind({Domain::INET, {}, 0}) == Errno::SUCCESS);
         const auto [address, error] = listener->GetSockName();
         REQUIRE(error == Errno::SUCCESS);
         REQUIRE(address.portno != 0);
         REQUIRE(entry.Listen(1, true) == Errno::SUCCESS);
-
-        Network::Socket client;
-        REQUIRE(client.Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
-        REQUIRE(client.Connect(address) == Errno::SUCCESS);
-        auto [peer, accepted] = listener->Accept();
-        REQUIRE(accepted == Errno::SUCCESS);
-        REQUIRE(peer.socket);
-        REQUIRE(peer.sockaddr_in.ip[0] == 127);
-        REQUIRE(listener->Close() == Errno::SUCCESS);
-        REQUIRE(entry.Listen(1, true) == Errno::BADF);
-    }
-
-    SECTION("a native wildcard bind predating automatic mode cannot listen") {
-        REQUIRE(listener->Bind({Domain::INET, {}, 0}) == Errno::SUCCESS);
-        REQUIRE(entry.Listen(1, true) == Errno::INVAL);
-        int listening = -1;
+        int listening = 0;
 #ifdef _WIN32
         int length = sizeof(listening);
 #else
@@ -115,7 +101,18 @@ TEST_CASE("Automatic LAN Online guest TCP listen requires a host loopback bind",
 #endif
         REQUIRE(getsockopt(listener->GetFD(), SOL_SOCKET, SO_ACCEPTCONN,
                            reinterpret_cast<char*>(&listening), &length) == 0);
-        REQUIRE(listening == 0);
+        REQUIRE(listening != 0);
+
+        Network::Socket client;
+        REQUIRE(client.Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+        REQUIRE(client.Connect({Domain::INET, {127, 0, 0, 1}, address.portno}) == Errno::SUCCESS);
+        auto [peer, accepted] = listener->Accept();
+        REQUIRE(accepted == Errno::SUCCESS);
+        REQUIRE(peer.socket);
+        REQUIRE(peer.sockaddr_in.ip[0] == 127);
+        REQUIRE(Network::NsoLan::AllowsAcceptedPeer(peer.sockaddr_in));
+        REQUIRE(listener->Close() == Errno::SUCCESS);
+        REQUIRE(entry.Listen(1, true) == Errno::BADF);
     }
 
     SECTION("automatic datagrams and room-routed streams cannot listen") {
@@ -135,8 +132,33 @@ TEST_CASE("Automatic LAN Online guest TCP listen requires a host loopback bind",
     }
 }
 
+TEST_CASE("LAN Online extra destinations parse hostnames with optional ports", "[core]") {
+    namespace Lan = Network::NsoLan;
+    std::vector<std::string> rejected;
+    const auto parsed = Lan::ParseExtraDestinations(
+        "  Example.COM. ,*.foo.org;1.2.3.4:80-90\tapi.example.com:443\n"
+        "bad_host host:0 host:90-80 :443 *. a..b x:65536 x:80- -x.org:1:2",
+        &rejected);
+    REQUIRE(parsed.size() == 4);
+    REQUIRE(parsed[0].host == "example.com");
+    REQUIRE_FALSE(parsed[0].subdomains);
+    REQUIRE(parsed[0].first_port == 0);
+    REQUIRE(parsed[1].host == "foo.org");
+    REQUIRE(parsed[1].subdomains);
+    REQUIRE(parsed[2].host == "1.2.3.4");
+    REQUIRE(parsed[2].first_port == 80);
+    REQUIRE(parsed[2].last_port == 90);
+    REQUIRE(parsed[3].host == "api.example.com");
+    REQUIRE(parsed[3].first_port == 443);
+    REQUIRE(parsed[3].last_port == 443);
+    REQUIRE(rejected == std::vector<std::string>{"bad_host", "host:0", "host:90-80", ":443", "*.",
+                                                 "a..b", "x:65536", "x:80-", "-x.org:1:2"});
+    REQUIRE(Lan::ParseExtraDestinations("").empty());
+    REQUIRE(Lan::ParseExtraDestinations(" ,; ").empty());
+}
+
 // The fixture is process-wide and immutable. CTest runs this case in its own process.
-TEST_CASE("Automatic wildcard TCP binds stay local for listeners and service redirects",
+TEST_CASE("Automatic LAN Online listeners, service redirects and extra destinations",
           "[.][bsd-automatic-bind]") {
     using Network::Domain;
     using Network::Errno;
@@ -186,16 +208,19 @@ TEST_CASE("Automatic wildcard TCP binds stay local for listeners and service red
 
     REQUIRE(Lan::InstallAutomaticConfiguration(fixture.dump(), directory.generic_string()));
     REQUIRE(Lan::BindAddress(wildcard, false).ip == IPv4Address{});
-    const auto fixed_port = Lan::BindAddress({Domain::INET, {}, 50123}, true);
-    REQUIRE(fixed_port.portno == 50123);
-    REQUIRE(fixed_port.ip == loopback);
+    REQUIRE(Lan::BindAddress(wildcard, true).ip == IPv4Address{});
+    const SockAddrIn instance{Domain::INET, {10, 253, 1, 2}, 50123};
+    const auto own_address = Lan::BindAddress(instance, true);
+    REQUIRE(own_address.portno == 50123);
+    REQUIRE(own_address.ip == IPv4Address{});
+    REQUIRE(Lan::BindAddress(instance, false).ip == instance.ip);
 
     auto server = std::make_shared<Network::Socket>();
     REQUIRE(server->Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
     REQUIRE(server->Bind(Lan::BindAddress(wildcard, true)) == Errno::SUCCESS);
     const auto [bound, bound_error] = server->GetSockName();
     REQUIRE(bound_error == Errno::SUCCESS);
-    REQUIRE(bound.ip == loopback);
+    REQUIRE(bound.ip == IPv4Address{});
     REQUIRE(bound.portno != 0);
     Service::Sockets::DescriptorTable::Entry entry{.socket = server, .is_connection_based = true};
     REQUIRE(entry.Listen(1, true) == Errno::SUCCESS);
@@ -207,6 +232,17 @@ TEST_CASE("Automatic wildcard TCP binds stay local for listeners and service red
     REQUIRE(accept_error == Errno::SUCCESS);
     REQUIRE(incoming.socket);
     REQUIRE(Lan::AllowsAcceptedPeer(incoming.sockaddr_in));
+
+    // Other devices on the local network (a Switch, a phone) may connect; public peers may not.
+    for (const IPv4Address peer : {IPv4Address{192, 168, 1, 50}, IPv4Address{10, 0, 0, 5},
+                                   IPv4Address{172, 20, 1, 1}, IPv4Address{169, 254, 3, 4},
+                                   IPv4Address{127, 0, 0, 2}}) {
+        REQUIRE(Lan::AllowsAcceptedPeer({Domain::INET, peer, 40000}));
+    }
+    for (const IPv4Address peer : {IPv4Address{8, 8, 8, 8}, IPv4Address{172, 32, 0, 1},
+                                   IPv4Address{192, 169, 0, 1}, IPv4Address{100, 64, 0, 1}}) {
+        REQUIRE_FALSE(Lan::AllowsAcceptedPeer({Domain::INET, peer, 40000}));
+    }
 
     const SockAddrIn lan_address{Domain::INET, {192, 168, 1, 19}, 50123};
     REQUIRE(Lan::BindAddress(lan_address, true).ip == lan_address.ip);
@@ -222,9 +258,45 @@ TEST_CASE("Automatic wildcard TCP binds stay local for listeners and service red
         REQUIRE(error == Errno::SUCCESS);
         REQUIRE(endpoint.ip == ip);
         Service::Sockets::DescriptorTable::Entry lan{.socket = physical, .is_connection_based = true};
-        REQUIRE(lan.Listen(1, true) == Errno::INVAL);
+        REQUIRE(lan.Listen(1, true) == Errno::SUCCESS);
         break;
     }
+
+    // Outside destinations: only listed names (after resolution) and listed literals, on the
+    // listed ports. Removing an entry revokes it immediately.
+    const SockAddrIn api{Domain::INET, {198, 51, 100, 7}, 443};
+    const SockAddrIn cdn{Domain::INET, {198, 51, 100, 8}, 8443};
+    const SockAddrIn literal{Domain::INET, {203, 0, 113, 9}, 8050};
+    Settings::values.lan_online_extra_destinations = std::string{""};
+    REQUIRE_FALSE(Lan::RouteDestination(api, false));
+    REQUIRE_FALSE(Lan::IsExtraDestinationHost("api.example.com"));
+    Settings::values.lan_online_extra_destinations =
+        std::string{"api.example.com:443, *.cdn.example.net; 203.0.113.9:8000-8100"};
+    REQUIRE(Lan::IsExtraDestinationHost("API.Example.com."));
+    REQUIRE(Lan::IsExtraDestinationHost("edge.cdn.example.net"));
+    REQUIRE_FALSE(Lan::IsExtraDestinationHost("cdn.example.net"));
+    REQUIRE_FALSE(Lan::IsExtraDestinationHost("example.com"));
+    REQUIRE_FALSE(Lan::RouteDestination(api, false)); // Not resolved through the allowlist yet.
+    const std::array<IPv4Address, 1> api_addresses{api.ip};
+    Lan::RememberExtraDestination("api.example.com", api_addresses);
+    const std::array<IPv4Address, 1> cdn_addresses{cdn.ip};
+    Lan::RememberExtraDestination("Edge.CDN.example.net", cdn_addresses);
+    const auto api_route = Lan::RouteDestination(api, false);
+    REQUIRE(api_route);
+    REQUIRE(api_route->ip == api.ip);
+    REQUIRE(api_route->portno == 443);
+    REQUIRE_FALSE(Lan::RouteDestination({Domain::INET, api.ip, 80}, false));
+    REQUIRE_FALSE(Lan::RouteDestination(api, true)); // Automatic datagrams use the LAN broker.
+    REQUIRE(Lan::RouteDestination(cdn, false));
+    REQUIRE(Lan::RouteDestination(literal, false));
+    REQUIRE_FALSE(Lan::RouteDestination({Domain::INET, literal.ip, 8101}, false));
+    REQUIRE_FALSE(Lan::RouteDestination({Domain::INET, {198, 51, 100, 9}, 443}, false));
+    REQUIRE_FALSE(Lan::AllowsAcceptedPeer({Domain::INET, api.ip, 40000}));
+    Settings::values.lan_online_extra_destinations = std::string{"*.cdn.example.net"};
+    REQUIRE_FALSE(Lan::RouteDestination(api, false));
+    REQUIRE_FALSE(Lan::RouteDestination(literal, false));
+    REQUIRE(Lan::RouteDestination(cdn, false));
+    Settings::values.lan_online_extra_destinations = std::string{""};
     for (size_t i = 0; i < services.size(); ++i) {
         Network::Socket outbound;
         REQUIRE(outbound.Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);

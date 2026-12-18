@@ -44,6 +44,8 @@ void ConfigureNetwork::ApplyConfiguration() {
     Settings::values.airplane_mode = ui->airplane_mode->isChecked();
     Settings::values.lan_online = ui->lan_online->isChecked();
     UISettings::values.lan_online_tls = ui->lan_online_tls->isChecked();
+    Settings::values.lan_online_extra_destinations =
+        ui->lan_online_extra_destinations->text().trimmed().toStdString();
 }
 
 void ConfigureNetwork::changeEvent(QEvent* event) {
@@ -71,6 +73,9 @@ void ConfigureNetwork::SetConfiguration() {
     ui->lan_online->setEnabled(runtime_lock);
     ui->lan_online_tls->setChecked(UISettings::values.lan_online_tls.GetValue());
     ui->lan_online_tls->setEnabled(runtime_lock);
+    // Read on every lookup and connect, so this can change while a game runs.
+    ui->lan_online_extra_destinations->setText(
+        QString::fromStdString(Settings::values.lan_online_extra_destinations.GetValue()));
 #if !defined(__linux__) && !defined(_WIN32)
     ui->lan_online->setEnabled(false);
     ui->lan_online_tls->setEnabled(false);

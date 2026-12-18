@@ -13,9 +13,11 @@
 // Textual standard headers must precede the module imports in nso_lan.h (libc++ ODR checks).
 #include "core/internal_network/nso_lan.h"
 
+import common.settings;
+
 namespace Network::NsoLan {
 namespace {
-std::optional<IPv4Address> ParsePrivateAddress(std::string_view text) {
+std::optional<IPv4Address> ParseAddress(std::string_view text) {
     IPv4Address result{};
     for (std::size_t i = 0; i < result.size(); ++i) {
         const auto dot = text.find('.');
@@ -32,12 +34,47 @@ std::optional<IPv4Address> ParsePrivateAddress(std::string_view text) {
             text.remove_prefix(dot + 1);
         }
     }
-    if (result[0] == 10 || result[0] == 127 ||
-        (result[0] == 172 && result[1] >= 16 && result[1] <= 31) ||
-        (result[0] == 192 && result[1] == 168)) {
+    return result;
+}
+
+std::optional<IPv4Address> ParsePrivateAddress(std::string_view text) {
+    const auto result = ParseAddress(text);
+    if (result && ((*result)[0] == 10 || (*result)[0] == 127 ||
+                   ((*result)[0] == 172 && (*result)[1] >= 16 && (*result)[1] <= 31) ||
+                   ((*result)[0] == 192 && (*result)[1] == 168))) {
         return result;
     }
     return std::nullopt;
+}
+
+bool IsHostName(std::string_view name) {
+    if (name.empty() || name.size() > 253) {
+        return false;
+    }
+    std::size_t label = 0;
+    for (const char c : name) {
+        if (c == '.') {
+            if (label == 0) {
+                return false;
+            }
+            label = 0;
+            continue;
+        }
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') || ++label > 63) {
+            return false;
+        }
+    }
+    return label != 0;
+}
+
+std::optional<u16> ParsePort(std::string_view text) {
+    unsigned value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || error != std::errc{} || end != text.data() + text.size() || value == 0 ||
+        value > 65535) {
+        return std::nullopt;
+    }
+    return static_cast<u16>(value);
 }
 
 std::string NormalizeHost(std::string_view host) {
@@ -56,6 +93,59 @@ std::string NormalizeHost(std::string_view host) {
 bool Contains(const Configuration& config, const IPv4Address& address) {
     return std::find(config.allowed_ips.begin(), config.allowed_ips.end(), address) !=
            config.allowed_ips.end();
+}
+
+std::optional<ExtraDestination> ParseExtraDestination(std::string_view entry) {
+    ExtraDestination result{.host = {}, .subdomains = false, .first_port = 0, .last_port = 0};
+    std::string_view host = entry;
+    if (const auto colon = entry.rfind(':'); colon != std::string_view::npos) {
+        host = entry.substr(0, colon);
+        const auto ports = entry.substr(colon + 1);
+        const auto dash = ports.find('-');
+        const auto first = ParsePort(ports.substr(0, dash));
+        const auto last =
+            dash == std::string_view::npos ? first : ParsePort(ports.substr(dash + 1));
+        if (!first || !last || *first > *last) {
+            return std::nullopt;
+        }
+        result.first_port = *first;
+        result.last_port = *last;
+    }
+    if (host.starts_with("*.")) {
+        result.subdomains = true;
+        host.remove_prefix(2);
+    }
+    result.host = NormalizeHost(host);
+    if (!IsHostName(result.host)) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+bool MatchesName(const ExtraDestination& destination, std::string_view name) {
+    if (!destination.subdomains) {
+        return name == destination.host;
+    }
+    return name.size() > destination.host.size() + 1 && name.ends_with(destination.host) &&
+           name[name.size() - destination.host.size() - 1] == '.';
+}
+
+bool MatchesPort(const ExtraDestination& destination, u16 port) {
+    return destination.first_port == 0 ||
+           (port >= destination.first_port && port <= destination.last_port);
+}
+
+// Addresses that listed names resolved to, with those names. Bounded for the process lifetime.
+struct ExtraState {
+    std::mutex mutex;
+    std::map<IPv4Address, std::vector<std::string>> names;
+};
+constexpr std::size_t MaxRememberedAddresses = 4096;
+constexpr std::size_t MaxNamesPerAddress = 16;
+
+ExtraState& GetExtraState() {
+    static ExtraState state;
+    return state;
 }
 
 struct State {
@@ -273,21 +363,99 @@ std::string ResolveServiceName(std::string_view service_name) {
 }
 
 SockAddrIn BindAddress(SockAddrIn address, bool connection_based) {
-    if (connection_based && address.family == Domain::INET && address.ip == IPv4Address{} &&
-        GetAutomaticTransport()) {
-        // Automatic-mode TCP peers and service redirects are host-local.
-        address.ip = {127, 0, 0, 1};
+    const auto* automatic = GetAutomaticTransport();
+    if (connection_based && automatic && address.family == Domain::INET &&
+        address.ip == automatic->instance_address) {
+        address.ip = {};
     }
     return address;
 }
 
 bool AllowsAcceptedPeer(const SockAddrIn& peer) {
+    if (peer.family == Domain::INET && IsLocalNetworkAddress(peer.ip)) {
+        return true;
+    }
     const auto& config = GetConfiguration();
     if (config && config->automatic_transport) {
-        // Incoming control clients use ephemeral source ports, not outbound service redirects.
-        return IsBoundLoopback(peer) && Contains(*config, peer.ip);
+        return false;
     }
+    // Disabled mode accepts everyone; a requested legacy fixture also accepts its routed peers.
     return RouteDestination(peer).has_value();
+}
+
+std::vector<ExtraDestination> ParseExtraDestinations(std::string_view text,
+                                                     std::vector<std::string>* rejected) {
+    std::vector<ExtraDestination> result;
+    constexpr std::string_view separators = " \t\r\n,;";
+    while (!text.empty()) {
+        const auto start = text.find_first_not_of(separators);
+        if (start == std::string_view::npos) {
+            break;
+        }
+        text.remove_prefix(start);
+        const auto entry = text.substr(0, text.find_first_of(separators));
+        text.remove_prefix(entry.size());
+        if (auto destination = ParseExtraDestination(entry)) {
+            result.push_back(std::move(*destination));
+        } else if (rejected) {
+            rejected->emplace_back(entry);
+        }
+    }
+    return result;
+}
+
+std::vector<ExtraDestination> GetExtraDestinations() {
+    return ParseExtraDestinations(Settings::values.lan_online_extra_destinations.GetValue());
+}
+
+bool IsExtraDestinationHost(std::string_view host) {
+    const auto name = NormalizeHost(host);
+    const auto destinations = GetExtraDestinations();
+    return std::any_of(destinations.begin(), destinations.end(),
+                       [&](const auto& destination) { return MatchesName(destination, name); });
+}
+
+void RememberExtraDestination(std::string_view host, std::span<const IPv4Address> addresses) {
+    const auto name = NormalizeHost(host);
+    auto& state = GetExtraState();
+    const std::lock_guard guard{state.mutex};
+    for (const auto& address : addresses) {
+        if (!state.names.contains(address) && state.names.size() >= MaxRememberedAddresses) {
+            continue;
+        }
+        auto& names = state.names[address];
+        if (names.size() < MaxNamesPerAddress &&
+            std::find(names.begin(), names.end(), name) == names.end()) {
+            names.push_back(name);
+        }
+    }
+}
+
+bool AllowsExtraDestination(const SockAddrIn& address) {
+    if (address.family != Domain::INET) {
+        return false;
+    }
+    const auto destinations = GetExtraDestinations();
+    for (const auto& destination : destinations) {
+        if (!destination.subdomains && ParseAddress(destination.host) == address.ip &&
+            MatchesPort(destination, address.portno)) {
+            return true;
+        }
+    }
+    auto& state = GetExtraState();
+    const std::lock_guard guard{state.mutex};
+    const auto it = state.names.find(address.ip);
+    if (it == state.names.end()) {
+        return false;
+    }
+    for (const auto& name : it->second) {
+        for (const auto& destination : destinations) {
+            if (MatchesName(destination, name) && MatchesPort(destination, address.portno)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::optional<SockAddrIn> RouteDestination(SockAddrIn address, bool datagram) {
@@ -303,6 +471,12 @@ std::optional<SockAddrIn> RouteDestination(SockAddrIn address, bool datagram) {
     // Logical peer addresses are delivered only through the datagram broker,
     // never passed to the host's native TCP routing table.
     if ((virtual_peer && !datagram) || (!virtual_peer && !Contains(*config, address.ip))) {
+        // User-listed outside destinations use the host network directly. Automatic-mode
+        // datagram sockets belong to the LAN broker, which cannot deliver them.
+        if (!virtual_peer && !(config->automatic_transport && datagram) &&
+            AllowsExtraDestination(address)) {
+            return address;
+        }
         return std::nullopt;
     }
     if (config->automatic_transport && datagram) {

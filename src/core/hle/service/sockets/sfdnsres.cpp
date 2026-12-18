@@ -103,6 +103,26 @@ static bool IsBlockedHost(const std::string& host) {
         [&host](const std::string& domain) { return host.find(domain) != std::string::npos; });
 }
 
+// LAN Online resolves only fixture names, plus outside names the user listed in
+// lan_online_extra_destinations. Without LAN Online the usual blocklist applies.
+static bool IsDeniedName(const std::string& host, bool fixture_resolved, bool extra_host) {
+    if (Network::NsoLan::IsRequested()) {
+        return !fixture_resolved && !extra_host;
+    }
+    return IsBlockedHost(host);
+}
+
+static void RememberExtraDestination(const std::string& host,
+                                     const std::vector<Network::AddrInfo>& results) {
+    std::vector<Network::IPv4Address> addresses;
+    for (const auto& result : results) {
+        if (result.addr.family == Network::Domain::INET) {
+            addresses.push_back(result.addr.ip);
+        }
+    }
+    Network::NsoLan::RememberExtraDestination(host, addresses);
+}
+
 static NetDbError GetAddrInfoErrorToNetDbError(GetAddrInfoError result) {
     // These combinations have been verified on console (but are not
     // exhaustive).
@@ -205,15 +225,19 @@ static std::pair<u32, GetAddrInfoError> GetHostByNameRequestImpl(HLERequestConte
 
     const auto fixture_host = Network::NsoLan::ResolveHost(
         parameters.use_nsd_resolve ? Network::NsoLan::ResolveServiceName(host) : host);
-    // Fixture mode never falls through to the host resolver for an unmapped name.
-    if ((Network::NsoLan::IsRequested() && !fixture_host) ||
-        (!Network::NsoLan::IsRequested() && IsBlockedHost(host))) {
+    // Fixture mode falls through to the host resolver only for a user-listed outside name.
+    const bool extra_host = Network::NsoLan::IsRequested() && !fixture_host &&
+                            Network::NsoLan::IsExtraDestinationHost(host);
+    if (IsDeniedName(host, fixture_host.has_value(), extra_host)) {
         LOG_WARNING(Network, "Resolution of hostname {} requested, returning EAI_AGAIN", host);
         return {0, GetAddrInfoError::AGAIN};
     }
 
     auto res_v = Network::GetAddressInfo(fixture_host.value_or(host), /*service*/ std::nullopt);
     if (auto* res = std::get_if<std::vector<Network::AddrInfo>>(&res_v)) {
+        if (extra_host) {
+            RememberExtraDestination(host, *res);
+        }
         const std::vector<u8> data = SerializeAddrInfoAsHostEnt(*res, host);
         const u32 data_size = u32(data.size());
         ctx.WriteBuffer(data, 0);
@@ -321,8 +345,9 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
 
     const auto fixture_host = Network::NsoLan::ResolveHost(
         parameters.use_nsd_resolve ? Network::NsoLan::ResolveServiceName(host) : host);
-    if ((Network::NsoLan::IsRequested() && !fixture_host) ||
-        (!Network::NsoLan::IsRequested() && IsBlockedHost(host))) {
+    const bool extra_host = Network::NsoLan::IsRequested() && !fixture_host &&
+                            Network::NsoLan::IsExtraDestinationHost(host);
+    if (IsDeniedName(host, fixture_host.has_value(), extra_host)) {
         LOG_WARNING(Network, "Resolution of hostname {} requested, returning EAI_AGAIN", host);
         return {0, GetAddrInfoError::AGAIN};
     }
@@ -337,6 +362,9 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
 
     auto res_v = Network::GetAddressInfo(fixture_host.value_or(host), service);
     if (auto* res = std::get_if<std::vector<Network::AddrInfo>>(&res_v)) {
+        if (extra_host) {
+            RememberExtraDestination(host, *res);
+        }
         const std::vector<u8> data = SerializeAddrInfo(*res, host);
         const u32 data_size = u32(data.size());
         ctx.WriteBuffer(data, 0);

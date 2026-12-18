@@ -816,7 +816,8 @@ Network::Errno DescriptorTable::Entry::Listen(s32 backlog, bool automatic_transp
     if (!automatic_transport) {
         return socket->Listen(backlog);
     }
-    return is_connection_based ? socket->ListenLoopback(backlog) : Network::Errno::INVAL;
+    // Host TCP listeners only; AcceptImpl refuses peers outside the local network.
+    return is_connection_based ? socket->ListenHost(backlog) : Network::Errno::INVAL;
 }
 
 Errno BSD_USA::ListenImpl(s32 fd, s32 backlog) {

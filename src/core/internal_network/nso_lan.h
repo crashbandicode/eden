@@ -3,6 +3,7 @@
 
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,11 +46,39 @@ std::optional<std::string> ResolveHost(std::string_view host);
 // Expand only the fixture's explicitly mapped NSD environment template; otherwise preserve input.
 std::string ResolveServiceName(std::string_view service_name);
 
-constexpr bool IsBoundLoopback(const SockAddrIn& address) {
-    return address.family == Domain::INET && address.ip[0] == 127 && address.portno != 0;
+// Loopback, RFC 1918 private and link-local IPv4: this machine and devices on its local network.
+constexpr bool IsLocalNetworkAddress(const IPv4Address& ip) {
+    return ip[0] == 127 || ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
+           (ip[0] == 192 && ip[1] == 168) || (ip[0] == 169 && ip[1] == 254);
 }
+// Guest listeners accept this machine and other local-network devices (for example a Switch).
+// Peers on public addresses are refused while a LAN Online or fixture configuration is active.
 bool AllowsAcceptedPeer(const SockAddrIn& peer);
+// Automatic mode reports a virtual 10.253.x.y address to the guest, which the host does not own.
+// A TCP bind to it becomes a wildcard host bind; every other address is unchanged.
 SockAddrIn BindAddress(SockAddrIn address, bool connection_based);
+
+// User-listed outside destinations the guest may reach while LAN Online is on.
+// Entries: "host", "host:443", "host:8000-8100", "*.example.com" (subdomains only) or an
+// IPv4 literal, separated by whitespace, commas or semicolons. No port means any port.
+struct ExtraDestination {
+    std::string host; // normalized, without the "*." prefix
+    bool subdomains;
+    u16 first_port; // 0 = any port
+    u16 last_port;
+};
+// Invalid entries are skipped; when `rejected` is given they are appended to it.
+std::vector<ExtraDestination> ParseExtraDestinations(std::string_view text,
+                                                     std::vector<std::string>* rejected = nullptr);
+// Reads Settings::values.lan_online_extra_destinations on every call, so edits apply at once.
+std::vector<ExtraDestination> GetExtraDestinations();
+// Whether the guest may resolve this name through the host resolver (any listed port).
+bool IsExtraDestinationHost(std::string_view host);
+// Remember the IPv4 addresses a listed name resolved to, so connects to them can be routed.
+void RememberExtraDestination(std::string_view host, std::span<const IPv4Address> addresses);
+// Whether a destination is a listed literal address, or an address a listed name resolved to,
+// on an allowed port. Removing the name from the setting revokes its remembered addresses.
+bool AllowsExtraDestination(const SockAddrIn& address);
 
 // A requested but invalid fixture denies traffic. Disabled mode returns the input unchanged.
 std::optional<SockAddrIn> RouteDestination(SockAddrIn address, bool datagram = false);

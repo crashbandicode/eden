@@ -54,8 +54,8 @@ public:
 
     virtual Errno Listen(s32 backlog) = 0;
 
-    // Routed sockets cannot open a host-local TCP listener.
-    virtual Errno ListenLoopback(s32) { return Errno::INVAL; }
+    // LAN Online listen: only host sockets can listen; routed sockets refuse.
+    virtual Errno ListenHost(s32) { return Errno::INVAL; }
 
     virtual Errno Shutdown(ShutdownHow how) = 0;
 
@@ -124,7 +124,7 @@ public:
     Errno Bind(SockAddrIn addr) override;
 
     Errno Listen(s32 backlog) override;
-    Errno ListenLoopback(s32 backlog) override;
+    Errno ListenHost(s32 backlog) override;
 
     Errno Shutdown(ShutdownHow how) override;
 

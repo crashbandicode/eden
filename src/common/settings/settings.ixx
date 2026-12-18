@@ -1001,6 +1001,11 @@ struct Values {
                                            Category::Network};
     SwitchableSetting<bool> airplane_mode{linkage, true, "airplane_mode", Category::Network};
     Setting<bool> lan_online{linkage, false, "lan_online", Category::Network};
+    // Outside hostnames the guest may reach while LAN Online is on: "host", "host:443",
+    // "host:8000-8100", "*.example.com" or an IPv4 literal, separated by spaces, commas or
+    // semicolons. No port means any port.
+    Setting<std::string> lan_online_extra_destinations{
+        linkage, std::string(), "lan_online_extra_destinations", Category::Network};
     Setting<bool> ldn_mitm{linkage, false, "ldn_mitm", Category::Network};
 
     // WebService

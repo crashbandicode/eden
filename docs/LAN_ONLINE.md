@@ -30,6 +30,8 @@ Enter the game's normal Online menus:
 
 The acceptance report records the exact combinations tested for these workflows. Local-only voice and real account/subscription functionality are outside this preview.
 
+While LAN Online is on, the game and plugins cannot reach the internet. To let them reach specific outside hosts (for example a plugin's account service), list them in **Network → LAN Online Extra Destinations**: `accounts.example.com:443 *.cdn.example.net 203.0.113.9:8000-8100`. Each entry is a hostname, `*.domain` for its subdomains, or an IPv4 address, optionally followed by `:port` or `:first-last`; without a port every port is allowed. Everything else stays blocked. Guest TCP servers, such as a plugin's local web page, accept connections from this PC and from other devices on the same private LAN at the PC's own LAN address; connections from public addresses are refused.
+
 Closing Eden stops its owned runtime. Another runtime can take over coordination when the coordinator disappears; existing game/NEX sessions may need to reconnect. Seamless recovery of an interrupted match is not promised. If separately operating LAN groups reconnect and two instances have the same virtual address, a companion can exit with a lease conflict; restart the affected Eden to obtain a fresh identity.
 
 To leave an arena, hold B and confirm Yes. If a token is being picked up or moved, cancel that action and hold B again. The host receives a shutdown prompt; after confirming, a new public search should no longer find the arena. Short B taps can manipulate tokens without leaving.

@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.31)
 project(eden_control_tests LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
-add_executable(eden-control-fixture control_fixture.cpp ../../yuzu/control_server.cpp)
+add_executable(eden-control-fixture control_fixture.cpp ../../yuzu/control_server.cpp ../../yuzu/foreground_applet.cpp)
 target_include_directories(eden-control-fixture PRIVATE ../..)
 target_link_libraries(eden-control-fixture PRIVATE Qt6::Widgets Qt6::Network)
 # Match the definitions and the strictest warnings the yuzu target compiles control_server.cpp

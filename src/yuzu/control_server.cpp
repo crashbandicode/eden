@@ -50,6 +50,7 @@
 
 #include "yuzu/borderless_window.h"
 #include "yuzu/control_server.h"
+#include "yuzu/foreground_applet.h"
 
 namespace {
 constexpr qsizetype MaxRequest = 1024 * 1024;
@@ -957,6 +958,7 @@ QJsonObject ControlServer::Screenshot(const QJsonObject& params) {
     if (!windows.isEmpty()) {
         result.insert(QStringLiteral("windows"), windows);
     }
+    result.insert(QStringLiteral("applet"), applets ? applets->Status() : QJsonValue{QJsonValue::Null});
     return Success(result);
 }
 
@@ -1010,7 +1012,7 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
     if (method == QStringLiteral("schema")) {
         return Success(QJsonObject{{QStringLiteral("protocol"), 1},
             {QStringLiteral("methods"), QJsonArray::fromStringList({
-                QStringLiteral("ping"), QStringLiteral("status"), QStringLiteral("schema"), QStringLiteral("ui.tree"), QStringLiteral("ui.actions"),
+                QStringLiteral("ping"), QStringLiteral("status"), QStringLiteral("applet.respond"), QStringLiteral("schema"), QStringLiteral("ui.tree"), QStringLiteral("ui.actions"),
                 QStringLiteral("ui.trigger"), QStringLiteral("ui.click"), QStringLiteral("ui.set"), QStringLiteral("ui.key"), QStringLiteral("ui.context"),
                 QStringLiteral("ui.items"), QStringLiteral("ui.select"), QStringLiteral("ui.close"), QStringLiteral("ui.screenshot"), QStringLiteral("jobs.list"),
                 QStringLiteral("jobs.get"), QStringLiteral("settings.list"), QStringLiteral("settings.get"), QStringLiteral("settings.set"), QStringLiteral("settings.save"),
@@ -1030,6 +1032,7 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 QStringLiteral("macro.marker"), QStringLiteral("macro.bind"), QStringLiteral("macro.shortcuts"),
                 QStringLiteral("macro.status")})},
             {QStringLiteral("params"), QJsonObject{
+                {QStringLiteral("applet.respond"), QStringLiteral("{action:ok|cancel,text?:string}; see status.applet for available actions and accepts_text")},
                 {QStringLiteral("ldn.configure"), QStringLiteral("{backend:room|ldn_mitm,interface?:string}; stopped emulation only, validates all parameters before applying, stops old listeners when configuration changes; settings.save persists; does not change airplane_mode or lan_online")},
                 {QStringLiteral("ldn.start"), QStringLiteral("{} -> LDN status; starts selected ldn_mitm listeners on the selected real IPv4 interface, UDP/TCP 11452; idempotent; no game or frontend room needed")},
                 {QStringLiteral("ldn.stop"), QStringLiteral("{} -> LDN status; closes owned ldn_mitm listeners/peers; idempotent; does not stop Eden or LAN Online")},
@@ -1070,11 +1073,12 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 {QStringLiteral("ui.items"), QStringLiteral("{target, row?, column?, parents?, offset?, limit?} rows of an item view; read-only, allowed during modals")},
                 {QStringLiteral("ui.select"), QStringLiteral("{target, row, column?, parents?, check_state?, value?, expand?, activate?}")},
                 {QStringLiteral("ui.close"), QStringLiteral("{target} closes a window, dialog or popup menu")},
-                {QStringLiteral("ui.screenshot"), QStringLiteral("{path, target?} target active (modal, popup, focused, else visible main window), all (every visible window composited), screen, id or objectName; children are cropped from their window. Result: backend x11-window|screen-window|widget-render|screen, uniform (single colour, i.e. no real pixels), warning")},
+                {QStringLiteral("ui.screenshot"), QStringLiteral("{path, target?} target active (modal, popup, focused, else visible main window), all (every visible window composited), screen, id or objectName; children are cropped from their window. Result: applet (same as status), backend x11-window|screen-window|widget-render|screen, uniform (single colour, i.e. no real pixels), warning")},
                 {QStringLiteral("jobs.get"), QStringLiteral("{job} -> state queued|running|done|error and the final response")}}},
             {QStringLiteral("selectors"), QStringLiteral("Use a session id from ui.tree/actions, a unique objectName, or active. Ids are never reused; rediscover destroyed dialogs.")},
             {QStringLiteral("mutations"), QStringLiteral("UI/game operations return accepted/job. Inspect jobs.get with {job:id}; running jobs can be waiting in an interactive modal dialog, and later jobs run while it is open so they can close it.")},
             {QStringLiteral("errors"), QJsonArray::fromStringList({
+                QStringLiteral("no_applet"), QStringLiteral("applet_response_rejected"),
                 QStringLiteral("invalid_json"), QStringLiteral("invalid_request"), QStringLiteral("request_too_large"), QStringLiteral("response_too_large"),
                 QStringLiteral("unknown_method"), QStringLiteral("unknown_target"), QStringLiteral("wrong_type"), QStringLiteral("invalid_params"),
                 QStringLiteral("invalid_index"), QStringLiteral("invalid_value"), QStringLiteral("invalid_property"), QStringLiteral("invalid_path"),
@@ -1143,6 +1147,9 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
             result.append(Describe(object, brief));
         }
         return Success(result);
+    }
+    if (method == QStringLiteral("applet.respond")) {
+        return applets ? applets->Respond(params) : Error(QStringLiteral("no_applet"), QStringLiteral("No frontend applet is visible"));
     }
     if (method == QStringLiteral("ui.screenshot")) {
         return Screenshot(params);
@@ -1323,7 +1330,13 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
         });
     }
     if (handler) {
-        return handler(method, params);
+        auto reply = handler(method, params);
+        if (method == QStringLiteral("status") && reply.value(QStringLiteral("ok")).toBool()) {
+            auto result = reply.value(QStringLiteral("result")).toObject();
+            result.insert(QStringLiteral("applet"), applets ? applets->Status() : QJsonValue{QJsonValue::Null});
+            reply.insert(QStringLiteral("result"), result);
+        }
+        return reply;
     }
     return Error(QStringLiteral("not_ready"), QStringLiteral("Frontend is initializing; inspect ui.tree for startup dialogs"));
 }

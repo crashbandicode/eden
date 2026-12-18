@@ -28,6 +28,23 @@ normal enabled and modal state. Open dialogs stay controllable. Nonnative dialog
 automation mode. Deferred jobs report running/done/error; no waiting for dialog closure
 before sending acceptance. Do not bind TCP or remove a live socket.
 
+For the Qt frontend, both `status.result.applet` and `ui.screenshot.result.applet` are null
+or describe the foreground HLE applet at the time of the request. The object contains
+`kind`, `since_ms` (Unix epoch milliseconds), `since_frame` (emulated VI vsync count at
+show), `actions`, and `accepts_text`. Keyboard modes are `normal`, `inline` and
+`text_check`. Keyboard fields include `header`, `guide`, `sub`, `min_length`,
+and `max_length`; a text-check dialog also reports its message in `text`. Errors report
+the canonical `error_code` and displayed `title` and `text`. Controller, profile
+and embedded web applets report `controller`, `profile` and `web` respectively.
+
+`applet.respond` takes `{"action":"ok"|"cancel","text"?:string}`. Text applies to an
+OK response for a normal or inline keyboard. Omitting it submits the current input.
+Success returns `{kind,action}` after dispatching the frontend callback. The next status
+reflects any subsequent guest text check. Invalid parameters return `invalid_params`;
+`no_applet`, `applet_response_rejected` and `modal_active` describe unavailable responses.
+The existing `modal` flag remains the Qt modal state. Guest-rendered LLE applets and
+external host browser windows have no Qt applet record.
+
 Adapter provides status, game.load/pause/resume/stop, settings.list/get/set/save,
 log.filter, input.* and optional renderer screenshot. Handler returns error unknown_method
 when unsupported. Core/settings commands are unavailable until MainWindow is constructed;

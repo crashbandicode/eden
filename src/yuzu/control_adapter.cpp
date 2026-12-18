@@ -186,6 +186,7 @@ QJsonObject LdnStatus() {
 ControlAdapter::ControlAdapter(MainWindow& window_, ControlServer& server_)
     : QObject{&window_}, window{window_}, server{server_},
       input{std::make_unique<ControlInput>(*window.input_subsystem)} {
+    server.SetAppletTracker(&window.foreground_applet);
     telemetry_clock.start();
     auto* trace_timer = new QTimer(this);
     trace_timer->setInterval(50);
@@ -215,6 +216,7 @@ ControlAdapter::ControlAdapter(MainWindow& window_, ControlServer& server_)
 }
 
 ControlAdapter::~ControlAdapter() {
+    server.SetAppletTracker(nullptr);
     server.SetHandler({});
 }
 

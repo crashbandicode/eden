@@ -172,6 +172,30 @@ emulation shutdown release injected input. Controller style, connectivity,
 mapping mode and game-enabled sensors determine what the guest can receive.
 Expiry is checked on a 20 ms GUI timer; it is not a precise frame scheduler.
 
+## Foreground applets
+
+Read `status` to tell whether the guest is waiting for a Qt software keyboard, error,
+controller selection, profile selection, or embedded web page. The `applet` field
+gives the kind, available `actions`, and whether the applet `accepts_text`. It is
+null when no tracked applet is visible. `since_ms` is the Unix timestamp in
+milliseconds when it appeared, and `since_frame` is the emulated VI vsync count
+at that time. An error includes the displayed text and code such as `2123-0004`.
+
+```powershell
+/usr/bin/python3 tools/edenctl.py status
+/usr/bin/python3 tools/edenctl.py applet respond ok --text "Arena"
+/usr/bin/python3 tools/edenctl.py applet respond cancel
+```
+
+For normal and inline keyboards, `ok` with no text submits the current input.
+The guest's length and character restrictions still apply. A text-check dialog
+exposes its prompt in `text` and accepts its listed actions. Controller and profile
+OK confirm the current selection. Embedded web pages can be closed with `cancel`.
+Every successful `screenshot` result includes the same `applet` field.
+Use `screenshot /tmp/applet.png --target all` for a composite image. This interface
+covers Qt HLE applets on desktop; Android, guest-rendered applets and external
+host browsers do not expose a Qt dialog through it.
+
 ## Screenshots and diagnostics
 
 Screenshot dimensions are device pixels. Combined captures account for display

@@ -33,6 +33,7 @@
 #include "qt_common/qt_common.h"
 #include "qt_common/util/game.h"
 #include "yuzu/hotkeys.h"
+#include "yuzu/foreground_applet.h"
 #include "yuzu/user_data_migration.h"
 
 #ifdef __unix__
@@ -267,7 +268,7 @@ public slots:
     void SoftwareKeyboardHideInline();
     void SoftwareKeyboardInlineTextChanged(Core::Frontend::InlineTextParameters text_parameters);
     void SoftwareKeyboardExit();
-    void ErrorDisplayDisplayError(QString error_code, QString error_text);
+    void ErrorDisplayDisplayError(QString error_code, QString title, QString error_text);
     void ErrorDisplayRequestExit();
     void ProfileSelectorSelectProfile(const Core::Frontend::ProfileSelectParameters& parameters);
     void ProfileSelectorRequestExit();
@@ -891,6 +892,7 @@ private:
     QtControllerSelectorDialog* controller_applet = nullptr;
     QtProfileSelectionDialog* profile_select_applet = nullptr;
     QDialog* error_applet = nullptr;
+    ForegroundApplet foreground_applet;
     QtSoftwareKeyboardDialog* software_keyboard = nullptr;
     QtNXWebEngineView* web_applet = nullptr;
 

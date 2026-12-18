@@ -13,6 +13,7 @@
 #include <QPointer>
 #include <QTimer>
 
+class ForegroundApplet;
 class QLocalSocket;
 
 // Opt-in, same-user local endpoint. All UI work runs on the GUI thread.
@@ -21,6 +22,7 @@ public:
     explicit ControlServer(QObject* parent = nullptr);
     ~ControlServer() override;
     bool Listen(const QString& socket, const QString& log_path, QString* error);
+    void SetAppletTracker(ForegroundApplet* tracker) { applets = tracker; }
     void SetHandler(std::function<QJsonObject(const QString&, const QJsonObject&)> handler);
     QJsonObject Enqueue(const QString& method, std::function<QJsonObject()> operation);
     static QJsonObject Success(const QJsonValue& result = QJsonObject{});
@@ -42,6 +44,7 @@ private:
     void Reply(QLocalSocket* socket, const QJsonObject& response);
     void Log(const QJsonObject& event);
 
+    ForegroundApplet* applets{};
     QLocalServer listener;
     QFile log;
     QString log_path;

@@ -18,6 +18,7 @@
 #include "ui_qt_software_keyboard.h"
 #include "yuzu/applets/inline_keyboard_text.h"
 #include "yuzu/applets/qt_software_keyboard.h"
+#include "yuzu/foreground_applet.h"
 #include "yuzu/main_window.h"
 #include "yuzu/util/overlay_dialog.h"
 #include "yuzu/util/gamescope.h"
@@ -42,10 +43,17 @@ constexpr float BASE_HEIGHT = 720.0f;
 
 QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
     QWidget* parent, Core::System& system_, bool is_inline_,
-    Core::Frontend::KeyboardInitializeParameters initialize_parameters_)
-    : QDialog(parent), ui{std::make_unique<Ui::QtSoftwareKeyboardDialog>()}, system{system_},
+    Core::Frontend::KeyboardInitializeParameters initialize_parameters_, ForegroundApplet* applets_)
+    : QDialog(parent), ui{std::make_unique<Ui::QtSoftwareKeyboardDialog>()}, system{system_}, applets{applets_},
       is_inline{is_inline_}, initialize_parameters{std::move(initialize_parameters_)} {
     ui->setupUi(this);
+    connect(this, &QtSoftwareKeyboardDialog::SubmitNormalText, this, [this] {
+        if (applets) applets->Clear(this);
+    });
+    connect(this, &QtSoftwareKeyboardDialog::SubmitInlineText, this, [this](SwkbdReplyType type) {
+        if (applets && (type == SwkbdReplyType::DecidedEnter || type == SwkbdReplyType::DecidedCancel))
+            applets->Clear(this);
+    });
 
     // Under gamescope only one normal window shows at a time: a window bypassing the window
     // manager is drawn over the game instead of in its place
@@ -392,6 +400,55 @@ QtSoftwareKeyboardDialog::~QtSoftwareKeyboardDialog() {
     StopInputPolling();
 }
 
+QJsonObject QtSoftwareKeyboardDialog::AppletFields(const QString& mode) const {
+    return {{QStringLiteral("kind"), QStringLiteral("software_keyboard")},
+            {QStringLiteral("mode"), mode},
+            {QStringLiteral("header"), QString::fromStdU16String(initialize_parameters.header_text)},
+            {QStringLiteral("guide"), QString::fromStdU16String(initialize_parameters.guide_text)},
+            {QStringLiteral("sub"), QString::fromStdU16String(initialize_parameters.sub_text)},
+            {QStringLiteral("min_length"), static_cast<qint64>(initialize_parameters.min_text_length)},
+            {QStringLiteral("max_length"), static_cast<qint64>(initialize_parameters.max_text_length)}};
+}
+
+void QtSoftwareKeyboardDialog::TrackKeyboard() {
+    if (!applets) return;
+    QStringList actions{QStringLiteral("ok")};
+    if (!initialize_parameters.disable_cancel_button) actions << QStringLiteral("cancel");
+    applets->Show(this, AppletFields(is_inline ? QStringLiteral("inline") : QStringLiteral("normal")),
+                  actions, true, [this](bool cancel, const auto& text) { return Respond(cancel, text); });
+}
+
+QString QtSoftwareKeyboardDialog::Respond(bool cancel, const std::optional<QString>& replacement) {
+    if (cancel) {
+        reject(); // Uses the keyboard's normal or inline cancellation callback.
+        return {};
+    }
+    const bool multiline = ui->topOSK->currentIndex() == 1;
+    const auto original = is_inline ? QString::fromStdU16String(current_text)
+                        : multiline ? ui->text_edit_osk->toPlainText() : ui->line_edit_osk->text();
+    const auto text = replacement.value_or(original);
+    if (!ValidateInputText(text) || ((!initialize_parameters.enable_return_button || (!is_inline && !multiline)) &&
+        (text.contains(QLatin1Char('\n')) || text.contains(QLatin1Char('\r'))))) {
+        return tr("The text does not satisfy this keyboard's character or length restrictions.");
+    }
+    if (is_inline) {
+        if (text != original) {
+            current_text = text.toStdU16String();
+            cursor_position = static_cast<s32>(current_text.size());
+            SetBackspaceOkEnabled();
+            emit SubmitInlineText(SwkbdReplyType::ChangedString, current_text, cursor_position);
+        }
+        InlineKeyboardButtonClicked(ui->button_ok);
+    } else {
+        if (text != original) {
+            if (multiline) ui->text_edit_osk->setPlainText(text);
+            else ui->line_edit_osk->setText(text);
+        }
+        NormalKeyboardButtonClicked(ui->button_ok);
+    }
+    return {};
+}
+
 void QtSoftwareKeyboardDialog::ShowNormalKeyboard(QPoint pos, QSize size) {
     if (isVisible()) {
         return;
@@ -411,6 +468,18 @@ void QtSoftwareKeyboardDialog::ShowNormalKeyboard(QPoint pos, QSize size) {
 void QtSoftwareKeyboardDialog::ShowTextCheckDialog(
     Service::AM::Frontend::SwkbdTextCheckResult text_check_result,
     std::u16string text_check_message) {
+    const auto run_dialog = [&](OverlayDialog& dialog, bool can_cancel) {
+        if (applets) {
+            auto fields = AppletFields(QStringLiteral("text_check"));
+            fields.insert(QStringLiteral("text"), QString::fromStdU16String(text_check_message));
+            QStringList actions{QStringLiteral("ok")};
+            if (can_cancel) actions << QStringLiteral("cancel");
+            applets->ShowDialog(&dialog, std::move(fields), actions);
+        }
+        const int result = dialog.exec();
+        if (applets) applets->Clear(&dialog);
+        return result;
+    };
     switch (text_check_result) {
     case SwkbdTextCheckResult::Success:
     case SwkbdTextCheckResult::Silent:
@@ -421,8 +490,8 @@ void QtSoftwareKeyboardDialog::ShowTextCheckDialog(
 
         OverlayDialog dialog(this, system, QString{}, QString::fromStdU16String(text_check_message),
                              QString{}, tr("OK"), Qt::AlignCenter);
-        dialog.exec();
-
+        run_dialog(dialog, false);
+        TrackKeyboard();
         StartInputPolling();
         break;
     }
@@ -431,7 +500,8 @@ void QtSoftwareKeyboardDialog::ShowTextCheckDialog(
 
         OverlayDialog dialog(this, system, QString{}, QString::fromStdU16String(text_check_message),
                              tr("Cancel"), tr("OK"), Qt::AlignCenter);
-        if (dialog.exec() != QDialog::Accepted) {
+        if (run_dialog(dialog, true) != QDialog::Accepted) {
+            TrackKeyboard();
             StartInputPolling();
             break;
         }
@@ -534,11 +604,13 @@ void QtSoftwareKeyboardDialog::reject() {
 
 void QtSoftwareKeyboardDialog::showEvent(QShowEvent* event) {
     QDialog::showEvent(event);
+    TrackKeyboard();
     emit VisibilityChanged(true);
 }
 
 void QtSoftwareKeyboardDialog::hideEvent(QHideEvent* event) {
     QDialog::hideEvent(event);
+    if (applets) applets->Clear(this);
     emit VisibilityChanged(false);
 }
 

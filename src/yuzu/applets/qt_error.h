@@ -27,7 +27,7 @@ public:
                              FinishedCallback finished) const override;
 
 signals:
-    void MainWindowDisplayError(QString error_code, QString error_text) const;
+    void MainWindowDisplayError(QString error_code, QString title, QString error_text) const;
     void MainWindowRequestExit() const;
 
 private:

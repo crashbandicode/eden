@@ -8,6 +8,14 @@
 #include "yuzu/applets/qt_error.h"
 #include "yuzu/main_window.h"
 
+namespace {
+QString ErrorCode(Result result) {
+    return QStringLiteral("%1-%2")
+        .arg(static_cast<u32>(result.GetModule()) + 2000, 4, 10, QChar::fromLatin1('0'))
+        .arg(result.GetDescription(), 4, 10, QChar::fromLatin1('0'));
+}
+} // namespace
+
 QtErrorDisplay::QtErrorDisplay(MainWindow& parent) {
     connect(this, &QtErrorDisplay::MainWindowDisplayError, &parent,
             &MainWindow::ErrorDisplayDisplayError, Qt::QueuedConnection);
@@ -26,7 +34,7 @@ void QtErrorDisplay::Close() const {
 
 void QtErrorDisplay::ShowError(Result error, FinishedCallback finished) const {
     callback = std::move(finished);
-    emit MainWindowDisplayError(
+    emit MainWindowDisplayError(ErrorCode(error),
         tr("Error Code: %1-%2 (0x%3)")
             .arg(static_cast<u32>(error.GetModule()) + 2000, 4, 10, QChar::fromLatin1('0'))
             .arg(error.GetDescription(), 4, 10, QChar::fromLatin1('0'))
@@ -39,7 +47,7 @@ void QtErrorDisplay::ShowErrorWithTimestamp(Result error, std::chrono::seconds t
     callback = std::move(finished);
 
     const QDateTime date_time = QDateTime::fromSecsSinceEpoch(time.count());
-    emit MainWindowDisplayError(
+    emit MainWindowDisplayError(ErrorCode(error),
         tr("Error Code: %1-%2 (0x%3)")
             .arg(static_cast<u32>(error.GetModule()) + 2000, 4, 10, QChar::fromLatin1('0'))
             .arg(error.GetDescription(), 4, 10, QChar::fromLatin1('0'))
@@ -54,7 +62,7 @@ void QtErrorDisplay::ShowCustomErrorText(Result error, std::string dialog_text,
                                          std::string fullscreen_text,
                                          FinishedCallback finished) const {
     callback = std::move(finished);
-    emit MainWindowDisplayError(
+    emit MainWindowDisplayError(ErrorCode(error),
         tr("Error Code: %1-%2 (0x%3)")
             .arg(static_cast<u32>(error.GetModule()) + 2000, 4, 10, QChar::fromLatin1('0'))
             .arg(error.GetDescription(), 4, 10, QChar::fromLatin1('0'))

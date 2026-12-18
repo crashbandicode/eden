@@ -180,6 +180,8 @@ add_executable(yuzu
     loading_screen.ui
 
     main.cpp
+    foreground_applet.cpp
+    foreground_applet.h
     control_server.cpp
     control_server.h
     gif_recorder.cpp

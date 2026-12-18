@@ -84,6 +84,44 @@ class LiveControl(unittest.TestCase):
     def named(self, method, name, **params):
         return next(o for o in self.call(method, **params) if o["name"] == name)
 
+    def test_keyboard_applet_status_capture_and_respond(self):
+        self.assertIsNone(self.call("status")["applet"])
+        self.call("fixture.applet", kind="software_keyboard")
+        applet = self.call("status")["applet"]
+        self.assertEqual((applet["kind"], applet["mode"], applet["since_frame"]),
+                         ("software_keyboard", "normal", 37))
+        self.assertGreater(applet["since_ms"], 0)
+        self.assertEqual(applet["actions"], ["ok", "cancel"])
+        self.assertTrue(applet["accepts_text"])
+        still = self.call("ui.screenshot", path=str(self.root / "keyboard.png"))
+        self.assertEqual(still["applet"], applet)
+        for params, error in [({"action": "skip"}, "invalid_params"),
+                              ({"action": "ok", "text": 2}, "invalid_params"),
+                              ({"action": "ok", "text": "x" * 13}, "applet_response_rejected")]:
+            self.assertEqual(self.client.request("applet.respond", params)["error"]["code"], error)
+            self.assertEqual(self.call("status")["applet"], applet)
+        cli = Path(__file__).resolve().parents[3] / "tools" / "edenctl.py"
+        response = subprocess.run([sys.executable, str(cli), "--socket", str(self.path),
+                                   "applet", "respond", "ok", "--text", "Arena"],
+                                  check=True, capture_output=True, text=True)
+        self.assertTrue(json.loads(response.stdout)["ok"])
+        self.assertEqual(self.note(), "Arena")
+        self.assertIsNone(self.call("status")["applet"])
+        self.assertIsNone(self.call("ui.screenshot", target="main", path=str(self.root / "after.png"))["applet"])
+        self.assertEqual(self.client.request("applet.respond", {"action": "ok"})["error"]["code"], "no_applet")
+
+    def test_error_applet_fields_and_response(self):
+        self.call("fixture.applet", kind="error")
+        applet = self.call("status")["applet"]
+        self.assertEqual(applet["error_code"], "2123-0004")
+        self.assertEqual(applet["text"], "Fixture error")
+        self.assertFalse(applet["accepts_text"])
+        self.assertEqual(self.client.request("applet.respond", {"action": "ok", "text": "x"})["error"]["code"],
+                         "applet_response_rejected")
+        self.assertEqual(self.call("applet.respond", action="cancel"), {"kind": "error", "action": "cancel"})
+        self.assertEqual(self.note(), "cancelled")
+        self.assertIsNone(self.call("status")["applet"])
+
     def test_discovery_and_options(self):
         tree = self.call("ui.tree")
         self.assertTrue(any(o["name"] == "volume" for o in tree))

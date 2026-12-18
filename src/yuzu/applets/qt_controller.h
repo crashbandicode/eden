@@ -50,6 +50,7 @@ public:
     ~QtControllerSelectorDialog() override;
 
     int exec() override;
+    bool ConfirmConfiguration();
 
     void keyPressEvent(QKeyEvent* evt) override;
 

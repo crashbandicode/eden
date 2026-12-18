@@ -148,6 +148,10 @@ def main(argv=None):
     shortcuts = macro_commands.add_parser("shortcuts")
     shortcuts.add_argument("--marker-keyboard")
     shortcuts.add_argument("--marker-gamepad")
+    applet = commands.add_parser("applet", help="respond to the foreground frontend applet")
+    respond = applet.add_subparsers(dest="applet_command", required=True).add_parser("respond")
+    respond.add_argument("action", choices=["ok", "cancel"])
+    respond.add_argument("--text", help="keyboard replacement text for ok; omitted keeps current input")
     screenshot = commands.add_parser("screenshot", help="capture a GUI window or screen")
     screenshot.add_argument("path")
     screenshot.add_argument("--target", default="active")
@@ -259,6 +263,10 @@ def main(argv=None):
                 value = getattr(args, key, None)
                 if value is not None:
                     params[key] = value
+        elif args.command == "applet":
+            method, params = "applet.respond", {"action": args.action}
+            if args.text is not None:
+                params["text"] = args.text
         elif args.command == "screenshot":
             method, params = "ui.screenshot", {"path": os.path.abspath(args.path), "target": args.target}
         elif args.command in ("trigger", "click"):

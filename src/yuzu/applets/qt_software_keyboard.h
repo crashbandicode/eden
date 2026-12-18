@@ -10,11 +10,15 @@
 #include <memory>
 
 #include <QDialog>
+#include <QJsonObject>
+#include <QPointer>
+#include <optional>
 #include <QTimer>
 #include <QValidator>
 
 #include "core/frontend/applets/software_keyboard.h"
 
+class ForegroundApplet;
 class InputInterpreter;
 class InlineKeyboardText;
 class QHideEvent;
@@ -39,7 +43,8 @@ class QtSoftwareKeyboardDialog final : public QDialog {
 
 public:
     QtSoftwareKeyboardDialog(QWidget* parent, Core::System& system_, bool is_inline_,
-                             Core::Frontend::KeyboardInitializeParameters initialize_parameters_);
+                             Core::Frontend::KeyboardInitializeParameters initialize_parameters_,
+                             ForegroundApplet* applets_ = nullptr);
     ~QtSoftwareKeyboardDialog() override;
 
     void ShowNormalKeyboard(QPoint pos, QSize size);
@@ -124,6 +129,9 @@ private:
     void SetBackspaceOkEnabled();
 
     void UpdateInlineTextDisplay();
+    QJsonObject AppletFields(const QString& mode) const;
+    void TrackKeyboard();
+    QString Respond(bool cancel, const std::optional<QString>& text);
 
     /**
      * Validates the input text sent in based on the parameters in initialize_parameters.
@@ -196,6 +204,7 @@ private:
     std::unique_ptr<Ui::QtSoftwareKeyboardDialog> ui;
 
     Core::System& system;
+    QPointer<ForegroundApplet> applets;
 
     // True if it is the inline software keyboard.
     bool is_inline;

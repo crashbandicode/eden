@@ -11,6 +11,7 @@
 #include <QTextEdit>
 #include "core/core.h"
 #include "yuzu/applets/qt_software_keyboard.h"
+#include "yuzu/foreground_applet.h"
 
 using namespace Service::AM::Frontend;
 
@@ -30,7 +31,8 @@ int main(int argc, char** argv) {
         init.text_draw_type = SwkbdTextDrawType::Line;
         init.enable_backspace_button = true;
         init.enable_return_button = true;
-        QtSoftwareKeyboardDialog dialog(nullptr, system, true, init);
+        ForegroundApplet applets;
+        QtSoftwareKeyboardDialog dialog(nullptr, system, true, init, &applets);
         dialog.setAttribute(Qt::WA_DeleteOnClose, false);
         // This check also runs safely against the old frontend: its inline
         // initial text is never supplied to any display widget.
@@ -143,13 +145,52 @@ int main(int argc, char** argv) {
         app.processEvents();
         check_caret();
         dialog.HideInlineKeyboard();
-        QtSoftwareKeyboardDialog normal(nullptr, system, false, init);
+        Check(applets.Status().isNull(), "hidden inline keyboard still tracked");
+        dialog.ShowInlineKeyboard(appear, {}, {640, 360});
+        const auto inline_entry = applets.Status().toObject();
+        Check(inline_entry.value(QStringLiteral("mode")) == QStringLiteral("inline"),
+              "visible inline keyboard missing");
+        const auto inline_response = applets.Respond({{QStringLiteral("action"), QStringLiteral("ok")},
+                                                      {QStringLiteral("text"), QStringLiteral("42")}});
+        Check(inline_response.value(QStringLiteral("ok")).toBool() && reply_text == u"42" &&
+              reply_kind == SwkbdReplyType::DecidedEnter && applets.Status().isNull(),
+              "inline control submission changed callback or visibility");
+        dialog.HideInlineKeyboard();
+        QtSoftwareKeyboardDialog normal(nullptr, system, false, init, &applets);
         normal.setAttribute(Qt::WA_DeleteOnClose, false);
         normal.ShowNormalKeyboard({}, {1280, 720});
         app.processEvents();
         auto* line = normal.findChild<QLineEdit*>(QStringLiteral("line_edit_osk"));
         Check(line && line->isVisible() && line->text() == QStringLiteral("AB") &&
                   !line->isReadOnly(), "normal keyboard changed");
+        QString normal_result;
+        bool confirmed = false;
+        QObject::connect(&normal, &QtSoftwareKeyboardDialog::SubmitNormalText,
+            [&](SwkbdResult result, const std::u16string& submitted, bool is_confirmed) {
+                if (result == SwkbdResult::Ok) normal_result = QString::fromStdU16String(submitted);
+                confirmed = is_confirmed;
+            });
+        const auto ok = QStringLiteral("ok");
+        const auto action = QStringLiteral("action");
+        const auto text_key = QStringLiteral("text");
+        Check(applets.Status().toObject().value(QStringLiteral("mode")) == QStringLiteral("normal"),
+              "visible normal keyboard missing");
+        const auto response = applets.Respond({{action, ok}, {text_key, QStringLiteral("Arena")}});
+        Check(response.value(ok).toBool() && normal_result == QStringLiteral("Arena") &&
+              !confirmed && applets.Status().isNull(), "normal control submission changed callback");
+        bool saw_check = false;
+        QTimer::singleShot(0, &normal, [&] {
+            const auto check = applets.Status().toObject();
+            saw_check = check.value(QStringLiteral("mode")) == QStringLiteral("text_check") &&
+                        check.value(text_key) == QStringLiteral("Continue?");
+            const bool responded = applets.Respond({{action, ok}}).value(ok).toBool();
+            if (!responded) {
+                if (auto* modal = qobject_cast<QDialog*>(QApplication::activeModalWidget())) modal->reject();
+            }
+            saw_check = saw_check && responded;
+        });
+        normal.ShowTextCheckDialog(SwkbdTextCheckResult::Confirm, u"Continue?");
+        Check(saw_check && confirmed && applets.Status().isNull(), "text-check confirmation failed");
         normal.hide();
         std::cout << "PASS: inline initial/show/edit/cursor/backspace/guest-update/limit/"
                      "literal-text/reappear/numberpad and normal-keyboard checks\n";

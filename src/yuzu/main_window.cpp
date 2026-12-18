@@ -188,6 +188,7 @@ import common;
 
 // Core //
 #include "core/core.h"
+#include "core/debugger/guest_trace.h"
 #include "core/frontend/applets/general.h"
 #include "core/frontend/applets/mii_edit.h"
 #include "core/frontend/applets/software_keyboard.h"
@@ -776,6 +777,7 @@ MainWindow::MainWindow(bool has_broken_vulkan, const QString& message, const QSt
     : ui{std::make_unique<Ui::MainWindow>()},
       input_subsystem{std::make_shared<InputCommon::InputSubsystem>()}, user_data_migrator{this} {
     QtCommon::Init(this);
+    foreground_applet.frame = [] { return static_cast<qint64>(QtCommon::system->GetGuestTrace().CurrentFrame()); };
 
     // show msg if provided
     if (!message.isEmpty()) {
@@ -1044,7 +1046,14 @@ void MainWindow::ControllerSelectorReconfigureControllers(
                                       Qt::WindowStaysOnTopHint | Qt::WindowTitleHint |
                                       Qt::WindowSystemMenuHint);
     controller_applet->setWindowModality(Qt::WindowModal);
+    foreground_applet.Show(controller_applet, {{QStringLiteral("kind"), QStringLiteral("controller")}},
+        {QStringLiteral("ok"), QStringLiteral("cancel")}, false, [this](bool cancel, const auto&) {
+            if (cancel) controller_applet->reject();
+            else if (!controller_applet->ConfirmConfiguration()) return tr("Configure the required controllers first.");
+            return QString{};
+        });
     bool is_success = controller_applet->exec() != QDialog::Rejected;
+    foreground_applet.Clear(controller_applet);
 
     // Don't forget to apply settings.
     QtCommon::system->HIDCore().DisableAllControllerConfiguration();
@@ -1074,7 +1083,11 @@ void MainWindow::ProfileSelectorSelectProfile(
                                           Qt::WindowStaysOnTopHint | Qt::WindowTitleHint |
                                           Qt::WindowSystemMenuHint | Qt::WindowCloseButtonHint);
     profile_select_applet->setWindowModality(Qt::WindowModal);
-    if (profile_select_applet->exec() == QDialog::Rejected) {
+    foreground_applet.ShowDialog(profile_select_applet, {{QStringLiteral("kind"), QStringLiteral("profile")},
+        {QStringLiteral("title"), profile_select_applet->windowTitle()}}, {QStringLiteral("ok"), QStringLiteral("cancel")});
+    const int selection = profile_select_applet->exec();
+    foreground_applet.Clear(profile_select_applet);
+    if (selection == QDialog::Rejected) {
         emit ProfileSelectorFinishedSelection(std::nullopt);
         return;
     }
@@ -1103,7 +1116,7 @@ void MainWindow::SoftwareKeyboardInitialize(
     }
 
     software_keyboard = new QtSoftwareKeyboardDialog(render_window, *QtCommon::system, is_inline,
-                                                     std::move(initialize_parameters));
+                                                     std::move(initialize_parameters), &foreground_applet);
     gif_recorder->SetKeyboardDialog(software_keyboard);
 
     if (is_inline) {
@@ -1266,6 +1279,12 @@ void MainWindow::WebBrowserOpenWebPage(const std::string& main_url,
                                   static_cast<qreal>(Layout::ScreenUndocked::Width));
 
         web_applet->setFocus();
+        foreground_applet.Show(web_applet, {{QStringLiteral("kind"), QStringLiteral("web")},
+            {QStringLiteral("mode"), is_local ? QStringLiteral("local") : QStringLiteral("external")}},
+            {QStringLiteral("cancel")}, false, [this](bool, const auto&) {
+                WebBrowserRequestExit();
+                return QString{};
+            });
         web_applet->show();
 
         loading_progress.setValue(2);
@@ -1325,6 +1344,7 @@ void MainWindow::WebBrowserOpenWebPage(const std::string& main_url,
     const auto exit_reason = web_applet->GetExitReason();
     const auto last_url = web_applet->GetLastURL();
 
+    foreground_applet.Clear(web_applet);
     web_applet->hide();
 
     render_window->setFocus();
@@ -9183,14 +9203,18 @@ void MainWindow::OnSaveConfig() {
     SaveAllConfigValues();
 }
 
-void MainWindow::ErrorDisplayDisplayError(QString error_code, QString error_text) {
-    error_applet = new OverlayDialog(render_window, *QtCommon::system, error_code, error_text,
+void MainWindow::ErrorDisplayDisplayError(QString error_code, QString title, QString error_text) {
+    error_applet = new OverlayDialog(render_window, *QtCommon::system, title, error_text,
                                      QString{}, tr("OK"), Qt::AlignLeft | Qt::AlignVCenter);
     SCOPE_EXIT {
         error_applet->deleteLater();
         error_applet = nullptr;
     };
+    foreground_applet.ShowDialog(error_applet, {{QStringLiteral("kind"), QStringLiteral("error")},
+        {QStringLiteral("error_code"), error_code}, {QStringLiteral("title"), title},
+        {QStringLiteral("text"), error_text}}, {QStringLiteral("ok"), QStringLiteral("cancel")});
     error_applet->exec();
+    foreground_applet.Clear(error_applet);
 
     emit ErrorDisplayFinished();
 }

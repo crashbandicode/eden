@@ -18,6 +18,7 @@
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include "yuzu/control_server.h"
+#include "yuzu/foreground_applet.h"
 
 namespace {
 // Records what the application observed when a command ran, so tests can check the exact
@@ -159,7 +160,43 @@ int main(int argc, char** argv) {
     disabled_shortcut->setEnabled(false);
     QObject::connect(disabled_shortcut, &QShortcut::activated, &main, [] { Note(QStringLiteral("disabled_shortcut fired")); });
 
-    server.SetHandler([](const QString& method, const QJsonObject&) {
+    ForegroundApplet applets;
+    applets.frame = [] { return qint64{37}; };
+    server.SetAppletTracker(&applets);
+    QDialog applet_window{&main};
+    applet_window.setObjectName(QStringLiteral("fixture_applet"));
+    auto* applet_layout = new QVBoxLayout{&applet_window};
+    auto* applet_input = new QLineEdit{&applet_window};
+    applet_layout->addWidget(applet_input);
+    QObject::connect(&applet_window, &QDialog::finished, &main, [&](int result) {
+        applets.Clear(&applet_window);
+        Note(result == QDialog::Accepted ? applet_input->text() : QStringLiteral("cancelled"));
+    });
+    server.SetHandler([&](const QString& method, const QJsonObject& params) {
+        if (method == QStringLiteral("fixture.applet")) {
+            const auto kind = params.value(QStringLiteral("kind")).toString();
+            const QStringList actions{QStringLiteral("ok"), QStringLiteral("cancel")};
+            if (kind == QStringLiteral("software_keyboard")) {
+                applet_input->clear();
+                applets.Show(&applet_window, {{QStringLiteral("kind"), kind},
+                    {QStringLiteral("mode"), QStringLiteral("normal")}, {QStringLiteral("max_length"), 12}},
+                    actions, true, [&](bool cancel, const std::optional<QString>& text) {
+                        if (text && text->size() > 12) return QStringLiteral("Maximum length is 12");
+                        if (text) applet_input->setText(*text);
+                        if (cancel) applet_window.reject();
+                        else applet_window.accept();
+                        return QString{};
+                    });
+            } else if (kind == QStringLiteral("error")) {
+                applets.ShowDialog(&applet_window, {{QStringLiteral("kind"), kind},
+                    {QStringLiteral("error_code"), QStringLiteral("2123-0004")},
+                    {QStringLiteral("text"), QStringLiteral("Fixture error")}}, actions);
+            } else {
+                return ControlServer::Error(QStringLiteral("invalid_params"), QStringLiteral("Unknown fixture applet"));
+            }
+            applet_window.open();
+            return ControlServer::Success();
+        }
         if (method == QStringLiteral("status")) {
             return ControlServer::Success(QJsonObject{{QStringLiteral("fixture"), true}});
         }

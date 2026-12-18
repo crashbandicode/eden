@@ -244,6 +244,13 @@ QtControllerSelectorDialog::~QtControllerSelectorDialog() {
     system.HIDCore().DisableAllControllerConfiguration();
 }
 
+bool QtControllerSelectorDialog::ConfirmConfiguration() {
+    auto* button = ui->buttonBox->button(QDialogButtonBox::Ok);
+    if (!button->isEnabled()) return false;
+    button->click(); // Run the same configuration and acceptance slots as the dialog.
+    return true;
+}
+
 int QtControllerSelectorDialog::exec() {
     if (parameters_met && parameters.enable_single_mode) {
         return QDialog::Accepted;

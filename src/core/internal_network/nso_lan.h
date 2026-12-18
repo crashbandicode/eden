@@ -44,6 +44,12 @@ const AutomaticTransport* GetAutomaticTransport();
 std::optional<std::string> ResolveHost(std::string_view host);
 // Expand only the fixture's explicitly mapped NSD environment template; otherwise preserve input.
 std::string ResolveServiceName(std::string_view service_name);
+
+constexpr bool IsBoundLoopback(const SockAddrIn& address) {
+    return address.family == Domain::INET && address.ip[0] == 127 && address.portno != 0;
+}
+bool AllowsAcceptedPeer(const SockAddrIn& peer);
+
 // A requested but invalid fixture denies traffic. Disabled mode returns the input unchanged.
 std::optional<SockAddrIn> RouteDestination(SockAddrIn address, bool datagram = false);
 

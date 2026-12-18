@@ -272,6 +272,15 @@ std::string ResolveServiceName(std::string_view service_name) {
     return config->dns.contains(NormalizeHost(result)) ? result : std::string{service_name};
 }
 
+bool AllowsAcceptedPeer(const SockAddrIn& peer) {
+    const auto& config = GetConfiguration();
+    if (config && config->automatic_transport) {
+        // Incoming control clients use ephemeral source ports, not outbound service redirects.
+        return IsBoundLoopback(peer) && Contains(*config, peer.ip);
+    }
+    return RouteDestination(peer).has_value();
+}
+
 std::optional<SockAddrIn> RouteDestination(SockAddrIn address, bool datagram) {
     if (!IsRequested()) {
         return address;

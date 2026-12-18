@@ -51,6 +51,11 @@ int main(int argc, char** argv) {
                   "unmapped service escaped to native TCP");
             Check(!NsoLan::RouteDestination({.family=Domain::INET, .ip={127,0,0,1}, .portno=38443}, false),
                   "direct guest loopback connection admitted");
+            Check(NsoLan::AllowsAcceptedPeer({.family=Domain::INET, .ip={127,0,0,1}, .portno=53219}),
+                  "host loopback control client rejected at its ephemeral source port");
+            Check(!NsoLan::AllowsAcceptedPeer(auth), "mapped service accepted as a control client");
+            Check(!NsoLan::AllowsAcceptedPeer(peer), "virtual peer accepted as a control client");
+            Check(!NsoLan::AllowsAcceptedPeer(public_ip), "public peer accepted as a control client");
             Check(!NsoLan::RouteDestination(public_ip, true), "automatic public UDP escaped");
             Check(!NsoLan::RouteDestination(local, true), "unregistered physical LAN UDP escaped");
             Check(NsoLan::ResolveHost(service_resolved) == "10.254.0.1", "automatic service DNS");
@@ -61,6 +66,7 @@ int main(int argc, char** argv) {
         }
     } else if (mode == "disabled") {
         Check(!NsoLan::IsRequested(), "disabled requested");
+        Check(NsoLan::AllowsAcceptedPeer(public_ip), "disabled fixture rejected an inbound peer");
         const auto routed = NsoLan::RouteDestination(public_ip);
         Check(routed.has_value(), "disabled behavior changed");
         Check(routed->family == public_ip.family && routed->ip == public_ip.ip &&
@@ -72,6 +78,7 @@ int main(int argc, char** argv) {
     } else if (mode == "invalid") {
         Check(NsoLan::IsRequested(), "invalid not requested");
         Check(!NsoLan::GetConfiguration(), "invalid configuration accepted");
+        Check(!NsoLan::AllowsAcceptedPeer(local), "invalid fixture admitted an inbound peer");
         Check(!NsoLan::ResolveHost("auth.fixture.test"), "invalid DNS leaked");
         Check(!NsoLan::RouteDestination(local), "invalid destination leaked");
         Check(NsoLan::ResolveServiceName(service_template) == service_template,
@@ -111,6 +118,7 @@ int main(int argc, char** argv) {
         Check(routed_peer.has_value() && routed_peer->portno == 30000, "peer traffic altered");
         peer.ip = {192,168,10,22};
         Check(!NsoLan::RouteDestination(peer), "unlisted LAN peer");
+        Check(!NsoLan::AllowsAcceptedPeer(peer), "unlisted inbound LAN peer");
     } else throw std::runtime_error("unknown mode");
     std::cout << mode << " PASS\n";
 }

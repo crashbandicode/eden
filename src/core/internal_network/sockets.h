@@ -54,6 +54,9 @@ public:
 
     virtual Errno Listen(s32 backlog) = 0;
 
+    // Routed sockets cannot open a host-local TCP listener.
+    virtual Errno ListenLoopback(s32) { return Errno::INVAL; }
+
     virtual Errno Shutdown(ShutdownHow how) = 0;
 
     virtual std::pair<s32, Errno> Recv(int flags, std::span<u8> message) = 0;
@@ -121,6 +124,7 @@ public:
     Errno Bind(SockAddrIn addr) override;
 
     Errno Listen(s32 backlog) override;
+    Errno ListenLoopback(s32 backlog) override;
 
     Errno Shutdown(ShutdownHow how) override;
 
@@ -164,6 +168,8 @@ public:
     void HandleProxyPacket(const ProxyPacket& packet) override;
 
 private:
+    // Keep the native descriptor alive from the loopback check through listen().
+    std::mutex close_mutex;
 #ifdef _WIN32
     std::mutex send_mode_mutex;
 #endif

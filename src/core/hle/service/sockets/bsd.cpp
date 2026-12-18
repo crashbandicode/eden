@@ -693,7 +693,7 @@ std::pair<s32, Errno> BSD_USA::AcceptImpl(s32 fd, std::vector<u8>& write_buffer)
         return {-1, Translate(bsd_errno)};
     }
 
-    if (!Network::NsoLan::RouteDestination(result.sockaddr_in)) {
+    if (!Network::NsoLan::AllowsAcceptedPeer(result.sockaddr_in)) {
         // Reject before publishing the accepted socket to the guest. The temporary socket
         // owns and closes its descriptor on this path, including invalid fixture configs.
         return {-1, Errno::CONNREFUSED};
@@ -810,6 +810,13 @@ Errno BSD_USA::GetSockNameImpl(s32 fd, std::vector<u8>& write_buffer) {
     return Translate(bsd_errno);
 }
 
+Network::Errno DescriptorTable::Entry::Listen(s32 backlog, bool automatic_transport) const {
+    if (!automatic_transport) {
+        return socket->Listen(backlog);
+    }
+    return is_connection_based ? socket->ListenLoopback(backlog) : Network::Errno::INVAL;
+}
+
 Errno BSD_USA::ListenImpl(s32 fd, s32 backlog) {
     const auto descriptor = GetDescriptor(fd);
     if (!descriptor) {
@@ -819,10 +826,7 @@ Errno BSD_USA::ListenImpl(s32 fd, s32 backlog) {
         LOG_WARNING(Service, "Uninitialized socket");
         return Errno::BADF;
     }
-    if (Network::NsoLan::GetAutomaticTransport()) {
-        return Errno::INVAL; // Automatic mode exposes no guest TCP listeners to the host LAN.
-    }
-    return Translate(descriptor->socket->Listen(backlog));
+    return Translate(descriptor->Listen(backlog, Network::NsoLan::GetAutomaticTransport() != nullptr));
 }
 
 std::pair<s32, Errno> BSD_USA::FcntlImpl(s32 fd, FcntlCmd cmd, s32 arg) {

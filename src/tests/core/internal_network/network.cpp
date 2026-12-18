@@ -19,6 +19,8 @@
 #include "core/hle/service/sockets/sockets.h"
 #include "core/hle/service/sockets/sockets_translate.h"
 #include "core/internal_network/network.h"
+#include "core/internal_network/network_interface.h"
+#include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
 
 namespace {
@@ -66,6 +68,80 @@ TEST_CASE("Network::Errors", "[core]") {
 
     std::vector<u8> message{1, 2, 3, 4};
     REQUIRE(socks[1].Recv(0, message).second == Network::Errno::NOTCONN);
+}
+
+TEST_CASE("Automatic LAN Online guest TCP listen requires a host loopback bind", "[core][bsd-listen]") {
+    using Network::Domain;
+    using Network::Errno;
+    using Network::Protocol;
+    using Network::Type;
+    Network::NetworkInstance network_instance;
+    auto listener = std::make_shared<Network::Socket>();
+    REQUIRE(listener->Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+    Service::Sockets::DescriptorTable::Entry entry{.socket = listener, .is_connection_based = true};
+
+    SECTION("an unbound socket can bind loopback after a refused listen") {
+        REQUIRE(entry.Listen(1, true) == Errno::INVAL);
+        REQUIRE(listener->Bind({Domain::INET, {127, 0, 0, 1}, 0}) == Errno::SUCCESS);
+        const auto [address, error] = listener->GetSockName();
+        REQUIRE(error == Errno::SUCCESS);
+        REQUIRE(address.portno != 0);
+        REQUIRE(entry.Listen(1, true) == Errno::SUCCESS);
+
+        Network::Socket client;
+        REQUIRE(client.Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+        REQUIRE(client.Connect(address) == Errno::SUCCESS);
+        auto [peer, accepted] = listener->Accept();
+        REQUIRE(accepted == Errno::SUCCESS);
+        REQUIRE(peer.socket);
+        REQUIRE(peer.sockaddr_in.ip[0] == 127);
+        REQUIRE(listener->Close() == Errno::SUCCESS);
+        REQUIRE(entry.Listen(1, true) == Errno::BADF);
+    }
+
+    SECTION("the host kernel never makes a wildcard or a LAN address listen") {
+        std::vector<Network::IPv4Address> addresses{{0, 0, 0, 0}};
+        for (const auto& iface : Network::GetAvailableNetworkInterfaces()) {
+            const auto ip = Network::TranslateIPv4(iface.ip_address);
+            if (ip[0] != 127 && ip[0] != 0) {
+                addresses.push_back(ip);
+                break;
+            }
+        }
+        for (const auto& ip : addresses) {
+            auto server = std::make_shared<Network::Socket>();
+            REQUIRE(server->Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+            REQUIRE(server->Bind({Domain::INET, ip, 0}) == Errno::SUCCESS);
+            Service::Sockets::DescriptorTable::Entry bound{
+                .socket = server, .is_connection_based = true};
+            REQUIRE(bound.Listen(1, true) == Errno::INVAL);
+            int listening = -1;
+#ifdef _WIN32
+            int length = sizeof(listening);
+#else
+            socklen_t length = sizeof(listening);
+#endif
+            REQUIRE(getsockopt(server->GetFD(), SOL_SOCKET, SO_ACCEPTCONN,
+                               reinterpret_cast<char*>(&listening), &length) == 0);
+            REQUIRE(listening == 0);
+        }
+    }
+
+    SECTION("automatic datagrams and room-routed streams cannot listen") {
+        auto datagram = std::make_shared<Network::Socket>();
+        REQUIRE(datagram->Initialize(Domain::INET, Type::DGRAM, Protocol::UDP) == Errno::SUCCESS);
+        REQUIRE(datagram->Bind({Domain::INET, {127, 0, 0, 1}, 0}) == Errno::SUCCESS);
+        Service::Sockets::DescriptorTable::Entry udp{.socket = datagram};
+        REQUIRE(udp.Listen(1, true) == Errno::INVAL);
+        Service::Sockets::DescriptorTable::Entry room{
+            .socket = std::make_shared<Network::ProxySocket>(), .is_connection_based = true};
+        REQUIRE(room.Listen(1, true) == Errno::INVAL);
+    }
+
+    SECTION("ordinary listen still delegates to the native socket") {
+        REQUIRE(listener->Bind({Domain::INET, {127, 0, 0, 1}, 0}) == Errno::SUCCESS);
+        REQUIRE(entry.Listen(1, false) == Errno::SUCCESS);
+    }
 }
 
 TEST_CASE("BSD send preserves other flags and current descriptor state", "[core]") {

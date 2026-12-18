@@ -99,6 +99,7 @@ public:
     std::pair<SockAddrIn, Errno> GetSockName() override;
     Errno Bind(SockAddrIn addr) override;
     Errno Listen(s32 backlog) override;
+    Errno ListenLoopback(s32) override { return Errno::INVAL; }
     Errno Shutdown(ShutdownHow how) override;
     std::pair<s32, Errno> Recv(int flags, std::span<u8> message) override;
     std::pair<s32, Errno> RecvFrom(int flags, std::span<u8> message, SockAddrIn* addr) override;

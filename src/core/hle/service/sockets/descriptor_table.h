@@ -14,6 +14,7 @@
 import common.types;
 
 namespace Network {
+enum class Errno;
 class SocketBase;
 }
 
@@ -35,6 +36,8 @@ public:
         s32 flags = 0;
         bool is_connection_based = false;
         u64 serial = 0; ///< Assigned by Insert; identifies this publication of the descriptor.
+
+        Network::Errno Listen(s32 backlog, bool automatic_transport) const;
     };
 
     [[nodiscard]] static constexpr bool InRange(s32 fd) noexcept {

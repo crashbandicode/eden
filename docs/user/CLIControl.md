@@ -187,6 +187,16 @@ at that time. An error includes the displayed text and code such as `2123-0004`.
 /usr/bin/python3 tools/edenctl.py applet respond cancel
 ```
 
+For a PNG of the emulated frame, use `screenshot /tmp/game.png --target renderer`.
+The CLI waits up to ten seconds by default for the async job. The result identifies
+the applet visible when the readback was requested. Use a GUI capture with
+`--target all` to see the dialog itself. A paused game, a busy renderer, a five-second
+capture deadline or a file-write error returns a structured error.
+
+During guest validation a still-visible keyboard reports `response_pending: true`
+with empty actions. A silent text-check rejection restores input without showing a
+dialog. The web loading dialog reports `mode: loading` and no available actions.
+
 For normal and inline keyboards, `ok` with no text submits the current input.
 The guest's length and character restrictions still apply. A text-check dialog
 exposes its prompt in `text` and accepts its listed actions. Controller and profile

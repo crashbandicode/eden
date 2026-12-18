@@ -121,6 +121,8 @@ public:
     bool IsLoadingComplete() const;
 
     void CaptureScreenshot(const QString& screenshot_path);
+    // The renderer delivers the oriented image on its completion thread. False means busy.
+    bool RequestScreenshot(std::function<void(QImage)> callback);
 
     /**
      * Instructs the window to re-launch the application using the specified program_index.
@@ -171,7 +173,6 @@ private:
     std::shared_ptr<Core::Frontend::GraphicsContext> main_context;
 
     /// Temporary storage of the screenshot taken
-    QImage screenshot_image;
 
     QByteArray geometry;
 

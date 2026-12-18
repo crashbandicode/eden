@@ -310,6 +310,9 @@ void SoftwareKeyboard::ProcessTextCheck() {
         ShowTextCheckDialog(SwkbdTextCheckResult::Confirm, std::move(text_check_message));
         break;
     case SwkbdTextCheckResult::Silent:
+        // Guest rejected the submitted text without a dialog. The frontend can accept edits again.
+        ShowTextCheckDialog(SwkbdTextCheckResult::Silent, {});
+        break;
     default:
         break;
     }

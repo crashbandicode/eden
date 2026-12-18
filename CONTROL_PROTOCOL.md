@@ -42,6 +42,19 @@ OK response for a normal or inline keyboard. Omitting it submits the current inp
 Success returns `{kind,action}` after dispatching the frontend callback. The next status
 reflects any subsequent guest text check. Invalid parameters return `invalid_params`;
 `no_applet`, `applet_response_rejected` and `modal_active` describe unavailable responses.
+A keyboard stays in `status` with `response_pending: true` and empty actions while the
+guest checks or completes a submission. A silent rejection restores input. The web
+`loading` mode reports an empty actions list while ROMFS extraction completes.
+
+`renderer.screenshot` takes `{"path":"/absolute/output.png"}` and returns an accepted
+job ID. The completed result contains `path`, device-pixel `width` and `height`,
+`backend: "renderer"` and the applet snapshot taken when requesting the frame. The PNG
+contains only the renderer's guest layer, using the frontend's screenshot resolution.
+The next frame is requested without pausing emulation. No running renderer yields
+`not_running`, a competing request yields `busy`, failure to read or save yields
+`capture_failed`, and a five-second frame/encoding deadline yields `capture_timeout`.
+The output is published atomically on successful encoding. Qt captures use `ui.screenshot`.
+
 The existing `modal` flag remains the Qt modal state. Guest-rendered LLE applets and
 external host browser windows have no Qt applet record.
 

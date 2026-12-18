@@ -22,6 +22,7 @@ public:
               Response response);
     void ShowDialog(QDialog* dialog, QJsonObject fields, const QStringList& actions);
     void Clear(QWidget* widget);
+    void SetResponsePending(QWidget* widget, bool pending);
     QJsonValue Status() const;
     QJsonObject Respond(const QJsonObject& params);
 
@@ -32,6 +33,7 @@ private:
         QStringList actions;
         bool accepts_text;
         Response response;
+        bool pending{};
     };
     const Entry* Current() const;
     std::vector<Entry> entries;

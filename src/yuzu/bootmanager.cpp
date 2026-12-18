@@ -800,13 +800,20 @@ void GRenderWindow::ReleaseRenderTarget() {
 }
 
 void GRenderWindow::CaptureScreenshot(const QString& screenshot_path) {
-    auto& renderer = QtCommon::system->Renderer();
-
-    if (renderer.IsScreenshotPending()) {
-        LOG_WARNING(Render,
-                    "A screenshot is already requested or in progress, ignoring the request");
-        return;
+    if (!RequestScreenshot([screenshot_path](QImage image) {
+            if (image.save(screenshot_path)) {
+                LOG_INFO(Frontend, "Screenshot saved to {}", screenshot_path.toStdString());
+            } else {
+                LOG_ERROR(Frontend, "Failed to save screenshot to {}", screenshot_path.toStdString());
+            }
+        })) {
+        LOG_WARNING(Render, "A screenshot is already requested or in progress");
     }
+}
+
+bool GRenderWindow::RequestScreenshot(std::function<void(QImage)> callback) {
+    auto& renderer = QtCommon::system->Renderer();
+    if (renderer.IsScreenshotPending()) return false;
 
     const Layout::FramebufferLayout layout{[]() {
         u32 height = UISettings::values.screenshot_height.GetValue();
@@ -820,23 +827,18 @@ void GRenderWindow::CaptureScreenshot(const QString& screenshot_path) {
         return Layout::DefaultFrameLayout(width, height);
     }()};
 
-    screenshot_image = QImage(QSize(layout.width, layout.height), QImage::Format_RGB32);
-    renderer.RequestScreenshot(
-        screenshot_image.bits(),
-        [=, this](bool invert_y) {
-            const std::string std_screenshot_path = screenshot_path.toStdString();
+    auto image = std::make_shared<QImage>(QSize(layout.width, layout.height), QImage::Format_RGB32);
+    if (image->isNull()) {
+        callback({});
+        return true;
+    }
+    return renderer.RequestScreenshot(image->bits(), [image, done = std::move(callback)](bool invert_y) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
-            if (screenshot_image.flipped(invert_y ? Qt::Vertical : (Qt::Orientations)0)
-                    .save(screenshot_path)) {
+        done(invert_y ? image->flipped(Qt::Vertical) : *image);
 #else
-            if (screenshot_image.mirrored(false, invert_y).save(screenshot_path)) {
+        done(invert_y ? image->mirrored(false, true) : *image);
 #endif
-                LOG_INFO(Frontend, "Screenshot saved to \"{}\"", std_screenshot_path);
-            } else {
-                LOG_ERROR(Frontend, "Failed to save screenshot to \"{}\"", std_screenshot_path);
-            }
-        },
-        layout);
+    }, layout);
 }
 
 bool GRenderWindow::IsLoadingComplete() const {

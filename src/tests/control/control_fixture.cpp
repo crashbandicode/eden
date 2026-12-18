@@ -5,6 +5,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
@@ -160,6 +161,20 @@ int main(int argc, char** argv) {
     disabled_shortcut->setEnabled(false);
     QObject::connect(disabled_shortcut, &QShortcut::activated, &main, [] { Note(QStringLiteral("disabled_shortcut fired")); });
 
+    QString renderer_mode = QStringLiteral("stopped");
+    server.SetRendererCapture([&](ControlServer::FrameCallback callback) -> QJsonObject {
+        if (renderer_mode == QStringLiteral("stopped"))
+            return ControlServer::Error(QStringLiteral("not_running"), QStringLiteral("Fixture renderer is stopped"));
+        if (renderer_mode == QStringLiteral("busy"))
+            return ControlServer::Error(QStringLiteral("busy"), QStringLiteral("Fixture renderer is busy"));
+        const int delay = renderer_mode == QStringLiteral("late") ? 5300 : 60;
+        QTimer::singleShot(delay, &main, [done = std::move(callback)] {
+            QImage pixels(96, 64, QImage::Format_RGB32);
+            pixels.fill(Qt::red);
+            done(pixels);
+        });
+        return {};
+    });
     ForegroundApplet applets;
     applets.frame = [] { return qint64{37}; };
     server.SetAppletTracker(&applets);
@@ -173,6 +188,10 @@ int main(int argc, char** argv) {
         Note(result == QDialog::Accepted ? applet_input->text() : QStringLiteral("cancelled"));
     });
     server.SetHandler([&](const QString& method, const QJsonObject& params) {
+        if (method == QStringLiteral("fixture.renderer")) {
+            renderer_mode = params.value(QStringLiteral("mode")).toString();
+            return ControlServer::Success();
+        }
         if (method == QStringLiteral("fixture.applet")) {
             const auto kind = params.value(QStringLiteral("kind")).toString();
             const QStringList actions{QStringLiteral("ok"), QStringLiteral("cancel")};

@@ -87,7 +87,7 @@ public:
     bool IsScreenshotPending() const;
 
     /// Request a screenshot of the next frame.
-    void RequestScreenshot(void* data, std::function<void(bool)> callback,
+    bool RequestScreenshot(void* data, std::function<void(bool)> callback,
                            const Layout::FramebufferLayout& layout,
                            Service::Nvnflinger::LayerStackId layer_stack =
                                Service::Nvnflinger::LayerStackId::Default);

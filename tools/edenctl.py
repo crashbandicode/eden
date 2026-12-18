@@ -154,7 +154,7 @@ def main(argv=None):
     respond.add_argument("--text", help="keyboard replacement text for ok; omitted keeps current input")
     screenshot = commands.add_parser("screenshot", help="capture a GUI window or screen")
     screenshot.add_argument("path")
-    screenshot.add_argument("--target", default="active")
+    screenshot.add_argument("--target", default="active", help="renderer for guest pixels, or a UI target (default active)")
     trigger = commands.add_parser("trigger", help="trigger a discovered QAction")
     trigger.add_argument("target")
     click = commands.add_parser("click", help="click a discovered widget")
@@ -268,7 +268,14 @@ def main(argv=None):
             if args.text is not None:
                 params["text"] = args.text
         elif args.command == "screenshot":
-            method, params = "ui.screenshot", {"path": os.path.abspath(args.path), "target": args.target}
+            params = {"path": os.path.abspath(args.path)}
+            if args.target == "renderer":
+                method = "renderer.screenshot"
+                if not args.wait:
+                    args.wait = 10
+            else:
+                method = "ui.screenshot"
+                params["target"] = args.target
         elif args.command in ("trigger", "click"):
             method, params = "ui." + args.command, {"target": args.target}
         elif args.command == "set":

@@ -131,6 +131,7 @@ private:
     void UpdateInlineTextDisplay();
     QJsonObject AppletFields(const QString& mode) const;
     void TrackKeyboard();
+    void SetResponsePending(bool pending);
     QString Respond(bool cancel, const std::optional<QString>& text);
 
     /**
@@ -205,6 +206,7 @@ private:
 
     Core::System& system;
     QPointer<ForegroundApplet> applets;
+    bool response_pending{};
 
     // True if it is the inline software keyboard.
     bool is_inline;

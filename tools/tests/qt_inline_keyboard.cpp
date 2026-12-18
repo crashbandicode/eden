@@ -153,7 +153,8 @@ int main(int argc, char** argv) {
         const auto inline_response = applets.Respond({{QStringLiteral("action"), QStringLiteral("ok")},
                                                       {QStringLiteral("text"), QStringLiteral("42")}});
         Check(inline_response.value(QStringLiteral("ok")).toBool() && reply_text == u"42" &&
-              reply_kind == SwkbdReplyType::DecidedEnter && applets.Status().isNull(),
+              reply_kind == SwkbdReplyType::DecidedEnter &&
+              applets.Status().toObject().value(QStringLiteral("response_pending")).toBool(),
               "inline control submission changed callback or visibility");
         dialog.HideInlineKeyboard();
         QtSoftwareKeyboardDialog normal(nullptr, system, false, init, &applets);
@@ -177,7 +178,13 @@ int main(int argc, char** argv) {
               "visible normal keyboard missing");
         const auto response = applets.Respond({{action, ok}, {text_key, QStringLiteral("Arena")}});
         Check(response.value(ok).toBool() && normal_result == QStringLiteral("Arena") &&
-              !confirmed && applets.Status().isNull(), "normal control submission changed callback");
+              !confirmed && applets.Status().toObject().value(QStringLiteral("response_pending")).toBool(),
+              "normal submission should retain the visible keyboard while the guest checks it");
+        Check(!applets.Respond({{action, ok}}).value(ok).toBool(), "duplicate submission was accepted");
+        normal.ShowTextCheckDialog(SwkbdTextCheckResult::Silent, {});
+        Check(!applets.Status().toObject().value(QStringLiteral("response_pending")).toBool() &&
+              applets.Respond({{action, ok}, {text_key, QStringLiteral("Arena 2")}}).value(ok).toBool() &&
+              normal_result == QStringLiteral("Arena 2"), "silent rejection did not reopen keyboard input");
         bool saw_check = false;
         QTimer::singleShot(0, &normal, [&] {
             const auto check = applets.Status().toObject();
@@ -190,8 +197,10 @@ int main(int argc, char** argv) {
             saw_check = saw_check && responded;
         });
         normal.ShowTextCheckDialog(SwkbdTextCheckResult::Confirm, u"Continue?");
-        Check(saw_check && confirmed && applets.Status().isNull(), "text-check confirmation failed");
+        Check(saw_check && confirmed && applets.Status().toObject().value(QStringLiteral("response_pending")).toBool(),
+              "text-check confirmation failed");
         normal.hide();
+        Check(applets.Status().isNull(), "hidden confirmed keyboard still tracked");
         std::cout << "PASS: inline initial/show/edit/cursor/backspace/guest-update/limit/"
                      "literal-text/reappear/numberpad and normal-keyboard checks\n";
         return 0;

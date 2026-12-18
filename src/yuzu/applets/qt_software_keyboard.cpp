@@ -48,11 +48,11 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
       is_inline{is_inline_}, initialize_parameters{std::move(initialize_parameters_)} {
     ui->setupUi(this);
     connect(this, &QtSoftwareKeyboardDialog::SubmitNormalText, this, [this] {
-        if (applets) applets->Clear(this);
+        SetResponsePending(true);
     });
     connect(this, &QtSoftwareKeyboardDialog::SubmitInlineText, this, [this](SwkbdReplyType type) {
-        if (applets && (type == SwkbdReplyType::DecidedEnter || type == SwkbdReplyType::DecidedCancel))
-            applets->Clear(this);
+        if (type == SwkbdReplyType::DecidedEnter || type == SwkbdReplyType::DecidedCancel)
+            SetResponsePending(true);
     });
 
     // Under gamescope only one normal window shows at a time: a window bypassing the window
@@ -410,6 +410,11 @@ QJsonObject QtSoftwareKeyboardDialog::AppletFields(const QString& mode) const {
             {QStringLiteral("max_length"), static_cast<qint64>(initialize_parameters.max_text_length)}};
 }
 
+void QtSoftwareKeyboardDialog::SetResponsePending(bool pending) {
+    response_pending = pending;
+    if (applets) applets->SetResponsePending(this, pending);
+}
+
 void QtSoftwareKeyboardDialog::TrackKeyboard() {
     if (!applets) return;
     QStringList actions{QStringLiteral("ok")};
@@ -481,8 +486,10 @@ void QtSoftwareKeyboardDialog::ShowTextCheckDialog(
         return result;
     };
     switch (text_check_result) {
-    case SwkbdTextCheckResult::Success:
     case SwkbdTextCheckResult::Silent:
+        SetResponsePending(false);
+        break;
+    case SwkbdTextCheckResult::Success:
     default:
         break;
     case SwkbdTextCheckResult::Failure: {
@@ -491,7 +498,7 @@ void QtSoftwareKeyboardDialog::ShowTextCheckDialog(
         OverlayDialog dialog(this, system, QString{}, QString::fromStdU16String(text_check_message),
                              QString{}, tr("OK"), Qt::AlignCenter);
         run_dialog(dialog, false);
-        TrackKeyboard();
+        SetResponsePending(false);
         StartInputPolling();
         break;
     }
@@ -501,7 +508,7 @@ void QtSoftwareKeyboardDialog::ShowTextCheckDialog(
         OverlayDialog dialog(this, system, QString{}, QString::fromStdU16String(text_check_message),
                              tr("Cancel"), tr("OK"), Qt::AlignCenter);
         if (run_dialog(dialog, true) != QDialog::Accepted) {
-            TrackKeyboard();
+            SetResponsePending(false);
             StartInputPolling();
             break;
         }
@@ -567,6 +574,8 @@ void QtSoftwareKeyboardDialog::ExitKeyboard() {
 }
 
 void QtSoftwareKeyboardDialog::open() {
+    SetResponsePending(false);
+    if (isVisible()) TrackKeyboard();
     QDialog::open();
 
     row = 0;
@@ -1206,6 +1215,7 @@ void QtSoftwareKeyboardDialog::ChangeBottomOSKIndex() {
 }
 
 void QtSoftwareKeyboardDialog::NormalKeyboardButtonClicked(QPushButton* button) {
+    if (response_pending) return;
     if (button == ui->button_ampersand) {
         if (ui->topOSK->currentIndex() == 1) {
             ui->text_edit_osk->insertPlainText(QStringLiteral("&"));
@@ -1275,7 +1285,7 @@ void QtSoftwareKeyboardDialog::NormalKeyboardButtonClicked(QPushButton* button) 
 }
 
 void QtSoftwareKeyboardDialog::InlineKeyboardButtonClicked(QPushButton* button) {
-    if (!button->isEnabled()) {
+    if (response_pending || !button->isEnabled()) {
         return;
     }
 
@@ -1382,6 +1392,7 @@ void QtSoftwareKeyboardDialog::HandleButtonHold() {
 }
 
 void QtSoftwareKeyboardDialog::TranslateButtonPress(Core::HID::NpadButton button) {
+    if (response_pending) return;
     switch (button) {
     case Core::HID::NpadButton::A:
         switch (bottom_osk_index) {

@@ -14,6 +14,7 @@
 #include <QTimer>
 
 class ForegroundApplet;
+class QImage;
 class QLocalSocket;
 
 // Opt-in, same-user local endpoint. All UI work runs on the GUI thread.
@@ -23,6 +24,9 @@ public:
     ~ControlServer() override;
     bool Listen(const QString& socket, const QString& log_path, QString* error);
     void SetAppletTracker(ForegroundApplet* tracker) { applets = tracker; }
+    using FrameCallback = std::function<void(QImage)>;
+    using RendererCapture = std::function<QJsonObject(FrameCallback)>;
+    void SetRendererCapture(RendererCapture capture) { renderer_capture = std::move(capture); }
     void SetHandler(std::function<QJsonObject(const QString&, const QJsonObject&)> handler);
     QJsonObject Enqueue(const QString& method, std::function<QJsonObject()> operation);
     static QJsonObject Success(const QJsonValue& result = QJsonObject{});
@@ -30,6 +34,11 @@ public:
     static bool BackgroundMode();
 
 private:
+    using CompleteJob = std::function<void(QJsonObject)>;
+    QJsonObject EnqueueAsync(const QString& method, std::function<void(CompleteJob)> operation);
+    QJsonObject RendererScreenshot(const QJsonObject& params);
+    RendererCapture renderer_capture;
+    bool renderer_capture_pending{};
     bool eventFilter(QObject* object, QEvent* event) override;
     QString Id(QObject* object);
     QList<QObject*> Objects();

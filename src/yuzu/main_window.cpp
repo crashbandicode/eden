@@ -1243,6 +1243,9 @@ void MainWindow::WebBrowserOpenWebPage(const std::string& main_url,
         QProgressDialog loading_progress(this);
         loading_progress.setLabelText(tr("Loading Web Applet..."));
         loading_progress.setRange(0, 3);
+        foreground_applet.Show(&loading_progress, {{QStringLiteral("kind"), QStringLiteral("web")},
+            {QStringLiteral("mode"), QStringLiteral("loading")},
+            {QStringLiteral("text"), loading_progress.labelText()}}, {}, false, {});
         loading_progress.setValue(0);
 
         if (is_local && !Common::FS::Exists(main_url)) {
@@ -1279,20 +1282,21 @@ void MainWindow::WebBrowserOpenWebPage(const std::string& main_url,
                                   static_cast<qreal>(Layout::ScreenUndocked::Width));
 
         web_applet->setFocus();
-        foreground_applet.Show(web_applet, {{QStringLiteral("kind"), QStringLiteral("web")},
-            {QStringLiteral("mode"), is_local ? QStringLiteral("local") : QStringLiteral("external")}},
-            {QStringLiteral("cancel")}, false, [this](bool, const auto&) {
-                WebBrowserRequestExit();
-                return QString{};
-            });
-        web_applet->show();
-
         loading_progress.setValue(2);
 
         QCoreApplication::processEvents();
 
         loading_progress.setValue(3);
+        foreground_applet.Clear(&loading_progress);
     }
+
+    foreground_applet.Show(web_applet, {{QStringLiteral("kind"), QStringLiteral("web")},
+        {QStringLiteral("mode"), is_local ? QStringLiteral("local") : QStringLiteral("external")}},
+        {QStringLiteral("cancel")}, false, [this](bool, const auto&) {
+            WebBrowserRequestExit();
+            return QString{};
+        });
+    web_applet->show();
 
     bool exit_check = false;
 

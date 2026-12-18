@@ -187,6 +187,21 @@ ControlAdapter::ControlAdapter(MainWindow& window_, ControlServer& server_)
     : QObject{&window_}, window{window_}, server{server_},
       input{std::make_unique<ControlInput>(*window.input_subsystem)} {
     server.SetAppletTracker(&window.foreground_applet);
+    server.SetRendererCapture([this](ControlServer::FrameCallback callback) -> QJsonObject {
+        if (game_job_pending || window.IsBootInProgress()) {
+            return CS::Error(QStringLiteral("busy"), QStringLiteral("Wait for the current game operation"));
+        }
+        if (!QtCommon::emu_thread || !QtCommon::emu_thread->IsRunning() ||
+            !QtCommon::system->IsPoweredOn() || QtCommon::system->IsShuttingDown() ||
+            !window.render_window->IsLoadingComplete() ||
+            Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Null) {
+            return CS::Error(QStringLiteral("not_running"), QStringLiteral("Start or resume a game with an active renderer"));
+        }
+        if (!window.render_window->RequestScreenshot(std::move(callback))) {
+            return CS::Error(QStringLiteral("busy"), QStringLiteral("The renderer already has a pending screenshot"));
+        }
+        return {};
+    });
     telemetry_clock.start();
     auto* trace_timer = new QTimer(this);
     trace_timer->setInterval(50);
@@ -216,6 +231,7 @@ ControlAdapter::ControlAdapter(MainWindow& window_, ControlServer& server_)
 }
 
 ControlAdapter::~ControlAdapter() {
+    server.SetRendererCapture({});
     server.SetAppletTracker(nullptr);
     server.SetHandler({});
 }

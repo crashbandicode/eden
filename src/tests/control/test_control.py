@@ -110,6 +110,37 @@ class LiveControl(unittest.TestCase):
         self.assertIsNone(self.call("ui.screenshot", target="main", path=str(self.root / "after.png"))["applet"])
         self.assertEqual(self.client.request("applet.respond", {"action": "ok"})["error"]["code"], "no_applet")
 
+    def test_renderer_still_reports_pixels_applet_and_save_result(self):
+        self.call("fixture.renderer", mode="ready")
+        self.call("fixture.applet", kind="error")
+        path = self.root / "renderer.png"
+        applet = self.call("status")["applet"]
+        cli = Path(__file__).resolve().parents[3] / "tools" / "edenctl.py"
+        process = subprocess.run([sys.executable, str(cli), "--socket", str(self.path), "screenshot",
+                                  str(path), "--target", "renderer"], check=True, capture_output=True, text=True)
+        result = json.loads(process.stdout)["result"]
+        self.assertEqual(result["backend"], "renderer")
+        self.assertEqual((result["width"], result["height"]), (96, 64))
+        self.assertEqual(result["applet"], applet)
+        self.assertEqual(path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(self.failed_job("renderer.screenshot", path=str(self.root / "missing" / "out.png")),
+                         "capture_failed")
+
+    def test_renderer_still_rejections_and_late_frame(self):
+        path = self.root / "late.png"
+        self.assertEqual(self.failed_job("renderer.screenshot", path=str(path)), "not_running")
+        self.call("fixture.renderer", mode="busy")
+        self.assertEqual(self.failed_job("renderer.screenshot", path=str(path)), "busy")
+        self.call("fixture.renderer", mode="late")
+        job = self.call("renderer.screenshot", path=str(path))["job"]
+        self.assertEqual(self.failed_job("renderer.screenshot", path=str(path)), "busy")
+        self.assertTrue(self.call("ping")["ready"])
+        finished = self.until(lambda: (state if (state := self.call("jobs.get", job=job))["state"] == "error" else None),
+                              timeout=8)
+        self.assertEqual(finished["response"]["error"]["code"], "capture_timeout")
+        time.sleep(0.5)
+        self.assertFalse(path.exists())
+
     def test_error_applet_fields_and_response(self):
         self.call("fixture.applet", kind="error")
         applet = self.call("status")["applet"]
@@ -458,6 +489,20 @@ class XcbCapture(LiveControl):
         if self._testMethodName != "test_window_pixels_are_real":
             return result
         return super().run(result)
+
+
+class KeyboardTextCheckDispatchContract(unittest.TestCase):
+    def test_silent_guest_reply_reaches_the_qt_keyboard(self):
+        root = Path(__file__).resolve().parents[3]
+        core = (root / "src/core/hle/service/am/frontend/applet_software_keyboard.cpp").read_text()
+        dispatch = core.split("void SoftwareKeyboard::ProcessTextCheck()", 1)[1].split("void SoftwareKeyboard::", 1)[0]
+        silent = dispatch.split("case SwkbdTextCheckResult::Silent:", 1)[1].split("break;", 1)[0]
+        self.assertIn("ShowTextCheckDialog(SwkbdTextCheckResult::Silent", silent)
+        qt = (root / "src/yuzu/applets/qt_software_keyboard.cpp").read_text()
+        frontend = qt.split("void QtSoftwareKeyboard::ShowTextCheckDialog", 1)[1].split("\n}", 1)[0]
+        self.assertIn("emit MainWindowShowTextCheckDialog(text_check_result", frontend)
+        main = (root / "src/yuzu/main_window.cpp").read_text()
+        self.assertIn("software_keyboard->ShowTextCheckDialog(text_check_result, text_check_message)", main)
 
 
 class GameStopDispatchContract(unittest.TestCase):

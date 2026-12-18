@@ -40,9 +40,22 @@ const ForegroundApplet::Entry* ForegroundApplet::Current() const {
     return nullptr;
 }
 
+void ForegroundApplet::SetResponsePending(QWidget* widget, bool pending) {
+    for (auto& entry : entries) {
+        if (entry.widget == widget) entry.pending = pending;
+    }
+}
+
 QJsonValue ForegroundApplet::Status() const {
     const auto* current = Current();
-    return current ? QJsonValue{current->fields} : QJsonValue{QJsonValue::Null};
+    if (!current) return QJsonValue{QJsonValue::Null};
+    auto fields = current->fields;
+    fields.insert(QStringLiteral("response_pending"), current->pending);
+    if (current->pending) {
+        fields.insert(QStringLiteral("actions"), QJsonArray{});
+        fields.insert(QStringLiteral("accepts_text"), false);
+    }
+    return fields;
 }
 
 QJsonObject ForegroundApplet::Respond(const QJsonObject& params) {
@@ -56,6 +69,7 @@ QJsonObject ForegroundApplet::Respond(const QJsonObject& params) {
     }
     const auto* current = Current();
     if (!current) return CS::Error(QStringLiteral("no_applet"), QStringLiteral("No frontend applet is visible"));
+    if (current->pending) return CS::Error(QStringLiteral("busy"), QStringLiteral("Wait for the guest to check or finish the current response"));
     if (!current->actions.contains(action) || (has_text && !current->accepts_text)) {
         return CS::Error(QStringLiteral("applet_response_rejected"), QStringLiteral("Check the applet's actions and accepts_text in status"));
     }

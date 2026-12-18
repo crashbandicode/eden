@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <future>
+#include <memory>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -15,6 +18,7 @@
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDialog>
 #include <QDir>
 #include <QFileInfo>
@@ -34,6 +38,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QSaveFile>
 #include <QScreen>
 #include <QtGui/qguiapplication_platform.h>
 #include <QSet>
@@ -844,6 +849,10 @@ QJsonObject ControlServer::Describe(QObject* object, bool brief) {
 }
 
 QJsonObject ControlServer::Enqueue(const QString& method, std::function<QJsonObject()> operation) {
+    return EnqueueAsync(method, [op = std::move(operation)](CompleteJob complete) { complete(op()); });
+}
+
+QJsonObject ControlServer::EnqueueAsync(const QString& method, std::function<void(CompleteJob)> operation) {
     if (active_jobs >= MaxActiveJobs) {
         return Error(QStringLiteral("busy"), QStringLiteral("Too many pending or modal operations"));
     }
@@ -865,18 +874,77 @@ QJsonObject ControlServer::Enqueue(const QString& method, std::function<QJsonObj
     QTimer::singleShot(0, this, [this, job, operation = std::move(operation)] {
         jobs[job].insert(QStringLiteral("state"), QStringLiteral("running"));
         Log({{QStringLiteral("event"), QStringLiteral("job_started")}, {QStringLiteral("job"), QString::number(job)}});
-        QJsonObject response;
+        const auto complete = [this, job](QJsonObject response) {
+            --active_jobs;
+            jobs[job].insert(QStringLiteral("state"), response.value(QStringLiteral("ok")).toBool() ? QStringLiteral("done") : QStringLiteral("error"));
+            jobs[job].insert(QStringLiteral("response"), response);
+            Log({{QStringLiteral("event"), QStringLiteral("job_finished")}, {QStringLiteral("job"), QString::number(job)}, {QStringLiteral("ok"), response.value(QStringLiteral("ok"))}});
+        };
         try {
-            response = operation();
+            operation(complete);
         } catch (const std::exception& exception) {
-            response = Error(QStringLiteral("exception"), QString::fromUtf8(exception.what()));
+            complete(Error(QStringLiteral("exception"), QString::fromUtf8(exception.what())));
         }
-        --active_jobs;
-        jobs[job].insert(QStringLiteral("state"), response.value(QStringLiteral("ok")).toBool() ? QStringLiteral("done") : QStringLiteral("error"));
-        jobs[job].insert(QStringLiteral("response"), response);
-        Log({{QStringLiteral("event"), QStringLiteral("job_finished")}, {QStringLiteral("job"), QString::number(job)}, {QStringLiteral("ok"), response.value(QStringLiteral("ok"))}});
     });
     return Success(QJsonObject{{QStringLiteral("accepted"), true}, {QStringLiteral("job"), QString::number(job)}});
+}
+
+QJsonObject ControlServer::RendererScreenshot(const QJsonObject& params) {
+    const auto path = params.value(QStringLiteral("path")).toString();
+    if (params.size() != 1 || path.isEmpty() || !QDir::isAbsolutePath(path)) {
+        return Error(QStringLiteral("invalid_path"), QStringLiteral("Provide an absolute PNG output path"));
+    }
+    return EnqueueAsync(QStringLiteral("renderer.screenshot"), [this, path](CompleteJob complete) {
+        if (!renderer_capture) {
+            complete(Error(QStringLiteral("not_ready"), QStringLiteral("The renderer capture interface is unavailable")));
+            return;
+        }
+        if (renderer_capture_pending) {
+            complete(Error(QStringLiteral("busy"), QStringLiteral("A renderer screenshot is in progress")));
+            return;
+        }
+
+        // If the render thread never presents, or PNG encoding exceeds the deadline, a late
+        // callback must not overwrite the requested file. Only the winner can publish it.
+        struct Capture {
+            QDeadlineTimer deadline{5000};
+            std::atomic<bool> open{true};
+            std::promise<QJsonObject> result;
+        };
+        auto state = std::make_shared<Capture>();
+        const auto applet = applets ? applets->Status() : QJsonValue{QJsonValue::Null};
+        const auto startup = renderer_capture([state, path, applet](QImage image) {
+            if (!state->open.load() || state->deadline.hasExpired()) return;
+            QSaveFile file(path);
+            const bool encoded = !image.isNull() && file.open(QIODevice::WriteOnly) && image.save(&file, "PNG");
+            if (state->deadline.hasExpired() || !state->open.exchange(false)) return;
+            if (!encoded || !file.commit()) {
+                state->result.set_value(Error(QStringLiteral("capture_failed"), QStringLiteral("Could not save the renderer PNG at the requested path")));
+                return;
+            }
+            state->result.set_value(Success(QJsonObject{{QStringLiteral("path"), path},
+                {QStringLiteral("width"), image.width()}, {QStringLiteral("height"), image.height()},
+                {QStringLiteral("backend"), QStringLiteral("renderer")}, {QStringLiteral("applet"), applet}}));
+        });
+        if (!startup.isEmpty()) {
+            complete(startup);
+            return;
+        }
+        renderer_capture_pending = true;
+        auto* timer = new QTimer(this);
+        const auto result = state->result.get_future().share();
+        connect(timer, &QTimer::timeout, this, [this, state, result, timer, complete] {
+            const bool ready = result.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+            if (!ready && (!state->deadline.hasExpired() || !state->open.exchange(false))) return;
+            timer->stop();
+            timer->deleteLater();
+            renderer_capture_pending = false;
+            complete(ready ? result.get() :
+                Error(QStringLiteral("capture_timeout"), QStringLiteral("No renderer screenshot completed within five seconds")));
+        });
+        connect(timer, &QObject::destroyed, [state] { state->open.store(false); });
+        timer->start(20);
+    });
 }
 
 QJsonObject ControlServer::Screenshot(const QJsonObject& params) {
@@ -1014,7 +1082,7 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
             {QStringLiteral("methods"), QJsonArray::fromStringList({
                 QStringLiteral("ping"), QStringLiteral("status"), QStringLiteral("applet.respond"), QStringLiteral("schema"), QStringLiteral("ui.tree"), QStringLiteral("ui.actions"),
                 QStringLiteral("ui.trigger"), QStringLiteral("ui.click"), QStringLiteral("ui.set"), QStringLiteral("ui.key"), QStringLiteral("ui.context"),
-                QStringLiteral("ui.items"), QStringLiteral("ui.select"), QStringLiteral("ui.close"), QStringLiteral("ui.screenshot"), QStringLiteral("jobs.list"),
+                QStringLiteral("ui.items"), QStringLiteral("ui.select"), QStringLiteral("ui.close"), QStringLiteral("ui.screenshot"), QStringLiteral("renderer.screenshot"), QStringLiteral("jobs.list"),
                 QStringLiteral("jobs.get"), QStringLiteral("settings.list"), QStringLiteral("settings.get"), QStringLiteral("settings.set"), QStringLiteral("settings.save"),
                 QStringLiteral("ldn.configure"), QStringLiteral("ldn.start"), QStringLiteral("ldn.stop"), QStringLiteral("ldn.status"),
                 QStringLiteral("game.load"), QStringLiteral("game.pause"), QStringLiteral("game.resume"), QStringLiteral("game.stop"), QStringLiteral("input.schema"),
@@ -1073,12 +1141,13 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 {QStringLiteral("ui.items"), QStringLiteral("{target, row?, column?, parents?, offset?, limit?} rows of an item view; read-only, allowed during modals")},
                 {QStringLiteral("ui.select"), QStringLiteral("{target, row, column?, parents?, check_state?, value?, expand?, activate?}")},
                 {QStringLiteral("ui.close"), QStringLiteral("{target} closes a window, dialog or popup menu")},
+                {QStringLiteral("renderer.screenshot"), QStringLiteral("{path:absolute}; returns job, PNG from the next presented guest frame; result path,width,height,backend,applet")},
                 {QStringLiteral("ui.screenshot"), QStringLiteral("{path, target?} target active (modal, popup, focused, else visible main window), all (every visible window composited), screen, id or objectName; children are cropped from their window. Result: applet (same as status), backend x11-window|screen-window|widget-render|screen, uniform (single colour, i.e. no real pixels), warning")},
                 {QStringLiteral("jobs.get"), QStringLiteral("{job} -> state queued|running|done|error and the final response")}}},
             {QStringLiteral("selectors"), QStringLiteral("Use a session id from ui.tree/actions, a unique objectName, or active. Ids are never reused; rediscover destroyed dialogs.")},
             {QStringLiteral("mutations"), QStringLiteral("UI/game operations return accepted/job. Inspect jobs.get with {job:id}; running jobs can be waiting in an interactive modal dialog, and later jobs run while it is open so they can close it.")},
             {QStringLiteral("errors"), QJsonArray::fromStringList({
-                QStringLiteral("no_applet"), QStringLiteral("applet_response_rejected"),
+                QStringLiteral("no_applet"), QStringLiteral("applet_response_rejected"), QStringLiteral("capture_timeout"), QStringLiteral("not_running"),
                 QStringLiteral("invalid_json"), QStringLiteral("invalid_request"), QStringLiteral("request_too_large"), QStringLiteral("response_too_large"),
                 QStringLiteral("unknown_method"), QStringLiteral("unknown_target"), QStringLiteral("wrong_type"), QStringLiteral("invalid_params"),
                 QStringLiteral("invalid_index"), QStringLiteral("invalid_value"), QStringLiteral("invalid_property"), QStringLiteral("invalid_path"),
@@ -1151,6 +1220,7 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
     if (method == QStringLiteral("applet.respond")) {
         return applets ? applets->Respond(params) : Error(QStringLiteral("no_applet"), QStringLiteral("No frontend applet is visible"));
     }
+    if (method == QStringLiteral("renderer.screenshot")) return RendererScreenshot(params);
     if (method == QStringLiteral("ui.screenshot")) {
         return Screenshot(params);
     }

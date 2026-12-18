@@ -10,6 +10,7 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <thread>
@@ -223,6 +224,16 @@ public:
 
     /// Gets global data for KObjectName.
     KObjectNameGlobalData& ObjectNameGlobalData();
+
+    /// Secure memory reserved at boot for the applet pool. One applet process uses it at a time.
+    struct SecureAppletMemory {
+        KVirtualAddress address{};
+        bool used{};
+        std::mutex lock;
+    };
+
+    /// Gets the secure applet memory reservation.
+    SecureAppletMemory& GetSecureAppletMemory();
 
     /// Gets the virtual memory manager for the kernel.
     KMemoryManager& MemoryManager();

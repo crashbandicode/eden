@@ -129,6 +129,7 @@ struct KernelCore::Impl {
         // Initialize kernel memory and resources.
         InitializeSystemResourceLimit(kernel, system.CoreTiming());
         InitializeMemoryLayout();
+        InitializeSecureAppletMemory();
         InitializeShutdownThreads();
         InitializePhysicalCores();
         InitializePreemption(kernel);
@@ -291,6 +292,17 @@ struct KernelCore::Impl {
         // Reserve secure applet memory, introduced in firmware 5.0.0
         constexpr u64 secure_applet_memory_size{4_MiB};
         ASSERT(system_resource_limit->Reserve(kernel, LimitableResource::PhysicalMemoryMax, secure_applet_memory_size));
+    }
+
+    // Hands the boot-time secure applet region (DramKernelSecureAppletMemory, accounted for in
+    // InitializeSystemResourceLimit) to KSystemControl. Library applets running as guest
+    // processes take their secure system resource from it, one process at a time.
+    void InitializeSecureAppletMemory() {
+        const auto extents = memory_layout->GetKernelSecureAppletMemoryRegionPhysicalExtents();
+        ASSERT(extents.GetSize() >= KSystemControl::SecureAppletMemorySize);
+        std::scoped_lock lk{secure_applet_memory.lock};
+        secure_applet_memory.address = memory_layout->GetLinearVirtualAddress(KPhysicalAddress{extents.GetAddress()});
+        secure_applet_memory.used = false;
     }
 
     void InitializePreemption(KernelCore& kernel) {
@@ -846,6 +858,7 @@ struct KernelCore::Impl {
 
     // Kernel memory management
     std::optional<KMemoryManager> memory_manager;
+    KernelCore::SecureAppletMemory secure_applet_memory;
 
     // Resource managers
     std::optional<KDynamicPageManager> resource_manager_page_manager;
@@ -1206,6 +1219,10 @@ void KernelCore::SetCurrentEmuThread(KThread* thread) {
 
 KObjectNameGlobalData& KernelCore::ObjectNameGlobalData() {
     return *impl->object_name_global_data;
+}
+
+KernelCore::SecureAppletMemory& KernelCore::GetSecureAppletMemory() {
+    return impl->secure_applet_memory;
 }
 
 KMemoryManager& KernelCore::MemoryManager() {

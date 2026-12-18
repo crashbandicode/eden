@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
+#include <mutex>
 #include <random>
 
 #include "core/hle/kernel/board/nintendo/nx/k_system_control.h"
@@ -215,10 +217,47 @@ size_t KSystemControl::CalculateRequiredSecureMemorySize(size_t size, u32 pool) 
     }
 }
 
+namespace {
+
+// Applet secure memory is the boot-time DramKernelSecureAppletMemory region. One applet process
+// holds it at a time; a second request fails with out-of-memory, as on the console kernel.
+Result AllocateSecureMemoryForApplet(KernelCore& kernel, KVirtualAddress* out, size_t size) {
+    R_UNLESS(Common::IsAligned(size, PageSize), ResultInvalidSize);
+    R_UNLESS(size <= KSystemControl::SecureAppletMemorySize, ResultOutOfMemory);
+
+    auto& secure = kernel.GetSecureAppletMemory();
+    std::scoped_lock lk{secure.lock};
+    ASSERT(secure.address != 0);
+    R_UNLESS(!secure.used, ResultOutOfMemory);
+
+    // The previous holder's page tables and reference counts must not leak into the next one.
+    std::memset(KPageTable::GetHeapVirtualPointer(
+                    kernel, KPageTable::GetHeapPhysicalAddress(kernel, secure.address)),
+                0, KSystemControl::SecureAppletMemorySize);
+
+    secure.used = true;
+    *out = secure.address;
+    R_SUCCEED();
+}
+
+void FreeSecureMemoryForApplet(KernelCore& kernel, KVirtualAddress address, size_t size) {
+    auto& secure = kernel.GetSecureAppletMemory();
+    std::scoped_lock lk{secure.lock};
+    ASSERT(address == secure.address);
+    ASSERT(size <= KSystemControl::SecureAppletMemorySize);
+    ASSERT(Common::IsAligned(size, PageSize));
+    ASSERT(secure.used);
+    secure.used = false;
+}
+
+} // Anonymous namespace
+
 Result KSystemControl::AllocateSecureMemory(KernelCore& kernel, KVirtualAddress* out, size_t size,
                                             u32 pool) {
     // Applet secure memory is handled separately.
-    UNIMPLEMENTED_IF(pool == static_cast<u32>(KMemoryManager::Pool::Applet));
+    if (pool == static_cast<u32>(KMemoryManager::Pool::Applet)) {
+        R_RETURN(AllocateSecureMemoryForApplet(kernel, out, size));
+    }
 
     // Ensure the size is aligned.
     const size_t alignment =
@@ -246,7 +285,10 @@ Result KSystemControl::AllocateSecureMemory(KernelCore& kernel, KVirtualAddress*
 void KSystemControl::FreeSecureMemory(KernelCore& kernel, KVirtualAddress address, size_t size,
                                       u32 pool) {
     // Applet secure memory is handled separately.
-    UNIMPLEMENTED_IF(pool == static_cast<u32>(KMemoryManager::Pool::Applet));
+    if (pool == static_cast<u32>(KMemoryManager::Pool::Applet)) {
+        FreeSecureMemoryForApplet(kernel, address, size);
+        return;
+    }
 
     // Ensure the size is aligned.
     const size_t alignment =

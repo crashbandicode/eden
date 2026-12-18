@@ -59,7 +59,7 @@ TEST_CASE("A64 cached data access gains and loses an exact callback PC", "[callb
     REQUIRE(execute() != 0x10004);
 }
 
-TEST_CASE("A64 unmapped callbacks retain the exact instruction and abort state", "[unmapped]") {
+TEST_CASE("A64 unmapped callbacks retain the exact instruction and abort state", "[unmapped][fastmem_callback_state]") {
     // Independent architectural encodings: LDR/STR {B,H,W,X,Q} [X0], then ADD X9,X9,#1.
     constexpr std::array<u32, 10> instructions{
         0x39400008, 0x79400008, 0xb9400008, 0xf9400008, 0x3dc00008,
@@ -126,7 +126,7 @@ TEST_CASE("A64 unmapped callbacks retain the exact instruction and abort state",
     }
 }
 
-TEST_CASE("A64 memory-abort checks switch on and off on a live Jit", "[check_halt]") {
+TEST_CASE("A64 memory-abort checks switch on and off on a live Jit", "[check_halt][fastmem_halt_toggle]") {
     Common::HostMemory memory(2 * 1024 * 1024, 64 * 1024 * 1024);
     REQUIRE(memory.VirtualBasePointer() != nullptr);
     std::array<void*, 16384> pages{};
@@ -197,7 +197,7 @@ TEST_CASE("A64 memory-abort checks switch on and off on a live Jit", "[check_hal
     }
 }
 
-TEST_CASE("A64 unmapped log reads preserve zero-result branches and indirect continuation", "[unmapped]") {
+TEST_CASE("A64 unmapped log reads preserve zero-result branches and indirect continuation", "[unmapped][fastmem_log_read]") {
     Common::HostMemory memory(2 * 1024 * 1024, 64 * 1024 * 1024);
     REQUIRE(memory.VirtualBasePointer() != nullptr);
     std::array<void*, 16384> pages{};
@@ -249,7 +249,7 @@ TEST_CASE("A64 unmapped log reads preserve zero-result branches and indirect con
     }
 }
 
-TEST_CASE("A64 cross-page fastmem fallback preserves live values under register pressure", "[unmapped]") {
+TEST_CASE("A64 cross-page fastmem fallback preserves live values under register pressure", "[unmapped][fastmem_cross_page_registers]") {
     Common::HostMemory memory(2 * 1024 * 1024, 64 * 1024 * 1024);
     REQUIRE(memory.VirtualBasePointer() != nullptr);
     memory.Map(0x1000, 0, 0x1000, Common::MemoryPermission::ReadWrite, false);
@@ -332,7 +332,7 @@ TEST_CASE("A64 unmapped abort preserves base writeback and the original null-loa
     }
 }
 
-TEST_CASE("A64 mapped fastmem remains coherent and cross-page invalid stores do not partially commit", "[unmapped]") {
+TEST_CASE("A64 mapped fastmem remains coherent and cross-page invalid stores do not partially commit", "[unmapped][fastmem_cross_page_store]") {
     Common::HostMemory memory(2 * 1024 * 1024, 64 * 1024 * 1024);
     REQUIRE(memory.VirtualBasePointer() != nullptr);
     memory.Map(0x1000, 0, 0x1000, Common::MemoryPermission::ReadWrite, false);
@@ -407,7 +407,7 @@ TEST_CASE("A64 exclusive abort releases the monitor and preserves the destinatio
     }
 }
 
-TEST_CASE("A64 exclusive stores report every width and abort before status writeback", "[unmapped]") {
+TEST_CASE("A64 exclusive stores report every width and abort before status writeback", "[unmapped][fastmem_exclusive_store]") {
     constexpr std::array<u32, 5> loads{0x085f7c08, 0x485f7c08, 0x885f7c08, 0xc85f7c08, 0xc87f2408};
     // STXR{B,H} W10,W8,[X0]; STXR W10,{W8,X8},[X0]; STXP W10,X8,X9,[X0].
     constexpr std::array<u32, 5> stores{0x080a7c08, 0x480a7c08, 0x880a7c08, 0xc80a7c08, 0xc82a2408};

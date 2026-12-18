@@ -130,9 +130,25 @@ endif()
 target_include_directories(dynarmic_tests PRIVATE . ../src)
 target_compile_options(dynarmic_tests PRIVATE ${DYNARMIC_CXX_FLAGS})
 
-add_test(NAME dynarmic_tests COMMAND dynarmic_tests --durations yes)
-if (DYNARMIC_HOST_FEATURE_OVERRIDE AND "x86_64" IN_LIST ARCHITECTURE)
-    # Every host feature hidden, as on an SSE2-only host, so the x64 fallbacks run.
-    add_test(NAME dynarmic_tests_sse2 COMMAND dynarmic_tests "~[unicorn]" --durations yes)
-    set_tests_properties(dynarmic_tests_sse2 PROPERTIES ENVIRONMENT DYNARMIC_HOST_FEATURES=0)
+function(add_dynarmic_test_group suffix filter)
+    add_test(NAME dynarmic_tests${suffix} COMMAND dynarmic_tests ${filter} --durations yes)
+    if (DYNARMIC_HOST_FEATURE_OVERRIDE AND "x86_64" IN_LIST ARCHITECTURE)
+        # Every host feature hidden, as on an SSE2-only host, so the x64 fallbacks run.
+        add_test(NAME dynarmic_tests_sse2${suffix}
+                 COMMAND dynarmic_tests "~[unicorn]${filter}" --durations yes)
+        set_tests_properties(dynarmic_tests_sse2${suffix} PROPERTIES ENVIRONMENT DYNARMIC_HOST_FEATURES=0)
+    endif()
+endfunction()
+
+set(group_filter "")
+if (UNIX AND NOT APPLE AND NOT HAIKUOS)
+    # Catch restores the previous SIGSEGV action after each case, but Dynarmic
+    # installs its POSIX fastmem handler once per process. Run cases that need
+    # a real host fault in fresh processes with both handlers active.
+    foreach(fault_case IN ITEMS fastmem_callback_state fastmem_halt_toggle fastmem_log_read
+                                fastmem_cross_page_registers fastmem_cross_page_store fastmem_exclusive_store)
+        add_dynarmic_test_group(".${fault_case}" "[${fault_case}]")
+        string(APPEND group_filter "~[${fault_case}]")
+    endforeach()
 endif()
+add_dynarmic_test_group("" "${group_filter}")

@@ -32,6 +32,8 @@ public:
     static QJsonObject Success(const QJsonValue& result = QJsonObject{});
     static QJsonObject Error(const QString& code, const QString& message);
     static bool BackgroundMode();
+    /// True once this process listens on a control socket (automation mode).
+    static bool Active();
 
 private:
     using CompleteJob = std::function<void(QJsonObject)>;

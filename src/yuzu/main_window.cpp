@@ -7324,6 +7324,13 @@ void MainWindow::OnCheatOverlayCombo() {
     if (!cheat_overlay || !QtCommon::system || !QtCommon::system->IsPoweredOn()) {
         return;
     }
+    // Under automation the pad belongs to the driver: its chords (the default combo is L3+R3,
+    // an ordinary in-game press) must reach the game, not move the controllers to the overlay.
+    // The keyboard shortcut and the View menu still toggle the overlay.
+    if (ControlServer::Active()) {
+        LOG_INFO(Frontend, "cheat overlay: controller combo ignored under the control socket");
+        return;
+    }
     if (!cheat_focus_frozen.empty()) {
         SetCheatOverlayFocus(false);
         return;

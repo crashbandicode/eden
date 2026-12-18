@@ -552,11 +552,18 @@ bool ControlServer::Listen(const QString& socket, const QString& path, QString* 
         *error = listener.errorString() + QStringLiteral("; another instance or a stale socket may own this path. Use a fresh path.");
         return false;
     }
+    if (qApp) {
+        qApp->setProperty("edenControlActive", true);
+    }
     Log({{QStringLiteral("event"), QStringLiteral("listen")},
          {QStringLiteral("socket"), listener.fullServerName()},
          {QStringLiteral("pid"), QCoreApplication::applicationPid()},
          {QStringLiteral("idle_timeout_ms"), idle_timeout_ms}});
     return true;
+}
+
+bool ControlServer::Active() {
+    return qApp && qApp->property("edenControlActive").toBool();
 }
 
 void ControlServer::SetHandler(std::function<QJsonObject(const QString&, const QJsonObject&)> value) {

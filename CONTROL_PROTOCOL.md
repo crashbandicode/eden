@@ -58,6 +58,9 @@ The output is published atomically on successful encoding. Qt captures use `ui.s
 The existing `modal` flag remains the Qt modal state. Guest-rendered LLE applets and
 external host browser windows have no Qt applet record.
 
+While a control socket is listening, Eden ignores the controller combo of the Cheat Overlay hotkey (default L3+R3, an
+ordinary in-game press), so driver chords reach the game. The keyboard shortcut and the View menu still toggle it.
+
 Adapter provides status, game.load/pause/resume/stop, settings.list/get/set/save,
 log.filter, input.* and optional renderer screenshot. Handler returns error unknown_method
 when unsupported. Core/settings commands are unavailable until MainWindow is constructed;

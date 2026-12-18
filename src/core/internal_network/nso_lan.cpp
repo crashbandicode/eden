@@ -272,6 +272,15 @@ std::string ResolveServiceName(std::string_view service_name) {
     return config->dns.contains(NormalizeHost(result)) ? result : std::string{service_name};
 }
 
+SockAddrIn BindAddress(SockAddrIn address, bool connection_based) {
+    if (connection_based && address.family == Domain::INET && address.ip == IPv4Address{} &&
+        GetAutomaticTransport()) {
+        // Automatic-mode TCP peers and service redirects are host-local.
+        address.ip = {127, 0, 0, 1};
+    }
+    return address;
+}
+
 bool AllowsAcceptedPeer(const SockAddrIn& peer) {
     const auto& config = GetConfiguration();
     if (config && config->automatic_transport) {

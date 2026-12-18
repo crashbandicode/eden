@@ -731,7 +731,9 @@ Errno BSD_USA::BindImpl(s32 fd, std::span<const u8> addr) {
 
     auto addr_in = GetValue<SockAddrIn>(addr);
 
-    return Translate(descriptor->socket->Bind(Translate(addr_in)));
+    const auto endpoint =
+        Network::NsoLan::BindAddress(Translate(addr_in), descriptor->is_connection_based);
+    return Translate(descriptor->socket->Bind(endpoint));
 }
 
 Errno BSD_USA::ConnectImpl(s32 fd, std::span<const u8> addr) {

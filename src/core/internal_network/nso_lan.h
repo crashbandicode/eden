@@ -49,6 +49,7 @@ constexpr bool IsBoundLoopback(const SockAddrIn& address) {
     return address.family == Domain::INET && address.ip[0] == 127 && address.portno != 0;
 }
 bool AllowsAcceptedPeer(const SockAddrIn& peer);
+SockAddrIn BindAddress(SockAddrIn address, bool connection_based);
 
 // A requested but invalid fixture denies traffic. Disabled mode returns the input unchanged.
 std::optional<SockAddrIn> RouteDestination(SockAddrIn address, bool datagram = false);

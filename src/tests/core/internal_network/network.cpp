@@ -3,11 +3,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <thread>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -20,6 +24,7 @@
 #include "core/hle/service/sockets/sockets_translate.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
+#include "core/internal_network/nso_lan.h"
 #include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
 
@@ -99,32 +104,18 @@ TEST_CASE("Automatic LAN Online guest TCP listen requires a host loopback bind",
         REQUIRE(entry.Listen(1, true) == Errno::BADF);
     }
 
-    SECTION("the host kernel never makes a wildcard or a LAN address listen") {
-        std::vector<Network::IPv4Address> addresses{{0, 0, 0, 0}};
-        for (const auto& iface : Network::GetAvailableNetworkInterfaces()) {
-            const auto ip = Network::TranslateIPv4(iface.ip_address);
-            if (ip[0] != 127 && ip[0] != 0) {
-                addresses.push_back(ip);
-                break;
-            }
-        }
-        for (const auto& ip : addresses) {
-            auto server = std::make_shared<Network::Socket>();
-            REQUIRE(server->Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
-            REQUIRE(server->Bind({Domain::INET, ip, 0}) == Errno::SUCCESS);
-            Service::Sockets::DescriptorTable::Entry bound{
-                .socket = server, .is_connection_based = true};
-            REQUIRE(bound.Listen(1, true) == Errno::INVAL);
-            int listening = -1;
+    SECTION("a native wildcard bind predating automatic mode cannot listen") {
+        REQUIRE(listener->Bind({Domain::INET, {}, 0}) == Errno::SUCCESS);
+        REQUIRE(entry.Listen(1, true) == Errno::INVAL);
+        int listening = -1;
 #ifdef _WIN32
-            int length = sizeof(listening);
+        int length = sizeof(listening);
 #else
-            socklen_t length = sizeof(listening);
+        socklen_t length = sizeof(listening);
 #endif
-            REQUIRE(getsockopt(server->GetFD(), SOL_SOCKET, SO_ACCEPTCONN,
-                               reinterpret_cast<char*>(&listening), &length) == 0);
-            REQUIRE(listening == 0);
-        }
+        REQUIRE(getsockopt(listener->GetFD(), SOL_SOCKET, SO_ACCEPTCONN,
+                           reinterpret_cast<char*>(&listening), &length) == 0);
+        REQUIRE(listening == 0);
     }
 
     SECTION("automatic datagrams and room-routed streams cannot listen") {
@@ -141,6 +132,112 @@ TEST_CASE("Automatic LAN Online guest TCP listen requires a host loopback bind",
     SECTION("ordinary listen still delegates to the native socket") {
         REQUIRE(listener->Bind({Domain::INET, {127, 0, 0, 1}, 0}) == Errno::SUCCESS);
         REQUIRE(entry.Listen(1, false) == Errno::SUCCESS);
+    }
+}
+
+// The fixture is process-wide and immutable. CTest runs this case in its own process.
+TEST_CASE("Automatic wildcard TCP binds stay local for listeners and service redirects",
+          "[.][bsd-automatic-bind]") {
+    using Network::Domain;
+    using Network::Errno;
+    using Network::IPv4Address;
+    using Network::Protocol;
+    using Network::SockAddrIn;
+    using Network::Type;
+    namespace Lan = Network::NsoLan;
+    Network::NetworkInstance network_instance;
+    const IPv4Address loopback{127, 0, 0, 1};
+    const SockAddrIn wildcard{Domain::INET, {}, 0};
+
+    const auto directory = std::filesystem::current_path().root_path() / "eden-listen-test";
+    nlohmann::json fixture{
+        {"account_id", 1}, {"dns", nlohmann::json::object()},
+        {"allowed_ips", {"127.0.0.1", "10.253.1.2", "10.254.0.1", "10.254.0.2"}},
+        {"auto_transport", {{"instance_ip", "10.253.1.2"},
+                            {"control_socket", (directory / "control.sock").generic_string()},
+                            {"datagram_socket", (directory / "data.sock").generic_string()}}}};
+    const std::array<SockAddrIn, 3> services{{
+        {Domain::INET, {10, 254, 0, 1}, 443},
+        {Domain::INET, {10, 254, 0, 1}, 60005},
+        {Domain::INET, {10, 254, 0, 2}, 443},
+    }};
+    std::array<Network::Socket, 3> brokers;
+    std::array<u16, 3> ports{};
+    for (size_t i = 0; i < brokers.size(); ++i) {
+        auto& broker = brokers[i];
+        REQUIRE(broker.Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+        REQUIRE(broker.Bind({Domain::INET, loopback, 0}) == Errno::SUCCESS);
+        const auto [address, error] = broker.GetSockName();
+        REQUIRE(error == Errno::SUCCESS);
+        ports[i] = address.portno;
+        REQUIRE(broker.Listen(1) == Errno::SUCCESS);
+        fixture["port_redirects"].push_back({
+            {"address", i == 2 ? "10.254.0.2" : "10.254.0.1"}, {"from", services[i].portno},
+            {"to", address.portno}, {"target_address", "127.0.0.1"}});
+    }
+
+    REQUIRE(Lan::GetAutomaticTransport() == nullptr);
+    Network::Socket ordinary;
+    REQUIRE(ordinary.Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+    REQUIRE(ordinary.Bind(Lan::BindAddress(wildcard, true)) == Errno::SUCCESS);
+    const auto [ordinary_address, ordinary_error] = ordinary.GetSockName();
+    REQUIRE(ordinary_error == Errno::SUCCESS);
+    REQUIRE(ordinary_address.ip == IPv4Address{});
+
+    REQUIRE(Lan::InstallAutomaticConfiguration(fixture.dump(), directory.generic_string()));
+    REQUIRE(Lan::BindAddress(wildcard, false).ip == IPv4Address{});
+    const auto fixed_port = Lan::BindAddress({Domain::INET, {}, 50123}, true);
+    REQUIRE(fixed_port.portno == 50123);
+    REQUIRE(fixed_port.ip == loopback);
+
+    auto server = std::make_shared<Network::Socket>();
+    REQUIRE(server->Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+    REQUIRE(server->Bind(Lan::BindAddress(wildcard, true)) == Errno::SUCCESS);
+    const auto [bound, bound_error] = server->GetSockName();
+    REQUIRE(bound_error == Errno::SUCCESS);
+    REQUIRE(bound.ip == loopback);
+    REQUIRE(bound.portno != 0);
+    Service::Sockets::DescriptorTable::Entry entry{.socket = server, .is_connection_based = true};
+    REQUIRE(entry.Listen(1, true) == Errno::SUCCESS);
+
+    Network::Socket client;
+    REQUIRE(client.Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+    REQUIRE(client.Connect({Domain::INET, loopback, bound.portno}) == Errno::SUCCESS);
+    auto [incoming, accept_error] = server->Accept();
+    REQUIRE(accept_error == Errno::SUCCESS);
+    REQUIRE(incoming.socket);
+    REQUIRE(Lan::AllowsAcceptedPeer(incoming.sockaddr_in));
+
+    const SockAddrIn lan_address{Domain::INET, {192, 168, 1, 19}, 50123};
+    REQUIRE(Lan::BindAddress(lan_address, true).ip == lan_address.ip);
+    for (const auto& iface : Network::GetAvailableNetworkInterfaces()) {
+        const auto ip = Network::TranslateIPv4(iface.ip_address);
+        if (ip[0] == 127 || ip[0] == 0) {
+            continue;
+        }
+        auto physical = std::make_shared<Network::Socket>();
+        REQUIRE(physical->Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+        REQUIRE(physical->Bind(Lan::BindAddress({Domain::INET, ip, 0}, true)) == Errno::SUCCESS);
+        const auto [endpoint, error] = physical->GetSockName();
+        REQUIRE(error == Errno::SUCCESS);
+        REQUIRE(endpoint.ip == ip);
+        Service::Sockets::DescriptorTable::Entry lan{.socket = physical, .is_connection_based = true};
+        REQUIRE(lan.Listen(1, true) == Errno::INVAL);
+        break;
+    }
+    for (size_t i = 0; i < services.size(); ++i) {
+        Network::Socket outbound;
+        REQUIRE(outbound.Initialize(Domain::INET, Type::STREAM, Protocol::TCP) == Errno::SUCCESS);
+        REQUIRE(outbound.Bind(Lan::BindAddress(wildcard, true)) == Errno::SUCCESS);
+        const auto target = Lan::RouteDestination(services[i], false);
+        REQUIRE(target);
+        REQUIRE(target->ip == loopback);
+        REQUIRE(target->portno == ports[i]);
+        REQUIRE(outbound.Connect(*target) == Errno::SUCCESS);
+        auto [connection, error] = brokers[i].Accept();
+        REQUIRE(error == Errno::SUCCESS);
+        REQUIRE(connection.socket);
+        REQUIRE(connection.sockaddr_in.ip == loopback);
     }
 }
 

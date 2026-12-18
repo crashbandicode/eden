@@ -31,9 +31,11 @@ create_target_directory_groups(tests)
 
 target_link_libraries(tests PRIVATE common core input_common network video_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain
-    Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
+    Threads::Threads OpenSSL::SSL OpenSSL::Crypto nlohmann_json::nlohmann_json)
 
 add_test(NAME tests COMMAND tests)
+add_test(NAME bsd_automatic_bind COMMAND tests "[bsd-automatic-bind]")
+set_tests_properties(bsd_automatic_bind PROPERTIES ENVIRONMENT_MODIFICATION "EDEN_NSO_LAN_CONFIG=unset:")
 
 if (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../tests/nso_lan_fixture nso_lan_fixture)

@@ -240,7 +240,8 @@ TEST_CASE("Automatic LAN Online listeners, service redirects and extra destinati
         REQUIRE(Lan::AllowsAcceptedPeer({Domain::INET, peer, 40000}));
     }
     for (const IPv4Address peer : {IPv4Address{8, 8, 8, 8}, IPv4Address{172, 32, 0, 1},
-                                   IPv4Address{192, 169, 0, 1}, IPv4Address{100, 64, 0, 1}}) {
+                                   IPv4Address{192, 169, 0, 1}, IPv4Address{100, 64, 0, 1},
+                                   IPv4Address{10, 253, 7, 8}, IPv4Address{10, 254, 0, 1}}) {
         REQUIRE_FALSE(Lan::AllowsAcceptedPeer({Domain::INET, peer, 40000}));
     }
 

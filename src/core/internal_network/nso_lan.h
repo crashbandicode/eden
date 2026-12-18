@@ -51,8 +51,9 @@ constexpr bool IsLocalNetworkAddress(const IPv4Address& ip) {
     return ip[0] == 127 || ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
            (ip[0] == 192 && ip[1] == 168) || (ip[0] == 169 && ip[1] == 254);
 }
-// Guest listeners accept this machine and other local-network devices (for example a Switch).
-// Peers on public addresses are refused while a LAN Online or fixture configuration is active.
+// Automatic LAN Online: guest listeners accept this machine and other local-network devices
+// (for example a Switch); public peers and LAN Online's logical 10.253/10.254 ranges are refused.
+// An explicit fixture accepts only its routed peers; disabled mode accepts everyone.
 bool AllowsAcceptedPeer(const SockAddrIn& peer);
 // Automatic mode reports a virtual 10.253.x.y address to the guest, which the host does not own.
 // A TCP bind to it becomes a wildcard host bind; every other address is unchanged.

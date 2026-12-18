@@ -560,7 +560,7 @@ void ControlRefusalsTimeoutsAndBindRules() {
     CHECK_EQ(sa->Bind(Endpoint({}, 50510)), Errno::INVAL);
     CHECK_EQ(sb->Bind(Endpoint({}, 50500)), Errno::SUCCESS); // same guest port on another instance
     CHECK_EQ(sa->Listen(1), Errno::OTHER);
-    CHECK_EQ(sa->ListenLoopback(1), Errno::INVAL);
+    CHECK_EQ(sa->ListenHost(1), Errno::INVAL);
     CHECK_EQ(sa->Accept().second, Errno::OTHER);
 }
 

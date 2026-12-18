@@ -372,14 +372,15 @@ SockAddrIn BindAddress(SockAddrIn address, bool connection_based) {
 }
 
 bool AllowsAcceptedPeer(const SockAddrIn& peer) {
-    if (peer.family == Domain::INET && IsLocalNetworkAddress(peer.ip)) {
-        return true;
-    }
     const auto& config = GetConfiguration();
     if (config && config->automatic_transport) {
-        return false;
+        // 10.253/16 (virtual peers) and 10.254/16 (services) are LAN Online's logical ranges,
+        // never genuine host TCP clients.
+        const bool logical = peer.ip[0] == 10 && (peer.ip[1] == 253 || peer.ip[1] == 254);
+        return peer.family == Domain::INET && IsLocalNetworkAddress(peer.ip) && !logical;
     }
-    // Disabled mode accepts everyone; a requested legacy fixture also accepts its routed peers.
+    // Disabled mode accepts everyone; an explicit fixture accepts only its listed peers, and a
+    // requested but invalid fixture accepts nobody.
     return RouteDestination(peer).has_value();
 }
 

@@ -1407,7 +1407,7 @@ void ShutdownAndUnsupportedOperations() {
 
     // Stream-style operations are explicit errors, not fake success and not assertions.
     CHECK_EQ(a->Listen(5), Errno::OTHER);
-    CHECK_EQ(a->ListenLoopback(5), Errno::INVAL);
+    CHECK_EQ(a->ListenHost(5), Errno::INVAL);
     CHECK_EQ(a->Accept().second, Errno::OTHER);
     CHECK(a->Accept().first.socket == nullptr);
     CHECK_EQ(TestSupport::SoftAssertCount(), asserts_before);

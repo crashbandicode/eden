@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <compare>
 #include <deque>
 #include <limits>
+#include <list>
+#include <map>
 #include <mutex>
 #include <set>
-#include <unordered_map>
 #include "core/debugger/guest_trace.h"
 #include "core/debugger/trace_expression.h"
 
@@ -31,29 +33,65 @@ u64 Little64(const u8* p) {
 } // namespace
 
 struct GuestTrace::Impl {
+    using Location = std::pair<u64, u64>; // process and instruction address
+
+    struct Invocation {
+        u64 process, address, thread, sp;
+        auto operator<=>(const Invocation&) const = default;
+    };
+    using ReturnOrder = std::list<size_t>;
     struct Entry {
         Point point;
         std::vector<TraceExpressions::Expression> expressions;
         std::optional<TraceExpressions::Condition> condition;
+        std::map<Invocation, ReturnOrder::iterator> outstanding;
         Clock::time_point window{};
         u32 window_records{};
     };
-    struct Return {
-        u64 point_id, process_id, thread_id, address, sp;
+    struct Targets {
+        std::vector<size_t> indices;
+        std::optional<u64> revision;
     };
     mutable std::mutex mutex;
+    // Slots are appended in arm order and remain valid until Clear.
     std::vector<Entry> points;
-    std::vector<Return> returns;
+    std::map<Location, std::set<size_t>> entries_by_address;
+    std::map<Invocation, ReturnOrder> returns;
+    std::map<u64, Targets> targets_by_process;
+    size_t live_points{}, return_count{};
     std::deque<Record> records;
-    u64 next_id{1}, sequence{}, evicted{}, process_id{}, main_thread{}, revision{};
-    bool resolved{};
+    u64 next_id{1}, sequence{}, evicted{}, main_thread{};
     std::set<u64> invalidations;
     bool invalidate_all{};
 
-    bool HasWork() const {
-        return !returns.empty() || std::ranges::any_of(points, [](const auto& entry) {
-            return entry.point.state == State::Armed || entry.point.state == State::Pending;
-        });
+    bool HasWork() const { return live_points != 0 || return_count != 0; }
+
+    void IndexPoint(size_t slot) {
+        const auto& point = points[slot].point;
+        if (point.state == State::Armed)
+            entries_by_address[{point.process_id, point.address}].insert(slot);
+        if (!point.config.target.empty() && (point.state == State::Pending || point.state == State::Armed)) {
+            auto& targets = targets_by_process[point.process_id];
+            targets.indices.push_back(slot);
+            targets.revision.reset();
+        }
+    }
+
+    void RemoveEntryAddress(size_t slot) {
+        const auto& point = points[slot].point;
+        auto bucket = entries_by_address.find({point.process_id, point.address});
+        if (bucket != entries_by_address.end()) {
+            bucket->second.erase(slot);
+            if (bucket->second.empty()) entries_by_address.erase(bucket);
+        }
+    }
+
+    void RemoveReturn(Entry& entry, std::map<Invocation, ReturnOrder::iterator>::iterator pending) {
+        auto bucket = returns.find(pending->first);
+        bucket->second.erase(pending->second);
+        if (bucket->second.empty()) returns.erase(bucket);
+        entry.outstanding.erase(pending);
+        --return_count;
     }
 
     void RecordHit(Entry& entry, u64 thread_id, u32 core_id, u64 frame_number,
@@ -196,7 +234,8 @@ std::string GuestTrace::Arm(u64 process_id, const Config& config, u64& id) {
     entry.point.state = config.address && process_id ? State::Armed : State::Pending;
     id = entry.point.id;
     impl->points.push_back(std::move(entry));
-    impl->resolved = false;
+    ++impl->live_points;
+    impl->IndexPoint(impl->points.size() - 1);
     active.store(true, std::memory_order_release);
     return {};
 }
@@ -204,13 +243,16 @@ std::string GuestTrace::Arm(u64 process_id, const Config& config, u64& id) {
 bool GuestTrace::Disarm(u64 id) {
     std::scoped_lock lock{impl->mutex};
     bool found = !id;
-    for (auto& entry : impl->points) {
-        if (!id || entry.point.id == id) {
-            entry.point.state = State::Disarmed;
-            found = true;
-        }
+    for (size_t slot = 0; slot < impl->points.size(); ++slot) {
+        auto& entry = impl->points[slot];
+        if (id && entry.point.id != id) continue;
+        if (entry.point.state == State::Armed || entry.point.state == State::Pending)
+            --impl->live_points;
+        impl->RemoveEntryAddress(slot);
+        while (!entry.outstanding.empty()) impl->RemoveReturn(entry, entry.outstanding.begin());
+        entry.point.state = State::Disarmed;
+        found = true;
     }
-    std::erase_if(impl->returns, [id](const auto& r) { return !id || r.point_id == id; });
     active.store(impl->HasWork(), std::memory_order_release);
     return found;
 }
@@ -218,28 +260,32 @@ bool GuestTrace::Disarm(u64 id) {
 void GuestTrace::Clear() {
     std::scoped_lock lock{impl->mutex};
     impl->points.clear();
+    impl->entries_by_address.clear();
     impl->returns.clear();
+    impl->targets_by_process.clear();
+    impl->live_points = 0;
+    impl->return_count = 0;
     // Sequence numbers never reset, so existing readers cannot mistake a new
     // session's record for an already consumed one.
     impl->records.clear();
     impl->invalidations.clear();
     impl->invalidate_all = false;
-    impl->resolved = false;
     active.store(false, std::memory_order_release);
 }
 
 void GuestTrace::BeginProcess(u64 process_id) {
     std::scoped_lock lock{impl->mutex};
-    impl->process_id = process_id;
     impl->main_thread = 0;
     frame.store(0, std::memory_order_relaxed);
-    for (auto& entry : impl->points) {
-        if (entry.point.state == State::Pending && !entry.point.process_id) {
-            entry.point.process_id = process_id;
-            if (entry.point.address) entry.point.state = State::Armed;
+    impl->targets_by_process.clear();
+    for (size_t slot = 0; slot < impl->points.size(); ++slot) {
+        auto& point = impl->points[slot].point;
+        if (point.state == State::Pending && !point.process_id) {
+            point.process_id = process_id;
+            if (point.address) point.state = State::Armed;
         }
+        impl->IndexPoint(slot);
     }
-    impl->resolved = false;
     active.store(impl->HasWork(), std::memory_order_release);
 }
 
@@ -262,21 +308,34 @@ std::vector<GuestTrace::Point> GuestTrace::List() const {
 std::vector<u64> GuestTrace::ResolveTargets(u64 process_id, u64 revision, const Resolver& resolve) {
     if (!HasPoints()) return {};
     std::scoped_lock lock{impl->mutex};
-    if (impl->resolved && impl->revision == revision && impl->process_id == process_id) return {};
-    impl->process_id = process_id;
-    impl->revision = revision;
-    impl->resolved = true;
+    // Preboot targets bind to the first resolving process. Keep the per-process lists in arm order.
+    auto unbound = impl->targets_by_process.find(0);
+    if (process_id && unbound != impl->targets_by_process.end()) {
+        auto& targets = impl->targets_by_process[process_id];
+        const auto previous_size = targets.indices.size();
+        targets.indices.insert(targets.indices.end(), unbound->second.indices.begin(), unbound->second.indices.end());
+        std::inplace_merge(targets.indices.begin(), targets.indices.begin() + previous_size, targets.indices.end());
+        impl->targets_by_process.erase(unbound);
+        targets.revision.reset();
+    }
+    auto group = impl->targets_by_process.find(process_id);
+    if (group == impl->targets_by_process.end() || group->second.revision == revision) return {};
+    group->second.revision = revision;
     std::vector<u64> changed;
-    for (auto& entry : impl->points) {
+    for (const auto slot : group->second.indices) {
+        auto& entry = impl->points[slot];
         auto& point = entry.point;
-        if ((point.state != State::Pending && point.state != State::Armed) ||
-            point.config.target.empty() || (point.process_id && point.process_id != process_id)) continue;
+        if (point.state != State::Pending && point.state != State::Armed) continue;
         const auto address = resolve(point.config.target);
         const u64 next = address && InstructionAddress(*address) ? *address : 0;
         if (point.address != next) {
-            std::erase_if(impl->returns, [&](const auto& r) { return r.point_id == point.id; });
+            while (!entry.outstanding.empty()) impl->RemoveReturn(entry, entry.outstanding.begin());
             if (point.address) changed.push_back(point.address);
             if (next) changed.push_back(next);
+        }
+        if (point.address != next || point.process_id != process_id) {
+            impl->RemoveEntryAddress(slot);
+            if (next) impl->entries_by_address[{process_id, next}].insert(slot);
         }
         point.process_id = process_id;
         point.address = next;
@@ -305,16 +364,9 @@ GuestTrace::Invalidations GuestTrace::TakeInvalidations() {
 bool GuestTrace::ShouldInstrument(u64 process_id, u64 address) const {
     if (!HasPoints()) return false;
     std::scoped_lock lock{impl->mutex};
-    for (const auto& entry : impl->points) {
-        const auto& point = entry.point;
-        const bool awaiting_return = point.state == State::Completed &&
-            std::ranges::any_of(impl->returns, [&](const auto& r) { return r.point_id == point.id; });
-        if ((point.state == State::Armed || awaiting_return) && point.process_id == process_id && point.address == address)
-            return true;
-    }
-    return std::ranges::any_of(impl->returns, [=](const auto& r) {
-        return r.process_id == process_id && r.address == address;
-    });
+    if (impl->entries_by_address.contains({process_id, address})) return true;
+    const auto next = impl->returns.lower_bound({process_id, address, 0, 0});
+    return next != impl->returns.end() && next->first.process == process_id && next->first.address == address;
 }
 
 std::vector<u64> GuestTrace::Hit(u64 process_id, u64 thread_id, u32 core_id,
@@ -323,43 +375,58 @@ std::vector<u64> GuestTrace::Hit(u64 process_id, u64 thread_id, u32 core_id,
     if (!HasPoints()) return {};
     std::scoped_lock lock{impl->mutex};
     std::vector<u64> invalidate;
-    // Return records are paired by thread, PC and entry SP; recursive calls may
-    // share LR, but their frame SP differs. Unwound calls remain bounded.
-    for (size_t i = impl->returns.size(); i > 0; --i) {
-        const auto r = impl->returns[i - 1];
-        if (r.process_id != process_id || r.thread_id != thread_id ||
-            r.address != registers[32] || r.sp != registers[31]) continue;
-        const auto entry = std::ranges::find_if(impl->points, [&](const auto& e) { return e.point.id == r.point_id; });
-        if (entry != impl->points.end() && entry->point.state != State::Disarmed) {
-            impl->RecordHit(*entry, thread_id, core_id, frame.load(std::memory_order_relaxed), registers, read, now, true, describe);
+    const Impl::Invocation returned{process_id, registers[32], thread_id, registers[31]};
+    if (const auto bucket = impl->returns.find(returned); bucket != impl->returns.end()) {
+        // If multiple points share a call, emit their returns newest first, before any entry hits.
+        for (auto it = bucket->second.rbegin(); it != bucket->second.rend(); ++it) {
+            auto& entry = impl->points[*it];
+            impl->RecordHit(entry, thread_id, core_id, frame.load(std::memory_order_relaxed), registers, read, now, true, describe);
+            entry.outstanding.erase(returned);
+            --impl->return_count;
+            if (entry.point.state == State::Completed && entry.outstanding.empty())
+                impl->RemoveEntryAddress(*it);
         }
-        impl->returns.erase(impl->returns.begin() + static_cast<std::ptrdiff_t>(i - 1));
+        impl->returns.erase(bucket);
     }
-    for (auto& entry : impl->points) {
-        auto& point = entry.point;
-        if ((point.state != State::Armed && point.state != State::Completed) ||
-            point.process_id != process_id || point.address != registers[32]) continue;
-        if (point.config.on_return) {
-            const auto abandoned = std::erase_if(impl->returns, [&](const auto& r) {
-                return r.point_id == point.id && r.process_id == process_id && r.thread_id == thread_id &&
-                       r.address == registers[30] && r.sp == registers[31];
-            });
-            point.abandoned_returns += abandoned;
-        }
-        if (point.state != State::Armed) continue;
-        ++point.hits;
-        if (entry.condition && !entry.condition->Evaluate(registers, read, thread_id, impl->main_thread)) continue;
-        ++point.matched;
-        impl->RecordHit(entry, thread_id, core_id, frame.load(std::memory_order_relaxed), registers, read, now, false, describe);
-        if (point.config.on_return) {
-            if (impl->returns.size() == 1024 || !InstructionAddress(registers[30])) {
-                ++point.return_overflow;
-            } else {
-                impl->returns.push_back({point.id, process_id, thread_id, registers[30], registers[31]});
-                invalidate.push_back(registers[30]);
+    const Impl::Invocation invocation{process_id, registers[30], thread_id, registers[31]};
+    auto bucket = impl->entries_by_address.find({process_id, registers[32]});
+    if (bucket != impl->entries_by_address.end()) {
+        auto& slots = bucket->second;
+        for (auto it = slots.begin(); it != slots.end();) {
+            const auto slot = *it++;
+            auto& entry = impl->points[slot];
+            auto& point = entry.point;
+            if (point.config.on_return) {
+                if (const auto pending = entry.outstanding.find(invocation); pending != entry.outstanding.end()) {
+                    impl->RemoveReturn(entry, pending);
+                    ++point.abandoned_returns;
+                }
+            }
+            if (point.state == State::Completed) {
+                if (entry.outstanding.empty()) slots.erase(slot);
+                continue;
+            }
+            ++point.hits;
+            if (entry.condition && !entry.condition->Evaluate(registers, read, thread_id, impl->main_thread)) continue;
+            ++point.matched;
+            impl->RecordHit(entry, thread_id, core_id, frame.load(std::memory_order_relaxed), registers, read, now, false, describe);
+            if (point.config.on_return) {
+                if (impl->return_count == 1024 || !InstructionAddress(registers[30])) {
+                    ++point.return_overflow;
+                } else {
+                    auto& order = impl->returns[invocation];
+                    entry.outstanding.emplace(invocation, order.insert(order.end(), slot));
+                    ++impl->return_count;
+                    invalidate.push_back(registers[30]);
+                }
+            }
+            if (point.config.max_hits && point.matched >= point.config.max_hits) {
+                point.state = State::Completed;
+                --impl->live_points;
+                if (entry.outstanding.empty()) slots.erase(slot);
             }
         }
-        if (point.config.max_hits && point.matched >= point.config.max_hits) point.state = State::Completed;
+        if (slots.empty()) impl->entries_by_address.erase(bucket);
     }
     active.store(impl->HasWork(), std::memory_order_release);
     return invalidate;

@@ -22,8 +22,8 @@ public:
     using Clock = std::chrono::steady_clock;
     using Resolver = std::function<std::optional<u64>(const std::string&)>;
     using Describer = std::function<std::string(u64)>;
-    static constexpr size_t MaxPoints = 256;
-    static constexpr size_t MaxRecords = 1024;
+    static constexpr size_t MaxPoints = 1024;
+    static constexpr size_t MaxRecords = 2048;
     static constexpr size_t MaxCaptureBytes = 4096;
 
     struct CaptureSpec {
@@ -91,6 +91,7 @@ public:
                          Clock::time_point now = Clock::now(), const Describer& describe = {});
     Batch Read(u64 after, size_t limit = 128) const;
     void SetMainThread(u64 thread_id);
+    u64 CurrentFrame() const { return frame.load(std::memory_order_relaxed); }
     void AdvanceFrame() { frame.fetch_add(1, std::memory_order_relaxed); }
     bool HasPoints() const { return active.load(std::memory_order_acquire); }
 

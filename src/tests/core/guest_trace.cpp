@@ -258,8 +258,81 @@ int main() {
         auto invalid = config;
         invalid.registers = {99};
         Require(!trace.Arm(7, invalid, id).empty() && trace.List().size() == 1);
-        for (size_t i = 1; i < Trace::MaxPoints; ++i) Require(trace.Arm(7, config, id).empty());
+        for (size_t i = 1; i < 1024; ++i) {
+            config.address = 0x1000 + 4 * i;
+            Require(trace.Arm(7, config, id).empty());
+        }
         Require(trace.Arm(7, config, id) == "trace_limit");
+        regs[32] = config.address;
+        Require(trace.ShouldInstrument(7, regs[32]) && !trace.ShouldInstrument(8, regs[32]));
+        trace.Hit(7, 2, 0, regs, no_memory, now);
+        const auto points = trace.List();
+        Require(points.front().hits == 4000 && points.back().hits == 1);
+        for (size_t i = 1; i + 1 < points.size(); ++i) Require(points[i].hits == 0);
+        Require(trace.Disarm(id) && !trace.ShouldInstrument(7, config.address));
+        trace.Clear();
+        Require(!trace.HasPoints() && trace.List().empty());
     }
     std::cout << "PASS cross-core counter consistency and transactional resource limits\n";
+    {
+        Trace trace;
+        Trace::Config config;
+        config.address = 0x1000;
+        config.on_return = true;
+        config.max_hits = 1;
+        std::vector<u64> ids;
+        for (size_t i = 0; i < 1024; ++i) {
+            u64 id{};
+            Require(trace.Arm(7, config, id).empty());
+            ids.push_back(id);
+        }
+        regs[32] = config.address;
+        trace.Hit(7, 2, 0, regs, no_memory, now);
+        Require(trace.ShouldInstrument(7, config.address));
+        regs[32] = regs[30];
+        trace.Hit(7, 3, 1, regs, no_memory, now); // Wrong thread.
+        trace.Hit(7, 2, 1, regs, no_memory, now);
+        Require(!trace.HasPoints() && !trace.ShouldInstrument(7, config.address));
+        u64 cursor{};
+        while (cursor < 2 * ids.size()) {
+            const auto batch = trace.Read(cursor);
+            Require(!batch.records.empty() && batch.lost == 0 && batch.evicted == 0);
+            for (const auto& record : batch.records) {
+                const bool returning = cursor >= ids.size();
+                const size_t index = returning ? 2 * ids.size() - 1 - cursor : cursor;
+                Require(record.returning == returning && record.point_id == ids[index]);
+                Require(record.sequence == ++cursor);
+            }
+        }
+    }
+    std::cout << "PASS full-capacity entry and return burst preserves pairing and record order\n";
+    {
+        Trace trace;
+        Trace::Config config;
+        config.target = "plugin!entry";
+        config.on_return = true;
+        u64 first{}, second{};
+        Require(trace.Arm(0, config, first).empty());
+        Require(trace.Arm(7, config, second).empty());
+        size_t lookups{};
+        const auto resolve = [&](const std::string&) -> std::optional<u64> {
+            ++lookups;
+            return 0x4000;
+        };
+        Require(trace.ResolveTargets(7, 1, resolve) == std::vector<u64>{0x4000, 0x4000});
+        for (const u64 pid : {8, 7, 8, 7})
+            Require(trace.ResolveTargets(pid, 1, resolve).empty());
+        Require(lookups == 2);
+        regs[32] = 0x4000;
+        trace.Hit(7, 2, 0, regs, no_memory, now);
+        const auto entries = trace.Read(0).records;
+        Require(entries.size() == 2 && entries[0].point_id == first && entries[1].point_id == second);
+        trace.TakeInvalidations();
+        trace.ResolveTargets(7, 2, [](const auto&) -> std::optional<u64> { return 0x5000; });
+        Require(trace.TakeInvalidations().addresses == std::vector<u64>{0x4000, 0x5000});
+        Require(!trace.ShouldInstrument(7, 0x4000) && !trace.ShouldInstrument(7, regs[30]));
+        Require(trace.ShouldInstrument(7, 0x5000));
+    }
+    std::cout << "PASS target resolution uses per-process revisions and retires relocated returns\n";
+
 }

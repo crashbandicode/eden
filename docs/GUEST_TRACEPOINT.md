@@ -163,8 +163,8 @@ Conditions are one unsigned comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), e.g.
 `x1 == 3`, `[x0+0x30] != 0`, `thread == main`. Invalid memory/overflow makes the
 condition false, including `!=`. The main thread is identified at process startup.
 
-Limits: 256 retained points; 8 captures and 4,096 total capture bytes per point;
-16 backtrace addresses. `max_hits=0` means no hit-count limit; otherwise completion
+A trace configuration accepts up to 1,024 retained points. Each point can request
+8 captures totalling up to 4,096 bytes and 16 backtrace addresses. `max_hits=0` means no hit-count limit; otherwise completion
 occurs after that many condition-matching entries. `rate_limit` defaults to 1,000
 records/second/point, maximum 10,000. Hits and condition-matching counters are never
 rate limited. `mode:"counters"` avoids record construction/capture reads but still
@@ -180,7 +180,8 @@ JSONL and `trace.read` use schema 1. Records contain `sequence`, `point_id`,
 time). All u64 fields are strings; addresses/registers use hexadecimal. A frame
 number is a vsync count, not a claim that rendering or game simulation completed.
 
-The in-memory ring retains 1,024 records. Each reader sends its last `next` as
+The in-memory ring retains 2,048 records, enough for one entry and one return
+from each of 1,024 points. Each reader sends its last `next` as
 `after`; lagging readers receive `lost` and cumulative `evicted` counts. File I/O
 is outside CPU threads, draining up to 128 records every 20 ms. File overruns emit
 `{"schema":1,"event":"loss","records":"N"}`. `trace.counters` separately

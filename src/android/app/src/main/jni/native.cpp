@@ -7,6 +7,8 @@
 #define VMA_IMPLEMENTATION
 #include "video_core/vulkan_common/vma.h"
 
+#include <algorithm>
+#include <array>
 #include <codecvt>
 #include <cstdio>
 #include <cstring>
@@ -79,6 +81,7 @@ extern "C" {
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
+#include "input_common/drivers/tas_input.h"
 #include "input_common/drivers/virtual_amiibo.h"
 #include "jni/native.h"
 #include "video_core/frame_gen/lossless_dll.h"
@@ -953,6 +956,31 @@ jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_isRunning(JNIEnv* env, jclass cla
 
 jboolean Java_org_yuzu_yuzu_1emu_NativeLibrary_isPaused(JNIEnv* env, jclass clazz) {
     return static_cast<jboolean>(EmulationSession::GetInstance().IsPaused());
+}
+
+void Java_org_yuzu_yuzu_1emu_NativeLibrary_tasStartStop(JNIEnv* env, jclass clazz) {
+    EmulationSession::GetInstance().GetInputSubsystem().GetTas()->StartStop();
+}
+
+void Java_org_yuzu_yuzu_1emu_NativeLibrary_tasReset(JNIEnv* env, jclass clazz) {
+    EmulationSession::GetInstance().GetInputSubsystem().GetTas()->Reset();
+}
+
+jlongArray Java_org_yuzu_yuzu_1emu_NativeLibrary_tasStatus(JNIEnv* env, jclass clazz) {
+    const auto [state, current_frame, lengths] =
+        EmulationSession::GetInstance().GetInputSubsystem().GetTas()->GetStatus();
+    const auto total_frames = *std::max_element(lengths.begin(), lengths.end());
+    const std::array<jlong, 3> status{static_cast<jlong>(state),
+                                      static_cast<jlong>(current_frame),
+                                      static_cast<jlong>(total_frames)};
+    jlongArray result = env->NewLongArray(static_cast<jsize>(status.size()));
+    env->SetLongArrayRegion(result, 0, static_cast<jsize>(status.size()), status.data());
+    return result;
+}
+
+jstring Java_org_yuzu_yuzu_1emu_NativeLibrary_getTasDirectory(JNIEnv* env, jclass clazz) {
+    return Common::Android::ToJString(
+        env, Common::FS::GetEdenPathString(Common::FS::EdenPath::TASDir));
 }
 
 jobjectArray Java_org_yuzu_yuzu_1emu_NativeLibrary_getRuntimeCheats(JNIEnv* env, jclass clazz) {

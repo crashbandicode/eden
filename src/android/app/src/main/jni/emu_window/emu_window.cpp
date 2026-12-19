@@ -15,6 +15,7 @@
 
 #include "common/logging.h"
 #include "input_common/drivers/android.h"
+#include "input_common/drivers/tas_input.h"
 #include "input_common/drivers/touch_screen.h"
 #include "input_common/drivers/virtual_amiibo.h"
 #include "input_common/drivers/virtual_gamepad.h"
@@ -69,6 +70,9 @@ void EmuWindow_Android::OnTouchReleased(int id) {
 void EmuWindow_Android::OnFrameDisplayed() {
     UpdateObservedFrameRate();
     UpdateFrameRateHint();
+
+    // Advance TAS playback by one frame per displayed frame, as the desktop frontend does.
+    EmulationSession::GetInstance().GetInputSubsystem().GetTas()->UpdateThread();
 
     if (!m_first_frame) {
         Common::Android::RunJNIOnFiber<void>(

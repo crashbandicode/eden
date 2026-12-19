@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <item
+        android:id="@+id/menu_tas_status"
+        android:enabled="false"
+        android:title="@string/tas_status_stopped" />
+
+    <item
+        android:id="@+id/menu_tas_enable"
+        android:checkable="true"
+        android:title="@string/tas_enable" />
+
+    <item
+        android:id="@+id/menu_tas_loop"
+        android:checkable="true"
+        android:title="@string/tas_loop" />
+
+    <item
+        android:id="@+id/menu_tas_start_stop"
+        android:title="@string/tas_start" />
+
+    <item
+        android:id="@+id/menu_tas_reset"
+        android:title="@string/tas_reset" />
+
+    <item
+        android:id="@+id/menu_tas_import"
+        android:title="@string/tas_import" />
+
+</menu>

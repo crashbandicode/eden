@@ -107,7 +107,9 @@ import org.yuzu.yuzu_emu.utils.collect
 import org.yuzu.yuzu_emu.utils.CustomSettingsHandler
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.nio.ByteBuffer
+import java.util.zip.ZipInputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 import kotlin.or
@@ -173,6 +175,14 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             if (_binding != null) {
                 binding.surfaceInputOverlay.refreshControls()
             }
+        }
+
+    private val importTasLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (!isAdded || uris.isNullOrEmpty()) {
+                return@registerForActivityResult
+            }
+            importTasScripts(uris)
         }
 
     private val loadAmiiboLauncher =
@@ -903,6 +913,11 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                         Settings.MenuTag.SECTION_INPUT
                     )
                     binding.root.findNavController().navigate(action)
+                    true
+                }
+
+                R.id.menu_tas -> {
+                    showTasOptions()
                     true
                 }
 
@@ -2174,6 +2189,166 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         NativeConfig.reloadGlobalConfig()
     }
 
+    private fun tasScriptsPresent(): Boolean {
+        val files = File(NativeLibrary.getTasDirectory()).listFiles() ?: return false
+        return files.any { it.isFile && TAS_SCRIPT_NAME.matches(it.name) }
+    }
+
+    private fun tasStatusText(): String {
+        val status = NativeLibrary.tasStatus()
+        val current = status[1].toInt()
+        val total = status[2].toInt()
+        return when (status[0].toInt()) {
+            TAS_STATE_RUNNING -> getString(R.string.tas_status_running, current, total)
+            TAS_STATE_RECORDING -> getString(R.string.tas_status_recording, current)
+            else -> getString(R.string.tas_status_stopped, total)
+        }
+    }
+
+    private fun showTasOptions() {
+        val anchor = binding.inGameMenu.findViewById<View>(R.id.menu_tas)
+        val popup = PopupMenu(requireContext(), anchor)
+        popup.menuInflater.inflate(R.menu.menu_tas_options, popup.menu)
+
+        val enabled = BooleanSetting.TAS_ENABLE.getBoolean()
+        val running = NativeLibrary.tasStatus()[0].toInt() == TAS_STATE_RUNNING
+        popup.menu.apply {
+            findItem(R.id.menu_tas_status).title = tasStatusText()
+            findItem(R.id.menu_tas_enable).isChecked = enabled
+            findItem(R.id.menu_tas_loop).isChecked = BooleanSetting.TAS_LOOP.getBoolean()
+            findItem(R.id.menu_tas_start_stop).apply {
+                title = getString(if (running) R.string.tas_stop else R.string.tas_start)
+                isEnabled = enabled
+            }
+            findItem(R.id.menu_tas_reset).isEnabled = enabled
+        }
+
+        popup.setOnDismissListener { NativeConfig.saveGlobalConfig() }
+        popup.setOnMenuItemClickListener {
+            when (it.itemId) {
+                R.id.menu_tas_enable -> {
+                    val newValue = !BooleanSetting.TAS_ENABLE.getBoolean()
+                    BooleanSetting.TAS_ENABLE.setBoolean(newValue)
+                    if (newValue) {
+                        NativeLibrary.tasReset()
+                    }
+                    Log.info("[TAS] enabled=$newValue folder=${NativeLibrary.getTasDirectory()}")
+                    true
+                }
+
+                R.id.menu_tas_loop -> {
+                    BooleanSetting.TAS_LOOP.setBoolean(!BooleanSetting.TAS_LOOP.getBoolean())
+                    true
+                }
+
+                R.id.menu_tas_start_stop -> {
+                    if (!BooleanSetting.TAS_ENABLE.getBoolean()) {
+                        Toast.makeText(requireContext(), R.string.tas_disabled, Toast.LENGTH_SHORT)
+                            .show()
+                    } else if (!running && !tasScriptsPresent()) {
+                        Toast.makeText(requireContext(), R.string.tas_no_script, Toast.LENGTH_LONG)
+                            .show()
+                    } else {
+                        NativeLibrary.tasStartStop()
+                        val message = if (running) {
+                            getString(R.string.tas_stopped)
+                        } else {
+                            getString(R.string.tas_started, NativeLibrary.tasStatus()[2].toInt())
+                        }
+                        Log.info("[TAS] ${if (running) "stop" else "start"} requested")
+                        Toast.makeText(requireContext(), message, Toast.LENGTH_SHORT).show()
+                        binding.drawerLayout.close()
+                    }
+                    true
+                }
+
+                R.id.menu_tas_reset -> {
+                    NativeLibrary.tasReset()
+                    Log.info("[TAS] reset requested")
+                    true
+                }
+
+                R.id.menu_tas_import -> {
+                    binding.drawerLayout.close()
+                    importTasLauncher.launch(TAS_IMPORT_MIME_TYPES)
+                    true
+                }
+
+                else -> true
+            }
+        }
+        popup.show()
+    }
+
+    private fun importTasScripts(uris: List<Uri>) {
+        val context = requireContext().applicationContext
+        viewLifecycleOwner.lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val tasDir = File(NativeLibrary.getTasDirectory())
+                    tasDir.mkdirs()
+                    var imported = 0
+                    for (uri in uris) {
+                        val name = FileUtil.getFilename(uri)
+                        val stream = context.contentResolver.openInputStream(uri) ?: continue
+                        stream.use { input ->
+                            imported += if (name.endsWith(".zip", ignoreCase = true)) {
+                                extractTasZip(input, tasDir)
+                            } else {
+                                if (copyTasFile(name, input, tasDir)) 1 else 0
+                            }
+                        }
+                    }
+                    imported
+                }
+            }
+            if (!isAdded) {
+                return@launch
+            }
+            val message = result.fold(
+                onSuccess = { count ->
+                    if (count > 0) {
+                        NativeLibrary.tasReset()
+                        getString(R.string.tas_imported, count)
+                    } else {
+                        getString(R.string.tas_import_none)
+                    }
+                },
+                onFailure = { getString(R.string.tas_import_failed, it.message ?: it.toString()) }
+            )
+            Log.info("[TAS] import: $message")
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun extractTasZip(input: InputStream, tasDir: File): Int {
+        var imported = 0
+        ZipInputStream(input).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory && copyTasFile(entry.name, zip, tasDir)) {
+                    imported++
+                }
+                entry = zip.nextEntry
+            }
+        }
+        return imported
+    }
+
+    /** Copies one .txt script into the TAS folder, keeping only its base name. */
+    private fun copyTasFile(name: String, input: InputStream, tasDir: File): Boolean {
+        val baseName = name.substringAfterLast('/').substringAfterLast('\\')
+        if (!baseName.endsWith(".txt", ignoreCase = true) || baseName.startsWith(".")) {
+            return false
+        }
+        val target = File(tasDir, baseName)
+        if (target.canonicalFile.parentFile != tasDir.canonicalFile) {
+            return false
+        }
+        target.outputStream().use { input.copyTo(it) }
+        return true
+    }
+
     private fun showOverlayOptions() {
         val anchor = binding.inGameMenu.findViewById<View>(R.id.menu_overlay_controls)
         val popup = PopupMenu(requireContext(), anchor)
@@ -2656,6 +2831,15 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
     companion object {
         private val AMIIBO_MIME_TYPES =
             arrayOf("application/octet-stream", "application/x-binary", "*/*")
+        private val TAS_IMPORT_MIME_TYPES = arrayOf(
+            "application/zip",
+            "application/x-zip-compressed",
+            "text/plain",
+            "application/octet-stream"
+        )
+        private val TAS_SCRIPT_NAME = Regex("""script\d+-\d+\.txt""", RegexOption.IGNORE_CASE)
+        private const val TAS_STATE_RUNNING = 0
+        private const val TAS_STATE_RECORDING = 1
         private val perfStatsUpdateHandler = Handler(Looper.myLooper()!!)
         private val socUpdateHandler = Handler(Looper.myLooper()!!)
     }

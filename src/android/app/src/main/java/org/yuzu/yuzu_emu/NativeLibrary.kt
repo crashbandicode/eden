@@ -224,6 +224,26 @@ object NativeLibrary {
      */
     external fun isPaused(): Boolean
 
+    /**
+     * Starts or stops TAS playback. Does nothing unless TAS is enabled.
+     */
+    external fun tasStartStop()
+
+    /**
+     * Reloads the TAS scripts from disk and rewinds playback to frame 0.
+     */
+    external fun tasReset()
+
+    /**
+     * Returns [state, current frame, total frames]; state is 0 running, 1 recording, 2 stopped.
+     */
+    external fun tasStatus(): LongArray
+
+    /**
+     * Folder the TAS scripts (script0-1.txt and so on) are read from.
+     */
+    external fun getTasDirectory(): String
+
     external fun getRuntimeCheats(): Array<RuntimeCheat>
 
     /**

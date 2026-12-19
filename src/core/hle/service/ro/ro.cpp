@@ -482,8 +482,9 @@ public:
                     ptr = reinterpret_cast<char*>(address);
                     __builtin___clear_cache(ptr, ptr + sizeof(u32));
                 }
-                if (!trampolines.empty()) {
-                    LOG_INFO(Service_LDR, "NCE: patched {} SVC(s) in runtime NRO at {:#x}", trampolines.size(), nro_info->base_address);
+                if (!tls_patches.empty()) {
+                    LOG_INFO(Service_LDR, "NCE: patched {} instruction(s), {} SVC(s), in runtime NRO at {:#x}",
+                             tls_patches.size(), trampolines.size(), nro_info->base_address);
                 }
             }
         }

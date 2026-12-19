@@ -65,6 +65,16 @@ Patcher::Patcher(std::span<const u8> text) : c(m_patch_instructions), c_pre(m_pa
         } else if (auto msr = MSR{words[i]}; msr.Verify() && msr.GetSystemReg() == TpidrEl0) {
             BranchToPatch(offset);
             WriteMsrHandler(offset + sizeof(u32), oaknut::XReg{static_cast<int>(msr.GetRt())});
+        } else if (auto cnt = MRS{words[i]}; cnt.Verify() && cnt.GetSystemReg() == CntpctEl0) {
+            // EL0 reads of the physical counter trap on Android kernels (SIGILL on the core
+            // thread, which then dies in the host handler with the guest TPIDR). Emulate it from
+            // CNTVCT scaled to the guest frequency, as PatchText does for the main modules.
+            BranchToPatch(offset);
+            WriteCntpctHandler(offset + sizeof(u32), oaknut::XReg{static_cast<int>(cnt.GetRt())});
+        } else if (auto frq = MRS{words[i]}; frq.Verify() && frq.GetSystemReg() == CntfrqEl0) {
+            // Keep the reported frequency consistent with the scaled counter above.
+            BranchToPatch(offset);
+            WriteCntfrqHandler(offset + sizeof(u32), oaknut::XReg{static_cast<int>(frq.GetRt())});
         } else if (auto svc = SVC{words[i]}; svc.Verify()) {
             // A raw SVC left in place would run natively as a host syscall (SIGSYS under the
             // Android seccomp filter, or an unrelated host call). Route it to the kernel like

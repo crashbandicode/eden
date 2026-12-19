@@ -55,6 +55,12 @@ struct NroInfo {
     u64 code_size;
     u64 rw_size;
     ModuleId module_id;
+#ifdef HAS_NCE
+    // NCE patch section mapped beside the module; released when the module is unmapped.
+    Kernel::KSharedMemory* nce_patch_memory;
+    u64 nce_patch_address;
+    u64 nce_patch_size;
+#endif
 };
 
 struct NrrInfo {
@@ -418,6 +424,11 @@ public:
         nro_info->nro_heap_size = nro_size;
         nro_info->bss_heap_address = bss_address;
         nro_info->bss_heap_size = bss_size;
+#ifdef HAS_NCE
+        nro_info->nce_patch_memory = nullptr;
+        nro_info->nce_patch_address = 0;
+        nro_info->nce_patch_size = 0;
+#endif
 
         // Map the NRO.
         R_TRY(MapNro(std::addressof(nro_info->base_address), context->GetProcess(), nro_address,
@@ -466,6 +477,9 @@ public:
                     R_ASSERT(patch_memory->Unmap(*process, patch_address, patch_size));
                 }
                 R_TRY(add_shared_memory_result);
+                nro_info->nce_patch_memory = patch_memory;
+                nro_info->nce_patch_address = patch_address;
+                nro_info->nce_patch_size = patch_size;
                 std::memcpy(patch_memory->GetPointer(), instructions.data(), instructions.size_bytes());
                 auto* ptr = reinterpret_cast<char*>(patch_address);
                 __builtin___clear_cache(ptr, ptr + instructions.size_bytes());
@@ -522,6 +536,18 @@ public:
 #ifdef HAS_NCE
             context->GetProcess()->RemoveRuntimePostHandlers(
                 nro_backup.base_address, nro_backup.base_address + nro_backup.code_size);
+            if (nro_backup.nce_patch_memory != nullptr) {
+                auto* process = context->GetProcess();
+                if (R_SUCCEEDED(nro_backup.nce_patch_memory->Unmap(
+                        *process, nro_backup.nce_patch_address, nro_backup.nce_patch_size))) {
+                    process->RemoveSharedMemory(kernel, nro_backup.nce_patch_memory,
+                                                nro_backup.nce_patch_address,
+                                                nro_backup.nce_patch_size);
+                } else {
+                    LOG_ERROR(Service_LDR, "NCE: failed to unmap patch section at {:#x}",
+                              nro_backup.nce_patch_address);
+                }
+            }
 #endif
             std::memset(nro_info, 0, sizeof(*nro_info));
         }

@@ -493,3 +493,27 @@ TEST_CASE("BSD send honors MSG_DONTWAIT and preserves descriptor mode", "[core]"
         }
     }
 }
+
+TEST_CASE("Room addressing pairs the virtual address with the room's own subnet",
+          "[core][room-addressing]") {
+    // Every address the room hands out (192.168.1.1 up to MaxConcurrentConnections) lies in one
+    // subnet, gets that subnet's mask and gateway, and its broadcast address ends in 255, which is
+    // what ProxySocket flags as a broadcast.
+    for (u32 host = 1; host <= Network::MaxConcurrentConnections; ++host) {
+        const Network::IPv4Address ip{192, 168, 1, static_cast<u8>(host)};
+        const auto room = Network::MakeRoomAddressing(ip);
+        REQUIRE(room.ip == ip);
+        REQUIRE(room.subnet_mask == Network::IPv4Address{255, 255, 255, 0});
+        REQUIRE(room.gateway == Network::IPv4Address{192, 168, 1, 1});
+
+        Network::IPv4Address broadcast{};
+        for (std::size_t i = 0; i < broadcast.size(); ++i) {
+            broadcast[i] = static_cast<u8>(room.ip[i] | static_cast<u8>(~room.subnet_mask[i]));
+            REQUIRE((room.gateway[i] & room.subnet_mask[i]) == (room.ip[i] & room.subnet_mask[i]));
+        }
+        REQUIRE(broadcast == Network::IPv4Address{192, 168, 1, 255});
+    }
+
+    // Outside a room the host interface keeps its own addressing.
+    REQUIRE_FALSE(Network::GetRoomAddressing().has_value());
+}

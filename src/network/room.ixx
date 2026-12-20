@@ -39,6 +39,19 @@ constexpr std::size_t NumChannels = 1; // Number of channels used for the connec
 /// automatically.
 constexpr IPv4Address NoPreferredIP = {0xFF, 0xFF, 0xFF, 0xFF};
 
+/// The subnet mask of a room's virtual LAN. The room hands members 192.168.1.N in join order
+/// (Room::RoomImpl::GenerateFakeIPAddress) and admits at most MaxConcurrentConnections (254)
+/// members, so every member of a room is in one /24. Switch-hosted rooms use the same /24.
+constexpr IPv4Address RoomSubnetMask = {255, 255, 255, 0};
+
+/// The router address of a room's virtual LAN: host 1 of the member's subnet, which is the first
+/// address the room hands out.
+constexpr IPv4Address RoomGateway(const IPv4Address& member_ip) {
+    return {static_cast<u8>(member_ip[0] & RoomSubnetMask[0]),
+            static_cast<u8>(member_ip[1] & RoomSubnetMask[1]),
+            static_cast<u8>(member_ip[2] & RoomSubnetMask[2]), 1};
+}
+
 // The different types of messages that can be sent. The first byte of each packet defines the type
 enum RoomMessageTypes : u8 {
     IdJoinRequest = 1,

@@ -103,11 +103,11 @@ Result IUserLocalCommunicationService::GetIpv4Address(Out<Ipv4Address> out_curre
     *out_current_address = {Network::TranslateIPv4(network_interface->ip_address)};
     *out_subnet_mask = {Network::TranslateIPv4(network_interface->subnet_mask)};
 
-    // When we're connected to a room, spoof the hosts IP address
-    if (auto room_member = Network::GetRoomMember().lock()) {
-        if (!Settings::values.ldn_mitm.GetValue() && room_member->IsConnected()) {
-            *out_current_address = room_member->GetFakeIpAddress();
-        }
+    // In a room, report the room's virtual address and subnet, never the host interface's mask:
+    // the guest derives its broadcast address from this pair.
+    if (const auto room = Network::GetRoomAddressing()) {
+        *out_current_address = room->ip;
+        *out_subnet_mask = room->subnet_mask;
     }
 
     std::reverse(std::begin(*out_current_address), std::end(*out_current_address)); // ntohl

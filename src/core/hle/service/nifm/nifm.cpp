@@ -113,6 +113,14 @@ struct IpAddressSetting {
 };
 static_assert(sizeof(IpAddressSetting) == 0xD, "IpAddressSetting has incorrect size.");
 
+// Reports the room's virtual address, subnet mask and gateway together, so the guest's
+// address, mask and broadcast address stay consistent with the room.
+static void SetRoomAddressing(IpAddressSetting& setting, const Network::RoomAddressing& room) {
+    setting.ip_address = room.ip;
+    setting.subnet_mask = room.subnet_mask;
+    setting.default_gateway = room.gateway;
+}
+
 // This is nn::nifm::DnsSetting
 struct DnsSetting {
     bool is_automatic{};
@@ -600,10 +608,9 @@ void IGeneralService::GetCurrentNetworkProfile(HLERequestContext& ctx) {
         std::strncpy(profile.network_name.data(), st.ssid, sizeof(profile.network_name) - 1);
 
         if (auto room_member = Network::GetRoomMember().lock()) {
-            if (!Settings::values.ldn_mitm.GetValue() &&
-                !Network::NsoLan::GetAutomaticTransport() && room_member->IsConnected()) {
-                profile.ip_setting_data.ip_address_setting.ip_address =
-                    room_member->GetFakeIpAddress();
+            if (const auto room = Network::GetRoomAddressing();
+                room && !Network::NsoLan::GetAutomaticTransport()) {
+                SetRoomAddressing(profile.ip_setting_data.ip_address_setting, *room);
             }
             profile.ip_setting_data.dns_setting.secondary_dns = {8, 8, 8, 8};
         }
@@ -745,11 +752,9 @@ void IGeneralService::GetNetworkProfile(HLERequestContext& ctx) {
             .wireless_setting_data{wifi}};
     }();
 
-    if (auto room_member = Network::GetRoomMember().lock()) {
-        if (!Settings::values.ldn_mitm.GetValue() &&
-                !Network::NsoLan::GetAutomaticTransport() && room_member->IsConnected()) {
-            profile.ip_setting_data.ip_address_setting.ip_address = room_member->GetFakeIpAddress();
-        }
+    if (const auto room = Network::GetRoomAddressing();
+        room && !Network::NsoLan::GetAutomaticTransport()) {
+        SetRoomAddressing(profile.ip_setting_data.ip_address_setting, *room);
     }
 
     ctx.WriteBuffer(profile);
@@ -940,8 +945,8 @@ void IGeneralService::GetCurrentIpConfigInfo(HLERequestContext& ctx) {
     if (!Settings::values.ldn_mitm.GetValue() && Network::NsoLan::GetAutomaticTransport()) {
         info.dns = AutomaticNetworkProfile().ip_setting_data.dns_setting;
     } else if (auto room_member = Network::GetRoomMember().lock()) {
-        if (!Settings::values.ldn_mitm.GetValue() && room_member->IsConnected()) {
-            info.ip.ip_address = room_member->GetFakeIpAddress();
+        if (const auto room = Network::GetRoomAddressing()) {
+            SetRoomAddressing(info.ip, *room);
         }
         info.dns.is_automatic = true;
         info.dns.primary_dns = {1, 1, 1, 1};

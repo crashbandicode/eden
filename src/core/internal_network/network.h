@@ -126,6 +126,22 @@ constexpr IPv4Address TranslateIPv4(in_addr addr) {
 /// @return human ordered IPv4 address (e.g. 192.168.0.1) as an array
 std::optional<IPv4Address> GetHostIPv4Address();
 
+/// The addressing a guest sees while joined to a room: its virtual address with the room's own
+/// subnet mask and gateway. The host interface's mask must never be paired with the virtual
+/// address, or the guest computes a broadcast address that no room member has.
+struct RoomAddressing {
+    IPv4Address ip;
+    IPv4Address subnet_mask;
+    IPv4Address gateway;
+};
+
+constexpr RoomAddressing MakeRoomAddressing(const IPv4Address& virtual_ip) {
+    return {virtual_ip, RoomSubnetMask, RoomGateway(virtual_ip)};
+}
+
+/// @return the room addressing while a room is joined and LDN MITM is off, otherwise nullopt
+std::optional<RoomAddressing> GetRoomAddressing();
+
 std::string IPv4AddressToString(IPv4Address ip_addr);
 u32 IPv4AddressToInteger(IPv4Address ip_addr);
 

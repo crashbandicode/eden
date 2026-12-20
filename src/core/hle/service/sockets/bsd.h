@@ -42,6 +42,8 @@ public:
     std::optional<std::shared_ptr<Network::SocketBase>> GetSocket(s32 fd);
 
 private:
+    friend struct BsdTestAccess;
+
     struct PollWork {
         void Execute(BSD_USA* bsd);
         void Response(HLERequestContext& ctx);

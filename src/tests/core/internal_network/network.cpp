@@ -19,6 +19,8 @@
 #include <sys/time.h>
 #endif
 
+#include "core/core.h"
+#include "core/hle/service/sockets/bsd.h"
 #include "core/hle/service/sockets/send_flags.h"
 #include "core/hle/service/sockets/sockets.h"
 #include "core/hle/service/sockets/sockets_translate.h"
@@ -56,6 +58,55 @@ public:
     std::function<void()> during_send;
 };
 } // namespace
+
+namespace Service::Sockets {
+struct BsdTestAccess {
+    static std::pair<s32, Errno> Socket(BSD_USA& bsd, Domain domain, Type type,
+                                        Protocol protocol) {
+        return bsd.SocketImpl(domain, type, protocol);
+    }
+    static size_t Published() {
+        return BSD_USA::file_descriptors.Sockets().size();
+    }
+};
+} // namespace Service::Sockets
+
+TEST_CASE("BSD airplane mode refuses stream sockets without publishing them",
+          "[core][bsd-airplane]") {
+    using Service::Sockets::BsdTestAccess;
+    using Service::Sockets::Domain;
+    using Service::Sockets::Errno;
+    using Service::Sockets::Protocol;
+    using Service::Sockets::Type;
+    Network::NetworkInstance network_instance;
+    Core::System system;
+    Service::Sockets::BSD_USA bsd{system, "bsd:u", true};
+    const bool saved_airplane_mode = Settings::values.airplane_mode.GetValue();
+    Settings::values.airplane_mode.SetValue(true);
+    const size_t published = BsdTestAccess::Published();
+
+    // The refused sockets must not take descriptors: a published one stays open on the host
+    // and receives every room ProxyPacket for the rest of the session.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const auto [fd, error] =
+            BsdTestAccess::Socket(bsd, Domain::INET, Type::STREAM, Protocol::TCP);
+        CHECK(fd == -1);
+        CHECK(error == Errno::NOTCONN);
+    }
+    CHECK(BsdTestAccess::Published() == published);
+
+    // Datagram sockets are still allowed and take the lowest free descriptor.
+    const auto [udp, udp_error] =
+        BsdTestAccess::Socket(bsd, Domain::INET, Type::DGRAM, Protocol::UDP);
+    CHECK(udp_error == Errno::SUCCESS);
+    CHECK(udp == static_cast<s32>(published));
+    CHECK(BsdTestAccess::Published() == published + 1);
+    if (udp >= 0) {
+        CHECK(bsd.CloseImpl(udp) == Errno::SUCCESS);
+    }
+    CHECK(BsdTestAccess::Published() == published);
+    Settings::values.airplane_mode.SetValue(saved_airplane_mode);
+}
 
 TEST_CASE("Network::Errors", "[core]") {
     Network::NetworkInstance network_instance; // initialize network

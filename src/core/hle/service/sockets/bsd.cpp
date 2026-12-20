@@ -555,6 +555,13 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
     UNIMPLEMENTED_IF_MSG(unk_flag, "Unknown flag in type");
     type = static_cast<Type>(static_cast<u32>(type) & ~0x20000000);
 
+    // Refuse before creating anything. Refusing after Insert left the descriptor published:
+    // each refused socket kept a host socket open and received every room ProxyPacket.
+    if (Settings::values.airplane_mode.GetValue() && IsConnectionBased(type)) {
+        LOG_ERROR(Service, "Airplane mode is enabled, cannot create socket");
+        return {-1, Errno::NOTCONN};
+    }
+
     if (!file_descriptors.HasFree()) {
         LOG_ERROR(Service, "No more file descriptors available");
         return {-1, Errno::MFILE};
@@ -588,7 +595,6 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
     }
     descriptor.is_connection_based = IsConnectionBased(type);
 
-    const bool is_connection_based = descriptor.is_connection_based;
     const s32 fd = file_descriptors.Insert(std::move(descriptor));
     if (fd < 0) {
         LOG_ERROR(Service, "No more file descriptors available");
@@ -596,12 +602,6 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
     }
 
     LOG_INFO(Service, "New socket fd={}", fd);
-
-    if (Settings::values.airplane_mode.GetValue() && is_connection_based) {
-        LOG_ERROR(Service, "Airplane mode is enabled, cannot create socket");
-        return {-1, Errno::NOTCONN};
-    }
-
     return {fd, Errno::SUCCESS};
 }
 

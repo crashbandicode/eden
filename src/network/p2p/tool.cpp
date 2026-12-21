@@ -7,7 +7,8 @@
 //   eden-p2p-tool join [options] --code-in FILE            join with the code read from FILE
 // Options: --bootstrap HOST:PORT (repeatable; default: the public BitTorrent routers), --loopback,
 //          --test-kdf, --port P, --min-nodes N, --nat-wait MS, --find-timeout MS, --room (hand off to an
-//          Eden room and wait until both members are in it), --hold MS (keep the room up after that).
+//          Eden room and wait until both members are in it), --hold MS (keep the room up after that),
+//          --trace (timing lines; endpoints only as tags keyed by the room secret, never addresses).
 // Output never contains the code, addresses or ports: only phases, NAT classes, counts and timings.
 
 #include <atomic>
@@ -36,6 +37,23 @@ std::uint64_t NowMs() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
                                           .count());
+}
+
+// --trace: timing lines for STATUS evidence. t is ms since the tool started (steady clock), wall is Unix ms
+// (to align the two seats' traces; their clocks are NTP-synced, so alignment is inferred, not measured).
+bool g_trace = false;
+std::uint64_t g_trace_t0 = 0;
+
+void TraceLine(const std::string& line) {
+    if (!g_trace) {
+        return;
+    }
+    const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+    std::printf("TRACE t=%llu wall=%lld %s\n", static_cast<unsigned long long>(NowMs() - g_trace_t0),
+                static_cast<long long>(wall), line.c_str());
+    std::fflush(stdout);
 }
 
 const char* AddressClass(const P2P::Endpoint& ep) {
@@ -88,6 +106,8 @@ bool Parse(int argc, char** argv, Args& args) {
             args.test_kdf = true;
         } else if (a == "--room") {
             args.room = true;
+        } else if (a == "--trace") {
+            g_trace = true;
         } else if (a == "--bootstrap" && (v = next())) {
             args.bootstrap.emplace_back(v);
         } else if (a == "--port" && (v = next())) {
@@ -159,23 +179,32 @@ int HandOff(const P2P::Connection& c, const Args& args) {
                 return 4;
             }
             created_ms = NowMs() - t0;
+            TraceLine("handoff room_bound");
             attempts = 1;
+            TraceLine("handoff join_call attempt=1");
             member.Join("p2p-host", "127.0.0.1", c.local_port, 0, Network::NoPreferredIP,
                         c.room_password);
+            TraceLine("handoff join_return attempt=1 connected=" +
+                      std::to_string(member.IsConnected() ? 1 : 0));
         } else {
             // The host's room needs a moment to bind the punched port; ENet retries the connect itself.
             const auto ip = DottedIp(c.peer.ip);
             for (attempts = 0; attempts < 3 && !member.IsConnected();) {
                 ++attempts;
+                TraceLine("handoff join_call attempt=" + std::to_string(attempts));
                 member.Join("p2p-guest", ip.c_str(), c.peer.port, c.local_port,
                             Network::NoPreferredIP, c.room_password);
+                TraceLine("handoff join_return attempt=" + std::to_string(attempts) +
+                          " connected=" + std::to_string(member.IsConnected() ? 1 : 0));
                 WaitFor([&] { return member.IsConnected(); }, 3000);
             }
         }
         const bool joined = WaitFor([&] { return member.IsConnected(); }, 15000);
         const auto joined_ms = NowMs() - t0;
+        TraceLine("handoff joined=" + std::to_string(joined ? 1 : 0));
         const bool both = joined && WaitFor([&] { return member.GetMemberInformation().size() >= 2; },
                                             60000);
+        TraceLine("handoff members=" + std::to_string(member.GetMemberInformation().size()));
         std::printf("ROOM joined=%d members=%zu handoff_ms=%llu create_ms=%llu joined_ms=%llu attempts=%d\n",
                     joined ? 1 : 0, member.GetMemberInformation().size(),
                     static_cast<unsigned long long>(NowMs() - t0),
@@ -219,6 +248,9 @@ int RunSession(const Args& args) {
     }
 
     const auto t_start = NowMs();
+    if (g_trace) {
+        options.trace = TraceLine;
+    }
     options.on_candidate = [t_start](const char* source, const P2P::Endpoint& ep) {
         std::printf("CANDIDATE t=%llu source=%s class=%s\n",
                     static_cast<unsigned long long>(NowMs() - t_start), source, AddressClass(ep));
@@ -285,6 +317,7 @@ int RunSession(const Args& args) {
 } // namespace
 
 int main(int argc, char** argv) {
+    g_trace_t0 = NowMs();
     Args args;
     if (!Parse(argc, argv, args) ||
         (args.mode != "bootstrap" && args.mode != "host" && args.mode != "join") ||

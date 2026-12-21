@@ -53,6 +53,9 @@ struct SessionOptions {
     PunchConfig punch{.interval_ms = 100, .deadline_ms = 30'000, .max_ms = 120'000, .linger_ms = 1'000};
     /// Tests: called when a candidate source yields an endpoint ("public", "lan-words"). Never log the endpoint.
     std::function<void(const char* source, const Endpoint& endpoint)> on_candidate;
+    /// Tests: timing trace lines (no addresses; endpoints appear only as tags keyed by the room secret, so both
+    /// peers' traces can be matched without revealing them). Empty: no trace.
+    std::function<void(const std::string& line)> trace;
 };
 
 enum class Phase : std::uint8_t {

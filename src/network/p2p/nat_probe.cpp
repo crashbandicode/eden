@@ -127,6 +127,91 @@ std::optional<KrpcMeta> ParseKrpcMeta(std::span<const std::uint8_t> message) {
     return meta;
 }
 
+std::optional<KrpcDetail> ParseKrpcDetail(std::span<const std::uint8_t> message) {
+    const auto meta = ParseKrpcMeta(message);
+    if (!meta) {
+        return std::nullopt;
+    }
+    KrpcDetail out;
+    out.meta = *meta;
+    const auto name_of = [](std::span<const std::uint8_t> s) {
+        return std::string_view(reinterpret_cast<const char*>(s.data()), s.size());
+    };
+    Reader reader{message};
+    reader.Consume('d');
+    while (!reader.AtEnd() && reader.Peek() != 'e') {
+        const auto key = reader.String();
+        if (!key) {
+            return std::nullopt;
+        }
+        const auto name = name_of(*key);
+        if (name == "q" && reader.Peek() >= '0' && reader.Peek() <= '9') {
+            const auto v = reader.String();
+            if (!v || v->size() > 32) {
+                return std::nullopt;
+            }
+            out.query = std::string(name_of(*v));
+            continue;
+        }
+        if ((name == "a" || name == "r") && reader.Peek() == 'd') {
+            reader.Consume('d');
+            while (!reader.AtEnd() && reader.Peek() != 'e') {
+                const auto inner = reader.String();
+                if (!inner) {
+                    return std::nullopt;
+                }
+                const auto iname = name_of(*inner);
+                if (iname == "info_hash" && reader.Peek() >= '0' && reader.Peek() <= '9') {
+                    const auto v = reader.String();
+                    if (!v) {
+                        return std::nullopt;
+                    }
+                    if (v->size() == 20) {
+                        Id20 id;
+                        std::copy(v->begin(), v->end(), id.begin());
+                        out.info_hash = id;
+                    }
+                    continue;
+                }
+                if (iname == "values" && reader.Peek() == 'l') {
+                    reader.Consume('l');
+                    while (!reader.AtEnd() && reader.Peek() != 'e') {
+                        const auto v = reader.String();
+                        if (!v) {
+                            return std::nullopt;
+                        }
+                        if (v->size() == 6 && out.values.size() < 256) {
+                            const auto& b = *v;
+                            out.values.push_back(
+                                {(std::uint32_t{b[0]} << 24) | (std::uint32_t{b[1]} << 16) |
+                                     (std::uint32_t{b[2]} << 8) | std::uint32_t{b[3]},
+                                 static_cast<std::uint16_t>((b[4] << 8) | b[5])});
+                        }
+                    }
+                    if (!reader.Consume('e')) {
+                        return std::nullopt;
+                    }
+                    continue;
+                }
+                if (iname == "nodes") {
+                    out.has_nodes = true;
+                }
+                if (!reader.Skip()) {
+                    return std::nullopt;
+                }
+            }
+            if (!reader.Consume('e')) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        if (!reader.Skip()) {
+            return std::nullopt;
+        }
+    }
+    return out;
+}
+
 std::optional<Endpoint> ParseBep42Ip(std::span<const std::uint8_t> message) {
     const auto meta = ParseKrpcMeta(message);
     return meta ? meta->ip : std::nullopt;

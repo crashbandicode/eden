@@ -186,6 +186,25 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
 
     set_phase(Phase::JoiningDht);
     DhtNode dht;
+    if (options.trace) {
+        DhtNode::TraceConfig config;
+        config.sink = options.trace;
+        const std::string_view tag_label = "trace tag";
+        KeyedHash(keys.secret, tag_label, nullptr, 0, config.tag_key.data(), config.tag_key.size());
+        // Role-absolute labels, so the host's and guest's traces name the same id the same way.
+        const char* kind_names[2] = {"p", "s"};
+        for (int k = 0; k < 2; ++k) {
+            config.labels.emplace_back(keys.host_ids[k], std::string{"host-"} + kind_names[k]);
+            config.labels.emplace_back(keys.guest_ids[k], std::string{"guest-"} + kind_names[k]);
+        }
+        for (int r = 0; r < 2; ++r) {
+            for (int w = 0; w < RoomKeys::LanWords; ++w) {
+                config.labels.emplace_back(keys.lan_ids[r][w],
+                                           std::string{r == 0 ? "host-lan" : "guest-lan"} + std::to_string(w));
+            }
+        }
+        dht.SetTrace(std::move(config));
+    }
     std::string error;
     // Prefer our role's code-derived port, so a peer on the same LAN knows where to send its broadcast PROBE;
     // fall back to an OS-chosen port if it is taken. A fixed test port (EDEN_P2P_LOCAL_PORT) wins.
@@ -233,7 +252,15 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     const Id20& peer_punchable = keys.IdFor(peer_role, AnnounceKind::Punchable);
     const Id20& peer_symmetric = keys.IdFor(peer_role, AnnounceKind::Symmetric);
 
+    const auto strace = [&](const std::string& line) {
+        if (options.trace) {
+            options.trace("session " + line);
+        }
+    };
     const std::uint64_t start = NowMs();
+    strace(std::string{"start role="} + (role == Role::Host ? "host" : "guest") +
+           " broadcast=" + (broadcast ? "1" : "0") + " lan_words=" + (own_lan_words ? "1" : "0"));
+    auto last_state = PunchMachine::State::Waiting;
     const std::uint64_t wait_limit =
         role == Role::Host ? options.host_lifetime_ms : options.guest_find_timeout_ms;
     // The guest keeps searching for its whole find window; punching a first, unworkable path must not cut it
@@ -260,6 +287,10 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         }
         const auto now = NowMs();
         const auto state = punch.GetState();
+        if (state != last_state) {
+            strace("punch state=" + std::to_string(static_cast<int>(state)));
+            last_state = state;
+        }
         if (state == PunchMachine::State::Connected) {
             break;
         }
@@ -301,6 +332,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                 local_nat = c;
                 handshake.SetLocalNat(c);
                 progress.local_nat = c;
+                strace("nat class=" + std::to_string(static_cast<int>(c)));
             }
         }
         const AnnounceKind own_kind = KindFor(nat_settled ? local_nat : dht.Nat().Classify());
@@ -324,6 +356,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                         dht.Search(keys.LanIdFor(role, w), true, false, (*own_lan_words)[w]);
                     }
                 }
+                strace(std::string{"announce kind="} + (own_kind == AnnounceKind::Punchable ? "p" : "s"));
                 announced_kind = own_kind;
                 next_announce = now + options.announce_interval_ms;
             }
@@ -377,11 +410,15 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             }
         }
         const auto report_candidates = [&](const char* source, std::span<const Endpoint> list) {
-            if (options.on_candidate) {
+            if (options.on_candidate || options.trace) {
                 for (const auto& ep : list) {
                     if (std::find(punch.Candidates().begin(), punch.Candidates().end(), ep) ==
                         punch.Candidates().end()) {
-                        options.on_candidate(source, ep);
+                        if (options.on_candidate) {
+                            options.on_candidate(source, ep);
+                        }
+                        strace(std::string{"candidate source="} + source + " node=" + dht.Tag(ep) +
+                               " scope=" + std::to_string(static_cast<int>(ScopeOf(ep.ip))));
                     }
                 }
             }
@@ -435,6 +472,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     connection.peer_nat = handshake.PeerNat();
     connection.punch_ms = punch.TimeToConnectMs();
 
+    strace("connected peer=" + dht.Tag(*peer) + " punch_ms=" + std::to_string(connection.punch_ms));
     // Free the port for Eden's room transport; the NAT mapping to the peer stays open for a while.
     dht.Close();
     progress.peer_nat = connection.peer_nat;

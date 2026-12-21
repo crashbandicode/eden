@@ -261,6 +261,31 @@ TEST_CASE("P2P BEP 42 ip field", "[network][p2p]") {
         // Not a complete dictionary.
         REQUIRE_FALSE(ParseKrpcMeta(Bytes("d1:t2:aa1:y1:r")).has_value());
     }
+    SECTION("detail for traces: query name, info_hash, values") {
+        const auto q = ParseKrpcDetail(Bytes(
+            "d1:ad2:id20:abcdefghij01234567899:info_hash20:ABCDEFGHIJKLMNOPQRSTe1:q9:get_peers1:t2:aa1:y1:qe"));
+        REQUIRE(q.has_value());
+        REQUIRE(q->meta.type == 'q');
+        REQUIRE(q->query == "get_peers");
+        REQUIRE(q->info_hash.has_value());
+        REQUIRE((*q->info_hash)[0] == 'A');
+        REQUIRE((*q->info_hash)[19] == 'T');
+
+        // values: two 6-byte compact entries (203.0.113.7:40000 = cb 00 71 07 9c 40; 10.0.0.1:513 = 0a 00 00 01 02 01).
+        std::string r = "d1:rd2:id20:abcdefghij01234567895:nodes0:6:valuesl6:";
+        r += std::string{"\xcb\x00\x71\x07\x9c\x40", 6};
+        r += "6:";
+        r += std::string{"\x0a\x00\x00\x01\x02\x01", 6};
+        r += "ee1:t2:aa1:y1:re";
+        const auto resp = ParseKrpcDetail(Bytes(r));
+        REQUIRE(resp.has_value());
+        REQUIRE(resp->meta.type == 'r');
+        REQUIRE(resp->has_nodes);
+        REQUIRE(resp->values.size() == 2);
+        REQUIRE(resp->values[0] == Endpoint{Ip(203, 0, 113, 7), 40000});
+        REQUIRE(resp->values[1] == Endpoint{Ip(10, 0, 0, 1), 513});
+        REQUIRE_FALSE(ParseKrpcDetail(Bytes("d1:t2:aa1:y1:r")).has_value());
+    }
 }
 
 TEST_CASE("P2P NAT classification", "[network][p2p]") {

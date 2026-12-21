@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -95,6 +96,17 @@ public:
     /// Sends one of our handshake datagrams to a private directed broadcast address (local discovery).
     bool SendBroadcast(std::uint32_t broadcast_ip, std::uint16_t port, std::span<const std::uint8_t> data);
 
+    /// Diagnostics trace (tests only). Lines carry tags, never addresses: a tag is a 4-byte keyed hash of an
+    /// endpoint under `tag_key`, the same in both peers' processes when both use the room secret. Only DHT
+    /// traffic on the labelled ids is traced one by one; everything else is counted.
+    struct TraceConfig {
+        std::function<void(const std::string&)> sink;
+        Key32 tag_key{};
+        std::vector<std::pair<Id20, std::string>> labels;
+    };
+    void SetTrace(TraceConfig config);
+    std::string Tag(const Endpoint& endpoint) const;
+
     /// Called from the jech/dht callback.
     void OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size);
     void OnSearchDone(const std::uint8_t* info_hash);
@@ -102,8 +114,6 @@ public:
     void OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data);
 
 private:
-    /// True (and forgets the query) if this response matches a query we sent to `from` recently.
-    bool TakeOutstanding(const Endpoint& from, const KrpcMeta& meta);
 
     static constexpr std::int64_t SearchStallMs = 90'000;
     static constexpr std::int64_t QueryLifetimeMs = 30'000;
@@ -113,8 +123,20 @@ private:
         std::array<std::uint8_t, 8> tid;
         std::uint8_t tid_size;
         std::int64_t sent_ms;
+        std::uint8_t kind;  ///< Trace: 0 other, 1 get_peers, 2 announce_peer.
+        std::int16_t label; ///< Trace: index into trace.labels, -1 if none.
     };
     std::vector<Query> outstanding; ///< Bounded; oldest dropped first.
+    /// Removes and returns the outstanding query this response answers, if any.
+    std::optional<Query> MatchQuery(const Endpoint& from, const KrpcMeta& meta);
+    void Trace(const std::string& line) const;
+    int LabelOf(const Id20& id) const;
+    TraceConfig trace;
+    bool tracing = false;
+    std::int64_t next_table_trace_ms = 0;
+    bool self_traced = false;
+    std::map<std::string, int> trace_counts; ///< Untraced traffic, summarised on Close.
+    std::set<std::uint64_t> edp2_seen;       ///< First EDP2 datagram per direction+endpoint.
     // Bounded memory. Values arrive only for our own searches (at most 9 ids).
     static constexpr std::size_t MaxValuesPerId = 256;
     static constexpr std::size_t MaxReportersPerValue = 8;

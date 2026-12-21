@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "network/p2p/types.h"
@@ -29,6 +30,17 @@ struct KrpcMeta {
 
 /// Nullopt if the message is not a well-formed top-level bencoded dictionary.
 std::optional<KrpcMeta> ParseKrpcMeta(std::span<const std::uint8_t> message);
+
+/// More of a KRPC message, for diagnostics traces: the query name, the queried info_hash, and the compact IPv4
+/// values of a get_peers response.
+struct KrpcDetail {
+    KrpcMeta meta;
+    std::string query;                ///< "q" of a query ("get_peers", "announce_peer", ...).
+    std::optional<Id20> info_hash;    ///< "a"."info_hash" of a query.
+    std::vector<Endpoint> values;     ///< "r"."values" (6-byte entries only).
+    bool has_nodes = false;           ///< "r"."nodes" present.
+};
+std::optional<KrpcDetail> ParseKrpcDetail(std::span<const std::uint8_t> message);
 
 /// Reads the top-level "ip" key of a bencoded KRPC message (6-byte compact IPv4 + port, BEP 42).
 std::optional<Endpoint> ParseBep42Ip(std::span<const std::uint8_t> message);

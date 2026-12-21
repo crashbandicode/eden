@@ -188,10 +188,19 @@ bool DhtNode::Open(std::uint16_t port, bool allow_loopback, std::string& error) 
     }
     dht_started = true;
     sleep_until_ms = 0;
+    Trace("bind port=" + std::string{port != 0 && local_port == port ? "requested" : "os"});
     return true;
 }
 
 void DhtNode::Close() {
+    if (tracing && socket_handle != -1) {
+        std::string counts;
+        for (const auto& [what, n] : trace_counts) {
+            counts += " [" + what + "]=" + std::to_string(n);
+        }
+        Trace("close" + counts);
+        trace_counts.clear();
+    }
     if (dht_started) {
         dht_uninit();
         dht_started = false;
@@ -220,16 +229,22 @@ int DhtNode::BootstrapOne(const std::string& entry) {
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
     addrinfo* result = nullptr;
+    const auto dns_start = NowMs();
     if (getaddrinfo(host.c_str(), service.c_str(), &hints, &result) != 0) {
+        Trace("dns name=" + host + " ms=" + std::to_string(NowMs() - dns_start) + " failed");
         return 0;
     }
     int pinged = 0;
+    int addresses = 0;
     for (addrinfo* ai = result; ai; ai = ai->ai_next) {
+        ++addresses;
         if (dht_ping_node(ai->ai_addr, static_cast<int>(ai->ai_addrlen)) >= 0) {
             ++pinged;
         }
     }
     freeaddrinfo(result);
+    Trace("dns name=" + host + " ms=" + std::to_string(NowMs() - dns_start) + " addrs=" +
+          std::to_string(addresses) + " pinged=" + std::to_string(pinged));
     return pinged;
 }
 
@@ -328,12 +343,36 @@ void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::siz
         if (reporters.size() >= min_reporters) {
             done.insert(key(ep));
             found[id].push_back(ep);
+            if (tracing) {
+                const int label = LabelOf(id);
+                Trace("admit id=" + (label >= 0 ? trace.labels[label].second : std::string{"?"}) +
+                      " value=" + Tag(ep) + " reporters=" + std::to_string(reporters.size()));
+            }
         }
     }
 }
 
 void DhtNode::OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data) {
-    const auto meta = ParseKrpcMeta(data);
+    std::optional<KrpcMeta> meta;
+    std::uint8_t kind = 0;
+    int label = -1;
+    if (tracing) {
+        const auto detail = ParseKrpcDetail(data);
+        if (detail) {
+            meta = detail->meta;
+            kind = detail->query == "get_peers" ? 1 : detail->query == "announce_peer" ? 2 : 0;
+            label = detail->info_hash ? LabelOf(*detail->info_hash) : -1;
+            if (label >= 0 && kind != 0) {
+                Trace("q " + detail->query + " id=" + trace.labels[label].second + " node=" + Tag(to));
+            } else if (meta->type == 'q') {
+                ++trace_counts["tx " + (detail->query.empty() ? std::string{"?"} : detail->query)];
+            }
+        } else {
+            meta = ParseKrpcMeta(data); // tracing must never change what is recorded
+        }
+    } else {
+        meta = ParseKrpcMeta(data);
+    }
     if (!meta || meta->type != 'q' || meta->tid_size == 0) {
         return;
     }
@@ -342,20 +381,60 @@ void DhtNode::OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data) 
     if (outstanding.size() >= MaxOutstanding) {
         outstanding.erase(outstanding.begin());
     }
-    outstanding.push_back({(std::uint64_t{to.ip} << 16) | to.port, meta->tid, meta->tid_size, now});
+    outstanding.push_back({(std::uint64_t{to.ip} << 16) | to.port, meta->tid, meta->tid_size, now, kind,
+                           static_cast<std::int16_t>(label)});
 }
 
-bool DhtNode::TakeOutstanding(const Endpoint& from, const KrpcMeta& meta) {
+std::optional<DhtNode::Query> DhtNode::MatchQuery(const Endpoint& from, const KrpcMeta& meta) {
     const std::uint64_t key = (std::uint64_t{from.ip} << 16) | from.port;
     const auto now = NowMs();
     const auto it = std::find_if(outstanding.begin(), outstanding.end(), [&](const Query& q) {
         return q.to == key && q.tid_size == meta.tid_size && q.tid == meta.tid && now < q.sent_ms + QueryLifetimeMs;
     });
     if (it == outstanding.end()) {
-        return false;
+        return std::nullopt;
     }
+    const Query q = *it;
     outstanding.erase(it);
-    return true;
+    return q;
+}
+
+void DhtNode::SetTrace(TraceConfig config) {
+    trace = std::move(config);
+    tracing = static_cast<bool>(trace.sink);
+}
+
+std::string DhtNode::Tag(const Endpoint& endpoint) const {
+    const std::uint8_t in[6] = {static_cast<std::uint8_t>(endpoint.ip >> 24),
+                                static_cast<std::uint8_t>(endpoint.ip >> 16),
+                                static_cast<std::uint8_t>(endpoint.ip >> 8),
+                                static_cast<std::uint8_t>(endpoint.ip),
+                                static_cast<std::uint8_t>(endpoint.port >> 8),
+                                static_cast<std::uint8_t>(endpoint.port)};
+    std::uint8_t out[4];
+    crypto_blake2b_keyed(out, sizeof(out), trace.tag_key.data(), trace.tag_key.size(), in, sizeof(in));
+    static constexpr char Hex[] = "0123456789abcdef";
+    std::string s;
+    for (const std::uint8_t b : out) {
+        s.push_back(Hex[b >> 4]);
+        s.push_back(Hex[b & 15]);
+    }
+    return s;
+}
+
+void DhtNode::Trace(const std::string& line) const {
+    if (tracing) {
+        trace.sink(line);
+    }
+}
+
+int DhtNode::LabelOf(const Id20& id) const {
+    for (std::size_t i = 0; i < trace.labels.size(); ++i) {
+        if (trace.labels[i].first == id) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
 std::vector<Endpoint> DhtNode::TakePeers(const Id20& id) {
@@ -372,6 +451,16 @@ bool DhtNode::SendTo(const Endpoint& to, std::span<const std::uint8_t> data) {
     // Probes never go to special addresses (0/8, link-local, documentation, multicast, broadcast, ...).
     if (socket_handle == -1 || ScopeOf(to.ip) == AddressScope::Special) {
         return false;
+    }
+    if (tracing && IsP2PDatagram(data) && data.size() > 5) {
+        const char* type = data[5] == 1 ? "probe" : "ack";
+        ++trace_counts[std::string{"edp2 tx "} + type];
+        const std::uint64_t key = (std::uint64_t{to.ip} << 16) | to.port | (data[5] == 1 ? 0 : (std::uint64_t{1} << 49));
+        if (edp2_seen.insert(key).second) {
+            static constexpr const char* Scopes[] = {"public", "private", "loopback", "special"};
+            Trace(std::string{"edp2 tx first type="} + type + " to=" + Tag(to) +
+                  " class=" + Scopes[static_cast<int>(ScopeOf(to.ip))]);
+        }
     }
     const sockaddr_in sin = ToSockaddr(to);
     return sendto(ToNative(socket_handle), reinterpret_cast<const char*>(data.data()),
@@ -398,6 +487,13 @@ void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
     }
     const Native s = ToNative(socket_handle);
     std::int64_t now = NowMs();
+    if (tracing && now >= next_table_trace_ms && dht_started) {
+        int good = 0, dubious = 0;
+        dht_nodes(AF_INET, &good, &dubious, nullptr, nullptr);
+        Trace("table good=" + std::to_string(good) + " dubious=" + std::to_string(dubious) +
+              " samples=" + std::to_string(nat.DistinctNodes()) + " searches=" + std::to_string(running.size()));
+        next_table_trace_ms = now + 1000;
+    }
     std::int64_t wait = timeout_ms;
     if (sleep_until_ms > now && sleep_until_ms - now < wait) {
         wait = sleep_until_ms - now;
@@ -431,13 +527,59 @@ void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
         buf[got] = 0;
         const std::span<const std::uint8_t> data{buf, static_cast<std::size_t>(got)};
         if (IsP2PDatagram(data)) {
+            if (tracing) {
+                const Endpoint src = FromSockaddr(from);
+                const std::uint64_t key = (std::uint64_t{1} << 48) | (std::uint64_t{src.ip} << 16) | src.port;
+                const char* type = data.size() > 5 && data[5] == 1 ? "probe" : "ack";
+                ++trace_counts[std::string{"edp2 rx "} + type];
+                if (edp2_seen.insert(key ^ (data[5] == 1 ? 0 : (std::uint64_t{1} << 49))).second) {
+                    Trace(std::string{"edp2 rx first type="} + type + " from=" + Tag(src));
+                }
+            }
             handler(FromSockaddr(from), data);
         } else if (buf[0] == 'd') {
+            const Endpoint src = FromSockaddr(from);
+            std::optional<KrpcDetail> detail;
+            std::optional<KrpcMeta> meta;
+            if (tracing) {
+                detail = ParseKrpcDetail(data);
+                meta = detail ? std::optional<KrpcMeta>{detail->meta} : ParseKrpcMeta(data);
+            } else {
+                meta = ParseKrpcMeta(data);
+            }
             // A BEP 42 sample counts only from a response to a query we sent to that very node (same
             // transaction id, within QueryLifetimeMs). Unsolicited messages and queries from others do not count.
-            if (const auto meta = ParseKrpcMeta(data);
-                meta && meta->type == 'r' && meta->ip && TakeOutstanding(FromSockaddr(from), *meta)) {
-                nat.AddSample(FromSockaddr(from), *meta->ip);
+            std::optional<Query> query;
+            if (meta && (meta->type == 'r' || meta->type == 'e')) {
+                query = MatchQuery(src, *meta);
+            }
+            if (meta && meta->type == 'r' && meta->ip && query) {
+                nat.AddSample(src, *meta->ip);
+                if (tracing && !self_traced && nat.PublicEndpoint()) {
+                    self_traced = true;
+                    Trace("self value=" + Tag(*nat.PublicEndpoint()) + " nat=" + ToString(nat.Classify()));
+                }
+            }
+            if (tracing && meta) {
+                if (query && query->label >= 0 && query->kind != 0) {
+                    const std::string& label = trace.labels[query->label].second;
+                    const char* name = query->kind == 1 ? "get_peers" : "announce_peer";
+                    if (meta->type == 'e') {
+                        Trace(std::string{"e "} + name + " id=" + label + " node=" + Tag(src));
+                    } else if (query->kind == 1 && detail) {
+                        std::string tags;
+                        for (std::size_t i = 0; i < detail->values.size() && i < 8; ++i) {
+                            tags += (i ? "," : "") + Tag(detail->values[i]);
+                        }
+                        Trace(std::string{"r get_peers id="} + label + " node=" + Tag(src) +
+                              " values=" + std::to_string(detail->values.size()) +
+                              (tags.empty() ? "" : " vtags=" + tags) + " nodes=" + (detail->has_nodes ? "1" : "0"));
+                    } else {
+                        Trace(std::string{"r "} + name + " id=" + label + " node=" + Tag(src));
+                    }
+                } else {
+                    ++trace_counts[std::string{"rx "} + meta->type + (query ? " matched" : " unmatched")];
+                }
             }
             current_from = FromSockaddr(from); // values callbacks run inside, for this packet
             dht_periodic(buf, static_cast<size_t>(got), reinterpret_cast<sockaddr*>(&from),

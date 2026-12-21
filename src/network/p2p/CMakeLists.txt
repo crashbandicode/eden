@@ -37,6 +37,13 @@ set_source_files_properties(
     ${P2P_EXTERNALS}/monocypher/monocypher.c
     PROPERTIES COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/W0,-w>")
 
+# Bounded memory (PROTOCOL.md, "Resource limits"). Upstream defaults let other DHT nodes make us store up to
+# 16384 hashes x 2048 peers. A short-lived two-peer room needs none of that: at most 9 searches of ours run at
+# once (searches are reused per id), and storing other people's announces is only courtesy.
+set_source_files_properties(
+    ${P2P_EXTERNALS}/jech-dht/dht.c
+    PROPERTIES COMPILE_DEFINITIONS "DHT_MAX_SEARCHES=16;DHT_MAX_HASHES=64;DHT_MAX_PEERS=64")
+
 if (WIN32)
     target_link_libraries(network_p2p PRIVATE ws2_32 bcrypt)
 endif()

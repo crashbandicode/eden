@@ -302,8 +302,14 @@ void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::siz
         // Entries from our own public address are the same-NAT case. Many nodes (libtorrent) leave out stored
         // peers whose address equals the requester's, so such an entry usually reaches us from one node only;
         // and a spammer cannot plausibly guess our address, so one report is enough for those.
+        // Bounded memory: spam nodes can send any number of made-up values.
+        if (!by_value.contains(key(ep)) && by_value.size() >= MaxValuesPerId) {
+            continue;
+        }
         auto& reporters = by_value[key(ep)];
-        reporters.insert(key(current_from));
+        if (reporters.size() < MaxReportersPerValue) {
+            reporters.insert(key(current_from));
+        }
         const std::size_t needed = nat.SawPublicIp(ep.ip) ? 1 : min_reporters;
         if (reporters.size() >= needed) {
             done.insert(key(ep));

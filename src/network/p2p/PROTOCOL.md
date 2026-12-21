@@ -1,0 +1,353 @@
+# EDP2: decentralized two-peer rooms (wire protocol v1)
+
+This note is the normative description of the protocol implemented in this directory. A second,
+independent implementation must be able to interoperate from this note alone. The test vectors in
+section 9 are checked by `src/tests/network/p2p.cpp` ("P2P interoperability vectors"). Where this
+note and the code disagree, that is a bug; fix one of them and the vectors.
+
+Words: MUST and MUST NOT are requirements for interoperability. *Informative* marks a description
+of what this implementation does where another choice would still interoperate.
+
+Notation: `||` concatenates. `u8`, `u16be`, `u32le` are unsigned integers of the stated width and
+byte order. Strings are ASCII bytes without a terminator. IPv4 only.
+
+## 1. Overview
+
+1. One side (the **host**) creates a room and shows an eight-digit code. The other side (the
+   **guest**) types it.
+2. Both derive the same secret from the code (Argon2id) and, from it, the DHT infohashes they meet
+   on (keyed BLAKE2b).
+3. Both join the BitTorrent mainline DHT (BEP 5) from **one UDP socket**. That socket is used for
+   all DHT traffic, for punching, and afterwards for the game.
+4. Each side classifies its own NAT from the BEP 42 `ip` field in DHT replies (section 5).
+5. Each side announces on its own infohash with `implied_port=1`, so DHT nodes store the public
+   mapping of that socket. It also looks up the peer's infohashes.
+6. With a candidate endpoint, both sides send authenticated PROBEs (section 6) from the same socket
+   until the handshake completes (simultaneous open).
+7. The DHT is shut down and the socket is closed. Eden's room transport (ENet) binds the same local
+   port. The host runs a two-member room with a password derived from both nonces, and the guest
+   joins it (section 8).
+
+There is no relay, no server of ours, and no public listing. At most two peers.
+
+## 2. Room code
+
+- **Generation** (host). A uniformly random integer 0 ≤ v < 10^8 from the OS CSPRNG, by rejection
+  sampling of `u32` values: reject v ≥ 4 200 000 000, which is ⌊(2^32−1)/10^8⌋·10^8; otherwise take
+  v mod 10^8. The code is v as exactly eight ASCII decimal digits with leading zeros.
+- **Normalisation** (guest input). Remove every space (0x20) and hyphen (0x2D). Any other non-digit
+  character makes the input invalid. The result MUST be exactly eight digits `0`–`9`. It is used as
+  ASCII bytes. Example: `" 1234-5678 "` → `12345678`.
+
+## 3. Key derivation
+
+### 3.1 Secret
+
+```
+secret (32 bytes) = Argon2id(
+    password = the 8 ASCII digits,
+    salt     = "eden-p2p-room-v1"        (16 bytes),
+    t (passes)       = 3,
+    m (memory, KiB)  = 32768             (32 MiB; 1 KiB blocks),
+    p (lanes)        = 1,
+    version          = 0x13,
+    tag length       = 32,
+    secret key K     = empty, associated data X = empty)
+```
+
+This is RFC 9106 Argon2id. The parameters above are the production parameters and MUST be used.
+The unit tests also use `m = 64, t = 1` (`TestKdfParams`). The implementation clamps m < 8 to 8 and
+t = 0 to 1; production never hits either clamp.
+
+An eight-digit code has about 27 bits, so the DHT ids can be enumerated offline. Argon2id only
+slows that down. The real protection is the mutual proof of the secret (section 6) before any game
+traffic.
+
+### 3.2 Keyed hash
+
+```
+KH(label, data, n) = BLAKE2b(key = secret (32 bytes), digest length = n,
+                             message = u8(len(label)) || label || data)
+```
+
+Here `len(label)` < 256 and 1 ≤ n ≤ 64. This is plain keyed BLAKE2b (RFC 7693, key length 32) of
+the message shown.
+
+### 3.3 Derived values
+
+| Name | Value | Use |
+|---|---|---|
+| host punchable id | `KH("dht host punchable", "", 20)` | host announces here if its NAT is not symmetric |
+| host symmetric id | `KH("dht host symmetric", "", 20)` | host announces here if its NAT is symmetric/inconsistent |
+| guest punchable id | `KH("dht guest punchable", "", 20)` | same, guest |
+| guest symmetric id | `KH("dht guest symmetric", "", 20)` | same, guest |
+| host LAN word id *w* (w = 0,1,2) | `KH("dht host lan word", u8(w), 20)` | same-NAT path, section 4.3 |
+| guest LAN word id *w* | `KH("dht guest lan word", u8(w), 20)` | same |
+| host LAN masks | `KH("lan mask host", "", 6)` → mask *w* = `u16be` of bytes 2w..2w+1 | same |
+| guest LAN masks | `KH("lan mask guest", "", 6)` → same split | same |
+| handshake MAC | `KH("handshake mac", body, 16)` | section 6 |
+| room password | `hex_lower(KH("room password", host_nonce ‖ guest_nonce, 16))` | section 8 (32 characters) |
+
+The four main ids are "the four DHT ids". Splitting by NAT kind lets a symmetric side tell at once
+that the other side is also symmetric (section 7.4).
+
+## 4. DHT use
+
+### 4.1 Node
+
+- Standard BEP 5 mainline DHT, IPv4 only, over the one room socket bound to `0.0.0.0:<port>`. The
+  port is chosen by the OS, or fixed for router tests.
+- Node id: 20 random bytes per session. It is not BEP 42-conformant: we don't derive it from our
+  address, which we don't know when we start.
+- Client version `v` = `"ED" 0x00 0x01` (informative).
+- Bootstrap: resolve these names (A records only) and ping each address:
+  `router.bittorrent.com:6881`, `dht.transmissionbt.com:6881`, `router.utorrent.com:6881`,
+  `dht.libtorrent.org:25401`. DNS is used for nothing else. If no address can be pinged, the
+  session fails with "DHT unreachable".
+- Join: proceed once there are ≥ 8 good nodes, or ≥ 2 good nodes after 6 s. Give up at 30 s with
+  "DHT unreachable" if no node is good (informative thresholds).
+- Implementation (informative): jech/dht with two Eden patches. `implied_port` is chosen per
+  search, and loopback nodes are accepted for offline tests. Iterative lookups keep the 14 closest
+  nodes, with 4 queries in flight. A node is retried every 10 s and dropped after 3 unanswered
+  queries. An announce goes to the 8 closest nodes that returned a token.
+
+### 4.2 Announce and lookup
+
+Let `own` be our role and `peer` the other role. `kind(nat)` is symmetric if our NAT class is
+EndpointDependent or Inconsistent; otherwise (EndpointIndependent or Unknown) it is punchable.
+
+| What | Id | announce_peer | Cadence |
+|---|---|---|---|
+| Our public mapping | `own kind(nat)` id | `implied_port = 1` (the node stores the source address and port it sees) | start a get_peers+announce every 30 s |
+| Our LAN words (if the same-NAT path is on and encodable) | `own LAN word id w`, w = 0..2 | `implied_port = 0`, `port = masked word w` | same, every 30 s |
+| Peer lookup | `peer punchable` id and `peer symmetric` id | none (get_peers only) | every 5 s |
+| Peer LAN words | `peer LAN word id w`, w = 0..2 | none | every 5 s, only if the same-NAT path is on |
+
+- A lookup or announce for an id is not restarted while it is running: restarting a lookup resets
+  it. The next one starts after the lookup has ended (search done), or after a 90 s stall.
+- Before the main loop, one warm-up lookup on `peer punchable` adds BEP 42 samples (section 5).
+- Announcing and looking up continue while punching, because a late, better path may still arrive.
+
+### 4.3 Accepting DHT values
+
+Values are the compact 6-byte `ip(4) || port(2)` entries of get_peers replies, in network order.
+
+1. **Reporter filter.** Some DHT nodes answer every get_peers with invented values. A value is
+   accepted only once 2 distinct DHT nodes (by source address and port) have reported it for that
+   id. Exception: a value whose IP equals one of our own BEP 42-observed public addresses needs only
+   1 report, because many nodes omit stored peers whose IP equals the requester's (the same-NAT
+   case).
+2. **Scope filter for public entries** (punchable and symmetric ids). Only public unicast addresses
+   are accepted (section 7.1). Loopback is allowed only in offline tests.
+3. **LAN words.** For each word *w*, take the port of any accepted entry on `peer LAN word id w`
+   whose IP equals one of our observed public addresses. Once all three words are known:
+   `words = ports XOR peer masks`; `LAN ip = (word0 << 16) | word1`; `LAN port = word2`. The result
+   is used only if its address is Private (section 7.1).
+4. **Encoding our own LAN endpoint.** The LAN address is the source address the OS would use
+   towards 198.51.100.1:9; this is a route lookup and sends nothing. The port is the room socket's
+   local port. Each word = `(ip_hi16, ip_lo16, port)[w] XOR own mask w`. If any word is 0, DHT nodes
+   would refuse port 0, so the LAN words are not published.
+
+## 5. NAT classification (BEP 42 `ip`)
+
+- Every bencoded reply that carries a top-level key `ip` with a 6-byte value is a **sample**: a node
+  at endpoint N saw us at public endpoint E, where E is `ip(4) || port(2)` in network order. Values of
+  other lengths (IPv6) are ignored. Only the first sample per node endpoint counts, and at most 64
+  samples are kept.
+- Classification needs at least 3 samples. A class requires at least two thirds to agree.
+  - If at least two thirds of the samples have the same E: **EndpointIndependent** (1).
+  - Otherwise, if at least two thirds have the same IP: **EndpointDependent** (2), i.e. symmetric.
+  - Otherwise: **Inconsistent** (3).
+  - With fewer than 3 samples: **Unknown** (0), shown as "could not determine". It is never treated
+    as EndpointIndependent in the UI. For announcing it counts as punchable, the optimistic choice.
+- Wait at most 10 s in this phase for ≥ 3 samples. The class is fixed at the end of the phase and
+  carried in every handshake message.
+- "Our observed public addresses" (section 4.3) means the IP of any sample, at any time.
+
+The NAT class is encoded as `u8`: 0 Unknown, 1 EndpointIndependent, 2 EndpointDependent,
+3 Inconsistent. Roles are encoded as `u8`: 0 host, 1 guest.
+
+## 6. Handshake messages
+
+All handshake datagrams start with the magic `"EDP2"` (45 44 50 32). The magic distinguishes them
+from DHT traffic, which starts with `d`, on the same socket. Other datagrams are dropped.
+
+```
+header (8 bytes) = "EDP2" || u8 version(=1) || u8 type || u8 sender role || u8 sender NAT class
+PROBE (40 bytes) = header(type=1) || sender nonce (16) || mac (16)
+ACK   (56 bytes) = header(type=2) || sender nonce (16) || echoed nonce (16) || mac (16)
+mac = KH("handshake mac", every byte before the mac, 16)
+```
+
+Each side draws a fresh 16-byte nonce from the CSPRNG per session.
+
+**Receiving.** Drop the datagram unless all of the following hold:
+
+- the magic matches and version = 1;
+- the type is 1 (with length exactly 40) or 2 (with length exactly 56);
+- the sender role is 0 or 1 and differs from ours (this also drops our own reflection);
+- the MAC verifies (constant-time compare).
+
+Then:
+
+- **PROBE.**
+  - If a peer is already verified and this nonce is not theirs, drop it.
+  - Otherwise reply `ACK(own nonce, echoed = sender nonce)` to the source endpoint.
+  - A PROBE never verifies the sender: anyone can replay an old PROBE.
+- **ACK.**
+  - If the echoed nonce ≠ our nonce, drop it (a replay from another session).
+  - If a peer is already verified: drop it if the sender nonce differs. Otherwise send nothing, so
+    that ACKs do not bounce forever.
+  - Otherwise this is the first verification:
+    1. record the sender nonce and NAT class as the peer's;
+    2. mark the peer **verified**;
+    3. reply once with `ACK(own nonce, echoed = sender nonce)`.
+- A side is **complete** when the peer is verified and the side has sent an ACK binding the peer's
+  nonce. That ACK is either the reply to the first verifying ACK, or a reply to a PROBE after
+  verification.
+
+**Transcript.** The usual exchange:
+
+1. H→G PROBE(nH).
+2. G→H ACK(nG, nH). H is verified and complete.
+3. H→G ACK(nH, nG). G is verified and complete.
+4. G→H ACK(nG, nH). This is G's single reply to its first verifying ACK, and it is byte-identical
+   to message 2. H ignores it.
+
+Both directions may start at once, and probes cross. Any datagram may be lost: PROBEs repeat every
+100 ms until complete, and a side that lost the ACK it needed keeps probing until it gets one.
+
+## 7. Punching
+
+### 7.1 Address scope
+
+| Scope | Ranges | Used for |
+|---|---|---|
+| Loopback | 127/8 | offline tests only |
+| Private | 10/8, 172.16/12, 192.168/16, 100.64/10 | same-NAT path only (LAN words) |
+| Special | 0/8, 169.254/16, 192.0.0/24, 192.0.2/24, 198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4 | never sent to |
+| Public unicast | everything else | DHT entries |
+
+A probe is sent only to an in-scope candidate. A datagram from an out-of-scope source is neither
+answered nor adopted.
+
+### 7.2 Candidates and timers
+
+- A candidate comes from an accepted DHT entry (section 4.3), from the decoded LAN endpoint, or from
+  the source of any authentic handshake datagram. The last case covers a symmetric NAT on the other
+  side choosing a new port towards us. At most 8 candidates are kept.
+- With the first candidate, the state becomes **Punching**. Every 100 ms, send the current PROBE to
+  every candidate.
+- **Deadline**: 30 s after the newest candidate was added. **Hard cap**: 120 s after the first
+  candidate. Reaching either means TimedOut, shown as "could not connect through the firewalls".
+- On completion, record the peer endpoint (the source of the completing datagram) and **linger**
+  1 s. Keep answering PROBEs, so the peer can complete too. Then the state is Connected.
+
+### 7.3 Waiting limits
+
+- The host waits up to 15 min for a candidate ("code expired").
+- The guest waits up to 90 s ("no room with this code").
+
+### 7.4 Both symmetric
+
+If our class is symmetric and an entry appears on the peer's **symmetric** id, a direct path is
+hopeless, because no relay exists. Wait 10 s (2 × search interval) for another path, such as a
+punchable entry or the LAN words. If none arrives, fail with "both networks use symmetric NAT".
+
+## 8. Hand-off to the room transport
+
+- After Connected, the DHT is shut down and the socket is closed. The NAT mapping stays open for a
+  while (the UDP mapping timeout of the NATs involved, typically ≥ 30 s), so the next step must
+  follow at once.
+- **Who hosts.** The host (code creator) hosts. Eden: `Room::Create` on the same local port, at most
+  2 members, password = room password (section 3.3); then a local join. The guest joins
+  `peer endpoint` with ENet bound to the same local port (`client_port`) and the same password.
+- The room password is a 32-character lowercase hex string. Both sides derive it identically from
+  `host_nonce ‖ guest_nonce`, whatever their own role.
+- Game traffic after this point is ordinary Eden room protocol (ENet). It is not part of EDP2.
+  An SSC peer would have to speak that protocol, or replace this step with its own transport while
+  keeping sections 2–7.
+
+## 9. Test vectors
+
+Code `12345678`; host nonce `000102…0f`; guest nonce `101112…1f`. The host's NAT class is 1 and
+the guest's is 2. The exchange is the four-message transcript of section 6. The values were
+computed independently (Python BLAKE2b plus an RFC 9106 Argon2id checked against the RFC's own
+vector), and the unit test checks this code against them.
+
+**Production KDF (m = 32768, t = 3, p = 1)**
+
+```
+secret          99b76de3a14a9c861a31b8eafb4250299b0c258c8c411e4d410c6da4a917504a
+host punchable  fb95f82616d91a682f6ccf9abc0268e43838832f
+host symmetric  d25ba0f2944d58947ead78728a56aa66521e2db7
+guest punchable c805a685dd341309b348aad275f36e5e4b852a67
+guest symmetric 64af1a60466150110e09e256e4d97d48309d8c13
+host LAN ids    02a130ceb4bb92ffeebc13f9d162037183f1bed0
+                c158800993ce91338a30aba1e4c0f28e0a3d7b5c
+                d25e4dbbc3bc59a87d4e2ae18c6c6d6c970c3cd1
+guest LAN ids   25fb51c2e8521a47331ef5ae3665b37f533bf7cc
+                c6e220119e703b81d3fa02c79bd5c014f46e1f8b
+                cad983e44b5fc1bdaa81e67deaf71fc503f5bd2b
+host masks      018b f8d4 7cc6
+guest masks     d6f1 f13e a748
+host PROBE      4544503201010001000102030405060708090a0b0c0d0e0f7fd697cc88271f37bde486cdb4e67bf8
+guest ACK       4544503201020102101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f
+                cb64e600472a959a32166dd58bb42156
+host ACK        4544503201020001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+                d9b6fb600ec489f1e94a86a5841b379d
+room password   5f67b97fab76cc3d79e9ec5446d7d7b3
+host LAN 192.168.1.23:50000 -> announce ports c123 f9c3 bf96
+```
+
+**Test KDF (m = 64, t = 1, p = 1)**
+
+```
+secret          fd294285bf9bf201a31749bebe7d8b5fcaedb2c5ec75db68f199bcb191ad19f6
+host PROBE      4544503201010001000102030405060708090a0b0c0d0e0f4011c92201263ba47c0d5cd6d23e8463
+room password   d0f1bb87764f570dc3a5c2eb58677314
+```
+
+The full test-KDF set is in the unit test.
+
+## 10. Resource limits and environment
+
+The protocol needs:
+
+- one UDP socket;
+- a monotonic millisecond clock;
+- a CSPRNG (code, nonces, DHT node id, DHT tokens);
+- DNS A lookups of the four bootstrap names.
+
+It needs no threads: everything is driven from one poll loop (wait ≤ 100 ms for a datagram, then
+run timers).
+
+Peak memory of the core (informative, this implementation):
+
+| Part | Bound |
+|---|---|
+| Argon2id work area | 32 MiB, freed before the DHT starts. This is the peak. |
+| DHT routing table | ≤ 160 buckets × 8 nodes × ~200 B ≈ 250 KiB worst case; typically < 30 KiB |
+| DHT searches | ≤ 16 slots (9 used) × ~3.3 KiB ≈ 53 KiB |
+| Others' announces stored by us | ≤ 64 hashes × 64 peers × 32 B ≈ 128 KiB (build caps; upstream defaults are far larger) |
+| Received values per searched id | ≤ 256 values × ≤ 8 reporters; ≤ 9 ids |
+| NAT samples | ≤ 64 |
+| Candidates / early datagrams | ≤ 8 / ≤ 32 × ≤ 4 KiB |
+| Receive buffer | 4 KiB |
+
+After key derivation, the core stays well under 1 MiB.
+
+Depends on the desktop and Android environment (not part of the protocol):
+
+- `Session` runs the poll loop on one worker thread, so the UI stays responsive. A Switch plugin can
+  call the same loop from its own task.
+- The LAN address comes from a UDP `connect()` plus `getsockname()` route lookup.
+- Tests only: the environment switches `EDEN_P2P_LOCAL_PORT` (fixed port) and `EDEN_P2P_NO_LAN=1`
+  (same-NAT path off). `EDEN_P2P_DHT_DEBUG` prints a DHT trace that contains addresses.
+- The hand-off in section 8 uses Eden's room server classes in-process.
+
+## 11. Privacy
+
+Creating or joining a room publishes the device's public IP address and port, and the masked LAN
+address, to DHT nodes. Anyone who knows or enumerates the code can read them. Logs and test evidence
+of this implementation contain no addresses, ports or codes.

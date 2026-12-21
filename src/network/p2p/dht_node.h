@@ -97,6 +97,9 @@ public:
 
 private:
     static constexpr std::int64_t SearchStallMs = 90'000;
+    // Bounded memory. Values arrive only for our own searches (at most 9 ids).
+    static constexpr std::size_t MaxValuesPerId = 256;
+    static constexpr std::size_t MaxReportersPerValue = 8;
     std::size_t min_reporters = 2;
     Endpoint current_from{}; ///< Source of the DHT packet being processed.
     std::map<Id20, std::map<std::uint64_t, std::set<std::uint64_t>>> reports; ///< value -> reporting nodes

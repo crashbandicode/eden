@@ -116,7 +116,8 @@ std::optional<Endpoint> ParseBep42Ip(std::span<const std::uint8_t> message) {
 }
 
 void NatObserver::AddSample(const Endpoint& node, const Endpoint& observed) {
-    if (std::any_of(samples.begin(), samples.end(),
+    if (samples.size() >= MaxSamples ||
+        std::any_of(samples.begin(), samples.end(),
                     [&](const Sample& s) { return s.node == node; })) {
         return;
     }

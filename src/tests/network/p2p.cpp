@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -510,5 +512,140 @@ TEST_CASE("P2P punching state machine", "[network][p2p]") {
         const auto r = Simulate(a, b, 100, 0, cfg);
         REQUIRE_FALSE(r.connected_a);
         REQUIRE_FALSE(r.connected_b);
+    }
+}
+
+// ---- Interoperability vectors (PROTOCOL.md section 9) ----
+// Expected bytes were computed by an independent implementation (Python hashlib BLAKE2b and an RFC 9106
+// Argon2id checked against the RFC's own vector), not by this code. A second implementation (SSC on Skyline)
+// must reproduce every value.
+
+namespace {
+
+std::string Hex(std::span<const std::uint8_t> data) {
+    static constexpr char Digits[] = "0123456789abcdef";
+    std::string out;
+    for (const std::uint8_t b : data) {
+        out.push_back(Digits[b >> 4]);
+        out.push_back(Digits[b & 15]);
+    }
+    return out;
+}
+
+Nonce16 Counting(std::uint8_t first) {
+    Nonce16 n{};
+    for (std::size_t i = 0; i < n.size(); ++i) {
+        n[i] = static_cast<std::uint8_t>(first + i);
+    }
+    return n;
+}
+
+struct Vector {
+    KdfParams kdf;
+    const char* secret;
+    const char* ids[2][2];  // [role][AnnounceKind]
+    const char* lan_ids[2][3];
+    std::uint16_t masks[2][3];
+    const char* host_probe;
+    const char* guest_ack;
+    const char* host_ack;
+    const char* password;
+};
+
+void CheckVector(const Vector& v) {
+    const auto keys = DeriveRoomKeys("12345678", v.kdf);
+    REQUIRE(Hex(keys.secret) == v.secret);
+    for (int r = 0; r < 2; ++r) {
+        for (int k = 0; k < 2; ++k) {
+            REQUIRE(Hex(keys.IdFor(static_cast<Role>(r), static_cast<AnnounceKind>(k))) == v.ids[r][k]);
+        }
+        for (int w = 0; w < 3; ++w) {
+            REQUIRE(Hex(keys.LanIdFor(static_cast<Role>(r), w)) == v.lan_ids[r][w]);
+            REQUIRE(keys.lan_masks[r][w] == v.masks[r][w]);
+        }
+    }
+
+    // One full exchange: host EI (1), guest symmetric (2), host nonce 00..0f, guest nonce 10..1f.
+    Handshake host{keys, Role::Host, NatClass::EndpointIndependent, Counting(0x00)};
+    Handshake guest{keys, Role::Guest, NatClass::EndpointDependent, Counting(0x10)};
+
+    const auto probe = host.MakeProbe();
+    REQUIRE(Hex(probe) == v.host_probe);
+
+    auto g1 = guest.OnDatagram(probe); // a PROBE never verifies; the guest answers with an ACK
+    REQUIRE(g1.authentic);
+    REQUIRE(g1.reply.has_value());
+    REQUIRE_FALSE(guest.PeerVerified());
+    REQUIRE(Hex(*g1.reply) == v.guest_ack);
+
+    auto h1 = host.OnDatagram(*g1.reply); // the ACK echoes the host nonce: host verified, answers once
+    REQUIRE(h1.authentic);
+    REQUIRE(host.PeerVerified());
+    REQUIRE(host.Complete());
+    REQUIRE(host.PeerNat() == NatClass::EndpointDependent);
+    REQUIRE(h1.reply.has_value());
+    REQUIRE(Hex(*h1.reply) == v.host_ack);
+
+    auto g2 = guest.OnDatagram(*h1.reply); // guest verified; its single reply ACK equals its first ACK
+    REQUIRE(g2.authentic);
+    REQUIRE(guest.Complete());
+    REQUIRE(guest.PeerNat() == NatClass::EndpointIndependent);
+    REQUIRE(g2.reply.has_value());
+    REQUIRE(Hex(*g2.reply) == v.guest_ack);
+
+    auto h2 = host.OnDatagram(*g2.reply); // already verified: no reply, so ACKs do not bounce
+    REQUIRE(h2.authentic);
+    REQUIRE_FALSE(h2.reply.has_value());
+
+    REQUIRE(host.RoomPassword() == v.password);
+    REQUIRE(guest.RoomPassword() == v.password);
+}
+
+} // namespace
+
+TEST_CASE("P2P interoperability vectors", "[network][p2p]") {
+    SECTION("test KDF parameters (64 KiB, 1 pass)") {
+        CheckVector(Vector{
+            .kdf = TestKdfParams,
+            .secret = "fd294285bf9bf201a31749bebe7d8b5fcaedb2c5ec75db68f199bcb191ad19f6",
+            .ids = {{"3e3e3e0c540ce616935ab53f173191fa98f51dd9", "5b3aa0877d628a8ffeddae637511b91ac459c59c"},
+                    {"8577c1aea0d13ff67dbfbbb649eb81a1ad8982c1", "37ff44851d121030e879f549507a977700ef89c2"}},
+            .lan_ids = {{"8e6e3d2f5a42e65ebed8e6ca363e17a5c98ee96d", "a340d729a31e4862f083862844716ead75e5e29b",
+                         "4ebf82dc7077de4b8c1eeb18bd1b262a34fbc177"},
+                        {"6c257505660a4f0a78a6d069f07c9da6f75e26d0", "1e7bce3283670310ab3d9f910ab7c4b1c258868b",
+                         "62ac874783eb01cd5867d5cef96c7c0b7f6d7f45"}},
+            .masks = {{0x1a36, 0xac8e, 0x634b}, {0x0341, 0xc8b6, 0x3df9}},
+            .host_probe = "4544503201010001000102030405060708090a0b0c0d0e0f4011c92201263ba47c0d5cd6d23e8463",
+            .guest_ack = "4544503201020102101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f"
+                         "397a96632f2c1de6eb62936f5d2501fa",
+            .host_ack = "4544503201020001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                        "04ea4f057c8d241ddceb0dcf8a6c92bd",
+            .password = "d0f1bb87764f570dc3a5c2eb58677314",
+        });
+    }
+    SECTION("production KDF parameters (32 MiB, 3 passes)") {
+        CheckVector(Vector{
+            .kdf = KdfParams{},
+            .secret = "99b76de3a14a9c861a31b8eafb4250299b0c258c8c411e4d410c6da4a917504a",
+            .ids = {{"fb95f82616d91a682f6ccf9abc0268e43838832f", "d25ba0f2944d58947ead78728a56aa66521e2db7"},
+                    {"c805a685dd341309b348aad275f36e5e4b852a67", "64af1a60466150110e09e256e4d97d48309d8c13"}},
+            .lan_ids = {{"02a130ceb4bb92ffeebc13f9d162037183f1bed0", "c158800993ce91338a30aba1e4c0f28e0a3d7b5c",
+                         "d25e4dbbc3bc59a87d4e2ae18c6c6d6c970c3cd1"},
+                        {"25fb51c2e8521a47331ef5ae3665b37f533bf7cc", "c6e220119e703b81d3fa02c79bd5c014f46e1f8b",
+                         "cad983e44b5fc1bdaa81e67deaf71fc503f5bd2b"}},
+            .masks = {{0x018b, 0xf8d4, 0x7cc6}, {0xd6f1, 0xf13e, 0xa748}},
+            .host_probe = "4544503201010001000102030405060708090a0b0c0d0e0f7fd697cc88271f37bde486cdb4e67bf8",
+            .guest_ack = "4544503201020102101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f"
+                         "cb64e600472a959a32166dd58bb42156",
+            .host_ack = "4544503201020001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+                        "d9b6fb600ec489f1e94a86a5841b379d",
+            .password = "5f67b97fab76cc3d79e9ec5446d7d7b3",
+        });
+        // LAN words: host 192.168.1.23:50000 -> announce ports (0xc0a8, 0x0117, 0xc350) ^ masks.
+        const auto keys = DeriveRoomKeys("12345678");
+        const auto words = EncodeLanEndpoint(keys, Role::Host, Endpoint{Ip(192, 168, 1, 23), 50000});
+        REQUIRE(words.has_value());
+        REQUIRE(*words == std::array<std::uint16_t, 3>{0xc123, 0xf9c3, 0xbf96});
+        REQUIRE(DecodeLanEndpoint(keys, Role::Host, *words) == Endpoint{Ip(192, 168, 1, 23), 50000});
     }
 }

@@ -23,8 +23,9 @@ std::optional<Endpoint> ParseBep42Ip(std::span<const std::uint8_t> message);
 
 class NatObserver {
 public:
-    /// Records what a node saw. Only the first sample per node counts.
+    /// Records what a node saw. Only the first sample per node counts, and only the first MaxSamples nodes.
     void AddSample(const Endpoint& node, const Endpoint& observed);
+    static constexpr std::size_t MaxSamples = 64;
 
     std::size_t DistinctNodes() const {
         return samples.size();

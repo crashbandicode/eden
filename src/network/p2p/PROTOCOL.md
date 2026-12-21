@@ -85,6 +85,8 @@ the message shown.
 | guest LAN word id *w* | `KH("dht guest lan word", u8(w), 20)` | same |
 | host LAN masks | `KH("lan mask host", "", 6)` → mask *w* = `u16be` of bytes 2w..2w+1 | same |
 | guest LAN masks | `KH("lan mask guest", "", 6)` → same split | same |
+| host LAN port | `49152 + (u16be(KH("lan port host", "", 2)) mod 16384)` | preferred local port of the host; local discovery, section 4.4 |
+| guest LAN port | `49152 + (u16be(KH("lan port guest", "", 2)) mod 16384)` | same, guest |
 | handshake MAC | `KH("handshake mac", body, 16)` | section 6 |
 | room password | `hex_lower(KH("room password", host_nonce ‖ guest_nonce, 16))` | section 8 (32 characters) |
 
@@ -95,21 +97,30 @@ that the other side is also symmetric (section 7.4).
 
 ### 4.1 Node
 
-- Standard BEP 5 mainline DHT, IPv4 only, over the one room socket bound to `0.0.0.0:<port>`. The
-  port is chosen by the OS, or fixed for router tests.
+- Standard BEP 5 mainline DHT, IPv4 only, over the one room socket bound to `0.0.0.0:<port>`.
+  `<port>` is our role's LAN port (section 3.3). If that port is taken, the OS chooses one. Router
+  tests fix it, and with the same-NAT path off the OS always chooses.
 - Node id: 20 random bytes per session. It is not BEP 42-conformant: we don't derive it from our
   address, which we don't know when we start.
 - Client version `v` = `"ED" 0x00 0x01` (informative).
 - Bootstrap: resolve these names (A records only) and ping each address:
   `router.bittorrent.com:6881`, `dht.transmissionbt.com:6881`, `router.utorrent.com:6881`,
-  `dht.libtorrent.org:25401`. DNS is used for nothing else. If no address can be pinged, the
-  session fails with "DHT unreachable".
-- Join: proceed once there are ≥ 8 good nodes, or ≥ 2 good nodes after 6 s. Give up at 30 s with
-  "DHT unreachable" if no node is good (informative thresholds).
-- Implementation (informative): jech/dht with two Eden patches. `implied_port` is chosen per
-  search, and loopback nodes are accepted for offline tests. Iterative lookups keep the 14 closest
-  nodes, with 4 queries in flight. A node is retried every 10 s and dropped after 3 unanswered
-  queries. An announce goes to the 8 closest nodes that returned a token.
+  `dht.libtorrent.org:25401`. DNS is used for nothing else. Names are resolved one per pass of the
+  session loop, so DNS never holds up local discovery for long.
+- No serial waits: announcing and lookups start as soon as one DHT node has answered. Local
+  discovery (section 4.4) runs from the start. The session fails with "DHT unreachable" in two
+  cases. Without local discovery, it fails at once if no bootstrap address could be pinged, or
+  after 30 s with no answering node. With local discovery, it fails at the end of the waiting limit
+  if no node ever answered.
+- Implementation (informative): jech/dht with three Eden patches.
+  - `implied_port` is chosen per search.
+  - Loopback nodes are accepted for offline tests.
+  - A search finishes, or sends its announces, as soon as its 8 closest live nodes have replied.
+    Upstream waits for its 6–20 s periodic step.
+
+  Iterative lookups keep the 14 closest nodes, with 4 queries in flight. A node is retried every
+  10 s and dropped after 3 unanswered queries. An announce goes to the 8 closest nodes that
+  returned a token.
 
 ### 4.2 Announce and lookup
 
@@ -120,13 +131,36 @@ EndpointDependent or Inconsistent; otherwise (EndpointIndependent or Unknown) it
 |---|---|---|---|
 | Our public mapping | `own kind(nat)` id | `implied_port = 1` (the node stores the source address and port it sees) | start a get_peers+announce every 30 s |
 | Our LAN words (if the same-NAT path is on and encodable) | `own LAN word id w`, w = 0..2 | `implied_port = 0`, `port = masked word w` | same, every 30 s |
-| Peer lookup | `peer punchable` id and `peer symmetric` id | none (get_peers only) | every 5 s |
-| Peer LAN words | `peer LAN word id w`, w = 0..2 | none | every 5 s, only if the same-NAT path is on |
+| Peer lookup | `peer punchable` id and `peer symmetric` id | none (get_peers only) | restart a finished lookup every 2 s |
+| Peer LAN words | `peer LAN word id w`, w = 0..2 | none | same, only if the same-NAT path is on |
 
 - A lookup or announce for an id is not restarted while it is running: restarting a lookup resets
   it. The next one starts after the lookup has ended (search done), or after a 90 s stall.
-- Before the main loop, one warm-up lookup on `peer punchable` adds BEP 42 samples (section 5).
+- Our announce uses the kind of our current NAT class. Until the class settles we count as
+  punchable. If the class then settles to symmetric, we announce on the symmetric id at once.
 - Announcing and looking up continue while punching, because a late, better path may still arrive.
+
+### 4.4 Local discovery (no DHT)
+
+For two peers on one LAN. Through a shared NAT, the DHT rarely returns the other's entry, because
+many nodes omit peers with the requester's IP, and the public path would need hairpinning.
+
+- **Interface.** Take the IPv4 source address the OS routes to the internet with (section 4.3
+  item 4). Use only the interface that owns this address, and only if all of these hold:
+  - its address is RFC 1918 (not 100.64/10);
+  - it is up and broadcast-capable;
+  - it is not point-to-point and not loopback (on Windows: only Ethernet and Wi-Fi adapter types);
+  - its prefix is contiguous and between /8 and /30.
+
+  Otherwise there is no local discovery. It is also off when the same-NAT path is off.
+- **Sending.** From the room socket, from the start of the session and while waiting or punching,
+  send the current PROBE (section 6) every 500 ms to `directed broadcast of that interface : peer
+  role's LAN port`. Never send to 255.255.255.255.
+- **Receiving.** A broadcast PROBE is handled like any PROBE: its private source must be in scope
+  (section 7.1). It is answered by unicast ACK and becomes a candidate. The handshake then
+  completes over unicast, so one side receiving the other's broadcast is enough.
+- If the peer could not bind its LAN port, our broadcast misses it. Its broadcast still reaches us,
+  if we bound ours.
 
 ### 4.3 Accepting DHT values
 
@@ -134,11 +168,9 @@ Values are the compact 6-byte `ip(4) || port(2)` entries of get_peers replies, i
 
 1. **Reporter filter.** Some DHT nodes answer every get_peers with invented values. A value is
    accepted only once DHT nodes at 2 distinct IP addresses have reported it for that id. Several
-   nodes on one IP count once.
-   Exception, under review (2026-12-21): a value whose IP equals one of our own BEP 42-observed
-   public addresses needs only 1 report. Many nodes omit stored peers whose IP equals the
-   requester's, so the same-NAT case rarely gets 2. The reviewer asked for this exception to be
-   removed, and the replacement (local LAN discovery) is pending a decision.
+   nodes on one IP count once. There is no exception: a peer behind our own NAT is found by local
+   discovery (section 4.4). Under discussion: one run accepted a spam value from 2 colluding IPs,
+   so the rule may become distinct /16s.
 2. **Scope filter for public entries** (punchable and symmetric ids). Only public unicast addresses
    are accepted (section 7.1). Loopback is allowed only in offline tests.
 3. **LAN words.** For each word *w*, take the port of any accepted entry on `peer LAN word id w`
@@ -166,8 +198,10 @@ Values are the compact 6-byte `ip(4) || port(2)` entries of get_peers replies, i
   - Otherwise: **Inconsistent** (3).
   - With fewer than 3 samples: **Unknown** (0), shown as "could not determine". It is never treated
     as EndpointIndependent in the UI. For announcing it counts as punchable, the optimistic choice.
-- Wait at most 10 s in this phase for ≥ 3 samples. The class is fixed at the end of the phase and
-  carried in every handshake message.
+- The class settles as soon as it is not Unknown, or 10 s after the first DHT node answered
+  (then it stays Unknown). Nothing waits for it. Handshake messages carry Unknown until it settles
+  and the settled class afterwards. A peer may therefore see Unknown in early messages, for
+  example over local discovery.
 - "Our observed public addresses" (section 4.3) means the IP of any sample, at any time.
 
 The NAT class is encoded as `u8`: 0 Unknown, 1 EndpointIndependent, 2 EndpointDependent,
@@ -260,7 +294,7 @@ answered nor adopted.
 ### 7.4 Both symmetric
 
 If our class is symmetric and an entry appears on the peer's **symmetric** id, a direct path is
-hopeless, because no relay exists. Wait 10 s (2 × search interval) for another path, such as a
+hopeless, because no relay exists. Wait 10 s (the symmetric grace) for another path, such as a
 punchable entry or the LAN words. If none arrives, fail with "both networks use symmetric NAT".
 
 ## 8. Hand-off to the room transport
@@ -300,6 +334,7 @@ guest LAN ids   25fb51c2e8521a47331ef5ae3665b37f533bf7cc
                 cad983e44b5fc1bdaa81e67deaf71fc503f5bd2b
 host masks      018b f8d4 7cc6
 guest masks     d6f1 f13e a748
+LAN ports       host 64396, guest 64825
 host PROBE      4544503201010001000102030405060708090a0b0c0d0e0f7fd697cc88271f37bde486cdb4e67bf8
 guest ACK       4544503201020102101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f
                 cb64e600472a959a32166dd58bb42156
@@ -313,6 +348,7 @@ host LAN 192.168.1.23:50000 -> announce ports c123 f9c3 bf96
 
 ```
 secret          fd294285bf9bf201a31749bebe7d8b5fcaedb2c5ec75db68f199bcb191ad19f6
+LAN ports       host 55008, guest 58275
 host PROBE      4544503201010001000102030405060708090a0b0c0d0e0f4011c92201263ba47c0d5cd6d23e8463
 room password   d0f1bb87764f570dc3a5c2eb58677314
 ```
@@ -351,6 +387,9 @@ Depends on the desktop and Android environment (not part of the protocol):
 - `Session` runs the poll loop on one worker thread, so the UI stays responsive. A Switch plugin can
   call the same loop from its own task.
 - The LAN address comes from a UDP `connect()` plus `getsockname()` route lookup.
+- Local discovery reads the interface list (`getifaddrs`; `GetAdaptersAddresses` on Windows) and
+  needs `SO_BROADCAST` on the room socket. A Switch port must find its own interface, netmask and
+  broadcast permission.
 - Tests only: the environment switches `EDEN_P2P_LOCAL_PORT` (fixed port) and `EDEN_P2P_NO_LAN=1`
   (same-NAT path off). `EDEN_P2P_DHT_DEBUG` prints a DHT trace that contains addresses, but only in developer builds
   compiled with `EDEN_P2P_DHT_TRACE`. Shipped builds have no trace.

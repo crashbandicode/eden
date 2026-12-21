@@ -38,6 +38,7 @@ namespace Network {
 
 constexpr u32 ConnectionTimeoutMs = 5000;
 constexpr u32 ConnectionSliceMs = 50;
+constexpr u32 InitialRoundTripMs = 50;
 
 class RoomMember::RoomMemberImpl {
 public:
@@ -644,6 +645,12 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->SetError(Error::UnknownError);
         return;
     }
+    // ENet resends an unanswered CONNECT after its round-trip estimate (500 ms by default, then doubling).
+    // In a direct connection both peers hand off at about the same moment, so the first CONNECT can arrive a
+    // few ms before the host's room has bound the punched port: start the estimate at 50 ms so it is resent
+    // after 50, 100, 200 ms... Measured RTTs replace the estimate once connected; the 5 s limit is unchanged.
+    room_member_impl->server->roundTripTime = InitialRoundTripMs;
+    room_member_impl->server->roundTripTimeVariance = 0;
 
     // Service in short slices. A single enet_host_service call with the whole timeout blocks in
     // enet_socket_wait until a datagram arrives, so a lost CONNECT is never retransmitted and the

@@ -60,6 +60,12 @@ void SessionOptions::ApplyTestEnvironment() {
     if (const char* mode = std::getenv("EDEN_P2P_MODE"); mode && std::string_view{mode} == "b0") {
         baseline_b0 = true;
     }
+    if (const char* handoff = std::getenv("EDEN_P2P_HANDOFF"); handoff && std::string_view{handoff} == "event") {
+        punch.handoff_on_complete = true;
+    }
+    if (const char* drop = std::getenv("EDEN_P2P_TEST_DROP_FINAL_ACK"); drop && std::string_view{drop} == "1") {
+        test_drop_final_ack = true;
+    }
     if (const char* dht = std::getenv("EDEN_P2P_DHT")) {
         const std::string_view name{dht};
         if (name == "jech" || name == "mainline") {
@@ -273,13 +279,25 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     punch_config.accept_loopback = options.allow_loopback;
     PunchMachine punch{handshake, punch_config};
 
+    std::uint32_t send_failures = 0;
     const auto send_all = [&](const std::vector<Outgoing>& out) {
         for (const auto& o : out) {
-            dht.SendTo(o.to, o.data);
+            if (!dht.SendTo(o.to, o.data)) {
+                ++send_failures;
+            }
         }
     };
     const auto on_datagram = [&](const Endpoint& from, std::span<const std::uint8_t> data) {
-        send_all(punch.OnDatagram(from, data, NowMs()));
+        const bool was_complete = handshake.Complete();
+        auto out = punch.OnDatagram(from, data, NowMs());
+        if (options.test_drop_final_ack && !was_complete && handshake.Complete() && !out.empty()) {
+            if (options.trace) {
+                options.trace("session test drop-final-ack n=" + std::to_string(out.size()));
+            }
+            return; // the peer must complete through a later PROBE
+        }
+        // The ACK that completes our side is sent here, on the DHT socket, before any hand-off closes it.
+        send_all(out);
     };
 
     // Our LAN endpoint: the interface the OS routes to the internet through (a route lookup, nothing sent).
@@ -561,6 +579,22 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     connection.local_nat = local_nat;
     connection.peer_nat = handshake.PeerNat();
     connection.punch_ms = punch.TimeToConnectMs();
+    connection.send_failures = send_failures;
+    if (punch_config.handoff_on_complete) {
+        if (auto frozen = handshake.Freeze()) {
+            try {
+                connection.responder = std::make_shared<DirectPathResponder>(*frozen, *peer);
+            } catch (const std::bad_alloc&) {
+                // No responder: the peer still completes unless our final ACK was lost.
+            }
+            frozen->Wipe();
+        }
+    }
+    if (options.trace) {
+        options.trace(std::string{"session handoff mode="} + (punch_config.handoff_on_complete ? "event" : "linger") +
+                      " responder=" + (connection.responder ? "1" : "0") +
+                      " send_failures=" + std::to_string(send_failures));
+    }
 
     strace("connected peer=" + dht.Tag(*peer) + " punch_ms=" + std::to_string(connection.punch_ms));
     // Free the port for Eden's room transport; the NAT mapping to the peer stays open for a while.

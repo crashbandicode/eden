@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "network/p2p/direct_path.h"
 #include "network/p2p/punch.h"
 #include "network/p2p/room_code.h"
 #include "network/p2p/types.h"
@@ -45,6 +46,9 @@ struct SessionOptions {
     /// DHT implementation: "jech" (the measured control) or "mainline" (when built in; Ruling 572).
     /// EDEN_P2P_DHT sets it.
     std::string dht_backend = "jech";
+    /// Tests only (EDEN_P2P_TEST_DROP_FINAL_ACK=1): do not send the ACK that completes our handshake, so the peer
+    /// must complete through a later PROBE (the linger, or the R576 responder after hand-off).
+    bool test_drop_final_ack = false;
     /// Bootstrap names resolve in parallel off the packet loop; a name not answered by then counts as failed.
     std::uint64_t bootstrap_dns_timeout_ms = 3'000;
 
@@ -124,6 +128,10 @@ struct Connection {
     NatClass local_nat = NatClass::Unknown;
     NatClass peer_nat = NatClass::Unknown;
     std::uint64_t punch_ms = 0;
+    /// R576 event-driven hand-off only: install on the room socket before Create/Join
+    /// (DirectPathResponder::MakeIntercept) and Retire() on admission. Null with the linger.
+    std::shared_ptr<DirectPathResponder> responder;
+    std::uint32_t send_failures = 0; ///< Handshake datagrams whose send failed (incl. the final ACK).
 };
 
 class Session {

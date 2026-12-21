@@ -15,6 +15,8 @@ add_library(network_p2p STATIC
     dht_backend.h
     dht_node.cpp
     dht_node.h
+    direct_path.cpp
+    direct_path.h
     lan.cpp
     lan.h
     nat_probe.cpp

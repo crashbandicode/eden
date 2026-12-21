@@ -123,7 +123,9 @@ void PunchMachine::CheckComplete(const Endpoint& from, std::uint64_t now_ms) {
         peer = from;
         complete_ms = now_ms;
         connect_ms = now_ms - started_ms;
-        state = State::Lingering;
+        // Event-driven hand-off (R576): connected at once; a lost final ACK is answered by the responder on the
+        // ENet socket instead of a quiet linger here. The final ACK of this datagram is still returned and sent.
+        state = config.handoff_on_complete ? State::Connected : State::Lingering;
     }
 }
 

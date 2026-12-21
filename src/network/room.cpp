@@ -26,6 +26,8 @@ module;
 #endif
 
 #include "enet/enet.h"
+#define EDEN_RAW_INTERCEPT_ENET
+#include "network/raw_intercept.h"
 
 module network;
 
@@ -51,6 +53,8 @@ public:
     /// Direct (P2P) rooms only: the transport tuples allowed in, set before Create and read-only after.
     /// Empty: anyone (ordinary rooms). A port of 0 allows any port of that address (the local creator).
     std::vector<ENetAddress> allowed_peers;
+    /// Direct (P2P) rooms only: raw hook for the punched socket, set before Create (R576).
+    RawIntercept raw_intercept;
     bool PeerAllowed(const ENetAddress& a) const {
         if (allowed_peers.empty()) {
             return true;
@@ -262,6 +266,7 @@ void Room::RoomImpl::StartLoop() {
     room_thread.emplace([&](std::stop_token stoken) {
         while (state != State::Closed) {
             ENetEvent event;
+            RawInterceptRegistry::Idle(server);
             if (enet_host_service(server, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
@@ -1066,7 +1071,13 @@ bool Room::Create(const std::string& name, const std::string& description,
     room_impl->server = enet_host_create(&address, max_connections + 1, NumChannels, 0, 0);
     if (!room_impl->server) {
         room_impl->allowed_peers.clear();
+        room_impl->raw_intercept = {};
         return false;
+    }
+    if (room_impl->raw_intercept) {
+        // Before the first service, so the punched port never drops a late handshake PROBE.
+        RawInterceptRegistry::Install(room_impl->server, std::move(room_impl->raw_intercept));
+        room_impl->raw_intercept = {};
     }
     room_impl->state = State::Open;
 
@@ -1086,6 +1097,23 @@ bool Room::Create(const std::string& name, const std::string& description,
 
 Room::State Room::GetState() const {
     return room_impl->state;
+}
+
+bool Room::SetRawIntercept(RawIntercept intercept) {
+    if (room_impl->state != State::Closed) {
+        return false;
+    }
+    room_impl->raw_intercept = std::move(intercept);
+    return true;
+}
+
+void Room::ClearRawIntercept() {
+    if (room_impl->state == State::Closed) {
+        room_impl->raw_intercept = {}; // a hook set for a Create that never happened
+    }
+    if (room_impl->server) {
+        RawInterceptRegistry::Remove(room_impl->server);
+    }
 }
 
 bool Room::SetAllowedPeers(const std::vector<std::pair<std::string, u16>>& peers) {
@@ -1146,8 +1174,11 @@ void Room::Destroy() {
     room_impl->room_thread.reset();
 
     if (room_impl->server) {
+        // The service thread has stopped: no callback can run, and no stale entry survives address reuse.
+        RawInterceptRegistry::Remove(room_impl->server);
         enet_host_destroy(room_impl->server);
     }
+    room_impl->raw_intercept = {};
     room_impl->room_information = {};
     room_impl->server = nullptr;
     {

@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// A raw-datagram hook on a room's ENet socket (direct connections, R576). ENet calls ENetHost::intercept on its
+// service thread for every received datagram before parsing it; this lets the punched port keep answering the
+// peer's late handshake PROBEs after the hand-off to ENet. Ordinary rooms never set one.
+//
+// Plain header (not part of the network module) so the p2p library can supply a responder without importing the
+// module. The registry part needs enet.h and is only for room.cpp / room_member.cpp (EDEN_RAW_INTERCEPT_ENET).
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace Network {
+
+struct RawIntercept {
+    /// Called on the ENet service thread before ENet parses the datagram (ip/port in host order). Returns true to
+    /// consume it. May point *reply / *reply_size at bytes owned by `context` to send back to the sender on the same
+    /// socket. Must not throw, block or allocate.
+    using DatagramFn = bool (*)(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                                std::size_t size, const std::uint8_t** reply, std::size_t* reply_size) noexcept;
+    /// Result of sending the reply (true when the whole datagram was sent).
+    using SentFn = void (*)(void* context, bool ok) noexcept;
+    /// Called on each service-loop pass, also without traffic, so an expiry does not depend on datagrams.
+    using IdleFn = void (*)(void* context) noexcept;
+
+    DatagramFn on_datagram = nullptr;
+    SentFn on_sent = nullptr;
+    IdleFn on_idle = nullptr;
+    std::shared_ptr<void> context; ///< Keeps the responder alive while installed.
+
+    explicit operator bool() const {
+        return on_datagram != nullptr && context != nullptr;
+    }
+};
+
+} // namespace Network
+
+#ifdef EDEN_RAW_INTERCEPT_ENET
+#include <array>
+#include <mutex>
+#include <utility>
+
+#include <enet/enet.h>
+
+namespace Network::RawInterceptRegistry {
+
+// At most a room server and a member client per process use this (plus tests): a small fixed table.
+struct Entry {
+    ENetHost* host = nullptr;
+    RawIntercept intercept;
+};
+inline std::mutex g_mutex;
+inline std::array<Entry, 8> g_entries;
+
+/// Copies the hook for `host` (no network I/O under the lock).
+inline RawIntercept Find(ENetHost* host) {
+    std::lock_guard lock{g_mutex};
+    for (const auto& e : g_entries) {
+        if (e.host == host) {
+            return e.intercept;
+        }
+    }
+    return {};
+}
+
+inline int ENET_CALLBACK Trampoline(ENetHost* host, ENetEvent* event) {
+    const RawIntercept hook = Find(host);
+    if (!hook) {
+        return 0;
+    }
+    const std::uint8_t* reply = nullptr;
+    std::size_t reply_size = 0;
+    const bool consume =
+        hook.on_datagram(hook.context.get(), ENET_NET_TO_HOST_32(host->receivedAddress.host),
+                         host->receivedAddress.port, host->receivedData, host->receivedDataLength, &reply,
+                         &reply_size);
+    if (reply != nullptr && reply_size != 0) {
+        ENetBuffer buffer;
+        buffer.data = const_cast<std::uint8_t*>(reply);
+        buffer.dataLength = reply_size;
+        const int sent = enet_socket_send(host->socket, &host->receivedAddress, &buffer, 1);
+        if (hook.on_sent) {
+            hook.on_sent(hook.context.get(), sent == static_cast<int>(reply_size));
+        }
+    }
+    if (consume && event != nullptr) {
+        event->type = ENET_EVENT_TYPE_NONE;
+    }
+    return consume ? 1 : 0;
+}
+
+/// Installs the hook on `host` before its first service. Returns false when the table is full (then nothing is
+/// installed and the room behaves as an ordinary one).
+inline bool Install(ENetHost* host, RawIntercept intercept) {
+    if (host == nullptr || !intercept) {
+        return false;
+    }
+    std::unique_lock lock{g_mutex};
+    Entry* slot = nullptr;
+    for (auto& e : g_entries) {
+        if (e.host == host) {
+            slot = &e;
+            break;
+        }
+        if (slot == nullptr && e.host == nullptr) {
+            slot = &e;
+        }
+    }
+    if (slot == nullptr) {
+        return false;
+    }
+    RawIntercept old = std::exchange(slot->intercept, std::move(intercept));
+    slot->host = host;
+    host->intercept = &Trampoline;
+    lock.unlock(); // the replaced responder is released outside the lock
+    return true;
+}
+
+/// Removes the hook for `host` (safe from any thread; a running callback keeps its own copy alive).
+inline void Remove(ENetHost* host) {
+    if (host == nullptr) {
+        return;
+    }
+    RawIntercept old;
+    {
+        std::lock_guard lock{g_mutex};
+        for (auto& e : g_entries) {
+            if (e.host == host) {
+                old = std::exchange(e.intercept, {});
+                e.host = nullptr;
+            }
+        }
+    }
+}
+
+/// Service-loop pass: lets an installed responder expire without traffic.
+inline void Idle(ENetHost* host) {
+    const RawIntercept hook = Find(host);
+    if (hook && hook.on_idle) {
+        hook.on_idle(hook.context.get());
+    }
+}
+
+} // namespace Network::RawInterceptRegistry
+#endif

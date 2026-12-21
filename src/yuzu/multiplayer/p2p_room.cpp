@@ -300,9 +300,15 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
     const auto c = *connection;
     if (c.role == P2P::Role::Host) {
         if (auto room = Network::GetRoom().lock()) {
+            // R576 event hand-off: answer the peer's late PROBEs on the punched port. The responder ends on its
+            // own lifetime (10 s, wiped on the room's service loop) or at Destroy.
+            if (c.responder) {
+                room->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+            }
             // Admit only the verified peer's punched tuple and our own local member, before the password.
             if (!room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
                 !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, nick)) {
+                room->ClearRawIntercept(); // never left pending for a later ordinary room
                 NetworkMessage::ErrorManager::ShowError(
                     NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);
                 LOG_ERROR(Network, "P2P: could not create the room on the punched port");
@@ -324,6 +330,9 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
         // From the punched port to the peer's punched endpoint. ENet retransmits its connect for several
         // seconds, which covers the moment the host takes to bind its room.
         const auto ip = DottedIp(c.peer.ip);
+        if (c.responder) {
+            member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+        }
         member->Join(nick, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
                      c.room_password);
     });

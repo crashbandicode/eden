@@ -124,6 +124,41 @@ Handshake::Outcome Handshake::OnDatagram(std::span<const std::uint8_t> data) {
     return outcome;
 }
 
+static_assert(FrozenHandshake::AckBytes == AckSize);
+
+std::optional<FrozenHandshake> Handshake::Freeze() const {
+    if (!Complete()) {
+        return std::nullopt;
+    }
+    FrozenHandshake frozen;
+    frozen.secret = secret;
+    frozen.role = role;
+    frozen.peer_nonce = *peer_nonce;
+    const auto ack = MakeAck(*peer_nonce);
+    std::copy_n(ack.begin(), AckSize, frozen.ack.begin());
+    return frozen;
+}
+
+bool FrozenHandshake::IsPeerProbe(std::span<const std::uint8_t> data) const noexcept {
+    if (data.size() != ProbeSize || !IsP2PDatagram(data) || data[4] != Version ||
+        static_cast<MessageType>(data[5]) != MessageType::Probe) {
+        return false;
+    }
+    const auto sender_role = static_cast<Role>(data[6]);
+    if (sender_role == role || (sender_role != Role::Host && sender_role != Role::Guest)) {
+        return false;
+    }
+    if (!std::equal(peer_nonce.begin(), peer_nonce.end(), data.begin() + HeaderSize)) {
+        return false; // another nonce: a stale session or a replay
+    }
+    return MacValid(secret, data);
+}
+
+void FrozenHandshake::Wipe() noexcept {
+    crypto_wipe(secret.data(), secret.size());
+    crypto_wipe(ack.data(), ack.size());
+}
+
 std::string Handshake::RoomPassword() const {
     if (!peer_nonce) {
         return {};

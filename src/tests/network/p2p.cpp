@@ -13,10 +13,12 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "network/p2p/auth.h"
 #include "network/p2p/bootstrap_dns.h"
 #include "network/p2p/dht_backend.h"
+#include "network/p2p/direct_path.h"
 #include "network/p2p/lan.h"
 #include "network/p2p/nat_probe.h"
 #include "network/p2p/punch.h"
@@ -824,6 +826,108 @@ TEST_CASE("P2P punch linger survives lost final ACKs", "[network][p2p]") {
         exchange(done + cfg.max_linger_ms, done + cfg.max_linger_ms + 200, false);
         REQUIRE(ma.GetState() == PunchMachine::State::Connected);
         REQUIRE(mb.GetState() == PunchMachine::State::Punching);
+    }
+}
+
+TEST_CASE("P2P event hand-off answers a lost final ACK from the ENet socket", "[network][p2p]") {
+    // Either side may be the one that completes first (and whose final ACK is lost).
+    const bool host_first = GENERATE(true, false);
+    const Role role_a = host_first ? Role::Host : Role::Guest;
+    const Role role_b = host_first ? Role::Guest : Role::Host;
+    const auto keys = DeriveRoomKeys("11223344", TestKdfParams);
+    Handshake ha{keys, role_a, NatClass::Unknown, MakeNonce(7)};
+    Handshake hb{keys, role_b, NatClass::Unknown, MakeNonce(8)};
+    PunchConfig cfg = SessionOptions{}.punch;
+    cfg.handoff_on_complete = true;
+    PunchMachine ma{ha, cfg};
+    PunchMachine mb{hb, cfg};
+    const Endpoint ea{Ip(81, 2, 69, 1), 40000}, eb{Ip(89, 160, 20, 2), 50000};
+    ma.AddCandidates(std::span{&eb, 1}, 0);
+    mb.AddCandidates(std::span{&ea, 1}, 0);
+
+    // A's probe reaches B; B's ACK completes A, which is Connected at once (no linger). A's final ACK is lost.
+    const auto pa = ma.Tick(0);
+    REQUIRE(pa.size() == 1);
+    const auto ack_b = mb.OnDatagram(ea, pa[0].data, 10);
+    REQUIRE(ack_b.size() == 1);
+    const auto final_ack = ma.OnDatagram(eb, ack_b[0].data, 20);
+    REQUIRE(final_ack.size() == 1); // still produced, so the session sends it before closing the socket
+    REQUIRE(ma.GetState() == PunchMachine::State::Connected);
+    REQUIRE(ha.Complete());
+    REQUIRE(mb.GetState() == PunchMachine::State::Punching);
+
+    const auto frozen = ha.Freeze();
+    REQUIRE(frozen.has_value());
+    REQUIRE(!hb.Freeze().has_value()); // B is not complete
+    auto responder = std::make_shared<DirectPathResponder>(*frozen, eb, 10'000, 3);
+    void* ctx = responder.get();
+    const auto offer = [&](const Endpoint& from, std::span<const std::uint8_t> data,
+                           std::span<const std::uint8_t>& reply) {
+        const std::uint8_t* r = nullptr;
+        std::size_t n = 0;
+        const bool consumed = DirectPathResponder::OnDatagram(ctx, from.ip, from.port, data.data(),
+                                                              data.size(), &r, &n);
+        reply = r != nullptr ? std::span<const std::uint8_t>{r, n} : std::span<const std::uint8_t>{};
+        return consumed;
+    };
+    std::span<const std::uint8_t> reply;
+
+    // Ordinary (ENet) traffic passes through untouched.
+    const std::vector<std::uint8_t> enet_like{0x80, 0x00, 0x12, 0x34, 1, 2, 3, 4, 5, 6};
+    REQUIRE(!offer(eb, enet_like, reply));
+    REQUIRE(reply.empty());
+
+    // B's next PROBE from another tuple: consumed, not answered.
+    const auto pb = mb.Tick(100);
+    REQUIRE(pb.size() == 1);
+    REQUIRE(offer(Endpoint{eb.ip, static_cast<std::uint16_t>(eb.port + 1)}, pb[0].data, reply));
+    REQUIRE(reply.empty());
+    // B's ACK (a replay of the earlier one) from the right tuple: consumed, not answered.
+    REQUIRE(offer(eb, ack_b[0].data, reply));
+    REQUIRE(reply.empty());
+    // A PROBE from a different session (other nonce): consumed, not answered.
+    Handshake stale{keys, role_b, NatClass::Unknown, MakeNonce(9)};
+    REQUIRE(offer(eb, stale.MakeProbe(), reply));
+    REQUIRE(reply.empty());
+    // A probe with a broken MAC: not answered.
+    auto forged = pb[0].data;
+    forged.back() ^= 1;
+    REQUIRE(offer(eb, forged, reply));
+    REQUIRE(reply.empty());
+
+    // B's real PROBE from the verified tuple: answered with A's ACK, which completes B.
+    REQUIRE(offer(eb, pb[0].data, reply));
+    REQUIRE(reply.size() == FrozenHandshake::AckBytes);
+    (void)mb.OnDatagram(ea, std::vector<std::uint8_t>(reply.begin(), reply.end()), 130);
+    REQUIRE(hb.Complete());
+    REQUIRE(hb.RoomPassword() == ha.RoomPassword());
+
+    // Bounded: two more replies reach the cap of 3; later probes are consumed silently.
+    REQUIRE(offer(eb, pb[0].data, reply));
+    REQUIRE(!reply.empty());
+    REQUIRE(offer(eb, pb[0].data, reply));
+    REQUIRE(!reply.empty());
+    REQUIRE(offer(eb, pb[0].data, reply));
+    REQUIRE(reply.empty());
+    const auto stats = responder->GetStats();
+    REQUIRE(stats.replies == 3);
+    REQUIRE(stats.ignored == 5);
+
+    SECTION("retired: no answer") {
+        auto r2 = std::make_shared<DirectPathResponder>(*frozen, eb);
+        ctx = r2.get();
+        r2->Retire();
+        DirectPathResponder::OnIdle(ctx);
+        REQUIRE(offer(eb, pb[0].data, reply));
+        REQUIRE(reply.empty());
+    }
+    SECTION("expired without traffic: no answer, flagged") {
+        auto r3 = std::make_shared<DirectPathResponder>(*frozen, eb, 0);
+        ctx = r3.get();
+        DirectPathResponder::OnIdle(ctx);
+        REQUIRE(r3->GetStats().expired);
+        REQUIRE(offer(eb, pb[0].data, reply));
+        REQUIRE(reply.empty());
     }
 }
 

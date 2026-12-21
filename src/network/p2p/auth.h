@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -28,6 +30,22 @@ enum class MessageType : std::uint8_t {
 
 /// True if the datagram starts with the decentralized-room magic (so it is not a DHT or ENet packet).
 bool IsP2PDatagram(std::span<const std::uint8_t> data);
+
+/// A read-only copy of a completed handshake for the responder that keeps answering on the punched port after
+/// the hand-off to ENet (R576): the secret, both roles' nonces and our final ACK. Nothing in it changes.
+struct FrozenHandshake {
+    static constexpr std::size_t AckBytes = 56;
+    Key32 secret{};
+    Role role{};
+    Nonce16 peer_nonce{};
+    std::array<std::uint8_t, AckBytes> ack{}; ///< Our ACK binding peer_nonce (what the punch sent last).
+
+    /// A MAC-valid PROBE from the other role carrying the verified peer's nonce. The NAT field may vary (the
+    /// peer's class can settle late). No allocation.
+    bool IsPeerProbe(std::span<const std::uint8_t> data) const noexcept;
+    /// Clears the secret and the ACK.
+    void Wipe() noexcept;
+};
 
 class Handshake {
 public:
@@ -64,6 +82,9 @@ public:
 
     /// Eden room password shared by the two verified peers. Valid once PeerVerified().
     std::string RoomPassword() const;
+
+    /// The read-only copy for the post-hand-off responder. Empty until Complete().
+    std::optional<FrozenHandshake> Freeze() const;
 
 private:
     std::vector<std::uint8_t> MakeAck(const Nonce16& peer) const;

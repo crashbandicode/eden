@@ -25,6 +25,8 @@ module;
 #endif
 
 #include "enet/enet.h"
+#define EDEN_RAW_INTERCEPT_ENET
+#include "network/raw_intercept.h"
 
 module network;
 
@@ -59,6 +61,8 @@ public:
 
     ENetHost* client = nullptr; ///< ENet network interface.
     ENetPeer* server = nullptr; ///< The server peer the client is connected to
+    /// Direct (P2P) joins only: raw hook for the punched client socket, installed by the next Join (R576).
+    RawIntercept raw_intercept;
 
     /// Information about the clients connected to the same room as us.
     std::atomic<u32> member_count{0};
@@ -187,6 +191,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
         while (IsConnected()) {
             std::lock_guard lock(network_mutex);
             ENetEvent event;
+            RawInterceptRegistry::Idle(client);
             if (enet_host_service(client, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
@@ -614,6 +619,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     // A nonzero client_port binds the local side (a punched port for direct connections). Recreate the
     // client when the wanted binding differs from the existing one.
     if (room_member_impl->client && room_member_impl->client->address.port != client_port) {
+        RawInterceptRegistry::Remove(room_member_impl->client);
         enet_host_destroy(room_member_impl->client);
         room_member_impl->client = nullptr;
     }
@@ -630,6 +636,12 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         }
         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
     }
+    // Direct joins: answer the peer's late handshake PROBEs on the punched port from the first service on
+    // (also when the client is reused). Ordinary joins never set a hook.
+    if (room_member_impl->raw_intercept && client_port != 0) {
+        RawInterceptRegistry::Install(room_member_impl->client, std::move(room_member_impl->raw_intercept));
+    }
+    room_member_impl->raw_intercept = {};
 
     room_member_impl->member_count = 0;
     room_member_impl->SetState(State::Joining);
@@ -641,6 +653,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         enet_host_connect(room_member_impl->client, &address, NumChannels, 0);
 
     if (!room_member_impl->server) {
+        RawInterceptRegistry::Remove(room_member_impl->client);
         room_member_impl->SetState(State::Idle);
         room_member_impl->SetError(Error::UnknownError);
         return;
@@ -681,6 +694,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         LOG_WARNING(Network, "Room connection failed: service={} event={}", net,
                     net > 0 ? static_cast<int>(event.type) : -1);
         enet_peer_disconnect(room_member_impl->server, 0);
+        RawInterceptRegistry::Remove(room_member_impl->client);
         room_member_impl->SetState(State::Idle);
         room_member_impl->SetError(Error::CouldNotConnect);
     }
@@ -814,8 +828,22 @@ void RoomMember::Unbind(CallbackHandle<T> handle) {
 void RoomMember::Leave() {
     room_member_impl->SetState(State::Idle);
     room_member_impl->loop_thread.reset();
+    // The loop has stopped: no callback can run, and no stale entry survives address reuse.
+    RawInterceptRegistry::Remove(room_member_impl->client);
+    room_member_impl->raw_intercept = {};
     enet_host_destroy(room_member_impl->client);
     room_member_impl->client = nullptr;
+}
+
+void RoomMember::SetRawIntercept(RawIntercept intercept) {
+    room_member_impl->raw_intercept = std::move(intercept);
+}
+
+void RoomMember::ClearRawIntercept() {
+    room_member_impl->raw_intercept = {}; // also a hook set for a Join that never happened
+    if (room_member_impl->client) {
+        RawInterceptRegistry::Remove(room_member_impl->client);
+    }
 }
 
 template void RoomMember::Unbind(CallbackHandle<ProxyPacket>);

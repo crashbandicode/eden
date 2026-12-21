@@ -115,9 +115,16 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
     }
     if (c.role == P2P::Role::Host) {
         auto room = Network::GetRoom().lock();
+        // R576 event hand-off: answer the peer's late PROBEs on the punched port until admission.
+        if (room && c.responder) {
+            room->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+        }
         // Admit only the verified peer's punched tuple and our own local member, before the password.
         if (!room || !room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
             !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, nickname)) {
+            if (room) {
+                room->ClearRawIntercept();
+            }
             SetStatus(gen, P2PState::Failed, "Could not create the room on the connected port.");
             return;
         }
@@ -125,6 +132,9 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
                      c.room_password);
     } else {
         const auto ip = DottedIp(c.peer.ip);
+        if (c.responder) {
+            member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+        }
         member->Join(nickname, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
                      c.room_password);
     }
@@ -143,6 +153,17 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    // Admission, failure or cancellation ends the responder (host: on the real second member only).
+    if (c.responder) {
+        c.responder->Retire();
+        if (c.role == P2P::Role::Host) {
+            if (auto room = Network::GetRoom().lock()) {
+                room->ClearRawIntercept();
+            }
+        } else {
+            member->ClearRawIntercept();
+        }
     }
     if (in_room) {
         auto& context = Context();

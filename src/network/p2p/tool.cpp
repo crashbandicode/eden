@@ -161,7 +161,8 @@ bool WaitFor(const std::function<bool()>& done, std::uint64_t timeout_ms) {
         if (NowMs() >= until) {
             return false;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // 5 ms: the timing rows measure the hand-off, so polling must not add tens of ms (R576 sweep).
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     return true;
 }
@@ -198,6 +199,9 @@ int HandOff(const P2P::Connection& c, const Args& args) {
         });
         if (c.role == P2P::Role::Host) {
             room.emplace();
+            if (c.responder) {
+                room->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+            }
             if (!room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
                 !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2)) {
                 std::printf("ROOM create failed\n");
@@ -217,6 +221,9 @@ int HandOff(const P2P::Connection& c, const Args& args) {
             for (attempts = 0; attempts < 3 && !member.IsConnected();) {
                 ++attempts;
                 TraceLine("handoff join_call attempt=" + std::to_string(attempts));
+                if (c.responder) {
+                    member.SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+                }
                 member.Join("p2p-guest", ip.c_str(), c.peer.port, c.local_port,
                             Network::NoPreferredIP, c.room_password);
                 TraceLine("handoff join_return attempt=" + std::to_string(attempts) +
@@ -231,6 +238,20 @@ int HandOff(const P2P::Connection& c, const Args& args) {
             [&] { return Admitted(member) && member.GetMemberCount() == 2; }, 60000);
         const auto members = static_cast<std::size_t>(member.GetMemberCount());
         TraceLine("handoff members=" + std::to_string(members));
+        if (c.responder) {
+            // Admission (or giving up) ends the responder; the host retires on the real second member only.
+            c.responder->Retire();
+            if (room) {
+                room->ClearRawIntercept();
+            } else {
+                member.ClearRawIntercept();
+            }
+            const auto s = c.responder->GetStats();
+            TraceLine("handoff responder replies=" + std::to_string(s.replies) +
+                      " send_failures=" + std::to_string(s.send_failures) + " consumed=" +
+                      std::to_string(s.consumed) + " ignored=" + std::to_string(s.ignored) +
+                      " expired=" + std::to_string(s.expired ? 1 : 0));
+        }
         std::printf("ROOM joined=%d members=%zu handoff_ms=%llu create_ms=%llu joined_ms=%llu "
                     "state_joined_ms=%llu attempts=%d\n",
                     joined ? 1 : 0, members,

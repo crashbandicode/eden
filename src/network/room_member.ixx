@@ -11,6 +11,8 @@ module;
 #include <string>
 #include <vector>
 
+#include "network/raw_intercept.h"
+
 export module network:member;
 
 export import :announce;
@@ -133,6 +135,14 @@ public:
 
     /// Count from the last completely decoded room update, safe outside the network thread.
     u32 GetMemberCount() const;
+
+    /**
+     * Direct (P2P) joins: a raw-datagram hook installed on the punched client socket by the next Join with a
+     * nonzero client_port, before its first service (R576). Removed by ClearRawIntercept (any thread), Leave or
+     * a failed Join. Ordinary joins never call it.
+     */
+    void SetRawIntercept(RawIntercept intercept);
+    void ClearRawIntercept();
 
     /**
      * Returns information about the members in the room we're currently connected to.

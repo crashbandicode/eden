@@ -11,6 +11,8 @@ module;
 #include <string>
 #include <vector>
 
+#include "network/raw_intercept.h"
+
 export module network:room;
 
 export import :announce;
@@ -149,6 +151,14 @@ public:
      * address. Ordinary rooms never call it and admit anyone with the password.
      */
     bool SetAllowedPeers(const std::vector<std::pair<std::string, u16>>& peers);
+
+    /**
+     * Direct (P2P) rooms: a raw-datagram hook installed on the room's socket at Create, before its first
+     * service (R576 event-driven hand-off). Must be called before Create; returns false otherwise. Removed by
+     * ClearRawIntercept (any thread) or Destroy. Ordinary rooms never call it.
+     */
+    bool SetRawIntercept(RawIntercept intercept);
+    void ClearRawIntercept();
 
     /**
      * Sets the verification GUID of the room.

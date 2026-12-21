@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef _WIN32
@@ -167,6 +168,8 @@ bool DhtNode::Open(std::uint16_t port, bool allow_loopback, std::string& error) 
     }
     static const unsigned char version[4] = {'E', 'D', 0, 1};
     dht_allow_loopback = allow_loopback ? 1 : 0;
+    // Developer diagnostics only: jech's trace (it contains addresses; keep such logs local).
+    dht_debug = std::getenv("EDEN_P2P_DHT_DEBUG") != nullptr ? stderr : nullptr;
     if (dht_init(static_cast<int>(s), -1, id, version) < 0) {
         error = "could not start the DHT";
         Close();

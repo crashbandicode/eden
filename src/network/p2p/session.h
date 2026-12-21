@@ -85,6 +85,9 @@ struct Progress {
     int dht_nodes = 0;
     int nat_samples = 0;
     int candidates = 0;
+    int peer_values = 0;        ///< Diagnostics: distinct raw DHT values on the peer's punchable id.
+    int peer_value_reports = 0; ///< Diagnostics: most DHT nodes reporting one of them.
+    int searches = 0;           ///< Diagnostics: DHT searches still running.
 };
 
 struct Connection {

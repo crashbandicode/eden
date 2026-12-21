@@ -9,12 +9,14 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "network/p2p/nat_probe.h"
@@ -59,6 +61,23 @@ public:
 
     /// Peer endpoints found for the id since the last call.
     std::vector<Endpoint> TakePeers(const Id20& id);
+
+    std::size_t RunningSearches() const {
+        return running.size();
+    }
+
+    /// Diagnostics (counts only): distinct raw values seen for `id`, and the most reporters any of them had.
+    std::pair<std::size_t, std::size_t> RawValueStats(const Id20& id) const {
+        const auto it = reports.find(id);
+        if (it == reports.end()) {
+            return {0, 0};
+        }
+        std::size_t most = 0;
+        for (const auto& [value, nodes] : it->second) {
+            most = std::max(most, nodes.size());
+        }
+        return {it->second.size(), most};
+    }
 
     /// Values count only once this many distinct DHT nodes reported them (spam filter). 1 for a tiny test DHT.
     void SetMinReporters(std::size_t n) {

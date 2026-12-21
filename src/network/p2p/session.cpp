@@ -360,6 +360,10 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         progress.dht_nodes = dht.GoodNodes();
         progress.nat_samples = static_cast<int>(dht.Nat().DistinctNodes());
         progress.peer_nat = handshake.PeerNat();
+        const auto [values, reports] = dht.RawValueStats(peer_punchable);
+        progress.peer_values = static_cast<int>(values);
+        progress.peer_value_reports = static_cast<int>(reports);
+        progress.searches = static_cast<int>(dht.RunningSearches());
         report(false);
     }
 

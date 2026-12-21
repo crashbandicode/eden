@@ -627,7 +627,12 @@ void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
                 nat.AddSample(src, *meta->ip);
                 if (tracing && !self_traced && nat.PublicEndpoint()) {
                     self_traced = true;
-                    Trace("self value=" + Tag(*nat.PublicEndpoint()) + " nat=" + ToString(nat.Classify()));
+                    // `local` is what a node that ignores implied_port would store for our announce: our public
+                    // address with the announced (local) port. Lets a trace tell such entries from spam.
+                    Trace("self value=" + Tag(*nat.PublicEndpoint()) +
+                          " local=" + Tag(Endpoint{nat.PublicEndpoint()->ip, local_port}) +
+                          " port_preserved=" + (nat.PublicEndpoint()->port == local_port ? "1" : "0") +
+                          " nat=" + ToString(nat.Classify()));
                 }
             }
             if (tracing && meta) {

@@ -310,7 +310,24 @@ int DhtNode::GoodNodes() const {
     return good;
 }
 
-std::uint32_t DhtNode::LocalAddressTowards(const Endpoint& remote) {
+int DhtNode::PingNodes(std::span<const Endpoint> nodes) {
+    if (!dht_started) {
+        return 0;
+    }
+    int pinged = 0;
+    for (const auto& node : nodes) {
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(node.ip);
+        sin.sin_port = htons(node.port);
+        if (dht_ping_node(reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) >= 0) {
+            ++pinged;
+        }
+    }
+    return pinged;
+}
+
+std::uint32_t LocalAddressTowards(const Endpoint& remote) {
     const Native s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == InvalidNative) {
         return 0;

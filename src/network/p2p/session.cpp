@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include <optional>
 #include <span>
@@ -12,6 +13,8 @@
 #include <utility>
 
 #include "network/p2p/auth.h"
+#include "network/p2p/bootstrap_dns.h"
+#include "network/p2p/dht_backend.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/lan.h"
 #include "network/p2p/os_random.h"
@@ -56,6 +59,12 @@ void SessionOptions::ApplyTestEnvironment() {
     }
     if (const char* mode = std::getenv("EDEN_P2P_MODE"); mode && std::string_view{mode} == "b0") {
         baseline_b0 = true;
+    }
+    if (const char* dht = std::getenv("EDEN_P2P_DHT")) {
+        const std::string_view name{dht};
+        if (name == "jech" || name == "mainline") {
+            dht_backend = std::string{name};
+        }
     }
 }
 
@@ -180,6 +189,10 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         return fail(role == Role::Host ? Failure::NoRandomness : Failure::InvalidCode);
     }
 
+    // Bootstrap DNS runs alongside the key derivation, never on the packet loop.
+    BootstrapResolver resolver;
+    resolver.Start(options.bootstrap_nodes, options.bootstrap_dns_timeout_ms);
+
     set_phase(Phase::DerivingKey);
     const bool b0 = options.baseline_b0;
     if (b0) {
@@ -207,9 +220,14 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     }
 
     set_phase(Phase::JoiningDht);
-    DhtNode dht;
+    std::string backend_name;
+    const std::unique_ptr<DhtBackend> dht_owned = MakeDhtBackend(options.dht_backend, backend_name);
+    if (!dht_owned) {
+        return fail(Failure::NoMemory);
+    }
+    DhtBackend& dht = *dht_owned;
     if (options.trace) {
-        DhtNode::TraceConfig config;
+        DhtBackend::TraceConfig config;
         config.sink = options.trace;
         const std::string_view tag_label = "trace tag";
         KeyedHash(keys.secret, tag_label, nullptr, 0, config.tag_key.data(), config.tag_key.size());
@@ -264,7 +282,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     };
 
     // Our LAN endpoint: the interface the OS routes to the internet through (a route lookup, nothing sent).
-    const std::uint32_t route_source = DhtNode::LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
+    const std::uint32_t route_source = LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
     std::optional<std::uint32_t> broadcast;
     std::vector<InterfaceInfo> interfaces;
     if (options.same_nat_path) {
@@ -287,7 +305,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     const std::uint64_t start = NowMs();
     strace(std::string{"start role="} + (role == Role::Host ? "host" : "guest") +
            " broadcast=" + (broadcast ? "1" : "0") + " lan_words=" + (own_lan_words ? "1" : "0") +
-           " mode=" + (b0 ? "b0" : "head") + " target_ms=" + std::to_string(target_ms) +
+           " mode=" + (b0 ? "b0" : "head") + " dht=" + backend_name + " target_ms=" + std::to_string(target_ms) +
            " kdf_ms=" + std::to_string(kdf_ms));
     auto last_state = PunchMachine::State::Waiting;
     const std::uint64_t wait_limit =
@@ -302,7 +320,6 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         punch.SetHintRetryUntil(start + wait_limit);
     }
 
-    std::size_t next_bootstrap = 0;
     int bootstrap_pinged = 0;
     std::uint64_t first_node_ms = 0;
     bool nat_settled = false;
@@ -333,10 +350,16 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         }
         const int good = dht.GoodNodes();
 
-        // DNS: one bootstrap name per pass, so a slow answer never holds up local discovery for long.
-        if (next_bootstrap < options.bootstrap_nodes.size()) {
-            bootstrap_pinged += dht.BootstrapOne(options.bootstrap_nodes[next_bootstrap++]);
-            if (next_bootstrap == options.bootstrap_nodes.size() && bootstrap_pinged == 0 && !broadcast) {
+        // Bootstrap answers as they arrive (non-blocking); each is pinged at once.
+        if (!resolver.Done()) {
+            for (const auto& answer : resolver.Take()) {
+                const int pinged = answer.ok ? dht.PingNodes(answer.addresses) : 0;
+                bootstrap_pinged += pinged;
+                strace("dns index=" + std::to_string(answer.index) + " ms=" + std::to_string(answer.ms) +
+                       (answer.ok ? " addrs=" + std::to_string(answer.addresses.size()) : std::string{" failed"}) +
+                       " pinged=" + std::to_string(pinged));
+            }
+            if (resolver.Done() && bootstrap_pinged == 0 && !broadcast) {
                 return fail(Failure::DhtUnreachable);
             }
         }

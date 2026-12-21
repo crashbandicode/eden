@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The DHT as the session sees it: one UDP socket shared by the mainline DHT, BEP 42 endpoint sampling and the
+// punching handshake. Two implementations: DhtNode (jech/dht, the measured control) and MainlineDht (the Rust
+// mainline crate behind a C ABI). Every call comes from the session thread.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "network/p2p/nat_probe.h"
+#include "network/p2p/types.h"
+
+namespace Network::P2P {
+
+class DhtBackend {
+public:
+    using DatagramHandler =
+        std::function<void(const Endpoint& from, std::span<const std::uint8_t> data)>;
+
+    virtual ~DhtBackend() = default;
+
+    /// Binds a UDP socket on all IPv4 interfaces (port 0 lets the OS choose) and starts the DHT.
+    virtual bool Open(std::uint16_t local_port, bool allow_loopback, std::string& error) = 0;
+    /// Releases the socket synchronously, so the caller can bind the same port right after.
+    virtual void Close() = 0;
+    virtual std::uint16_t LocalPort() const = 0;
+
+    /// Pings already resolved bootstrap nodes (no DNS here). Returns how many were accepted.
+    virtual int PingNodes(std::span<const Endpoint> nodes) = 0;
+
+    /// Waits up to timeout_ms for traffic and runs DHT maintenance. Datagrams that are not DHT traffic go to
+    /// the handler.
+    virtual void Poll(int timeout_ms, const DatagramHandler& handler) = 0;
+
+    /// Starts a get_peers lookup for the id; with announce, also publishes this socket on it. implied_port=false
+    /// publishes `port` (default: the socket's local port) instead of the NAT mapping. A lookup already running
+    /// for the id is not restarted.
+    virtual bool Search(const Id20& id, bool announce, bool implied_port = true, std::uint16_t port = 0) = 0;
+
+    /// Peer endpoints found for the id since the last call.
+    virtual std::vector<Endpoint> TakePeers(const Id20& id) = 0;
+
+    virtual std::size_t RunningSearches() const = 0;
+    /// Diagnostics (counts only): distinct raw values seen for `id`, and the most reporters any of them had.
+    virtual std::pair<std::size_t, std::size_t> RawValueStats(const Id20& id) const = 0;
+    /// Values count only once this many distinct DHT nodes reported them. 1 for a tiny test DHT.
+    virtual void SetMinReporters(std::size_t n) = 0;
+    virtual int GoodNodes() const = 0;
+    virtual const NatObserver& Nat() const = 0;
+
+    virtual bool SendTo(const Endpoint& to, std::span<const std::uint8_t> data) = 0;
+    /// Sends one of our handshake datagrams to a private directed broadcast address (local discovery).
+    virtual bool SendBroadcast(std::uint32_t broadcast_ip, std::uint16_t port,
+                               std::span<const std::uint8_t> data) = 0;
+
+    /// Diagnostics trace (tests only). Lines carry tags, never addresses: a tag is a 4-byte keyed hash of an
+    /// endpoint under `tag_key`, the same in both peers' processes when both use the room secret.
+    struct TraceConfig {
+        std::function<void(const std::string&)> sink;
+        Key32 tag_key{};
+        std::vector<std::pair<Id20, std::string>> labels;
+    };
+    virtual void SetTrace(TraceConfig config) = 0;
+    virtual std::string Tag(const Endpoint& endpoint) const = 0;
+};
+
+/// "jech" (default) or "mainline" (when built in). Unknown or unavailable names fall back to jech, and
+/// `chosen` says which one was made.
+std::unique_ptr<DhtBackend> MakeDhtBackend(std::string_view name, std::string& chosen);
+
+/// True when this build contains the mainline backend.
+bool MainlineDhtAvailable();
+
+} // namespace Network::P2P

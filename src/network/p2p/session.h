@@ -42,9 +42,15 @@ struct SessionOptions {
     /// keys (Argon2id), the scope filter, probing and the room hand-off are unchanged: a DHT value is only ever
     /// a hint until the authenticated handshake completes. EDEN_P2P_MODE=b0 sets it.
     bool baseline_b0 = false;
+    /// DHT implementation: "jech" (the measured control) or "mainline" (when built in; Ruling 572).
+    /// EDEN_P2P_DHT sets it.
+    std::string dht_backend = "jech";
+    /// Bootstrap names resolve in parallel off the packet loop; a name not answered by then counts as failed.
+    std::uint64_t bootstrap_dns_timeout_ms = 3'000;
 
     /// Test switches from the environment: EDEN_P2P_LOCAL_PORT (fixed UDP port, so router rules can be scoped
-    /// to one seat) and EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning).
+    /// to one seat), EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning),
+    /// EDEN_P2P_MODE=b0 and EDEN_P2P_DHT=jech|mainline.
     void ApplyTestEnvironment();
 
     // Nothing waits for anything else: local discovery starts at once, the DHT announces and looks up as soon

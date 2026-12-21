@@ -9,6 +9,10 @@ set(P2P_EXTERNALS ${PROJECT_SOURCE_DIR}/externals)
 add_library(network_p2p STATIC
     auth.cpp
     auth.h
+    bootstrap_dns.cpp
+    bootstrap_dns.h
+    dht_backend.cpp
+    dht_backend.h
     dht_node.cpp
     dht_node.h
     lan.cpp

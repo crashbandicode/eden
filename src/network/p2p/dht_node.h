@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -20,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "network/p2p/dht_backend.h"
 #include "network/p2p/nat_probe.h"
 #include "network/p2p/types.h"
 
@@ -28,49 +30,47 @@ namespace Network::P2P {
 /// The default BitTorrent bootstrap nodes ("host:port").
 std::vector<std::string> DefaultBootstrapNodes();
 
-class DhtNode {
+/// The local interface address the OS would use towards `remote` (0 when unknown). No packet is sent.
+std::uint32_t LocalAddressTowards(const Endpoint& remote);
+
+class DhtNode final : public DhtBackend {
 public:
-    using DatagramHandler =
-        std::function<void(const Endpoint& from, std::span<const std::uint8_t> data)>;
+    using DatagramHandler = DhtBackend::DatagramHandler;
+    using TraceConfig = DhtBackend::TraceConfig;
 
     DhtNode();
-    ~DhtNode();
+    ~DhtNode() override;
     DhtNode(const DhtNode&) = delete;
     DhtNode& operator=(const DhtNode&) = delete;
 
-    /// Binds a UDP socket on all IPv4 interfaces (port 0 lets the OS choose) and starts the DHT.
-    bool Open(std::uint16_t local_port, bool allow_loopback, std::string& error);
-    void Close();
+    bool Open(std::uint16_t local_port, bool allow_loopback, std::string& error) override;
+    void Close() override;
     bool IsOpen() const;
-    std::uint16_t LocalPort() const {
+    std::uint16_t LocalPort() const override {
         return local_port;
     }
 
     /// Resolves "host:port" entries (IPv4) and pings them. Returns how many addresses were pinged.
     int Bootstrap(const std::vector<std::string>& nodes);
-    /// One "host:port" entry; lets the caller keep its loop running between DNS lookups.
+    /// One "host:port" entry, resolved on the calling thread (bounded). The session uses PingNodes instead.
     int BootstrapOne(const std::string& entry);
+    int PingNodes(std::span<const Endpoint> nodes) override;
 
-    /// Waits up to timeout_ms for one datagram and runs DHT maintenance. Datagrams that are neither DHT nor
-    /// from a blocked source go to the handler.
-    void Poll(int timeout_ms, const DatagramHandler& handler);
+    void Poll(int timeout_ms, const DatagramHandler& handler) override;
+    bool Search(const Id20& id, bool announce, bool implied_port = true, std::uint16_t port = 0) override;
 
-    /// Starts a get_peers search for the id; with announce, also announces this socket on it.
-    /// implied_port=false announces `port` (default: the socket's local port) instead of the NAT mapping.
-    bool Search(const Id20& id, bool announce, bool implied_port = true, std::uint16_t port = 0);
+    /// Kept for callers of the old static member.
+    static std::uint32_t LocalAddressTowards(const Endpoint& remote) {
+        return P2P::LocalAddressTowards(remote);
+    }
 
-    /// The local interface address the OS would use towards `remote` (0 when unknown). No packet is sent.
-    static std::uint32_t LocalAddressTowards(const Endpoint& remote);
+    std::vector<Endpoint> TakePeers(const Id20& id) override;
 
-    /// Peer endpoints found for the id since the last call.
-    std::vector<Endpoint> TakePeers(const Id20& id);
-
-    std::size_t RunningSearches() const {
+    std::size_t RunningSearches() const override {
         return running.size();
     }
 
-    /// Diagnostics (counts only): distinct raw values seen for `id`, and the most reporters any of them had.
-    std::pair<std::size_t, std::size_t> RawValueStats(const Id20& id) const {
+    std::pair<std::size_t, std::size_t> RawValueStats(const Id20& id) const override {
         const auto it = reports.find(id);
         if (it == reports.end()) {
             return {0, 0};
@@ -82,30 +82,21 @@ public:
         return {it->second.size(), most};
     }
 
-    /// Values count only once this many distinct DHT nodes reported them (spam filter). 1 for a tiny test DHT.
-    void SetMinReporters(std::size_t n) {
+    void SetMinReporters(std::size_t n) override {
         min_reporters = n == 0 ? 1 : n;
     }
 
-    int GoodNodes() const;
-    const NatObserver& Nat() const {
+    int GoodNodes() const override;
+    const NatObserver& Nat() const override {
         return nat;
     }
 
-    bool SendTo(const Endpoint& to, std::span<const std::uint8_t> data);
-    /// Sends one of our handshake datagrams to a private directed broadcast address (local discovery).
-    bool SendBroadcast(std::uint32_t broadcast_ip, std::uint16_t port, std::span<const std::uint8_t> data);
+    bool SendTo(const Endpoint& to, std::span<const std::uint8_t> data) override;
+    bool SendBroadcast(std::uint32_t broadcast_ip, std::uint16_t port,
+                       std::span<const std::uint8_t> data) override;
 
-    /// Diagnostics trace (tests only). Lines carry tags, never addresses: a tag is a 4-byte keyed hash of an
-    /// endpoint under `tag_key`, the same in both peers' processes when both use the room secret. Only DHT
-    /// traffic on the labelled ids is traced one by one; everything else is counted.
-    struct TraceConfig {
-        std::function<void(const std::string&)> sink;
-        Key32 tag_key{};
-        std::vector<std::pair<Id20, std::string>> labels;
-    };
-    void SetTrace(TraceConfig config);
-    std::string Tag(const Endpoint& endpoint) const;
+    void SetTrace(TraceConfig config) override;
+    std::string Tag(const Endpoint& endpoint) const override;
 
     /// Called from the jech/dht callback.
     void OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size);

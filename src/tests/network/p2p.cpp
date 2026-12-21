@@ -15,6 +15,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "network/p2p/auth.h"
+#include "network/p2p/bootstrap_dns.h"
+#include "network/p2p/dht_backend.h"
 #include "network/p2p/lan.h"
 #include "network/p2p/nat_probe.h"
 #include "network/p2p/punch.h"
@@ -231,6 +233,47 @@ TEST_CASE("P2P SHA-1 and the B0 target", "[network][p2p]") {
     REQUIRE(hex(B0Target("01234567")) == sha("EDEN-P2P-B0-v1:01234567"));
     REQUIRE(B0Target("01234567") != B0Target("1234567"));
     REQUIRE(B0Target("01234567") != B0Target("01234568"));
+}
+
+TEST_CASE("P2P bootstrap names resolve off the loop", "[network][p2p]") {
+    BootstrapResolver resolver;
+    // Literal addresses (no network needed) and malformed entries, which fail at once.
+    const std::vector<std::string> names{"127.0.0.1:6881", "no-port", ":1", "127.0.0.2:"};
+    REQUIRE(resolver.Start(names, 5'000) == 1);
+    std::vector<BootstrapResolver::Answer> answers;
+    for (int i = 0; i < 500 && !resolver.Done(); ++i) {
+        for (auto& a : resolver.Take()) {
+            answers.push_back(std::move(a));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(resolver.Done());
+    REQUIRE(answers.size() == 4);
+    std::sort(answers.begin(), answers.end(), [](const auto& a, const auto& b) { return a.index < b.index; });
+    REQUIRE(answers[0].ok);
+    REQUIRE(answers[0].addresses.size() == 1);
+    REQUIRE(answers[0].addresses[0] == Endpoint{0x7F000001u, 6881});
+    REQUIRE(!answers[1].ok);
+    REQUIRE(!answers[2].ok);
+    REQUIRE(!answers[3].ok);
+    REQUIRE(resolver.Take().empty()); // each name is reported once
+
+    // A zero deadline settles every name on the first Take, without waiting for the helper.
+    BootstrapResolver late;
+    late.Start({"127.0.0.1:6881"}, 0);
+    const auto expired = late.Take();
+    REQUIRE(late.Done());
+    REQUIRE(expired.size() == 1);
+}
+
+TEST_CASE("P2P DHT backend selection", "[network][p2p]") {
+    std::string chosen;
+    REQUIRE(MakeDhtBackend("jech", chosen) != nullptr);
+    REQUIRE(chosen == "jech");
+    REQUIRE(MakeDhtBackend("unknown", chosen) != nullptr);
+    REQUIRE(chosen == "jech");
+    REQUIRE(MakeDhtBackend("mainline", chosen) != nullptr);
+    REQUIRE(chosen == (MainlineDhtAvailable() ? "mainline" : "jech"));
 }
 
 TEST_CASE("P2P host waits again after an unverified hint expires", "[network][p2p]") {

@@ -36,6 +36,21 @@ Endpoint FromAbi(const eden_dht_endpoint& e) {
                     static_cast<std::uint16_t>((e.port_be[0] << 8) | e.port_be[1])};
 }
 
+/// Common prefix bits of the event's node id and target (trace: how close the issuer is).
+int Cpl(const eden_dht_event& event) {
+    for (int i = 0; i < 20; ++i) {
+        const int x = event.node_id[i] ^ event.target[i];
+        if (x != 0) {
+            int bits = 0;
+            for (int b = 7; b >= 0 && !(x & (1 << b)); --b) {
+                ++bits;
+            }
+            return i * 8 + bits;
+        }
+    }
+    return 160;
+}
+
 std::uint64_t Key(const Endpoint& e) {
     return (std::uint64_t{e.ip} << 16) | e.port;
 }
@@ -117,6 +132,10 @@ void MainlineDht::Close() {
     eden_dht_stop(&handle); // synchronous: the socket is released on return
     handle = nullptr;
     trace_counts.clear();
+    acks.clear();
+    tokens.clear();
+    announces_sent.clear();
+    peer_batches.clear();
     generations.clear();
     found.clear();
     reports.clear();
@@ -297,6 +316,10 @@ bool MainlineDht::HandleEvent(const eden_dht_event& event, std::span<const Endpo
     case EDEN_DHT_PEERS:
         // Only targets of this generation; a cancelled or replaced lookup's values are dropped.
         if (const auto it = generations.find(target); it != generations.end() && it->second == event.generation) {
+            if (tracing && ++peer_batches[target] <= 6) {
+                Trace("ml peers id=" + Label(target) + " n=" + std::to_string(values.size()) + " cpl=" + std::to_string(Cpl(event)) +
+                      " reporter=" + Tag(issuer) + " ms=" + ms());
+            }
             OnPeers(target, issuer, values);
         } else {
             ++trace_counts["peers-stale"];
@@ -312,10 +335,14 @@ bool MainlineDht::HandleEvent(const eden_dht_event& event, std::span<const Endpo
     }
     case EDEN_DHT_ANNOUNCE_SENT:
         ++trace_counts["announce-sent"];
+        if (tracing && ++announces_sent[target] <= 24) {
+            Trace("ml announce id=" + Label(target) + " rank=" + std::to_string(event.detail) + " cpl=" + std::to_string(Cpl(event)) +
+                  " to=" + Tag(issuer) + " ms=" + ms());
+        }
         return false;
     case EDEN_DHT_ANNOUNCE_ACK: {
         const int n = ++acks[target];
-        if (tracing && (n == 1 || n == 2 || n == 4 || n == 8)) {
+        if (tracing && n <= 16) {
             Trace("ml ack id=" + Label(target) + " n=" + std::to_string(n) + " issuer=" + Tag(issuer) +
                   " ms=" + ms());
         }

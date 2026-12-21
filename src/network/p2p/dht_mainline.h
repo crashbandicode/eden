@@ -109,6 +109,8 @@ private:
     std::map<std::string, int> trace_counts;
     std::map<Id20, int> acks;          ///< ANNOUNCE_ACK per id
     std::map<Id20, int> tokens;        ///< TOKEN per id
+    std::map<Id20, int> announces_sent; ///< ANNOUNCE_SENT per id (trace bound)
+    std::map<Id20, int> peer_batches;   ///< PEERS events per id (trace bound)
     std::uint32_t last_dropped = 0;
     std::uint32_t last_dropped_raw = 0;
     std::uint32_t last_send_failures = 0;

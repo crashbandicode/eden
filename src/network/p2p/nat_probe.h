@@ -39,6 +39,7 @@ struct KrpcDetail {
     std::optional<Id20> info_hash;    ///< "a"."info_hash" of a query.
     std::vector<Endpoint> values;     ///< "r"."values" (6-byte entries only).
     bool has_nodes = false;           ///< "r"."nodes" present.
+    int token_size = -1;              ///< Length of "r"."token" (or "a"."token"); -1 if absent. Never its bytes.
 };
 std::optional<KrpcDetail> ParseKrpcDetail(std::span<const std::uint8_t> message);
 

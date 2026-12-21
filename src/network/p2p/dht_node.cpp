@@ -294,13 +294,25 @@ bool DhtNode::Search(const Id20& id, bool announce, bool implied_port, std::uint
     // dht_search on a running search resets every node's state, so restarting a lookup before it ends
     // keeps it from ever reaching the closest nodes. Start again only after SEARCH_DONE (or a stall).
     const auto now = NowMs();
-    if (const auto it = running.find(id); it != running.end() && now < it->second + SearchStallMs) {
+    const int label = tracing ? LabelOf(id) : -1;
+    const auto it = running.find(id);
+    if (it != running.end() && now < it->second + SearchStallMs) {
+        if (label >= 0) {
+            ++trace_counts["search skip-running " + trace.labels[label].second];
+        }
         return true;
     }
+    const bool stall = it != running.end();
     dht_announce_implied_port = implied_port ? 1 : 0;
     const std::uint16_t announce_port = port != 0 ? port : local_port;
+    in_dht_search = true;
     const int rc = dht_search(id.data(), announce ? announce_port : 0, AF_INET, DhtCallback, this);
+    in_dht_search = false;
     dht_announce_implied_port = 1;
+    if (label >= 0) {
+        Trace("search id=" + trace.labels[label].second + " announce=" + (announce ? "1" : "0") +
+              (stall ? " stall-restart" : "") + " rc=" + std::to_string(rc));
+    }
     if (rc >= 0) {
         running[id] = now;
     }
@@ -310,6 +322,13 @@ bool DhtNode::Search(const Id20& id, bool announce, bool implied_port, std::uint
 void DhtNode::OnSearchDone(const std::uint8_t* info_hash) {
     Id20 id;
     std::memcpy(id.data(), info_hash, id.size());
+    if (tracing) {
+        if (const int label = LabelOf(id); label >= 0) {
+            // "sync": SEARCH_DONE inside dht_search, before Search() records the id as running.
+            Trace("done id=" + trace.labels[label].second + (in_dht_search ? " sync" : "") +
+                  (running.contains(id) ? "" : " not-running"));
+        }
+    }
     running.erase(id);
 }
 
@@ -363,7 +382,8 @@ void DhtNode::OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data) 
             kind = detail->query == "get_peers" ? 1 : detail->query == "announce_peer" ? 2 : 0;
             label = detail->info_hash ? LabelOf(*detail->info_hash) : -1;
             if (label >= 0 && kind != 0) {
-                Trace("q " + detail->query + " id=" + trace.labels[label].second + " node=" + Tag(to));
+                Trace("q " + detail->query + " id=" + trace.labels[label].second + " node=" + Tag(to) +
+                      (kind == 2 ? std::string{" token="} + TokenClass(detail->token_size) : std::string{}));
             } else if (meta->type == 'q') {
                 ++trace_counts["tx " + (detail->query.empty() ? std::string{"?"} : detail->query)];
             }
@@ -397,6 +417,11 @@ std::optional<DhtNode::Query> DhtNode::MatchQuery(const Endpoint& from, const Kr
     const Query q = *it;
     outstanding.erase(it);
     return q;
+}
+
+const char* DhtNode::TokenClass(int size) {
+    // jech/dht keeps tokens of at most 40 bytes (longer ones are dropped and the node is never announced to).
+    return size < 0 ? "none" : size == 0 ? "empty" : size <= 40 ? "ok" : "long";
 }
 
 void DhtNode::SetTrace(TraceConfig config) {
@@ -573,7 +598,8 @@ void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
                         }
                         Trace(std::string{"r get_peers id="} + label + " node=" + Tag(src) +
                               " values=" + std::to_string(detail->values.size()) +
-                              (tags.empty() ? "" : " vtags=" + tags) + " nodes=" + (detail->has_nodes ? "1" : "0"));
+                              (tags.empty() ? "" : " vtags=" + tags) + " nodes=" + (detail->has_nodes ? "1" : "0") +
+                              " token=" + TokenClass(detail->token_size));
                     } else {
                         Trace(std::string{"r "} + name + " id=" + label + " node=" + Tag(src));
                     }

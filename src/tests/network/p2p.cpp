@@ -272,7 +272,8 @@ TEST_CASE("P2P BEP 42 ip field", "[network][p2p]") {
         REQUIRE((*q->info_hash)[19] == 'T');
 
         // values: two 6-byte compact entries (203.0.113.7:40000 = cb 00 71 07 9c 40; 10.0.0.1:513 = 0a 00 00 01 02 01).
-        std::string r = "d1:rd2:id20:abcdefghij01234567895:nodes0:6:valuesl6:";
+        REQUIRE(q->token_size == -1);
+        std::string r = "d1:rd2:id20:abcdefghij01234567895:nodes0:5:token3:xyz6:valuesl6:";
         r += std::string{"\xcb\x00\x71\x07\x9c\x40", 6};
         r += "6:";
         r += std::string{"\x0a\x00\x00\x01\x02\x01", 6};
@@ -281,6 +282,7 @@ TEST_CASE("P2P BEP 42 ip field", "[network][p2p]") {
         REQUIRE(resp.has_value());
         REQUIRE(resp->meta.type == 'r');
         REQUIRE(resp->has_nodes);
+        REQUIRE(resp->token_size == 3);
         REQUIRE(resp->values.size() == 2);
         REQUIRE(resp->values[0] == Endpoint{Ip(203, 0, 113, 7), 40000});
         REQUIRE(resp->values[1] == Endpoint{Ip(10, 0, 0, 1), 513});

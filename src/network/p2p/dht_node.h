@@ -131,10 +131,12 @@ private:
     std::optional<Query> MatchQuery(const Endpoint& from, const KrpcMeta& meta);
     void Trace(const std::string& line) const;
     int LabelOf(const Id20& id) const;
+    static const char* TokenClass(int size);
     TraceConfig trace;
     bool tracing = false;
     std::int64_t next_table_trace_ms = 0;
     bool self_traced = false;
+    bool in_dht_search = false; ///< Trace: SEARCH_DONE delivered synchronously from dht_search.
     std::map<std::string, int> trace_counts; ///< Untraced traffic, summarised on Close.
     std::set<std::uint64_t> edp2_seen;       ///< First EDP2 datagram per direction+endpoint.
     // Bounded memory. Values arrive only for our own searches (at most 9 ids).

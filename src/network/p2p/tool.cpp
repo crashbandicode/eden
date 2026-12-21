@@ -172,6 +172,18 @@ int HandOff(const P2P::Connection& c, const Args& args) {
     {
         std::optional<Network::Room> room;
         Network::RoomMember member;
+        // Membership is Joined/Moderator, not IsConnected() (which includes Joining).
+        std::atomic<std::uint64_t> first_joined_ms{0};
+        const auto state_handle = member.BindOnStateChanged([&](const Network::RoomMember::State& s) {
+            TraceLine(std::string{"handoff state="} + Network::GetStateStr(s));
+            if ((s == Network::RoomMember::State::Joined || s == Network::RoomMember::State::Moderator) &&
+                first_joined_ms == 0) {
+                first_joined_ms = NowMs() - t0;
+            }
+        });
+        const auto error_handle = member.BindOnError([](const Network::RoomMember::Error& e) {
+            TraceLine(std::string{"handoff error="} + Network::GetErrorStr(e));
+        });
         if (c.role == P2P::Role::Host) {
             room.emplace();
             if (!room->Create("Direct connection", "", "", c.local_port, c.room_password, 2)) {
@@ -205,16 +217,20 @@ int HandOff(const P2P::Connection& c, const Args& args) {
         const bool both = joined && WaitFor([&] { return member.GetMemberInformation().size() >= 2; },
                                             60000);
         TraceLine("handoff members=" + std::to_string(member.GetMemberInformation().size()));
-        std::printf("ROOM joined=%d members=%zu handoff_ms=%llu create_ms=%llu joined_ms=%llu attempts=%d\n",
+        std::printf("ROOM joined=%d members=%zu handoff_ms=%llu create_ms=%llu joined_ms=%llu "
+                    "state_joined_ms=%llu attempts=%d\n",
                     joined ? 1 : 0, member.GetMemberInformation().size(),
                     static_cast<unsigned long long>(NowMs() - t0),
                     static_cast<unsigned long long>(created_ms),
-                    static_cast<unsigned long long>(joined_ms), attempts);
+                    static_cast<unsigned long long>(joined_ms),
+                    static_cast<unsigned long long>(first_joined_ms.load()), attempts);
         std::fflush(stdout);
         rc = both ? 0 : 5;
         if (both && args.hold > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(args.hold));
         }
+        member.Unbind(state_handle);
+        member.Unbind(error_handle);
         member.Leave();
         if (room) {
             room->Destroy();

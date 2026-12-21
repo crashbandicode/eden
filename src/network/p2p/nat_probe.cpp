@@ -193,6 +193,14 @@ std::optional<KrpcDetail> ParseKrpcDetail(std::span<const std::uint8_t> message)
                     }
                     continue;
                 }
+                if (iname == "token" && reader.Peek() >= '0' && reader.Peek() <= '9') {
+                    const auto v = reader.String();
+                    if (!v) {
+                        return std::nullopt;
+                    }
+                    out.token_size = static_cast<int>(v->size());
+                    continue;
+                }
                 if (iname == "nodes") {
                     out.has_nodes = true;
                 }

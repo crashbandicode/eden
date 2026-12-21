@@ -6,6 +6,7 @@
 module;
 
 #include <atomic>
+#include <chrono>
 #include <list>
 #include <mutex>
 #include <set>
@@ -15,6 +16,7 @@ module;
 #include <optional>
 
 #include "common/assert.h"
+#include "common/logging.h"
 
 // broken GCC workaround(?)
 #if defined(__MINGW32__) && defined(ARCHITECTURE_x86_64)
@@ -34,6 +36,7 @@ import common.types;
 namespace Network {
 
 constexpr u32 ConnectionTimeoutMs = 5000;
+constexpr u32 ConnectionSliceMs = 50;
 
 class RoomMember::RoomMemberImpl {
 public:
@@ -633,14 +636,25 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         return;
     }
 
+    // Service in short slices. A single enet_host_service call with the whole timeout blocks in
+    // enet_socket_wait until a datagram arrives, so a lost CONNECT is never retransmitted and the
+    // join fails after the full timeout. Short slices let ENet resend it (500 ms, then doubling).
     ENetEvent event{};
-    int net = enet_host_service(room_member_impl->client, &event, ConnectionTimeoutMs);
+    int net = 0;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(ConnectionTimeoutMs);
+    while (net == 0 && std::chrono::steady_clock::now() < deadline) {
+        event = {};
+        net = enet_host_service(room_member_impl->client, &event, ConnectionSliceMs);
+    }
     if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
         room_member_impl->nickname = nick;
         room_member_impl->StartLoop();
         room_member_impl->SendJoinRequest(nick, preferred_fake_ip, password, token);
         SendGameInfo(room_member_impl->current_game_info);
     } else {
+        LOG_WARNING(Network, "Room connection failed: service={} event={}", net,
+                    net > 0 ? static_cast<int>(event.type) : -1);
         enet_peer_disconnect(room_member_impl->server, 0);
         room_member_impl->SetState(State::Idle);
         room_member_impl->SetError(Error::CouldNotConnect);

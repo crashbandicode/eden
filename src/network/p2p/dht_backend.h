@@ -29,6 +29,15 @@ public:
 
     virtual ~DhtBackend() = default;
 
+    /// Before Open: whether handshake datagrams may go to private, loopback and broadcast addresses (the
+    /// same-NAT path and offline tests). Public DHT traffic is unaffected.
+    virtual void SetLanMode(bool /*lan*/) {}
+    /// Lookups and announces may start now. jech needs one answering node first; the mainline adapter takes
+    /// them at once and starts each traversal as soon as a bootstrap contact arrives.
+    virtual bool SearchReady() const {
+        return GoodNodes() > 0;
+    }
+
     /// Binds a UDP socket on all IPv4 interfaces (port 0 lets the OS choose) and starts the DHT.
     virtual bool Open(std::uint16_t local_port, bool allow_loopback, std::string& error) = 0;
     /// Releases the socket synchronously, so the caller can bind the same port right after.

@@ -254,6 +254,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     const Role peer_role = Other(role);
     const std::uint16_t preferred_port =
         options.local_port != 0 ? options.local_port : (options.same_nat_path ? keys.LanPortFor(role) : 0);
+    dht.SetLanMode(options.same_nat_path);
     bool opened = dht.Open(preferred_port, options.allow_loopback, error);
     if (!opened && !error.starts_with("another") && options.local_port == 0 && preferred_port != 0) {
         opened = dht.Open(0, options.allow_loopback, error);
@@ -388,14 +389,15 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         }
         // Keep announcing and searching while punching: another path (a same-LAN hint, the peer's other
         // entry) may arrive after the first candidate.
-        if (discovering && good > 0 && b0) {
+        const bool search_ready = dht.SearchReady();
+        if (discovering && search_ready && b0) {
             // B0: ONE traversal of the one target, announcing (implied_port) and collecting values. Search()
             // never restarts a running lookup, so this only starts the next one after the last has finished.
             if (now >= next_search) {
                 dht.Search(b0_target, true);
                 next_search = now + options.search_interval_ms;
             }
-        } else if (discovering && good > 0) {
+        } else if (discovering && search_ready) {
             if (now >= next_announce || announced_kind != own_kind) {
                 // Announcing (with implied_port) publishes the NAT mapping of this very socket. The LAN words
                 // publish the masked LAN endpoint, for a peer behind the same NAT.

@@ -50,7 +50,8 @@ public:
     void Poll(int timeout_ms, const DatagramHandler& handler);
 
     /// Starts a get_peers search for the id; with announce, also announces this socket on it.
-    bool Search(const Id20& id, bool announce);
+    /// implied_port=false announces the socket's local port instead of the NAT mapping (same-LAN hint).
+    bool Search(const Id20& id, bool announce, bool implied_port = true);
 
     /// Peer endpoints found for the id since the last call.
     std::vector<Endpoint> TakePeers(const Id20& id);

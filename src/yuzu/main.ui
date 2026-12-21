@@ -177,6 +177,7 @@
     <addaction name="action_View_Lobby"/>
     <addaction name="action_Start_Room"/>
     <addaction name="action_Connect_To_Room"/>
+    <addaction name="action_P2P_Room"/>
     <addaction name="separator"/>
     <addaction name="action_Show_Room"/>
     <addaction name="action_Leave_Room"/>
@@ -381,6 +382,11 @@
   <action name="action_Connect_To_Room">
    <property name="text">
     <string>&amp;Direct Connect to Room</string>
+   </property>
+  </action>
+  <action name="action_P2P_Room">
+   <property name="text">
+    <string>Direct Connection (&amp;P2P)...</string>
    </property>
   </action>
   <action name="action_Show_Room">

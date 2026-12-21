@@ -237,6 +237,8 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     const Role peer_role = Other(role);
     const Id20& peer_punchable = keys.IdFor(peer_role, AnnounceKind::Punchable);
     const Id20& peer_symmetric = keys.IdFor(peer_role, AnnounceKind::Symmetric);
+    const Id20& own_lan_id = keys.LanIdFor(role);
+    const Id20& peer_lan_id = keys.LanIdFor(peer_role);
     const bool local_hopeless = KindFor(local_nat) == AnnounceKind::Symmetric;
 
     const std::uint64_t wait_start = NowMs();
@@ -245,6 +247,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     std::uint64_t next_announce = 0;
     std::uint64_t next_search = 0;
     bool found_symmetric_peer = false;
+    std::uint64_t symmetric_found_ms = 0;
 
     while (true) {
         if (cancelled) {
@@ -266,13 +269,16 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                 return fail(role == Role::Host ? Failure::CodeExpired : Failure::CodeNotFound);
             }
             if (now >= next_announce) {
-                // Announcing (with implied_port) publishes the NAT mapping of this very socket.
+                // Announcing (with implied_port) publishes the NAT mapping of this very socket. The LAN
+                // hint publishes its local port, for a peer behind the same NAT.
                 dht.Search(own_id, true);
+                dht.Search(own_lan_id, true, false);
                 next_announce = now + options.announce_interval_ms;
             }
             if (now >= next_search) {
                 dht.Search(peer_punchable, false);
                 dht.Search(peer_symmetric, false);
+                dht.Search(peer_lan_id, false);
                 next_search = now + options.search_interval_ms;
             }
         } else if (progress.phase == Phase::WaitingForPeer) {
@@ -282,13 +288,28 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         auto punchable = dht.TakePeers(peer_punchable);
         auto symmetric = dht.TakePeers(peer_symmetric);
         if (!symmetric.empty() && local_hopeless) {
-            // Two symmetric NATs cannot be punched; refuse at once unless another path shows up.
-            found_symmetric_peer = true;
+            // Two symmetric NATs cannot be punched. Refuse soon, unless another path (a punchable entry or a
+            // same-LAN hint) shows up within a few seconds.
+            if (!found_symmetric_peer) {
+                found_symmetric_peer = true;
+                symmetric_found_ms = now;
+            }
             symmetric.clear();
-            if (punchable.empty() && punch.GetState() == PunchMachine::State::Waiting) {
-                return fail(Failure::BothSymmetric);
+        }
+        if (found_symmetric_peer && punch.GetState() == PunchMachine::State::Waiting &&
+            now >= symmetric_found_ms + options.search_interval_ms * 2) {
+            return fail(Failure::BothSymmetric);
+        }
+        // Same public address as ours: the peer shares our NAT. Without hairpinning its public endpoint is
+        // unreachable from here, so probe its local port by LAN broadcast; the reply's source is its LAN
+        // address, which the punch machine then adopts.
+        std::vector<Endpoint> lan;
+        for (const auto& hint : dht.TakePeers(peer_lan_id)) {
+            if (dht.Nat().SawPublicIp(hint.ip)) {
+                lan.push_back(Endpoint{0xFFFFFFFFu, hint.port});
             }
         }
+        punch.AddCandidates(lan, now);
         punch.AddCandidates(punchable, now);
         punch.AddCandidates(symmetric, now);
         progress.candidates = static_cast<int>(punch.Candidates().size());

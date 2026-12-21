@@ -38,6 +38,7 @@ dht_callback_t(void *closure, int event,
 extern FILE *dht_debug;
 /* Eden: accept 127.0.0.0/8 node addresses (tests only; default 0). */
 extern int dht_allow_loopback;
+extern int dht_announce_implied_port;
 
 int dht_init(int s, int s6, const unsigned char *id, const unsigned char *v);
 int dht_insert_node(const unsigned char *id, struct sockaddr *sa, int salen);

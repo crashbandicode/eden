@@ -35,6 +35,15 @@ public:
 
     /// The agreed public endpoint (endpoint-independent mapping only).
     std::optional<Endpoint> PublicEndpoint(std::size_t min_nodes = 3) const;
+    /// True when any node reported this address for us (the peer is behind the same NAT).
+    bool SawPublicIp(std::uint32_t ip) const {
+        for (const auto& s : samples) {
+            if (s.observed.ip == ip) {
+                return true;
+            }
+        }
+        return false;
+    }
 
 private:
     struct Sample {

@@ -170,6 +170,7 @@ struct search {
     time_t step_time;           /* the time of the last search_step */
     unsigned char id[20];
     unsigned short port;        /* 0 for pure searches */
+    int implied_port;           /* Eden: announce with implied_port (BEP 5) */
     int done;
     struct search_node nodes[SEARCH_NODES];
     int numnodes;
@@ -247,6 +248,7 @@ static int send_get_peers(const struct sockaddr *sa, int salen,
 static int send_announce_peer(const struct sockaddr *sa, int salen,
                               unsigned char *tid, int tid_len,
                               unsigned char *infohas, unsigned short port,
+                              int implied_port,
                               unsigned char *token, int token_len, int confirm);
 static int send_peer_announced(const struct sockaddr *sa, int salen,
                                unsigned char *tid, int tid_len);
@@ -305,6 +307,8 @@ static const unsigned char v4prefix[16] = {
 
 /* Eden: tests may set this to accept 127.0.0.0/8 nodes (local two-process DHT). */
 int dht_allow_loopback = 0;
+/* Eden: implied_port for searches started from now on (1: the NAT mapping, 0: the given port). */
+int dht_announce_implied_port = 1;
 
 static int dht_socket = -1;
 static int dht_socket6 = -1;
@@ -1230,6 +1234,7 @@ search_step(struct search *sr, dht_callback_t *callback, void *closure)
                     send_announce_peer((struct sockaddr*)&n->ss,
                                        sizeof(struct sockaddr_storage),
                                        tid, 4, sr->id, sr->port,
+                                       sr->implied_port,
                                        n->token, n->token_len,
                                        n->reply_time >= now.tv_sec - 15);
                     n->pinged++;
@@ -1406,6 +1411,7 @@ dht_search(const unsigned char *id, int port, int af,
     }
 
     sr->port = port;
+    sr->implied_port = dht_announce_implied_port;
 
     insert_search_bucket(b, sr);
 
@@ -2791,6 +2797,7 @@ int
 send_announce_peer(const struct sockaddr *sa, int salen,
                    unsigned char *tid, int tid_len,
                    unsigned char *infohash, unsigned short port,
+                   int implied_port,
                    unsigned char *token, int token_len, int confirm)
 {
     char buf[512];
@@ -2798,8 +2805,9 @@ send_announce_peer(const struct sockaddr *sa, int salen,
 
     rc = snprintf(buf + i, 512 - i, "d1:ad2:id20:"); INC(i, rc, 512);
     COPY(buf, i, myid, 20, 512);
-    /* Eden: ask the node to record the source port it sees (the NAT mapping), BEP 5 implied_port. */
-    rc = snprintf(buf + i, 512 - i, "12:implied_porti1e9:info_hash20:"); INC(i, rc, 512);
+    /* Eden: with implied_port the node records the source port it sees (the NAT mapping), BEP 5. */
+    rc = snprintf(buf + i, 512 - i, "12:implied_porti%de9:info_hash20:", implied_port ? 1 : 0);
+    INC(i, rc, 512);
     COPY(buf, i, infohash, 20, 512);
     rc = snprintf(buf + i, 512 - i, "4:porti%ue5:token%d:", (unsigned)port,
                   token_len);

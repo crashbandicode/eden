@@ -149,6 +149,9 @@ bool DhtNode::Open(std::uint16_t port, bool allow_loopback, std::string& error) 
         g_active = nullptr;
         return false;
     }
+    // Same-LAN path: authenticated probes to the peer's local port by LAN broadcast.
+    const int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on));
     SocketLen len = sizeof(sin);
     getsockname(s, reinterpret_cast<sockaddr*>(&sin), &len);
     local_port = ntohs(sin.sin_port);
@@ -221,11 +224,14 @@ int DhtNode::GoodNodes() const {
     return good;
 }
 
-bool DhtNode::Search(const Id20& id, bool announce) {
+bool DhtNode::Search(const Id20& id, bool announce, bool implied_port) {
     if (!dht_started) {
         return false;
     }
-    return dht_search(id.data(), announce ? local_port : 0, AF_INET, DhtCallback, this) >= 0;
+    dht_announce_implied_port = implied_port ? 1 : 0;
+    const int rc = dht_search(id.data(), announce ? local_port : 0, AF_INET, DhtCallback, this);
+    dht_announce_implied_port = 1;
+    return rc >= 0;
 }
 
 void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size) {

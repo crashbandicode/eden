@@ -15,6 +15,7 @@ class Lobby;
 class HostRoomWindow;
 class ClientRoomWindow;
 class DirectConnectWindow;
+class P2PRoomWindow;
 class ClickableLabel;
 
 namespace Core {
@@ -77,6 +78,7 @@ public slots:
     bool OnCloseRoom();
     void OnOpenNetworkRoom();
     void OnDirectConnectToRoom();
+    void OnP2PRoom();
     void OnAnnounceFailed(const WebService::WebResult&);
     void OnSaveConfig();
     void UpdateThemedIcons();
@@ -94,6 +96,7 @@ private:
     HostRoomWindow* host_room = nullptr;
     ClientRoomWindow* client_room = nullptr;
     DirectConnectWindow* direct_connect = nullptr;
+    P2PRoomWindow* p2p_room = nullptr;
     ClickableLabel* status_icon = nullptr;
     ClickableLabel* status_text = nullptr;
     GameListModel* game_list_model = nullptr;

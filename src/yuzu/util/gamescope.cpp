@@ -284,6 +284,7 @@ private:
         static constexpr const char* small[] = {
             "QMessageBox",       "QInputDialog",          "AboutDialog",
             "DataDialog",        "DirectConnectWindow",   "HostRoomWindow",
+            "P2PRoomWindow",
             "RyujinxDialog",     "LimitableInputDialog",  "SetPlayTimeDialog",
             "SequenceDialog",    "NewUserDialog",         "ConfigureProfileManagerDeleteDialog",
             "MigrationDialog",   "CalibrationConfigurationDialog",

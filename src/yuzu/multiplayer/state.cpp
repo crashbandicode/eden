@@ -14,6 +14,7 @@
 #include "yuzu/game/game_list.h"
 #include "yuzu/multiplayer/client_room.h"
 #include "yuzu/multiplayer/direct_connect.h"
+#include "yuzu/multiplayer/p2p_room.h"
 #include "yuzu/multiplayer/host_room.h"
 #include "yuzu/multiplayer/lobby.h"
 #include "yuzu/multiplayer/message.h"
@@ -87,6 +88,9 @@ void MultiplayerState::Close() {
     }
     if (direct_connect) {
         direct_connect->close();
+    }
+    if (p2p_room) {
+        p2p_room->close();
     }
     if (client_room) {
         client_room->close();
@@ -327,6 +331,14 @@ void MultiplayerState::OnDirectConnectToRoom() {
                 &MultiplayerState::OnSaveConfig);
     }
     BringWidgetToFront(direct_connect);
+}
+
+void MultiplayerState::OnP2PRoom() {
+    if (p2p_room == nullptr) {
+        p2p_room = new P2PRoomWindow(this);
+        connect(p2p_room, &P2PRoomWindow::SaveConfig, this, &MultiplayerState::OnSaveConfig);
+    }
+    BringWidgetToFront(p2p_room);
 }
 
 bool MultiplayerState::IsHostingPublicRoom() const {

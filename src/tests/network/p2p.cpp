@@ -89,8 +89,10 @@ TEST_CASE("P2P code to key derivation", "[network][p2p]") {
         REQUIRE(a1.host_ids[0] != b.host_ids[0]);
     }
     SECTION("the four DHT ids are distinct and do not reveal the secret") {
-        const std::set<Id20> ids{a1.host_ids[0], a1.host_ids[1], a1.guest_ids[0], a1.guest_ids[1]};
-        REQUIRE(ids.size() == 4);
+        const std::set<Id20> ids{a1.host_ids[0], a1.host_ids[1], a1.guest_ids[0], a1.guest_ids[1],
+                                 a1.lan_ids[0],  a1.lan_ids[1]};
+        REQUIRE(ids.size() == 6);
+        REQUIRE(a1.LanIdFor(Role::Guest) == a1.lan_ids[1]);
         for (const auto& id : ids) {
             REQUIRE(std::memcmp(id.data(), a1.secret.data(), id.size()) != 0);
         }

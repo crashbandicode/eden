@@ -93,6 +93,8 @@ RoomKeys DeriveRoomKeys(std::string_view code, const KdfParams& params) {
         KeyedHash(keys.secret, Labels[0][kind], nullptr, 0, keys.host_ids[kind].data(), 20);
         KeyedHash(keys.secret, Labels[1][kind], nullptr, 0, keys.guest_ids[kind].data(), 20);
     }
+    KeyedHash(keys.secret, "dht host lan port", nullptr, 0, keys.lan_ids[0].data(), 20);
+    KeyedHash(keys.secret, "dht guest lan port", nullptr, 0, keys.lan_ids[1].data(), 20);
     return keys;
 }
 

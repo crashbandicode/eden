@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <memory>
+#include <optional>
+
+#include <QDialog>
+
+#include "network/p2p/session.h"
+#include "yuzu/multiplayer/validation.h"
+
+class QLabel;
+class QLineEdit;
+class QPushButton;
+
+/// Create or join a decentralized two-player room by eight-digit code (DHT rendezvous + UDP hole punching).
+/// On success the ordinary room transport takes over: the creator hosts a two-member room on the punched
+/// port and both sides join it, so the rest of the multiplayer UI works unchanged.
+class P2PRoomWindow : public QDialog {
+    Q_OBJECT
+
+public:
+    explicit P2PRoomWindow(QWidget* parent = nullptr);
+    ~P2PRoomWindow() override;
+
+signals:
+    void SaveConfig();
+
+private:
+    void StartHost();
+    void StartJoin();
+    void CancelSession();
+    void SetBusy(bool busy);
+    void OnProgress(const Network::P2P::Progress& progress);
+    void OnDone(std::optional<Network::P2P::Connection> connection, Network::P2P::Failure failure);
+    bool PrepareMember();
+    static Network::P2P::SessionOptions Options();
+    void reject() override;
+
+    Validation validation;
+    QLineEdit* nickname = nullptr;
+    QLineEdit* code_input = nullptr;
+    QLabel* code_label = nullptr;
+    QLabel* status = nullptr;
+    QPushButton* create_button = nullptr;
+    QPushButton* join_button = nullptr;
+    QPushButton* cancel_button = nullptr;
+    std::unique_ptr<Network::P2P::Session> session;
+};

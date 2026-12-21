@@ -47,6 +47,12 @@ struct RoomKeys {
     Id20 host_ids[2]{};  ///< DHT infohashes the host announces on, by AnnounceKind.
     Id20 guest_ids[2]{}; ///< DHT infohashes the guest announces on, by AnnounceKind.
 
+    /// Announced without implied_port: the entry holds the public address and the socket's *local* port, for
+    /// peers behind the same NAT (LAN broadcast to that port, no hairpinning needed). By Role.
+    Id20 lan_ids[2]{};
+    const Id20& LanIdFor(Role role) const {
+        return lan_ids[static_cast<int>(role)];
+    }
     const Id20& IdFor(Role role, AnnounceKind kind) const {
         return role == Role::Host ? host_ids[static_cast<int>(kind)]
                                   : guest_ids[static_cast<int>(kind)];

@@ -7647,6 +7647,8 @@ void MainWindow::ConnectMenuEvents() {
             &MultiplayerState::OnCloseRoom);
     connect(ui->action_Connect_To_Room, &QAction::triggered, multiplayer_state,
             &MultiplayerState::OnDirectConnectToRoom);
+    connect(ui->action_P2P_Room, &QAction::triggered, multiplayer_state,
+            &MultiplayerState::OnP2PRoom);
     connect(ui->action_Show_Room, &QAction::triggered, multiplayer_state,
             &MultiplayerState::OnOpenNetworkRoom);
     connect(multiplayer_state, &MultiplayerState::SaveConfig, this, &MainWindow::OnSaveConfig);

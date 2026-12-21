@@ -227,6 +227,8 @@ add_executable(yuzu
     multiplayer/moderation_dialog.cpp
     multiplayer/moderation_dialog.h
     multiplayer/moderation_dialog.ui
+    multiplayer/p2p_room.cpp
+    multiplayer/p2p_room.h
     multiplayer/state.cpp
     multiplayer/state.h
     multiplayer/validation.h
@@ -444,7 +446,7 @@ elseif(WIN32)
 endif()
 
 target_link_libraries(yuzu PRIVATE hydro::carbon jacinth::jacinth)
-target_link_libraries(yuzu PRIVATE common core input_common frontend_common network video_core qt_common)
+target_link_libraries(yuzu PRIVATE common core input_common frontend_common network network_p2p video_core qt_common)
 if (ENABLE_WEB_SERVICE)
     target_link_libraries(yuzu PRIVATE web_service)
 endif()

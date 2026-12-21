@@ -111,7 +111,9 @@ const char* ToString(NatClass nat_class) {
         return "inconsistent";
     case NatClass::Unknown:
     default:
-        return "unknown";
+        // Fewer than three DHT nodes reported an address within the time limit. Shown as is; never
+        // treated as endpoint-independent.
+        return "could not determine";
     }
 }
 
@@ -297,9 +299,13 @@ void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::siz
         }
         // Some DHT nodes answer any get_peers with made-up values. A real announce sits on several of the
         // nodes closest to the id, so wait until enough distinct nodes report the same value.
+        // Entries from our own public address are the same-NAT case. Many nodes (libtorrent) leave out stored
+        // peers whose address equals the requester's, so such an entry usually reaches us from one node only;
+        // and a spammer cannot plausibly guess our address, so one report is enough for those.
         auto& reporters = by_value[key(ep)];
         reporters.insert(key(current_from));
-        if (reporters.size() >= min_reporters) {
+        const std::size_t needed = nat.SawPublicIp(ep.ip) ? 1 : min_reporters;
+        if (reporters.size() >= needed) {
             done.insert(key(ep));
             found[id].push_back(ep);
         }

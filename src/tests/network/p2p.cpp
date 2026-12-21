@@ -152,12 +152,18 @@ TEST_CASE("P2P NAT classification", "[network][p2p]") {
         n4{Ip(4, 4, 4, 4), 6881};
     const Endpoint pub{Ip(198, 51, 100, 9), 50000};
 
-    SECTION("too few nodes") {
+    SECTION("fewer than three responding nodes: could not determine, not endpoint-independent") {
         NatObserver o;
+        REQUIRE(o.Classify() == NatClass::Unknown);
         o.AddSample(n1, pub);
         o.AddSample(n2, pub);
+        // Two agreeing nodes are not enough evidence.
         REQUIRE(o.Classify() == NatClass::Unknown);
+        REQUIRE(o.Classify() != NatClass::EndpointIndependent);
         REQUIRE_FALSE(o.PublicEndpoint().has_value());
+        REQUIRE(std::string{ToString(NatClass::Unknown)} == "could not determine");
+        // The unknown class never makes a pair hopeless.
+        REQUIRE_FALSE(IsHopeless(NatClass::Unknown, NatClass::Unknown));
     }
     SECTION("endpoint independent") {
         NatObserver o;

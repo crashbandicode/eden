@@ -228,7 +228,7 @@ void P2PRoomWindow::OnProgress(const P2P::Progress& p) {
     if (p.phase == P2P::Phase::JoiningDht) {
         text += tr(" (%n node(s))", nullptr, p.dht_nodes);
     }
-    if (p.local_nat != P2P::NatClass::Unknown) {
+    if (p.phase == P2P::Phase::WaitingForPeer || p.phase == P2P::Phase::Punching) {
         text += tr("\nYour network: %1").arg(QString::fromUtf8(P2P::ToString(p.local_nat)));
     }
     status->setText(text);

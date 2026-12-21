@@ -1308,6 +1308,43 @@ search_step(struct search *sr, dht_callback_t *callback, void *closure)
     sr->step_time = now.tv_sec;
 }
 
+/* Eden: read-only shortlist view for tracing; changes no state (it reads its own clock). */
+int
+dht_search_inventory(const unsigned char *id, int af, struct dht_search_info *info)
+{
+    struct search *sr = searches, *best = NULL;
+    struct timeval tv;
+    int i;
+    while(sr) {
+        if(sr->af == af && id_cmp(sr->id, id) == 0 &&
+           (best == NULL || sr->step_time > best->step_time))
+            best = sr;
+        sr = sr->next;
+    }
+    if(!best || !info)
+        return -1;
+    dht_gettimeofday(&tv, NULL);
+    memset(info, 0, sizeof(*info));
+    info->numnodes = best->numnodes;
+    info->done = best->done;
+    info->announcing = best->announcing;
+    info->port_set = best->port != 0;
+    info->step_age = best->step_time ? (long)(tv.tv_sec - best->step_time) : -1;
+    for(i = 0; i < best->numnodes && i < DHT_INVENTORY_NODES; i++) {
+        const struct search_node *n = &best->nodes[i];
+        struct dht_search_node_info *o = &info->nodes[i];
+        memcpy(o->id, n->id, 20);
+        memcpy(&o->ss, &n->ss, sizeof(o->ss));
+        o->pinged = n->pinged;
+        o->replied = n->replied;
+        o->acked = n->acked;
+        o->token_len = n->token_len;
+        o->request_age = n->request_time ? (long)(tv.tv_sec - n->request_time) : -1;
+        o->reply_age = n->reply_time ? (long)(tv.tv_sec - n->reply_time) : -1;
+    }
+    return 0;
+}
+
 static struct search *
 new_search(void)
 {

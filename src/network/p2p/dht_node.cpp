@@ -350,6 +350,11 @@ bool DhtNode::Search(const Id20& id, bool announce, bool implied_port, std::uint
     const bool stall = it != running.end();
     dht_announce_implied_port = implied_port ? 1 : 0;
     const std::uint16_t announce_port = port != 0 ? port : local_port;
+    if (label >= 0) {
+        // Before dht_search, which may already send queries: the time the lookup was requested.
+        Trace("request id=" + trace.labels[label].second + " announce=" + (announce ? "1" : "0") +
+              (stall ? " stall-restart" : ""));
+    }
     in_dht_search = true;
     const int rc = dht_search(id.data(), announce ? announce_port : 0, AF_INET, DhtCallback, this);
     in_dht_search = false;
@@ -416,7 +421,7 @@ void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::siz
     }
 }
 
-void DhtNode::OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data) {
+void DhtNode::OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data, int send_rc) {
     std::optional<KrpcMeta> meta;
     std::uint8_t kind = 0;
     int label = -1;
@@ -428,7 +433,8 @@ void DhtNode::OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data) 
             label = detail->info_hash ? LabelOf(*detail->info_hash) : -1;
             if (label >= 0 && kind != 0) {
                 Trace("q " + detail->query + " id=" + trace.labels[label].second + " node=" + Tag(to) +
-                      (kind == 2 ? std::string{" token="} + TokenClass(detail->token_size) : std::string{}));
+                      " tid=" + TidHex(detail->meta) + " sent=" + (send_rc == static_cast<int>(data.size()) ? "ok" : "err") +
+                      (kind == 2 ? " toklen=" + std::to_string(detail->token_size) : std::string{}));
             } else if (meta->type == 'q') {
                 ++trace_counts["tx " + (detail->query.empty() ? std::string{"?"} : detail->query)];
             }
@@ -465,8 +471,75 @@ std::optional<DhtNode::Query> DhtNode::MatchQuery(const Endpoint& from, const Kr
 }
 
 const char* DhtNode::TokenClass(int size) {
-    // jech/dht keeps tokens of at most 40 bytes (longer ones are dropped and the node is never announced to).
-    return size < 0 ? "none" : size == 0 ? "empty" : size <= 40 ? "ok" : "long";
+    // jech/dht keeps tokens shorter than 40 bytes (dht.c insert_search_node); 40 or more are dropped and that
+    // node is never announced to.
+    return size < 0 ? "none" : size == 0 ? "empty" : size < 40 ? "ok" : "long";
+}
+
+void DhtNode::TraceInventory(std::int64_t now) {
+    // One line per labelled running search: jech's shortlist in rank order. Per node: tag, pings since its
+    // last reply (p), replied (r), acked (a), token length kept (t; jech keeps only < 40), seconds since the
+    // last unanswered request (q) and since the last reply (y), -1 for never. A search announces only once
+    // the first 8 live nodes (p < 3) have replied, so the first unreplied live node is what it waits on.
+    // sleep_due: ms until the timer pass jech asked for (negative: overdue).
+    for (const auto& [id, started] : running) {
+        const int label = LabelOf(id);
+        if (label < 0) {
+            continue;
+        }
+        dht_search_info info{};
+        if (dht_search_inventory(id.data(), AF_INET, &info) != 0) {
+            Trace("inv id=" + trace.labels[label].second + " missing");
+            continue;
+        }
+        std::string nodes;
+        int live = 0, live_replied = 0, tokens = 0;
+        const char* waiting = "none";
+        std::string waiting_on = "-";
+        for (int i = 0; i < info.numnodes && i < DHT_INVENTORY_NODES; ++i) {
+            const auto& n = info.nodes[i];
+            Endpoint ep{};
+            if (n.ss.ss_family == AF_INET) {
+                sockaddr_in sin{};
+                std::memcpy(&sin, &n.ss, sizeof(sin));
+                ep = FromSockaddr(sin);
+            }
+            const bool is_live = n.pinged < 3;
+            if (is_live && live < 8) {
+                ++live;
+                if (n.replied) {
+                    ++live_replied;
+                } else if (waiting_on == "-") {
+                    waiting = "reply";
+                    waiting_on = Tag(ep) + "#" + std::to_string(i);
+                }
+            }
+            tokens += n.token_len > 0 ? 1 : 0;
+            nodes += (i ? "," : "") + Tag(ep) + ":p" + std::to_string(n.pinged) + "r" + std::to_string(n.replied) +
+                     "a" + std::to_string(n.acked) + "t" + std::to_string(n.token_len) + "q" +
+                     std::to_string(n.request_age) + "y" + std::to_string(n.reply_age);
+        }
+        if (waiting_on == "-" && !info.done) {
+            // The first 8 live nodes have replied: an announcing search now waits on acks, else on its next step.
+            waiting = info.port_set && info.announcing ? "acks" : info.port_set ? "announce-step" : "step";
+        }
+        Trace("inv id=" + trace.labels[label].second + " age_ms=" + std::to_string(now - started) +
+              " step_age=" + std::to_string(info.step_age) + " done=" + std::to_string(info.done) +
+              " announcing=" + std::to_string(info.announcing) + " port=" + std::to_string(info.port_set) +
+              " n=" + std::to_string(info.numnodes) + " live8_replied=" + std::to_string(live_replied) + "/" +
+              std::to_string(live) + " tokens=" + std::to_string(tokens) + " waiting=" + waiting +
+              " on=" + waiting_on + " sleep_due=" + std::to_string(sleep_until_ms - now) + " nodes=" + nodes);
+    }
+}
+
+std::string DhtNode::TidHex(const KrpcMeta& meta) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    for (std::size_t i = 0; i < meta.tid_size && i < meta.tid.size(); ++i) {
+        out += hex[meta.tid[i] >> 4];
+        out += hex[meta.tid[i] & 15];
+    }
+    return out.empty() ? "-" : out;
 }
 
 void DhtNode::SetTrace(TraceConfig config) {
@@ -564,6 +637,10 @@ void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
               " samples=" + std::to_string(nat.DistinctNodes()) + " searches=" + std::to_string(running.size()));
         next_table_trace_ms = now + 1000;
     }
+    if (tracing && now >= next_inventory_trace_ms && dht_started) {
+        TraceInventory(now);
+        next_inventory_trace_ms = now + InventoryTraceMs;
+    }
     std::int64_t wait = timeout_ms;
     if (sleep_until_ms > now && sleep_until_ms - now < wait) {
         wait = sleep_until_ms - now;
@@ -639,19 +716,26 @@ void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
                 if (query && query->label >= 0 && query->kind != 0) {
                     const std::string& label = trace.labels[query->label].second;
                     const char* name = query->kind == 1 ? "get_peers" : "announce_peer";
+                    // tid: the transaction id this reply matched; rip: a tag of the reporter's IP alone (port 0),
+                    // so distinct reporter IPs can be counted; sent_ms: the matched query's send time (local t).
+                    const std::string who = " node=" + Tag(src) + " rip=" + Tag(Endpoint{src.ip, 0}) +
+                                            " tid=" + TidHex(*meta) +
+                                            " rtt=" + std::to_string(NowMs() - query->sent_ms);
                     if (meta->type == 'e') {
-                        Trace(std::string{"e "} + name + " id=" + label + " node=" + Tag(src));
+                        Trace(std::string{"e "} + name + " id=" + label + who);
                     } else if (query->kind == 1 && detail) {
+                        // Every value (the parser keeps at most 256 per reply).
                         std::string tags;
-                        for (std::size_t i = 0; i < detail->values.size() && i < 8; ++i) {
+                        for (std::size_t i = 0; i < detail->values.size(); ++i) {
                             tags += (i ? "," : "") + Tag(detail->values[i]);
                         }
-                        Trace(std::string{"r get_peers id="} + label + " node=" + Tag(src) +
+                        Trace(std::string{"r get_peers id="} + label + who +
                               " values=" + std::to_string(detail->values.size()) +
                               (tags.empty() ? "" : " vtags=" + tags) + " nodes=" + (detail->has_nodes ? "1" : "0") +
-                              " token=" + TokenClass(detail->token_size));
+                              " token=" + TokenClass(detail->token_size) +
+                              " toklen=" + std::to_string(detail->token_size));
                     } else {
-                        Trace(std::string{"r "} + name + " id=" + label + " node=" + Tag(src));
+                        Trace(std::string{"r "} + name + " id=" + label + who);
                     }
                 } else {
                     ++trace_counts[std::string{"rx "} + meta->type + (query ? " matched" : " unmatched")];
@@ -679,17 +763,20 @@ extern "C" {
 int dht_sendto(int sockfd, const void* buf, int len, int flags, const struct sockaddr* to,
                int tolen) {
     using namespace Network::P2P;
+#ifdef _WIN32
+    const int rc = sendto(static_cast<SOCKET>(sockfd), static_cast<const char*>(buf), len, flags, to, tolen);
+#else
+    const int rc = static_cast<int>(sendto(sockfd, buf, static_cast<size_t>(len), flags, to,
+                                           static_cast<socklen_t>(tolen)));
+#endif
+    // Recorded after the send so the trace carries its result (the loop is single-threaded, so no reply can
+    // be processed in between).
     if (DhtNode* node = g_active.load(); node && to && to->sa_family == AF_INET && len > 0 &&
                                          tolen >= static_cast<int>(sizeof(sockaddr_in))) {
         node->OnDhtSend(FromSockaddr(*reinterpret_cast<const sockaddr_in*>(to)),
-                        {static_cast<const std::uint8_t*>(buf), static_cast<std::size_t>(len)});
+                        {static_cast<const std::uint8_t*>(buf), static_cast<std::size_t>(len)}, rc);
     }
-#ifdef _WIN32
-    return sendto(static_cast<SOCKET>(sockfd), static_cast<const char*>(buf), len, flags, to, tolen);
-#else
-    return static_cast<int>(sendto(sockfd, buf, static_cast<size_t>(len), flags, to,
-                                   static_cast<socklen_t>(tolen)));
-#endif
+    return rc;
 }
 
 int dht_blacklisted(const struct sockaddr*, int) {

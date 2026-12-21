@@ -110,8 +110,9 @@ public:
     /// Called from the jech/dht callback.
     void OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size);
     void OnSearchDone(const std::uint8_t* info_hash);
-    /// Called from dht_sendto: remembers each outgoing query so only its matching response yields a BEP 42 sample.
-    void OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data);
+    /// Called from dht_sendto after the send (send_rc is its result): remembers each outgoing query so only its
+    /// matching response yields a BEP 42 sample.
+    void OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data, int send_rc);
 
 private:
 
@@ -133,9 +134,14 @@ private:
     void Trace(const std::string& line) const;
     int LabelOf(const Id20& id) const;
     static const char* TokenClass(int size);
+    static std::string TidHex(const KrpcMeta& meta);
+    /// Trace: the shortlist of each labelled running search (jech state), every InventoryTraceMs.
+    void TraceInventory(std::int64_t now);
+    static constexpr std::int64_t InventoryTraceMs = 10'000;
     TraceConfig trace;
     bool tracing = false;
     std::int64_t next_table_trace_ms = 0;
+    std::int64_t next_inventory_trace_ms = 0;
     bool self_traced = false;
     bool in_dht_search = false; ///< Trace: SEARCH_DONE delivered synchronously from dht_search.
     std::map<std::string, int> trace_counts; ///< Untraced traffic, summarised on Close.

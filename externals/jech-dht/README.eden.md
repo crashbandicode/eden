@@ -16,5 +16,7 @@
   live nodes have all replied finishes at once (pure search) or sends its announces once (announcing search).
   It then finishes when the last ack arrives. Upstream does both only from the periodic timer, 6–20 s after the
   previous step. Retransmissions are unchanged.
+- `dht_search_inventory` (tracing only): a read-only copy of a search's shortlist (per node: pings, replied,
+  acked, kept token length, request and reply ages) and its step age. It changes no state.
 - Build-time limits (`src/network/p2p/CMakeLists.txt`): `DHT_MAX_SEARCHES=16`, `DHT_MAX_HASHES=64`,
   `DHT_MAX_PEERS=64`.

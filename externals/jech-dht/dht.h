@@ -56,6 +56,22 @@ int dht_get_nodes(struct sockaddr_in *sin, int *num,
                   struct sockaddr_in6 *sin6, int *num6);
 int dht_uninit(void);
 
+/* Eden: read-only view of a search's shortlist, for tracing. Ages are in seconds (-1: never). */
+#define DHT_INVENTORY_NODES 14
+struct dht_search_node_info {
+    unsigned char id[20];
+    struct sockaddr_storage ss;
+    int pinged, replied, acked, token_len;
+    long request_age, reply_age;
+};
+struct dht_search_info {
+    int numnodes, done, announcing, port_set;
+    long step_age;
+    struct dht_search_node_info nodes[DHT_INVENTORY_NODES];
+};
+/* Returns 0 and fills *info for the search for id (address family af), -1 if there is none. */
+int dht_search_inventory(const unsigned char *id, int af, struct dht_search_info *info);
+
 /* This must be provided by the user. */
 int dht_sendto(int sockfd, const void *buf, int len, int flags,
                const struct sockaddr *to, int tolen);

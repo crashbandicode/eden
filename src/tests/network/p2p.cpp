@@ -775,7 +775,8 @@ TEST_CASE("P2P punch linger survives lost final ACKs", "[network][p2p]") {
     const auto keys = DeriveRoomKeys("11223344", TestKdfParams);
     Handshake ha{keys, Role::Host, NatClass::Unknown, MakeNonce(7)};
     Handshake hb{keys, Role::Guest, NatClass::Unknown, MakeNonce(8)};
-    PunchConfig cfg; // linger 1 s, max linger 5 s
+    PunchConfig cfg = SessionOptions{}.punch; // the shipped linger (300 ms quiet), max linger 5 s
+    REQUIRE(cfg.linger_ms > 2 * cfg.interval_ms); // a peer still probing always keeps the linger alive
     PunchMachine ma{ha, cfg};
     PunchMachine mb{hb, cfg};
     const Endpoint ea{Ip(81, 2, 69, 1), 40000}, eb{Ip(89, 160, 20, 2), 50000};
@@ -811,7 +812,7 @@ TEST_CASE("P2P punch linger survives lost final ACKs", "[network][p2p]") {
         REQUIRE(ma.GetState() == PunchMachine::State::Lingering);
         exchange(1600, 2600, true);
         REQUIRE(mb.GetState() != PunchMachine::State::Punching);
-        // B stops probing once complete; A ends its linger after one quiet second.
+        // B stops probing once complete; A ends its linger after linger_ms of quiet.
         (void)ma.Tick(2700);
         REQUIRE(ma.GetState() == PunchMachine::State::Lingering);
         (void)ma.Tick(2650 + cfg.linger_ms);

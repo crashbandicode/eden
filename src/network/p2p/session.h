@@ -63,7 +63,9 @@ struct SessionOptions {
     std::uint64_t announce_interval_ms = 30'000;
     std::uint64_t broadcast_interval_ms = 500;    ///< Local discovery PROBE to the LAN broadcast address.
     std::uint64_t symmetric_grace_ms = 10'000;    ///< Both symmetric: wait this long for another path.
-    PunchConfig punch{.interval_ms = 100, .deadline_ms = 30'000, .max_ms = 120'000, .linger_ms = 1'000};
+    /// Linger: hand off once the peer has been quiet for 300 ms (three of its 100 ms retransmit intervals, so
+    /// two lost final ACKs are still answered). It was 1 s, which delayed every connection by a second (R575).
+    PunchConfig punch{.interval_ms = 100, .deadline_ms = 30'000, .max_ms = 120'000, .linger_ms = 300};
     /// Tests: called when a candidate source yields an endpoint ("public", "lan-words"). Never log the endpoint.
     std::function<void(const char* source, const Endpoint& endpoint)> on_candidate;
     /// Tests: timing trace lines (no addresses; endpoints appear only as tags keyed by the room secret, so both

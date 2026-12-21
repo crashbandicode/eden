@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -17,6 +18,17 @@
 #include "network/p2p/types.h"
 
 namespace Network::P2P {
+
+/// Top-level fields of a bencoded KRPC message that sample validation needs.
+struct KrpcMeta {
+    std::optional<Endpoint> ip;          ///< BEP 42 "ip" (6-byte compact IPv4 + port), if present and valid.
+    std::array<std::uint8_t, 8> tid{};   ///< "t", the transaction id (jech uses 4 bytes).
+    std::uint8_t tid_size = 0;
+    char type = 0;                       ///< "y": 'q' query, 'r' response, 'e' error.
+};
+
+/// Nullopt if the message is not a well-formed top-level bencoded dictionary.
+std::optional<KrpcMeta> ParseKrpcMeta(std::span<const std::uint8_t> message);
 
 /// Reads the top-level "ip" key of a bencoded KRPC message (6-byte compact IPv4 + port, BEP 42).
 std::optional<Endpoint> ParseBep42Ip(std::span<const std::uint8_t> message);

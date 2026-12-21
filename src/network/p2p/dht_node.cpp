@@ -170,8 +170,13 @@ bool DhtNode::Open(std::uint16_t port, bool allow_loopback, std::string& error) 
     }
     static const unsigned char version[4] = {'E', 'D', 0, 1};
     dht_allow_loopback = allow_loopback ? 1 : 0;
-    // Developer diagnostics only: jech's trace (it contains addresses; keep such logs local).
+    // jech's trace contains addresses, so it exists only in developer builds configured with
+    // EDEN_P2P_DHT_TRACE; shipped builds can never write it, whatever the environment says.
+#ifdef EDEN_P2P_DHT_TRACE
     dht_debug = std::getenv("EDEN_P2P_DHT_DEBUG") != nullptr ? stderr : nullptr;
+#else
+    dht_debug = nullptr;
+#endif
     if (dht_init(static_cast<int>(s), -1, id, version) < 0) {
         error = "could not start the DHT";
         Close();
@@ -193,6 +198,7 @@ void DhtNode::Close() {
     }
     found.clear();
     running.clear();
+    outstanding.clear();
     reports.clear();
     delivered.clear();
     DhtNode* self = this;
@@ -307,8 +313,9 @@ void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::siz
             continue;
         }
         auto& reporters = by_value[key(ep)];
+        // Distinct reporter IPs, not ports: one host running many nodes counts once.
         if (reporters.size() < MaxReportersPerValue) {
-            reporters.insert(key(current_from));
+            reporters.insert(current_from.ip);
         }
         const std::size_t needed = nat.SawPublicIp(ep.ip) ? 1 : min_reporters;
         if (reporters.size() >= needed) {
@@ -316,6 +323,32 @@ void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::siz
             found[id].push_back(ep);
         }
     }
+}
+
+void DhtNode::OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data) {
+    const auto meta = ParseKrpcMeta(data);
+    if (!meta || meta->type != 'q' || meta->tid_size == 0) {
+        return;
+    }
+    const auto now = NowMs();
+    std::erase_if(outstanding, [now](const Query& q) { return now >= q.sent_ms + QueryLifetimeMs; });
+    if (outstanding.size() >= MaxOutstanding) {
+        outstanding.erase(outstanding.begin());
+    }
+    outstanding.push_back({(std::uint64_t{to.ip} << 16) | to.port, meta->tid, meta->tid_size, now});
+}
+
+bool DhtNode::TakeOutstanding(const Endpoint& from, const KrpcMeta& meta) {
+    const std::uint64_t key = (std::uint64_t{from.ip} << 16) | from.port;
+    const auto now = NowMs();
+    const auto it = std::find_if(outstanding.begin(), outstanding.end(), [&](const Query& q) {
+        return q.to == key && q.tid_size == meta.tid_size && q.tid == meta.tid && now < q.sent_ms + QueryLifetimeMs;
+    });
+    if (it == outstanding.end()) {
+        return false;
+    }
+    outstanding.erase(it);
+    return true;
 }
 
 std::vector<Endpoint> DhtNode::TakePeers(const Id20& id) {
@@ -380,8 +413,11 @@ void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
         if (IsP2PDatagram(data)) {
             handler(FromSockaddr(from), data);
         } else if (buf[0] == 'd') {
-            if (const auto observed = ParseBep42Ip(data)) {
-                nat.AddSample(FromSockaddr(from), *observed);
+            // A BEP 42 sample counts only from a response to a query we sent to that very node (same
+            // transaction id, within QueryLifetimeMs). Unsolicited messages and queries from others do not count.
+            if (const auto meta = ParseKrpcMeta(data);
+                meta && meta->type == 'r' && meta->ip && TakeOutstanding(FromSockaddr(from), *meta)) {
+                nat.AddSample(FromSockaddr(from), *meta->ip);
             }
             current_from = FromSockaddr(from); // values callbacks run inside, for this packet
             dht_periodic(buf, static_cast<size_t>(got), reinterpret_cast<sockaddr*>(&from),
@@ -404,6 +440,12 @@ extern "C" {
 
 int dht_sendto(int sockfd, const void* buf, int len, int flags, const struct sockaddr* to,
                int tolen) {
+    using namespace Network::P2P;
+    if (DhtNode* node = g_active.load(); node && to && to->sa_family == AF_INET && len > 0 &&
+                                         tolen >= static_cast<int>(sizeof(sockaddr_in))) {
+        node->OnDhtSend(FromSockaddr(*reinterpret_cast<const sockaddr_in*>(to)),
+                        {static_cast<const std::uint8_t*>(buf), static_cast<std::size_t>(len)});
+    }
 #ifdef _WIN32
     return sendto(static_cast<SOCKET>(sockfd), static_cast<const char*>(buf), len, flags, to, tolen);
 #else

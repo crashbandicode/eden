@@ -94,15 +94,29 @@ public:
     /// Called from the jech/dht callback.
     void OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size);
     void OnSearchDone(const std::uint8_t* info_hash);
+    /// Called from dht_sendto: remembers each outgoing query so only its matching response yields a BEP 42 sample.
+    void OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data);
 
 private:
+    /// True (and forgets the query) if this response matches a query we sent to `from` recently.
+    bool TakeOutstanding(const Endpoint& from, const KrpcMeta& meta);
+
     static constexpr std::int64_t SearchStallMs = 90'000;
+    static constexpr std::int64_t QueryLifetimeMs = 30'000;
+    static constexpr std::size_t MaxOutstanding = 512;
+    struct Query {
+        std::uint64_t to;
+        std::array<std::uint8_t, 8> tid;
+        std::uint8_t tid_size;
+        std::int64_t sent_ms;
+    };
+    std::vector<Query> outstanding; ///< Bounded; oldest dropped first.
     // Bounded memory. Values arrive only for our own searches (at most 9 ids).
     static constexpr std::size_t MaxValuesPerId = 256;
     static constexpr std::size_t MaxReportersPerValue = 8;
     std::size_t min_reporters = 2;
     Endpoint current_from{}; ///< Source of the DHT packet being processed.
-    std::map<Id20, std::map<std::uint64_t, std::set<std::uint64_t>>> reports; ///< value -> reporting nodes
+    std::map<Id20, std::map<std::uint64_t, std::set<std::uint32_t>>> reports; ///< value -> reporting node IPs
     std::map<Id20, std::set<std::uint64_t>> delivered;
     std::map<Id20, std::int64_t> running; ///< Search start times until SEARCH_DONE.
     std::intptr_t socket_handle = -1;

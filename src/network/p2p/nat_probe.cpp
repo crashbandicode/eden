@@ -82,37 +82,54 @@ private:
 
 } // namespace
 
-std::optional<Endpoint> ParseBep42Ip(std::span<const std::uint8_t> message) {
+std::optional<KrpcMeta> ParseKrpcMeta(std::span<const std::uint8_t> message) {
     Reader reader{message};
     if (!reader.Consume('d')) {
         return std::nullopt;
     }
+    KrpcMeta meta;
     while (!reader.AtEnd() && reader.Peek() != 'e') {
         const auto key = reader.String();
         if (!key) {
             return std::nullopt;
         }
         const std::string_view name(reinterpret_cast<const char*>(key->data()), key->size());
-        if (name == "ip" && reader.Peek() >= '0' && reader.Peek() <= '9') {
+        const bool is_string = reader.Peek() >= '0' && reader.Peek() <= '9';
+        if (is_string && (name == "ip" || name == "t" || name == "y")) {
             const auto value = reader.String();
-            if (!value || value->size() != 6) {
-                return std::nullopt; // IPv6 (18 bytes) or malformed
-            }
-            const auto& v = *value;
-            Endpoint ep;
-            ep.ip = (std::uint32_t{v[0]} << 24) | (std::uint32_t{v[1]} << 16) |
-                    (std::uint32_t{v[2]} << 8) | std::uint32_t{v[3]};
-            ep.port = static_cast<std::uint16_t>((v[4] << 8) | v[5]);
-            if (!ep.IsValid()) {
+            if (!value) {
                 return std::nullopt;
             }
-            return ep;
+            const auto& v = *value;
+            if (name == "ip" && v.size() == 6) { // 18 bytes would be IPv6: ignored
+                Endpoint ep;
+                ep.ip = (std::uint32_t{v[0]} << 24) | (std::uint32_t{v[1]} << 16) |
+                        (std::uint32_t{v[2]} << 8) | std::uint32_t{v[3]};
+                ep.port = static_cast<std::uint16_t>((v[4] << 8) | v[5]);
+                if (ep.IsValid()) {
+                    meta.ip = ep;
+                }
+            } else if (name == "t" && v.size() <= meta.tid.size()) {
+                std::copy(v.begin(), v.end(), meta.tid.begin());
+                meta.tid_size = static_cast<std::uint8_t>(v.size());
+            } else if (name == "y" && v.size() == 1) {
+                meta.type = static_cast<char>(v[0]);
+            }
+            continue;
         }
         if (!reader.Skip()) {
             return std::nullopt;
         }
     }
-    return std::nullopt;
+    if (!reader.Consume('e')) {
+        return std::nullopt;
+    }
+    return meta;
+}
+
+std::optional<Endpoint> ParseBep42Ip(std::span<const std::uint8_t> message) {
+    const auto meta = ParseKrpcMeta(message);
+    return meta ? meta->ip : std::nullopt;
 }
 
 void NatObserver::AddSample(const Endpoint& node, const Endpoint& observed) {

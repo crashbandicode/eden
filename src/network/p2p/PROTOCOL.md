@@ -133,10 +133,12 @@ EndpointDependent or Inconsistent; otherwise (EndpointIndependent or Unknown) it
 Values are the compact 6-byte `ip(4) || port(2)` entries of get_peers replies, in network order.
 
 1. **Reporter filter.** Some DHT nodes answer every get_peers with invented values. A value is
-   accepted only once 2 distinct DHT nodes (by source address and port) have reported it for that
-   id. Exception: a value whose IP equals one of our own BEP 42-observed public addresses needs only
-   1 report, because many nodes omit stored peers whose IP equals the requester's (the same-NAT
-   case).
+   accepted only once DHT nodes at 2 distinct IP addresses have reported it for that id. Several
+   nodes on one IP count once.
+   Exception, under review (2026-12-21): a value whose IP equals one of our own BEP 42-observed
+   public addresses needs only 1 report. Many nodes omit stored peers whose IP equals the
+   requester's, so the same-NAT case rarely gets 2. The reviewer asked for this exception to be
+   removed, and the replacement (local LAN discovery) is pending a decision.
 2. **Scope filter for public entries** (punchable and symmetric ids). Only public unicast addresses
    are accepted (section 7.1). Loopback is allowed only in offline tests.
 3. **LAN words.** For each word *w*, take the port of any accepted entry on `peer LAN word id w`
@@ -150,10 +152,14 @@ Values are the compact 6-byte `ip(4) || port(2)` entries of get_peers replies, i
 
 ## 5. NAT classification (BEP 42 `ip`)
 
-- Every bencoded reply that carries a top-level key `ip` with a 6-byte value is a **sample**: a node
-  at endpoint N saw us at public endpoint E, where E is `ip(4) || port(2)` in network order. Values of
-  other lengths (IPv6) are ignored. Only the first sample per node endpoint counts, and at most 64
-  samples are kept.
+- A **sample** is a KRPC response (`y` = `r`) with a top-level key `ip` holding a 6-byte value. It
+  must come from the endpoint N we sent a query to, carry the same transaction id `t`, and arrive
+  within 30 s of the query. The matching query is then forgotten, so one query yields at most one
+  sample. Such a sample means: node N saw us at public endpoint E, where E is `ip(4) || port(2)` in
+  network order.
+- Queries from other nodes, unsolicited or late responses, and `ip` values of other lengths (IPv6) do
+  not count. Only the first sample per node endpoint counts, and at most 64 samples are kept. At most
+  512 outstanding queries are remembered, oldest dropped first.
 - Classification needs at least 3 samples. A class requires at least two thirds to agree.
   - If at least two thirds of the samples have the same E: **EndpointIndependent** (1).
   - Otherwise, if at least two thirds have the same IP: **EndpointDependent** (2), i.e. symmetric.
@@ -343,7 +349,8 @@ Depends on the desktop and Android environment (not part of the protocol):
   call the same loop from its own task.
 - The LAN address comes from a UDP `connect()` plus `getsockname()` route lookup.
 - Tests only: the environment switches `EDEN_P2P_LOCAL_PORT` (fixed port) and `EDEN_P2P_NO_LAN=1`
-  (same-NAT path off). `EDEN_P2P_DHT_DEBUG` prints a DHT trace that contains addresses.
+  (same-NAT path off). `EDEN_P2P_DHT_DEBUG` prints a DHT trace that contains addresses, but only in developer builds
+  compiled with `EDEN_P2P_DHT_TRACE`. Shipped builds have no trace.
 - The hand-off in section 8 uses Eden's room server classes in-process.
 
 ## 11. Privacy

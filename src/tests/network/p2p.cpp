@@ -184,6 +184,29 @@ TEST_CASE("P2P BEP 42 ip field", "[network][p2p]") {
     // Truncated input.
     REQUIRE_FALSE(ParseBep42Ip(Bytes("d2:ip6:abc")));
     REQUIRE_FALSE(ParseBep42Ip(Bytes("")));
+
+    SECTION("transaction id and message type, for matching a response to our query") {
+        const auto meta = ParseKrpcMeta(Bep42Reply(Ip(203, 0, 113, 7), 40000));
+        REQUIRE(meta.has_value());
+        REQUIRE(meta->type == 'r');
+        REQUIRE(meta->tid_size == 2);
+        REQUIRE(meta->tid[0] == 'a');
+        REQUIRE(meta->tid[1] == 'a');
+        REQUIRE(meta->ip.has_value());
+
+        const auto query = ParseKrpcMeta(Bytes("d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t4:wxyz1:y1:qe"));
+        REQUIRE(query.has_value());
+        REQUIRE(query->type == 'q');
+        REQUIRE(query->tid_size == 4);
+        REQUIRE_FALSE(query->ip.has_value());
+
+        // A transaction id longer than 8 bytes is not recorded, so such a response can never match.
+        const auto long_tid = ParseKrpcMeta(Bytes("d1:t9:abcdefghi1:y1:re"));
+        REQUIRE(long_tid.has_value());
+        REQUIRE(long_tid->tid_size == 0);
+        // Not a complete dictionary.
+        REQUIRE_FALSE(ParseKrpcMeta(Bytes("d1:t2:aa1:y1:r")).has_value());
+    }
 }
 
 TEST_CASE("P2P NAT classification", "[network][p2p]") {

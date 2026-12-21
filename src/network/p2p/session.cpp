@@ -1,0 +1,325 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <chrono>
+#include <utility>
+
+#include "network/p2p/auth.h"
+#include "network/p2p/dht_node.h"
+#include "network/p2p/os_random.h"
+#include "network/p2p/session.h"
+
+namespace Network::P2P {
+
+namespace {
+
+std::uint64_t NowMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+AnnounceKind KindFor(NatClass nat) {
+    return nat == NatClass::EndpointDependent || nat == NatClass::Inconsistent
+               ? AnnounceKind::Symmetric
+               : AnnounceKind::Punchable;
+}
+
+Role Other(Role role) {
+    return role == Role::Host ? Role::Guest : Role::Host;
+}
+
+} // namespace
+
+const char* Describe(Failure failure) {
+    switch (failure) {
+    case Failure::None:
+        return "No error.";
+    case Failure::Busy:
+        return "Another direct connection is already in progress.";
+    case Failure::NoRandomness:
+        return "The system random number generator is unavailable.";
+    case Failure::InvalidCode:
+        return "The room code must be eight digits.";
+    case Failure::SocketError:
+        return "Could not open a UDP socket.";
+    case Failure::DhtUnreachable:
+        return "Could not reach the peer-to-peer network (DHT). Check the internet connection.";
+    case Failure::CodeNotFound:
+        return "No room with this code was found. Check the code and that the other player is "
+               "still waiting.";
+    case Failure::CodeExpired:
+        return "Nobody joined before the room code expired.";
+    case Failure::BothSymmetric:
+        return "Both networks use symmetric NAT, so a direct connection is not possible.";
+    case Failure::PunchTimeout:
+        return "The other player was found, but a direct connection could not be made through "
+               "the networks' firewalls.";
+    case Failure::Cancelled:
+        return "Cancelled.";
+    }
+    return "Unknown error.";
+}
+
+const char* Describe(Phase phase) {
+    switch (phase) {
+    case Phase::DerivingKey:
+        return "Preparing the room code";
+    case Phase::JoiningDht:
+        return "Joining the peer-to-peer network";
+    case Phase::DetectingNat:
+        return "Detecting the network type";
+    case Phase::WaitingForPeer:
+        return "Waiting for the other player";
+    case Phase::Punching:
+        return "Connecting directly";
+    case Phase::Connected:
+        return "Connected";
+    case Phase::Failed:
+        return "Failed";
+    }
+    return "";
+}
+
+std::unique_ptr<Session> Session::Host(SessionOptions options, ProgressFn on_progress,
+                                       DoneFn on_done) {
+    auto code = GenerateRoomCode();
+    std::unique_ptr<Session> session{new Session(Role::Host, code.value_or(std::string{}),
+                                                 std::move(options), std::move(on_progress),
+                                                 std::move(on_done))};
+    session->worker = std::thread([s = session.get()] { s->Run(); });
+    return session;
+}
+
+std::unique_ptr<Session> Session::Join(std::string_view code, SessionOptions options,
+                                       ProgressFn on_progress, DoneFn on_done) {
+    auto normalized = NormalizeRoomCode(code);
+    std::unique_ptr<Session> session{new Session(Role::Guest, normalized.value_or(std::string{}),
+                                                 std::move(options), std::move(on_progress),
+                                                 std::move(on_done))};
+    session->worker = std::thread([s = session.get()] { s->Run(); });
+    return session;
+}
+
+Session::Session(Role role_, std::string code_, SessionOptions options_, ProgressFn on_progress_,
+                 DoneFn on_done_)
+    : role{role_}, code{std::move(code_)}, options{std::move(options_)},
+      on_progress{std::move(on_progress_)}, on_done{std::move(on_done_)} {
+    if (options.bootstrap_nodes.empty()) {
+        options.bootstrap_nodes = DefaultBootstrapNodes();
+    }
+}
+
+Session::~Session() {
+    cancelled = true;
+    if (worker.joinable()) {
+        worker.join();
+    }
+}
+
+void Session::Run() {
+    Failure failure = Failure::None;
+    auto connection = RunInner(failure);
+    if (on_done) {
+        on_done(std::move(connection), failure);
+    }
+}
+
+std::optional<Connection> Session::RunInner(Failure& failure) {
+    Progress progress;
+    std::uint64_t last_report = 0;
+    const auto report = [&](bool force) {
+        const auto now = NowMs();
+        if (on_progress && (force || now >= last_report + 500)) {
+            last_report = now;
+            on_progress(progress);
+        }
+    };
+    const auto set_phase = [&](Phase phase) {
+        progress.phase = phase;
+        report(true);
+    };
+    const auto fail = [&](Failure why) -> std::optional<Connection> {
+        failure = why;
+        progress.phase = Phase::Failed;
+        report(true);
+        return std::nullopt;
+    };
+
+    if (code.empty()) {
+        return fail(role == Role::Host ? Failure::NoRandomness : Failure::InvalidCode);
+    }
+
+    set_phase(Phase::DerivingKey);
+    const RoomKeys keys = DeriveRoomKeys(code, options.kdf);
+    if (cancelled) {
+        return fail(Failure::Cancelled);
+    }
+
+    Nonce16 nonce{};
+    if (!OsRandomBytes(nonce.data(), nonce.size())) {
+        return fail(Failure::NoRandomness);
+    }
+
+    set_phase(Phase::JoiningDht);
+    DhtNode dht;
+    std::string error;
+    if (!dht.Open(options.local_port, options.allow_loopback, error)) {
+        return fail(error.starts_with("another") ? Failure::Busy : Failure::SocketError);
+    }
+    const std::uint16_t local_port = dht.LocalPort();
+    if (dht.Bootstrap(options.bootstrap_nodes) == 0) {
+        return fail(Failure::DhtUnreachable);
+    }
+
+    // Datagrams of ours that arrive before the punch machine exists are kept and replayed.
+    std::vector<std::pair<Endpoint, std::vector<std::uint8_t>>> early;
+    const auto keep_early = [&](const Endpoint& from, std::span<const std::uint8_t> data) {
+        if (early.size() < 32) {
+            early.emplace_back(from, std::vector<std::uint8_t>(data.begin(), data.end()));
+        }
+    };
+
+    const std::uint64_t join_start = NowMs();
+    while (dht.GoodNodes() < options.min_good_nodes) {
+        if (cancelled) {
+            return fail(Failure::Cancelled);
+        }
+        if (NowMs() >= join_start + options.dht_join_timeout_ms) {
+            break;
+        }
+        dht.Poll(100, keep_early);
+        progress.dht_nodes = dht.GoodNodes();
+        progress.nat_samples = static_cast<int>(dht.Nat().DistinctNodes());
+        report(false);
+    }
+    if (dht.GoodNodes() == 0) {
+        return fail(Failure::DhtUnreachable);
+    }
+
+    // BEP 42: nodes that answered us reported the address they saw. Searching our own announce ids also
+    // contacts more nodes, which adds samples; give the classifier a short while to reach three.
+    set_phase(Phase::DetectingNat);
+    const Id20 warm_id = keys.IdFor(role, AnnounceKind::Punchable);
+    dht.Search(warm_id, false);
+    const std::uint64_t nat_start = NowMs();
+    while (dht.Nat().Classify() == NatClass::Unknown &&
+           NowMs() < nat_start + options.nat_wait_ms) {
+        if (cancelled) {
+            return fail(Failure::Cancelled);
+        }
+        dht.Poll(100, keep_early);
+        progress.dht_nodes = dht.GoodNodes();
+        progress.nat_samples = static_cast<int>(dht.Nat().DistinctNodes());
+        report(false);
+    }
+    const NatClass local_nat = dht.Nat().Classify();
+    progress.local_nat = local_nat;
+
+    Handshake handshake{keys, role, local_nat, nonce};
+    PunchMachine punch{handshake, options.punch};
+
+    const auto send_all = [&](const std::vector<Outgoing>& out) {
+        for (const auto& o : out) {
+            dht.SendTo(o.to, o.data);
+        }
+    };
+    const auto on_datagram = [&](const Endpoint& from, std::span<const std::uint8_t> data) {
+        send_all(punch.OnDatagram(from, data, NowMs()));
+    };
+    for (const auto& [from, data] : early) {
+        on_datagram(from, data);
+    }
+    early.clear();
+
+    set_phase(Phase::WaitingForPeer);
+    const Id20& own_id = keys.IdFor(role, KindFor(local_nat));
+    const Role peer_role = Other(role);
+    const Id20& peer_punchable = keys.IdFor(peer_role, AnnounceKind::Punchable);
+    const Id20& peer_symmetric = keys.IdFor(peer_role, AnnounceKind::Symmetric);
+    const bool local_hopeless = KindFor(local_nat) == AnnounceKind::Symmetric;
+
+    const std::uint64_t wait_start = NowMs();
+    const std::uint64_t wait_limit =
+        role == Role::Host ? options.host_lifetime_ms : options.guest_find_timeout_ms;
+    std::uint64_t next_announce = 0;
+    std::uint64_t next_search = 0;
+    bool found_symmetric_peer = false;
+
+    while (true) {
+        if (cancelled) {
+            return fail(Failure::Cancelled);
+        }
+        const auto now = NowMs();
+        const auto state = punch.GetState();
+        if (state == PunchMachine::State::Connected) {
+            break;
+        }
+        if (state == PunchMachine::State::TimedOut) {
+            return fail(Failure::PunchTimeout);
+        }
+        if (state == PunchMachine::State::Waiting) {
+            if (now >= wait_start + wait_limit) {
+                if (found_symmetric_peer) {
+                    return fail(Failure::BothSymmetric);
+                }
+                return fail(role == Role::Host ? Failure::CodeExpired : Failure::CodeNotFound);
+            }
+            if (now >= next_announce) {
+                // Announcing (with implied_port) publishes the NAT mapping of this very socket.
+                dht.Search(own_id, true);
+                next_announce = now + options.announce_interval_ms;
+            }
+            if (now >= next_search) {
+                dht.Search(peer_punchable, false);
+                dht.Search(peer_symmetric, false);
+                next_search = now + options.search_interval_ms;
+            }
+        } else if (progress.phase == Phase::WaitingForPeer) {
+            set_phase(Phase::Punching);
+        }
+
+        auto punchable = dht.TakePeers(peer_punchable);
+        auto symmetric = dht.TakePeers(peer_symmetric);
+        if (!symmetric.empty() && local_hopeless) {
+            // Two symmetric NATs cannot be punched; refuse at once unless another path shows up.
+            found_symmetric_peer = true;
+            symmetric.clear();
+            if (punchable.empty() && punch.GetState() == PunchMachine::State::Waiting) {
+                return fail(Failure::BothSymmetric);
+            }
+        }
+        punch.AddCandidates(punchable, now);
+        punch.AddCandidates(symmetric, now);
+        progress.candidates = static_cast<int>(punch.Candidates().size());
+
+        send_all(punch.Tick(now));
+        dht.Poll(20, on_datagram);
+        progress.dht_nodes = dht.GoodNodes();
+        progress.nat_samples = static_cast<int>(dht.Nat().DistinctNodes());
+        progress.peer_nat = handshake.PeerNat();
+        report(false);
+    }
+
+    const auto peer = punch.PeerEndpoint();
+    if (!peer) {
+        return fail(Failure::PunchTimeout);
+    }
+
+    Connection connection;
+    connection.role = role;
+    connection.local_port = local_port;
+    connection.peer = *peer;
+    connection.room_password = handshake.RoomPassword();
+    connection.local_nat = local_nat;
+    connection.peer_nat = handshake.PeerNat();
+    connection.punch_ms = punch.TimeToConnectMs();
+
+    // Free the port for Eden's room transport; the NAT mapping to the peer stays open for a while.
+    dht.Close();
+    progress.peer_nat = connection.peer_nat;
+    set_phase(Phase::Connected);
+    return connection;
+}
+
+} // namespace Network::P2P

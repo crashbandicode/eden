@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// STUN-like public endpoint detection from DHT replies (BEP 42 "ip" field), without STUN servers.
+//
+// All DHT traffic goes out of the one UDP socket the game will use, so each responding node reports the NAT
+// mapping of exactly that socket. Agreement across several nodes gives the public endpoint; a port that differs
+// per destination shows a symmetric NAT before any punching is tried.
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "network/p2p/types.h"
+
+namespace Network::P2P {
+
+/// Reads the top-level "ip" key of a bencoded KRPC message (6-byte compact IPv4 + port, BEP 42).
+std::optional<Endpoint> ParseBep42Ip(std::span<const std::uint8_t> message);
+
+class NatObserver {
+public:
+    /// Records what a node saw. Only the first sample per node counts.
+    void AddSample(const Endpoint& node, const Endpoint& observed);
+
+    std::size_t DistinctNodes() const {
+        return samples.size();
+    }
+
+    /// Classification once at least `min_nodes` distinct nodes have answered.
+    NatClass Classify(std::size_t min_nodes = 3) const;
+
+    /// The agreed public endpoint (endpoint-independent mapping only).
+    std::optional<Endpoint> PublicEndpoint(std::size_t min_nodes = 3) const;
+
+private:
+    struct Sample {
+        Endpoint node;
+        Endpoint observed;
+    };
+    std::vector<Sample> samples;
+};
+
+} // namespace Network::P2P

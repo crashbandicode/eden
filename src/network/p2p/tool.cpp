@@ -1,0 +1,277 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Test driver for decentralized rooms.
+//   eden-p2p-tool bootstrap --port P                       a DHT node for offline tests (loopback allowed)
+//   eden-p2p-tool host [options] --code-out FILE           create a room; the code goes to FILE only
+//   eden-p2p-tool join [options] --code-in FILE            join with the code read from FILE
+// Options: --bootstrap HOST:PORT (repeatable; default: the public BitTorrent routers), --loopback,
+//          --test-kdf, --port P, --min-nodes N, --nat-wait MS, --find-timeout MS, --room (hand off to an
+//          Eden room and wait until both members are in it), --hold MS (keep the room up after that).
+// Output never contains the code, addresses or ports: only phases, NAT classes, counts and timings.
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "network/p2p/dht_node.h"
+#include "network/p2p/session.h"
+
+import network;
+
+namespace P2P = Network::P2P;
+
+namespace {
+
+std::uint64_t NowMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+const char* AddressClass(const P2P::Endpoint& ep) {
+    const auto a = ep.ip >> 24;
+    const auto b = (ep.ip >> 16) & 0xff;
+    if (a == 127) {
+        return "loopback";
+    }
+    if (a == 10 || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168)) {
+        return "private";
+    }
+    if (a == 100 && b >= 64 && b < 128) {
+        return "cgnat";
+    }
+    return "public";
+}
+
+std::string DottedIp(std::uint32_t ip) {
+    return std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 0xff) + "." +
+           std::to_string((ip >> 8) & 0xff) + "." + std::to_string(ip & 0xff);
+}
+
+struct Args {
+    std::string mode;
+    std::vector<std::string> bootstrap;
+    bool loopback = false;
+    bool test_kdf = false;
+    bool room = false;
+    int port = 0;
+    int min_nodes = -1;
+    long nat_wait = -1;
+    long find_timeout = -1;
+    long hold = 0;
+    std::string code_out;
+    std::string code_in;
+};
+
+bool Parse(int argc, char** argv, Args& args) {
+    if (argc < 2) {
+        return false;
+    }
+    args.mode = argv[1];
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        const auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+        const char* v = nullptr;
+        if (a == "--loopback") {
+            args.loopback = true;
+        } else if (a == "--test-kdf") {
+            args.test_kdf = true;
+        } else if (a == "--room") {
+            args.room = true;
+        } else if (a == "--bootstrap" && (v = next())) {
+            args.bootstrap.emplace_back(v);
+        } else if (a == "--port" && (v = next())) {
+            args.port = std::atoi(v);
+        } else if (a == "--min-nodes" && (v = next())) {
+            args.min_nodes = std::atoi(v);
+        } else if (a == "--nat-wait" && (v = next())) {
+            args.nat_wait = std::atol(v);
+        } else if (a == "--find-timeout" && (v = next())) {
+            args.find_timeout = std::atol(v);
+        } else if (a == "--hold" && (v = next())) {
+            args.hold = std::atol(v);
+        } else if (a == "--code-out" && (v = next())) {
+            args.code_out = v;
+        } else if (a == "--code-in" && (v = next())) {
+            args.code_in = v;
+        } else {
+            std::fprintf(stderr, "bad argument: %s\n", a.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+int RunBootstrap(const Args& args) {
+    P2P::DhtNode node;
+    std::string error;
+    if (!node.Open(static_cast<std::uint16_t>(args.port), true, error)) {
+        std::fprintf(stderr, "open failed: %s\n", error.c_str());
+        return 2;
+    }
+    node.Bootstrap(args.bootstrap);
+    std::printf("BOOTSTRAP ready\n");
+    std::fflush(stdout);
+    const auto stop_at = args.hold > 0 ? NowMs() + static_cast<std::uint64_t>(args.hold) : 0;
+    while (stop_at == 0 || NowMs() < stop_at) {
+        node.Poll(200, [](const P2P::Endpoint&, std::span<const std::uint8_t>) {});
+    }
+    return 0;
+}
+
+bool WaitFor(const std::function<bool()>& done, std::uint64_t timeout_ms) {
+    const auto until = NowMs() + timeout_ms;
+    while (!done()) {
+        if (NowMs() >= until) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return true;
+}
+
+int HandOff(const P2P::Connection& c, const Args& args) {
+    if (!Network::Init()) {
+        std::printf("ROOM init failed\n");
+        return 4;
+    }
+    int rc = 0;
+    const auto t0 = NowMs();
+    {
+        std::optional<Network::Room> room;
+        Network::RoomMember member;
+        if (c.role == P2P::Role::Host) {
+            room.emplace();
+            if (!room->Create("Direct connection", "", "", c.local_port, c.room_password, 2)) {
+                std::printf("ROOM create failed\n");
+                return 4;
+            }
+            member.Join("p2p-host", "127.0.0.1", c.local_port, 0, Network::NoPreferredIP,
+                        c.room_password);
+        } else {
+            // The host's room needs a moment to bind the punched port; ENet retries the connect itself.
+            const auto ip = DottedIp(c.peer.ip);
+            for (int attempt = 0; attempt < 3 && !member.IsConnected(); ++attempt) {
+                member.Join("p2p-guest", ip.c_str(), c.peer.port, c.local_port,
+                            Network::NoPreferredIP, c.room_password);
+                WaitFor([&] { return member.IsConnected(); }, 3000);
+            }
+        }
+        const bool joined = WaitFor([&] { return member.IsConnected(); }, 15000);
+        const bool both = joined && WaitFor([&] { return member.GetMemberInformation().size() >= 2; },
+                                            60000);
+        std::printf("ROOM joined=%d members=%zu handoff_ms=%llu\n", joined ? 1 : 0,
+                    member.GetMemberInformation().size(),
+                    static_cast<unsigned long long>(NowMs() - t0));
+        std::fflush(stdout);
+        rc = both ? 0 : 5;
+        if (both && args.hold > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(args.hold));
+        }
+        member.Leave();
+        if (room) {
+            room->Destroy();
+        }
+    }
+    Network::Shutdown();
+    return rc;
+}
+
+int RunSession(const Args& args) {
+    P2P::SessionOptions options;
+    options.bootstrap_nodes = args.bootstrap;
+    options.allow_loopback = args.loopback;
+    options.local_port = static_cast<std::uint16_t>(args.port);
+    if (args.test_kdf) {
+        options.kdf = P2P::TestKdfParams;
+    }
+    if (args.min_nodes >= 0) {
+        options.min_good_nodes = args.min_nodes;
+    }
+    if (args.nat_wait >= 0) {
+        options.nat_wait_ms = static_cast<std::uint64_t>(args.nat_wait);
+    }
+    if (args.find_timeout >= 0) {
+        options.guest_find_timeout_ms = static_cast<std::uint64_t>(args.find_timeout);
+        options.host_lifetime_ms = static_cast<std::uint64_t>(args.find_timeout);
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    std::optional<P2P::Connection> result;
+    P2P::Failure failure = P2P::Failure::None;
+    const auto t0 = NowMs();
+
+    const auto on_progress = [t0](const P2P::Progress& p) {
+        std::printf("PHASE t=%llu %s nodes=%d samples=%d nat=%s peer_nat=%s candidates=%d\n",
+                    static_cast<unsigned long long>(NowMs() - t0), P2P::Describe(p.phase),
+                    p.dht_nodes, p.nat_samples, P2P::ToString(p.local_nat),
+                    P2P::ToString(p.peer_nat), p.candidates);
+        std::fflush(stdout);
+    };
+    const auto on_done = [&](std::optional<P2P::Connection> c, P2P::Failure f) {
+        std::lock_guard lock{mutex};
+        result = std::move(c);
+        failure = f;
+        done = true;
+        cv.notify_all();
+    };
+
+    std::unique_ptr<P2P::Session> session;
+    if (args.mode == "host") {
+        session = P2P::Session::Host(options, on_progress, on_done);
+        if (!args.code_out.empty() && !session->Code().empty()) {
+            const auto tmp = args.code_out + ".tmp";
+            std::ofstream{tmp} << session->Code() << '\n';
+            std::rename(tmp.c_str(), args.code_out.c_str());
+        }
+    } else {
+        std::string code;
+        std::ifstream{args.code_in} >> code;
+        session = P2P::Session::Join(code, options, on_progress, on_done);
+    }
+
+    {
+        std::unique_lock lock{mutex};
+        cv.wait(lock, [&] { return done; });
+    }
+    session.reset();
+
+    if (!result) {
+        std::printf("RESULT failed: %s\n", P2P::Describe(failure));
+        return 3;
+    }
+    std::printf("RESULT connected role=%s local_nat=%s peer_nat=%s peer_class=%s punch_ms=%llu "
+                "total_ms=%llu\n",
+                result->role == P2P::Role::Host ? "host" : "guest", P2P::ToString(result->local_nat),
+                P2P::ToString(result->peer_nat), AddressClass(result->peer),
+                static_cast<unsigned long long>(result->punch_ms),
+                static_cast<unsigned long long>(NowMs() - t0));
+    std::fflush(stdout);
+    return args.room ? HandOff(*result, args) : 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Args args;
+    if (!Parse(argc, argv, args) ||
+        (args.mode != "bootstrap" && args.mode != "host" && args.mode != "join") ||
+        (args.mode == "host" && args.code_out.empty()) ||
+        (args.mode == "join" && args.code_in.empty())) {
+        std::fprintf(stderr, "usage: eden-p2p-tool bootstrap|host|join [options]\n");
+        return 1;
+    }
+    return args.mode == "bootstrap" ? RunBootstrap(args) : RunSession(args);
+}

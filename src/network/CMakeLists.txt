@@ -31,6 +31,8 @@ create_target_directory_groups(network)
 
 target_link_libraries(network PRIVATE common enet::enet Boost::headers)
 
+add_subdirectory(p2p)
+
 # Solaris uses /lib/amd64/libsocket.so and /lib/amd64/libnsl.so
 if (SOLARIS)
     target_link_libraries(network PRIVATE socket nsl)

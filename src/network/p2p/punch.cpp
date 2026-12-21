@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "network/p2p/punch.h"
+
+#include <algorithm>
+
+namespace Network::P2P {
+
+PunchMachine::PunchMachine(Handshake& handshake_, PunchConfig config_)
+    : handshake{handshake_}, config{config_} {}
+
+void PunchMachine::AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms) {
+    if (!endpoint.IsValid() || candidates.size() >= config.max_candidates ||
+        std::find(candidates.begin(), candidates.end(), endpoint) != candidates.end()) {
+        return;
+    }
+    candidates.push_back(endpoint);
+    if (state == State::Waiting) {
+        state = State::Punching;
+        started_ms = now_ms;
+        next_probe_ms = now_ms; // probe at once
+    }
+}
+
+void PunchMachine::AddCandidates(std::span<const Endpoint> endpoints, std::uint64_t now_ms) {
+    for (const auto& ep : endpoints) {
+        AddCandidate(ep, now_ms);
+    }
+}
+
+std::vector<Outgoing> PunchMachine::Tick(std::uint64_t now_ms) {
+    std::vector<Outgoing> out;
+    switch (state) {
+    case State::Waiting:
+    case State::Connected:
+    case State::TimedOut:
+        return out;
+    case State::Lingering:
+        if (now_ms >= complete_ms + config.linger_ms) {
+            state = State::Connected;
+        }
+        return out; // the peer probes us if it still needs an ACK; OnDatagram answers
+    case State::Punching:
+        break;
+    }
+    if (now_ms >= started_ms + config.deadline_ms) {
+        state = State::TimedOut;
+        return out;
+    }
+    if (now_ms >= next_probe_ms) {
+        const auto probe = handshake.MakeProbe();
+        for (const auto& ep : candidates) {
+            out.push_back({ep, probe});
+        }
+        next_probe_ms = now_ms + config.interval_ms;
+    }
+    return out;
+}
+
+void PunchMachine::CheckComplete(const Endpoint& from, std::uint64_t now_ms) {
+    if (state == State::Punching && handshake.Complete()) {
+        peer = from;
+        complete_ms = now_ms;
+        connect_ms = now_ms - started_ms;
+        state = State::Lingering;
+    }
+}
+
+std::vector<Outgoing> PunchMachine::OnDatagram(const Endpoint& from,
+                                               std::span<const std::uint8_t> data,
+                                               std::uint64_t now_ms) {
+    std::vector<Outgoing> out;
+    if (state == State::TimedOut || state == State::Connected) {
+        return out;
+    }
+    auto outcome = handshake.OnDatagram(data);
+    if (!outcome.authentic) {
+        return out;
+    }
+    // An authentic peer reached us from this source, so it is a working path (it may be a new port chosen
+    // by a symmetric NAT on the other side).
+    AddCandidate(from, now_ms);
+    if (outcome.reply) {
+        out.push_back({from, std::move(*outcome.reply)});
+    }
+    CheckComplete(from, now_ms);
+    return out;
+}
+
+} // namespace Network::P2P

@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Decentralized two-peer rooms (DHT rendezvous + UDP hole punching). Independent of the room server code:
+# it only produces a punched local port, a peer endpoint and a room password for Eden's room transport.
+
+set(P2P_EXTERNALS ${PROJECT_SOURCE_DIR}/externals)
+
+add_library(network_p2p STATIC
+    auth.cpp
+    auth.h
+    dht_node.cpp
+    dht_node.h
+    nat_probe.cpp
+    nat_probe.h
+    os_random.cpp
+    os_random.h
+    punch.cpp
+    punch.h
+    room_code.cpp
+    room_code.h
+    session.cpp
+    session.h
+    types.h
+    ${P2P_EXTERNALS}/jech-dht/dht.c
+    ${P2P_EXTERNALS}/monocypher/monocypher.c)
+
+create_target_directory_groups(network_p2p)
+
+target_include_directories(network_p2p PRIVATE
+    ${P2P_EXTERNALS}/jech-dht
+    ${P2P_EXTERNALS}/monocypher)
+
+# Vendored C sources keep their upstream form; don't hold them to Eden's warning set.
+set_source_files_properties(
+    ${P2P_EXTERNALS}/jech-dht/dht.c
+    ${P2P_EXTERNALS}/monocypher/monocypher.c
+    PROPERTIES COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/W0,-w>")
+
+if (WIN32)
+    target_link_libraries(network_p2p PRIVATE ws2_32 bcrypt)
+endif()
+if (SOLARIS)
+    target_link_libraries(network_p2p PRIVATE socket nsl)
+endif()
+
+if (EDEN_P2P_TOOL OR YUZU_TESTS)
+    add_executable(eden-p2p-tool tool.cpp)
+    target_link_libraries(eden-p2p-tool PRIVATE network_p2p network common enet::enet)
+endif()

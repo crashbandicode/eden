@@ -599,8 +599,23 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->loop_thread.reset();
     }
 
+    // A nonzero client_port binds the local side (a punched port for direct connections). Recreate the
+    // client when the wanted binding differs from the existing one.
+    if (room_member_impl->client && room_member_impl->client->address.port != client_port) {
+        enet_host_destroy(room_member_impl->client);
+        room_member_impl->client = nullptr;
+    }
     if (!room_member_impl->client) {
-        room_member_impl->client = enet_host_create(nullptr, 1, NumChannels, 0, 0);
+        ENetAddress local{};
+        local.host = ENET_HOST_ANY;
+        local.port = client_port;
+        room_member_impl->client =
+            enet_host_create(client_port != 0 ? &local : nullptr, 1, NumChannels, 0, 0);
+        if (!room_member_impl->client && client_port != 0) {
+            room_member_impl->SetState(State::Idle);
+            room_member_impl->SetError(Error::UnknownError);
+            return;
+        }
         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
     }
 

@@ -1,0 +1,374 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "network/p2p/dht_node.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+using SocketLen = int;
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+using SocketLen = socklen_t;
+#endif
+
+#include "dht.h"
+#include "monocypher.h"
+#include "network/p2p/auth.h"
+#include "network/p2p/os_random.h"
+
+namespace Network::P2P {
+
+namespace {
+
+std::atomic<DhtNode*> g_active{nullptr};
+
+#ifdef _WIN32
+using Native = SOCKET;
+constexpr Native InvalidNative = INVALID_SOCKET;
+void CloseNative(Native s) {
+    closesocket(s);
+}
+#else
+using Native = int;
+constexpr Native InvalidNative = -1;
+void CloseNative(Native s) {
+    close(s);
+}
+#endif
+
+Native ToNative(std::intptr_t h) {
+    return static_cast<Native>(h);
+}
+
+std::int64_t NowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+Endpoint FromSockaddr(const sockaddr_in& sin) {
+    return {ntohl(sin.sin_addr.s_addr), ntohs(sin.sin_port)};
+}
+
+sockaddr_in ToSockaddr(const Endpoint& ep) {
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(ep.ip);
+    sin.sin_port = htons(ep.port);
+    return sin;
+}
+
+void DhtCallback(void* closure, int event, const unsigned char* info_hash, const void* data,
+                 size_t data_len) {
+    if (event == DHT_EVENT_VALUES && closure) {
+        static_cast<DhtNode*>(closure)->OnValues(info_hash, data, data_len);
+    }
+}
+
+} // namespace
+
+std::vector<std::string> DefaultBootstrapNodes() {
+    return {"router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881",
+            "dht.libtorrent.org:25401"};
+}
+
+std::string ToString(const Endpoint& endpoint) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u:%u", (endpoint.ip >> 24) & 255,
+                  (endpoint.ip >> 16) & 255, (endpoint.ip >> 8) & 255, endpoint.ip & 255,
+                  endpoint.port);
+    return buf;
+}
+
+const char* ToString(NatClass nat_class) {
+    switch (nat_class) {
+    case NatClass::EndpointIndependent:
+        return "endpoint-independent";
+    case NatClass::EndpointDependent:
+        return "symmetric";
+    case NatClass::Inconsistent:
+        return "inconsistent";
+    case NatClass::Unknown:
+    default:
+        return "unknown";
+    }
+}
+
+DhtNode::DhtNode() {
+#ifdef _WIN32
+    WSADATA data;
+    WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+}
+
+DhtNode::~DhtNode() {
+    Close();
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+bool DhtNode::IsOpen() const {
+    return socket_handle != -1;
+}
+
+bool DhtNode::Open(std::uint16_t port, bool allow_loopback, std::string& error) {
+    DhtNode* expected = nullptr;
+    if (!g_active.compare_exchange_strong(expected, this)) {
+        error = "another decentralized room is already active";
+        return false;
+    }
+    const Native s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == InvalidNative) {
+        error = "could not create a UDP socket";
+        g_active = nullptr;
+        return false;
+    }
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_ANY);
+    sin.sin_port = htons(port);
+    if (bind(s, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) != 0) {
+        error = "could not bind the UDP port";
+        CloseNative(s);
+        g_active = nullptr;
+        return false;
+    }
+    SocketLen len = sizeof(sin);
+    getsockname(s, reinterpret_cast<sockaddr*>(&sin), &len);
+    local_port = ntohs(sin.sin_port);
+    socket_handle = static_cast<std::intptr_t>(s);
+
+    std::uint8_t id[20];
+    if (!OsRandomBytes(id, sizeof(id))) {
+        error = "no system randomness";
+        Close();
+        return false;
+    }
+    static const unsigned char version[4] = {'E', 'D', 0, 1};
+    dht_allow_loopback = allow_loopback ? 1 : 0;
+    if (dht_init(static_cast<int>(s), -1, id, version) < 0) {
+        error = "could not start the DHT";
+        Close();
+        return false;
+    }
+    dht_started = true;
+    sleep_until_ms = 0;
+    return true;
+}
+
+void DhtNode::Close() {
+    if (dht_started) {
+        dht_uninit();
+        dht_started = false;
+    }
+    if (socket_handle != -1) {
+        CloseNative(ToNative(socket_handle));
+        socket_handle = -1;
+    }
+    found.clear();
+    DhtNode* self = this;
+    g_active.compare_exchange_strong(self, nullptr);
+}
+
+int DhtNode::Bootstrap(const std::vector<std::string>& nodes) {
+    int pinged = 0;
+    for (const auto& entry : nodes) {
+        const auto colon = entry.rfind(':');
+        if (colon == std::string::npos) {
+            continue;
+        }
+        const std::string host = entry.substr(0, colon);
+        const std::string service = entry.substr(colon + 1);
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* result = nullptr;
+        if (getaddrinfo(host.c_str(), service.c_str(), &hints, &result) != 0) {
+            continue;
+        }
+        for (addrinfo* ai = result; ai; ai = ai->ai_next) {
+            if (dht_ping_node(ai->ai_addr, static_cast<int>(ai->ai_addrlen)) >= 0) {
+                ++pinged;
+            }
+        }
+        freeaddrinfo(result);
+    }
+    return pinged;
+}
+
+int DhtNode::GoodNodes() const {
+    if (!dht_started) {
+        return 0;
+    }
+    int good = 0, dubious = 0;
+    dht_nodes(AF_INET, &good, &dubious, nullptr, nullptr);
+    return good;
+}
+
+bool DhtNode::Search(const Id20& id, bool announce) {
+    if (!dht_started) {
+        return false;
+    }
+    return dht_search(id.data(), announce ? local_port : 0, AF_INET, DhtCallback, this) >= 0;
+}
+
+void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size) {
+    Id20 id;
+    std::memcpy(id.data(), info_hash, id.size());
+    auto& list = found[id];
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    for (std::size_t off = 0; off + 6 <= size; off += 6) {
+        Endpoint ep;
+        ep.ip = (std::uint32_t{bytes[off]} << 24) | (std::uint32_t{bytes[off + 1]} << 16) |
+                (std::uint32_t{bytes[off + 2]} << 8) | std::uint32_t{bytes[off + 3]};
+        ep.port = static_cast<std::uint16_t>((bytes[off + 4] << 8) | bytes[off + 5]);
+        if (ep.IsValid()) {
+            list.push_back(ep);
+        }
+    }
+}
+
+std::vector<Endpoint> DhtNode::TakePeers(const Id20& id) {
+    const auto it = found.find(id);
+    if (it == found.end()) {
+        return {};
+    }
+    auto out = std::move(it->second);
+    found.erase(it);
+    return out;
+}
+
+bool DhtNode::SendTo(const Endpoint& to, std::span<const std::uint8_t> data) {
+    if (socket_handle == -1) {
+        return false;
+    }
+    const sockaddr_in sin = ToSockaddr(to);
+    return sendto(ToNative(socket_handle), reinterpret_cast<const char*>(data.data()),
+                  static_cast<int>(data.size()), 0, reinterpret_cast<const sockaddr*>(&sin),
+                  sizeof(sin)) >= 0;
+}
+
+void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
+    if (socket_handle == -1) {
+        return;
+    }
+    const Native s = ToNative(socket_handle);
+    std::int64_t now = NowMs();
+    std::int64_t wait = timeout_ms;
+    if (sleep_until_ms > now && sleep_until_ms - now < wait) {
+        wait = sleep_until_ms - now;
+    } else if (sleep_until_ms != 0 && sleep_until_ms <= now) {
+        wait = 0;
+    }
+
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(s, &readfds);
+    timeval tv{};
+    tv.tv_sec = static_cast<long>(wait / 1000);
+    tv.tv_usec = static_cast<long>((wait % 1000) * 1000);
+    const int ready = select(static_cast<int>(s) + 1, &readfds, nullptr, nullptr, &tv);
+
+    // jech/dht parses with string functions, so the buffer must be NUL-terminated.
+    std::uint8_t buf[4097];
+    int got = 0;
+    sockaddr_in from{};
+    if (ready > 0) {
+        SocketLen from_len = sizeof(from);
+        got = static_cast<int>(recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf) - 1, 0,
+                                        reinterpret_cast<sockaddr*>(&from), &from_len));
+        if (got < 0 || from.sin_family != AF_INET) {
+            got = 0;
+        }
+    }
+
+    time_t tosleep = 0;
+    if (got > 0) {
+        buf[got] = 0;
+        const std::span<const std::uint8_t> data{buf, static_cast<std::size_t>(got)};
+        if (IsP2PDatagram(data)) {
+            handler(FromSockaddr(from), data);
+        } else if (buf[0] == 'd') {
+            if (const auto observed = ParseBep42Ip(data)) {
+                nat.AddSample(FromSockaddr(from), *observed);
+            }
+            dht_periodic(buf, static_cast<size_t>(got), reinterpret_cast<sockaddr*>(&from),
+                         sizeof(from), &tosleep, DhtCallback, this);
+            sleep_until_ms = NowMs() + static_cast<std::int64_t>(tosleep) * 1000;
+        }
+        // Anything else (stray ENet, scans) is dropped.
+    } else if (sleep_until_ms == 0 || NowMs() >= sleep_until_ms) {
+        dht_periodic(nullptr, 0, nullptr, 0, &tosleep, DhtCallback, this);
+        sleep_until_ms = NowMs() + static_cast<std::int64_t>(tosleep) * 1000;
+    }
+}
+
+} // namespace Network::P2P
+
+// ---- Functions jech/dht requires from its user ----
+
+extern "C" {
+
+int dht_sendto(int sockfd, const void* buf, int len, int flags, const struct sockaddr* to,
+               int tolen) {
+#ifdef _WIN32
+    return sendto(static_cast<SOCKET>(sockfd), static_cast<const char*>(buf), len, flags, to, tolen);
+#else
+    return static_cast<int>(sendto(sockfd, buf, static_cast<size_t>(len), flags, to,
+                                   static_cast<socklen_t>(tolen)));
+#endif
+}
+
+int dht_blacklisted(const struct sockaddr*, int) {
+    return 0;
+}
+
+void dht_hash(void* hash_return, int hash_size, const void* v1, int len1, const void* v2, int len2,
+              const void* v3, int len3) {
+    crypto_blake2b_ctx ctx;
+    std::uint8_t digest[64];
+    crypto_blake2b_init(&ctx, sizeof(digest));
+    crypto_blake2b_update(&ctx, static_cast<const std::uint8_t*>(v1), static_cast<size_t>(len1));
+    crypto_blake2b_update(&ctx, static_cast<const std::uint8_t*>(v2), static_cast<size_t>(len2));
+    crypto_blake2b_update(&ctx, static_cast<const std::uint8_t*>(v3), static_cast<size_t>(len3));
+    crypto_blake2b_final(&ctx, digest);
+    const int n = hash_size < 64 ? hash_size : 64;
+    std::memcpy(hash_return, digest, static_cast<size_t>(n));
+    if (hash_size > 64) {
+        std::memset(static_cast<std::uint8_t*>(hash_return) + 64, 0, static_cast<size_t>(hash_size - 64));
+    }
+}
+
+int dht_random_bytes(void* buf, size_t size) {
+    return Network::P2P::OsRandomBytes(buf, size) ? static_cast<int>(size) : -1;
+}
+
+#if defined(_WIN32) && !defined(__MINGW32__)
+int dht_gettimeofday(struct timeval* tv, struct timezone*) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    std::uint64_t t = (std::uint64_t{ft.dwHighDateTime} << 32) | ft.dwLowDateTime;
+    t = (t - 116444736000000000ULL) / 10; // 100 ns since 1601 -> us since 1970
+    tv->tv_sec = static_cast<long>(t / 1000000);
+    tv->tv_usec = static_cast<long>(t % 1000000);
+    return 0;
+}
+#endif
+
+} // extern "C"

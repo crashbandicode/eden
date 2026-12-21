@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// One UDP socket shared by the BitTorrent mainline DHT (jech/dht), BEP 42 endpoint sampling and the punching
+// handshake. After the peers connect, the socket is closed and Eden's room transport binds the same local port,
+// so the NAT mapping the peer punched through stays the same.
+//
+// jech/dht keeps global state, so only one DhtNode can be open per process.
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "network/p2p/nat_probe.h"
+#include "network/p2p/types.h"
+
+namespace Network::P2P {
+
+/// The default BitTorrent bootstrap nodes ("host:port").
+std::vector<std::string> DefaultBootstrapNodes();
+
+class DhtNode {
+public:
+    using DatagramHandler =
+        std::function<void(const Endpoint& from, std::span<const std::uint8_t> data)>;
+
+    DhtNode();
+    ~DhtNode();
+    DhtNode(const DhtNode&) = delete;
+    DhtNode& operator=(const DhtNode&) = delete;
+
+    /// Binds a UDP socket on all IPv4 interfaces (port 0 lets the OS choose) and starts the DHT.
+    bool Open(std::uint16_t local_port, bool allow_loopback, std::string& error);
+    void Close();
+    bool IsOpen() const;
+    std::uint16_t LocalPort() const {
+        return local_port;
+    }
+
+    /// Resolves "host:port" entries (IPv4) and pings them. Returns how many addresses were pinged.
+    int Bootstrap(const std::vector<std::string>& nodes);
+
+    /// Waits up to timeout_ms for one datagram and runs DHT maintenance. Datagrams that are neither DHT nor
+    /// from a blocked source go to the handler.
+    void Poll(int timeout_ms, const DatagramHandler& handler);
+
+    /// Starts a get_peers search for the id; with announce, also announces this socket on it.
+    bool Search(const Id20& id, bool announce);
+
+    /// Peer endpoints found for the id since the last call.
+    std::vector<Endpoint> TakePeers(const Id20& id);
+
+    int GoodNodes() const;
+    const NatObserver& Nat() const {
+        return nat;
+    }
+
+    bool SendTo(const Endpoint& to, std::span<const std::uint8_t> data);
+
+    /// Called from the jech/dht callback.
+    void OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size);
+
+private:
+    std::intptr_t socket_handle = -1;
+    std::uint16_t local_port = 0;
+    bool dht_started = false;
+    NatObserver nat;
+    std::map<Id20, std::vector<Endpoint>> found;
+    std::int64_t sleep_until_ms = 0;
+};
+
+} // namespace Network::P2P

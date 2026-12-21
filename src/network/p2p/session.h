@@ -1,0 +1,132 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// A decentralized two-peer room: the creator gets an eight-digit code; the joiner enters it. Discovery, public
+// endpoint detection and rendezvous use the BitTorrent mainline DHT only (no servers of ours, no relay, no
+// public listing). On success the caller hands the result to Eden's ordinary room transport:
+//   host:  Room::Create on connection.local_port with connection.room_password, max 2 members, then join it
+//          locally;
+//   guest: RoomMember::Join(peer address, peer port, client_port = connection.local_port, password).
+//
+// Privacy: creating or joining publishes this device's public IP address and port to DHT nodes and to anyone
+// who looks up the code.
+
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "network/p2p/punch.h"
+#include "network/p2p/room_code.h"
+#include "network/p2p/types.h"
+
+namespace Network::P2P {
+
+struct SessionOptions {
+    std::vector<std::string> bootstrap_nodes;     ///< Empty: DefaultBootstrapNodes().
+    KdfParams kdf{};
+    std::uint16_t local_port = 0;                 ///< 0: the OS picks.
+    bool allow_loopback = false;                  ///< Tests only.
+    int min_good_nodes = 8;                       ///< Before announcing.
+    std::uint64_t dht_join_timeout_ms = 30'000;
+    std::uint64_t nat_wait_ms = 10'000;           ///< Extra time to collect BEP 42 samples.
+    std::uint64_t host_lifetime_ms = 15 * 60'000; ///< The code expires after this.
+    std::uint64_t guest_find_timeout_ms = 90'000;
+    std::uint64_t search_interval_ms = 5'000;
+    std::uint64_t announce_interval_ms = 30'000;
+    PunchConfig punch{.interval_ms = 100, .deadline_ms = 30'000, .linger_ms = 1'000};
+};
+
+enum class Phase : std::uint8_t {
+    DerivingKey,
+    JoiningDht,
+    DetectingNat,
+    WaitingForPeer,
+    Punching,
+    Connected,
+    Failed,
+};
+
+enum class Failure : std::uint8_t {
+    None,
+    Busy,
+    NoRandomness,
+    InvalidCode,
+    SocketError,
+    DhtUnreachable,
+    CodeNotFound,
+    CodeExpired,
+    BothSymmetric,
+    PunchTimeout,
+    Cancelled,
+};
+
+/// Plain text for the user.
+const char* Describe(Failure failure);
+const char* Describe(Phase phase);
+
+/// Progress without addresses, ports or the code, safe to log.
+struct Progress {
+    Phase phase = Phase::DerivingKey;
+    NatClass local_nat = NatClass::Unknown;
+    NatClass peer_nat = NatClass::Unknown;
+    int dht_nodes = 0;
+    int nat_samples = 0;
+    int candidates = 0;
+};
+
+struct Connection {
+    Role role = Role::Host;
+    std::uint16_t local_port = 0; ///< Bind Eden's room transport to this port (socket already closed).
+    Endpoint peer;                ///< The peer's punched endpoint.
+    std::string room_password;
+    NatClass local_nat = NatClass::Unknown;
+    NatClass peer_nat = NatClass::Unknown;
+    std::uint64_t punch_ms = 0;
+};
+
+class Session {
+public:
+    using ProgressFn = std::function<void(const Progress&)>;
+    using DoneFn = std::function<void(std::optional<Connection>, Failure)>;
+
+    /// Creates a room. Code() is available at once, even before the DHT is joined.
+    static std::unique_ptr<Session> Host(SessionOptions options, ProgressFn on_progress,
+                                         DoneFn on_done);
+    /// Joins with a code (spaces and dashes allowed).
+    static std::unique_ptr<Session> Join(std::string_view code, SessionOptions options,
+                                         ProgressFn on_progress, DoneFn on_done);
+
+    ~Session();
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+
+    const std::string& Code() const {
+        return code;
+    }
+    void Cancel() {
+        cancelled = true;
+    }
+
+private:
+    Session(Role role, std::string code, SessionOptions options, ProgressFn on_progress,
+            DoneFn on_done);
+    void Run();
+    std::optional<Connection> RunInner(Failure& failure);
+
+    Role role;
+    std::string code;
+    SessionOptions options;
+    ProgressFn on_progress;
+    DoneFn on_done;
+    std::atomic<bool> cancelled{false};
+    std::thread worker;
+};
+
+} // namespace Network::P2P

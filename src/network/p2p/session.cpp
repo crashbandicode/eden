@@ -281,6 +281,11 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     const std::uint64_t wait_start = NowMs();
     const std::uint64_t wait_limit =
         role == Role::Host ? options.host_lifetime_ms : options.guest_find_timeout_ms;
+    // The guest keeps searching for its whole find window; punching a first, unworkable path must not cut it
+    // short. (The host's window is the code lifetime; its punching stays bounded by the deadline and cap.)
+    if (role == Role::Guest) {
+        punch.SetDiscoveryOpenUntil(wait_start + wait_limit);
+    }
     std::uint64_t next_announce = 0;
     std::uint64_t next_search = 0;
     bool found_symmetric_peer = false;

@@ -59,8 +59,11 @@ std::vector<Outgoing> PunchMachine::Tick(std::uint64_t now_ms) {
     case State::Punching:
         break;
     }
-    // A new path (a late DHT entry, a learned source) gets a full deadline of its own.
-    if (now_ms >= last_new_ms + config.deadline_ms || now_ms >= started_ms + config.max_ms) {
+    // A new path (a late DHT entry, a learned source) gets a full deadline of its own, and the deadline never
+    // falls inside the discovery window: a first path that cannot work (e.g. the peer's public mapping behind
+    // our own NAT, without hairpinning) must not end the session before the working one is found.
+    const std::uint64_t deadline = std::max(last_new_ms + config.deadline_ms, discovery_open_until_ms);
+    if (now_ms >= deadline || now_ms >= started_ms + config.max_ms) {
         state = State::TimedOut;
         return out;
     }

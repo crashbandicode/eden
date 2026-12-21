@@ -52,6 +52,12 @@ public:
     /// Adds endpoints learnt from the DHT. The deadline starts with the first one.
     void AddCandidates(std::span<const Endpoint> endpoints, std::uint64_t now_ms);
 
+    /// Discovery (the DHT search) may still deliver a better path until this time, so the deadline does not
+    /// end punching before it. The hard cap (max_ms) still applies.
+    void SetDiscoveryOpenUntil(std::uint64_t ms) {
+        discovery_open_until_ms = ms;
+    }
+
     std::vector<Outgoing> Tick(std::uint64_t now_ms);
     std::vector<Outgoing> OnDatagram(const Endpoint& from, std::span<const std::uint8_t> data,
                                      std::uint64_t now_ms);
@@ -86,6 +92,7 @@ private:
     std::uint64_t complete_ms = 0;
     std::uint64_t connect_ms = 0;
     std::uint64_t next_probe_ms = 0;
+    std::uint64_t discovery_open_until_ms = 0;
 };
 
 } // namespace Network::P2P

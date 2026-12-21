@@ -148,6 +148,59 @@ TEST_CASE("P2P punch machine refuses out-of-scope endpoints", "[network][p2p]") 
     REQUIRE(m.Candidates().size() == 1);
 }
 
+TEST_CASE("P2P punch deadline waits for the discovery window", "[network][p2p]") {
+    // Same NAT without hairpinning: the first path (the peer's public mapping) never answers; the LAN path
+    // arrives later. The deadline must not end punching while discovery is still open.
+    const auto keys = DeriveRoomKeys("24681357", TestKdfParams);
+    Handshake guest{keys, Role::Guest, NatClass::EndpointIndependent, MakeNonce(21)};
+    Handshake host{keys, Role::Host, NatClass::EndpointIndependent, MakeNonce(22)};
+    PunchConfig cfg;
+    cfg.deadline_ms = 1'000;
+    cfg.max_ms = 120'000;
+    PunchMachine m{guest, cfg};
+    m.SetDiscoveryOpenUntil(60'000);
+
+    const Endpoint unworkable[] = {{Ip(81, 2, 69, 1), 4000}};
+    m.AddCandidates(unworkable, 1'000);
+    REQUIRE(m.GetState() == PunchMachine::State::Punching);
+    m.Tick(10'000);
+    REQUIRE(m.GetState() == PunchMachine::State::Punching); // past the deadline, inside the window
+
+    SECTION("a late working path still connects") {
+        const Endpoint lan{Ip(192, 168, 1, 40), 5000};
+        const Endpoint lan_list[] = {lan};
+        m.AddCandidates(lan_list, 50'000);
+        // The host answers our probe to its LAN address.
+        Handshake::Outcome first;
+        for (const auto& o : m.Tick(50'000)) {
+            if (o.to == lan) {
+                first = host.OnDatagram(o.data);
+            }
+        }
+        REQUIRE(first.reply.has_value());
+        for (const auto& o : m.OnDatagram(lan, *first.reply, 50'010)) {
+            host.OnDatagram(o.data);
+        }
+        REQUIRE(m.GetState() == PunchMachine::State::Lingering);
+        REQUIRE(m.PeerEndpoint() == lan);
+    }
+    SECTION("nothing more: it times out when the window closes") {
+        m.Tick(59'999);
+        REQUIRE(m.GetState() == PunchMachine::State::Punching);
+        m.Tick(60'000);
+        REQUIRE(m.GetState() == PunchMachine::State::TimedOut);
+    }
+    SECTION("the hard cap still applies") {
+        PunchConfig capped = cfg;
+        capped.max_ms = 5'000;
+        PunchMachine c{guest, capped};
+        c.SetDiscoveryOpenUntil(60'000);
+        c.AddCandidates(unworkable, 1'000);
+        c.Tick(6'000);
+        REQUIRE(c.GetState() == PunchMachine::State::TimedOut);
+    }
+}
+
 TEST_CASE("P2P LAN endpoint words", "[network][p2p]") {
     const auto keys = DeriveRoomKeys("13572468", TestKdfParams);
     const auto other = DeriveRoomKeys("13572469", TestKdfParams);

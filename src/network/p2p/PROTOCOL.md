@@ -244,8 +244,11 @@ answered nor adopted.
   side choosing a new port towards us. At most 8 candidates are kept.
 - With the first candidate, the state becomes **Punching**. Every 100 ms, send the current PROBE to
   every candidate.
-- **Deadline**: 30 s after the newest candidate was added. **Hard cap**: 120 s after the first
-  candidate. Reaching either means TimedOut, shown as "could not connect through the firewalls".
+- **Deadline**: the later of two times: 30 s after the newest candidate was added, and (guest only)
+  the end of its find window (section 7.3). The second case covers a first path that cannot work,
+  such as the peer's public mapping behind our own NAT without hairpinning, so it doesn't end the
+  session before a later path arrives. **Hard cap**: 120 s after the first candidate. Reaching the
+  deadline or the cap means TimedOut, shown as "could not connect through the firewalls".
 - On completion, record the peer endpoint (the source of the completing datagram) and **linger**
   1 s. Keep answering PROBEs, so the peer can complete too. Then the state is Connected.
 

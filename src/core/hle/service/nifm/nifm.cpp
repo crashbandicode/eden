@@ -752,9 +752,10 @@ void IGeneralService::GetNetworkProfile(HLERequestContext& ctx) {
             .wireless_setting_data{wifi}};
     }();
 
-    if (const auto room = Network::GetRoomAddressing();
-        room && !Network::NsoLan::GetAutomaticTransport()) {
-        SetRoomAddressing(profile.ip_setting_data.ip_address_setting, *room);
+    if (!Network::NsoLan::GetAutomaticTransport()) {
+        if (const auto room = Network::GetRoomAddressing()) {
+            SetRoomAddressing(profile.ip_setting_data.ip_address_setting, *room);
+        }
     }
 
     ctx.WriteBuffer(profile);
@@ -892,10 +893,9 @@ void IGeneralService::GetCurrentIpAddress(HLERequestContext& ctx) {
         ipv4.emplace(Network::IPv4Address{0, 0, 0, 0});
     }
 
-    if (auto room_member = Network::GetRoomMember().lock()) {
-        if (!Settings::values.ldn_mitm.GetValue() &&
-                !Network::NsoLan::GetAutomaticTransport() && room_member->IsConnected()) {
-            ipv4 = room_member->GetFakeIpAddress();
+    if (!Network::NsoLan::GetAutomaticTransport()) {
+        if (const auto room = Network::GetRoomAddressing()) {
+            ipv4 = room->ip;
         }
     }
 

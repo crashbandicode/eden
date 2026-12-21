@@ -744,7 +744,8 @@ std::optional<RoomAddressing> GetRoomAddressing() {
     if (Settings::values.ldn_mitm.GetValue()) {
         return std::nullopt;
     }
-    if (const auto room_member = GetRoomMember().lock(); room_member && room_member->IsConnected()) {
+    if (const auto room_member = GetRoomMember().lock();
+        room_member && HasRoomAddress(room_member->GetState())) {
         return MakeRoomAddressing(room_member->GetFakeIpAddress());
     }
     return std::nullopt;

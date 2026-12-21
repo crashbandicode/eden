@@ -39,9 +39,9 @@ constexpr std::size_t NumChannels = 1; // Number of channels used for the connec
 /// automatically.
 constexpr IPv4Address NoPreferredIP = {0xFF, 0xFF, 0xFF, 0xFF};
 
-/// The subnet mask of a room's virtual LAN. The room hands members 192.168.1.N in join order
-/// (Room::RoomImpl::GenerateFakeIPAddress) and admits at most MaxConcurrentConnections (254)
-/// members, so every member of a room is in one /24. Switch-hosted rooms use the same /24.
+/// Eden clients request automatic assignment. GenerateFakeIPAddress fills the first /24
+/// before moving to the next, and the standard room limit is 254 members. A custom server
+/// can choose a different prefix, so derive the gateway from the assigned address.
 constexpr IPv4Address RoomSubnetMask = {255, 255, 255, 0};
 
 /// The router address of a room's virtual LAN: host 1 of the member's subnet, which is the first

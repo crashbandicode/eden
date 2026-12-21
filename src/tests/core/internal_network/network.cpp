@@ -517,3 +517,12 @@ TEST_CASE("Room addressing pairs the virtual address with the room's own subnet"
     // Outside a room the host interface keeps its own addressing.
     REQUIRE_FALSE(Network::GetRoomAddressing().has_value());
 }
+
+TEST_CASE("A room address is available only after the join reply", "[core][room-addressing]") {
+    using State = Network::RoomMember::State;
+    REQUIRE_FALSE(Network::HasRoomAddress(State::Uninitialized));
+    REQUIRE_FALSE(Network::HasRoomAddress(State::Idle));
+    REQUIRE_FALSE(Network::HasRoomAddress(State::Joining));
+    REQUIRE(Network::HasRoomAddress(State::Joined));
+    REQUIRE(Network::HasRoomAddress(State::Moderator));
+}

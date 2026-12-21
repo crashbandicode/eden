@@ -139,6 +139,11 @@ constexpr RoomAddressing MakeRoomAddressing(const IPv4Address& virtual_ip) {
     return {virtual_ip, RoomSubnetMask, RoomGateway(virtual_ip)};
 }
 
+// IsConnected also includes Joining. Only a successful join reply has supplied an address.
+constexpr bool HasRoomAddress(RoomMember::State state) {
+    return state == RoomMember::State::Joined || state == RoomMember::State::Moderator;
+}
+
 /// @return the room addressing while a room is joined and LDN MITM is off, otherwise nullopt
 std::optional<RoomAddressing> GetRoomAddressing();
 

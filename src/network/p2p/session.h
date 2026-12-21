@@ -34,6 +34,11 @@ struct SessionOptions {
     std::uint16_t local_port = 0;                 ///< 0: the OS picks.
     bool allow_loopback = false;                  ///< Tests only.
     std::size_t min_value_reporters = 2;          ///< DHT nodes that must report a peer entry (spam filter).
+    bool same_nat_path = true;                    ///< Publish/use the masked LAN endpoint (tests turn it off).
+
+    /// Test switches from the environment: EDEN_P2P_LOCAL_PORT (fixed UDP port, so router rules can be scoped
+    /// to one seat) and EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning).
+    void ApplyTestEnvironment();
 
     int min_good_nodes = 8;                       ///< Before announcing.
     int min_good_nodes_settled = 2;               ///< Enough after dht_settle_ms.

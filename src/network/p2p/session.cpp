@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <utility>
@@ -34,6 +35,18 @@ Role Other(Role role) {
 }
 
 } // namespace
+
+void SessionOptions::ApplyTestEnvironment() {
+    if (const char* port = std::getenv("EDEN_P2P_LOCAL_PORT")) {
+        const long value = std::strtol(port, nullptr, 10);
+        if (value > 0 && value < 65536) {
+            local_port = static_cast<std::uint16_t>(value);
+        }
+    }
+    if (const char* no_lan = std::getenv("EDEN_P2P_NO_LAN"); no_lan && no_lan[0] == '1') {
+        same_nat_path = false;
+    }
+}
 
 const char* Describe(Failure failure) {
     switch (failure) {
@@ -252,7 +265,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     // Our LAN endpoint: the interface the OS routes to the internet through (a route lookup, nothing sent).
     const Endpoint own_lan{DhtNode::LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9}),
                            local_port};
-    const auto own_lan_words = own_lan.IsValid() ? EncodeLanEndpoint(keys, role, own_lan)
+    const auto own_lan_words = options.same_nat_path && own_lan.IsValid() ? EncodeLanEndpoint(keys, role, own_lan)
                                                  : std::optional<std::array<std::uint16_t, 3>>{};
     std::array<std::uint16_t, 3> peer_lan_words{};
     const bool local_hopeless = KindFor(local_nat) == AnnounceKind::Symmetric;
@@ -290,7 +303,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                 // Announcing (with implied_port) publishes the NAT mapping of this very socket. The LAN words
                 // publish the masked LAN endpoint, for a peer behind the same NAT.
                 dht.Search(own_id, true);
-                if (own_lan_words) {
+                if (own_lan_words) { // empty when the same-NAT path is off
                     for (int w = 0; w < RoomKeys::LanWords; ++w) {
                         dht.Search(keys.LanIdFor(role, w), true, false, (*own_lan_words)[w]);
                     }
@@ -300,7 +313,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             if (now >= next_search) {
                 dht.Search(peer_punchable, false);
                 dht.Search(peer_symmetric, false);
-                for (int w = 0; w < RoomKeys::LanWords; ++w) {
+                for (int w = 0; w < RoomKeys::LanWords && options.same_nat_path; ++w) {
                     dht.Search(keys.LanIdFor(peer_role, w), false);
                 }
                 next_search = now + options.search_interval_ms;
@@ -346,7 +359,8 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             }
             punch.AddCandidates(list, now);
         };
-        if (std::all_of(peer_lan_words.begin(), peer_lan_words.end(),
+        if (options.same_nat_path &&
+            std::all_of(peer_lan_words.begin(), peer_lan_words.end(),
                         [](std::uint16_t v) { return v != 0; })) {
             const Endpoint lan[] = {DecodeLanEndpoint(keys, peer_role, peer_lan_words)};
             report_candidates("lan-words", lan);

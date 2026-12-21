@@ -166,7 +166,9 @@ bool P2PRoomWindow::PrepareMember() {
 
 P2P::SessionOptions P2PRoomWindow::Options() {
     // Defaults: the public BitTorrent bootstrap routers, a local port chosen by the OS.
-    return P2P::SessionOptions{};
+    P2P::SessionOptions options;
+    options.ApplyTestEnvironment();
+    return options;
 }
 
 void P2PRoomWindow::StartHost() {

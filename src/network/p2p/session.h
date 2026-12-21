@@ -42,7 +42,9 @@ struct SessionOptions {
     std::uint64_t guest_find_timeout_ms = 90'000;
     std::uint64_t search_interval_ms = 5'000;
     std::uint64_t announce_interval_ms = 30'000;
-    PunchConfig punch{.interval_ms = 100, .deadline_ms = 30'000, .linger_ms = 1'000};
+    PunchConfig punch{.interval_ms = 100, .deadline_ms = 30'000, .max_ms = 120'000, .linger_ms = 1'000};
+    /// Tests: called when a candidate source yields an endpoint ("public", "lan-words"). Never log the endpoint.
+    std::function<void(const char* source, const Endpoint& endpoint)> on_candidate;
 };
 
 enum class Phase : std::uint8_t {

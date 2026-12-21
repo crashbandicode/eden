@@ -24,7 +24,8 @@ namespace Network::P2P {
 
 struct PunchConfig {
     std::uint64_t interval_ms = 100;
-    std::uint64_t deadline_ms = 10'000; ///< From the first candidate.
+    std::uint64_t deadline_ms = 10'000; ///< From the first candidate, extended by each new candidate.
+    std::uint64_t max_ms = 120'000;     ///< Hard cap from the first candidate.
     std::uint64_t linger_ms = 1'000;    ///< After our side completes.
     std::size_t max_candidates = 8;
 };
@@ -78,6 +79,7 @@ private:
     std::vector<Endpoint> candidates;
     std::optional<Endpoint> peer;
     std::uint64_t started_ms = 0;
+    std::uint64_t last_new_ms = 0;
     std::uint64_t complete_ms = 0;
     std::uint64_t connect_ms = 0;
     std::uint64_t next_probe_ms = 0;

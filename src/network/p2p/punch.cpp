@@ -16,6 +16,7 @@ void PunchMachine::AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms) 
         return;
     }
     candidates.push_back(endpoint);
+    last_new_ms = now_ms;
     if (state == State::Waiting) {
         state = State::Punching;
         started_ms = now_ms;
@@ -44,7 +45,8 @@ std::vector<Outgoing> PunchMachine::Tick(std::uint64_t now_ms) {
     case State::Punching:
         break;
     }
-    if (now_ms >= started_ms + config.deadline_ms) {
+    // A new path (a late DHT entry, a learned source) gets a full deadline of its own.
+    if (now_ms >= last_new_ms + config.deadline_ms || now_ms >= started_ms + config.max_ms) {
         state = State::TimedOut;
         return out;
     }

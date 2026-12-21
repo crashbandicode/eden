@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <optional>
+#include <span>
 #include <utility>
 
 #include "network/p2p/auth.h"
@@ -333,14 +334,24 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                 }
             }
         }
+        const auto report_candidates = [&](const char* source, std::span<const Endpoint> list) {
+            if (options.on_candidate) {
+                for (const auto& ep : list) {
+                    if (std::find(punch.Candidates().begin(), punch.Candidates().end(), ep) ==
+                        punch.Candidates().end()) {
+                        options.on_candidate(source, ep);
+                    }
+                }
+            }
+            punch.AddCandidates(list, now);
+        };
         if (std::all_of(peer_lan_words.begin(), peer_lan_words.end(),
                         [](std::uint16_t v) { return v != 0; })) {
-            const Endpoint lan = DecodeLanEndpoint(keys, peer_role, peer_lan_words);
-            const Endpoint candidates[] = {lan};
-            punch.AddCandidates(candidates, now);
+            const Endpoint lan[] = {DecodeLanEndpoint(keys, peer_role, peer_lan_words)};
+            report_candidates("lan-words", lan);
         }
-        punch.AddCandidates(punchable, now);
-        punch.AddCandidates(symmetric, now);
+        report_candidates("public-punchable", punchable);
+        report_candidates("public-symmetric", symmetric);
         progress.candidates = static_cast<int>(punch.Candidates().size());
 
         send_all(punch.Tick(now));

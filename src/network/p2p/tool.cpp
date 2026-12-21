@@ -206,6 +206,13 @@ int RunSession(const Args& args) {
         options.host_lifetime_ms = static_cast<std::uint64_t>(args.find_timeout);
     }
 
+    const auto t_start = NowMs();
+    options.on_candidate = [t_start](const char* source, const P2P::Endpoint& ep) {
+        std::printf("CANDIDATE t=%llu source=%s class=%s\n",
+                    static_cast<unsigned long long>(NowMs() - t_start), source, AddressClass(ep));
+        std::fflush(stdout);
+    };
+
     std::mutex mutex;
     std::condition_variable cv;
     bool done = false;

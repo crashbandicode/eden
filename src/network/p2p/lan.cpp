@@ -103,4 +103,19 @@ std::optional<std::uint32_t> PickBroadcast(std::span<const InterfaceInfo> interf
     return std::nullopt;
 }
 
+bool OnLanSubnet(std::span<const InterfaceInfo> interfaces, std::uint32_t route_source, std::uint32_t target) {
+    const auto broadcast = PickBroadcast(interfaces, route_source);
+    if (!broadcast) {
+        return false; // same rules as local discovery: no qualifying LAN, no LAN probing at all
+    }
+    for (const auto& i : interfaces) {
+        if (i.ip == route_source) {
+            const std::uint32_t network = i.ip & i.mask;
+            return (target & i.mask) == network && target != network && target != *broadcast &&
+                   target != i.ip;
+        }
+    }
+    return false;
+}
+
 } // namespace Network::P2P

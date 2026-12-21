@@ -27,10 +27,11 @@ std::optional<std::string> GenerateRoomCode();
 /// Accepts eight digits with optional spaces or dashes ("1234 5678", "1234-5678"); returns the bare digits.
 std::optional<std::string> NormalizeRoomCode(std::string_view input);
 
-/// Argon2id cost. The default takes roughly 0.3-1 s on a phone.
+/// Argon2id cost (PROTOCOL.md 3.1). Production: 4 MiB x 8 passes, chosen so a Switch (Skyline plugin) heap can
+/// afford it; the code's real protection is the short code lifetime and the mutual proof, not this cost.
 struct KdfParams {
-    std::uint32_t memory_kib = 32 * 1024;
-    std::uint32_t passes = 3;
+    std::uint32_t memory_kib = 4 * 1024;
+    std::uint32_t passes = 8;
 };
 
 /// Small parameters for unit tests only.

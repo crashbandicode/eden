@@ -7,10 +7,14 @@
 
 #include <jni.h>
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
+#include <thread>
 
 #include "common/logging.h"
 #include "network/p2p/session.h"
@@ -29,6 +33,8 @@ struct P2PContext {
     std::unique_ptr<P2P::Session> session;
     std::string status;
     P2PState state = P2PState::Idle;
+    /// Bumped on every start and cancel; callbacks of an older attempt change nothing.
+    std::uint64_t generation = 0;
 };
 
 P2PContext& Context() {
@@ -36,32 +42,65 @@ P2PContext& Context() {
     return context;
 }
 
+// Cancelled sessions still being joined on a helper thread; a new attempt waits for zero, since only one DHT
+// socket may be open.
+std::atomic<int> g_closing{0};
+
+void Reap(std::unique_ptr<P2P::Session> old) {
+    if (!old) {
+        return;
+    }
+    old->Cancel();
+    ++g_closing;
+    try {
+        std::thread([s = std::move(old)]() mutable {
+            s.reset();
+            --g_closing;
+        }).detach();
+    } catch (const std::system_error&) {
+        --g_closing; // the failed constructor destroyed the lambda, which joined the worker here
+    }
+}
+
+bool IsCurrent(std::uint64_t gen) {
+    auto& c = Context();
+    std::scoped_lock lock{c.mutex};
+    return c.generation == gen;
+}
+
 std::string DottedIp(std::uint32_t ip) {
     return std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 0xff) + "." +
            std::to_string((ip >> 8) & 0xff) + "." + std::to_string(ip & 0xff);
 }
 
-void SetStatus(P2PState state, std::string text) {
+void SetStatus(std::uint64_t gen, P2PState state, std::string text) {
     auto& c = Context();
     std::scoped_lock lock{c.mutex};
+    if (c.generation != gen) {
+        return; // a cancelled or replaced attempt
+    }
     c.state = state;
     c.status = std::move(text);
 }
 
-void OnProgress(const P2P::Progress& p) {
+void OnProgress(std::uint64_t gen, const P2P::Progress& p) {
     std::string text = P2P::Describe(p.phase);
     if (p.phase == P2P::Phase::WaitingForPeer || p.phase == P2P::Phase::Punching) {
         text += std::string{"\nYour network: "} + P2P::ToString(p.local_nat);
     }
-    SetStatus(P2PState::Running, std::move(text));
+    SetStatus(gen, P2PState::Running, std::move(text));
 }
 
 // Runs on the session's worker thread; never resets the session itself.
-void OnDone(std::optional<P2P::Connection> connection, P2P::Failure failure,
+void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::Failure failure,
             const std::string& nickname) {
     if (!connection) {
         LOG_WARNING(Network, "P2P: failed: {}", P2P::Describe(failure));
-        SetStatus(P2PState::Failed, P2P::Describe(failure));
+        SetStatus(gen, P2PState::Failed, P2P::Describe(failure));
+        return;
+    }
+    if (!IsCurrent(gen)) {
+        LOG_INFO(Network, "P2P: connected after cancel; not joining");
         return;
     }
     const auto& c = *connection;
@@ -70,14 +109,15 @@ void OnDone(std::optional<P2P::Connection> connection, P2P::Failure failure,
              P2P::ToString(c.peer_nat), c.punch_ms);
     auto member = Network::GetRoomMember().lock();
     if (!member) {
-        SetStatus(P2PState::Failed, "Network is not initialised.");
+        SetStatus(gen, P2PState::Failed, "Network is not initialised.");
         return;
     }
     if (c.role == P2P::Role::Host) {
         auto room = Network::GetRoom().lock();
-        if (!room || !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2,
-                                   nickname)) {
-            SetStatus(P2PState::Failed, "Could not create the room on the connected port.");
+        // Admit only the verified peer's punched tuple and our own local member, before the password.
+        if (!room || !room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
+            !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, nickname)) {
+            SetStatus(gen, P2PState::Failed, "Could not create the room on the connected port.");
             return;
         }
         member->Join(nickname, "127.0.0.1", c.local_port, 0, Network::NoPreferredIP,
@@ -88,7 +128,7 @@ void OnDone(std::optional<P2P::Connection> connection, P2P::Failure failure,
                      c.room_password);
     }
     const bool in_room = member->IsConnected();
-    SetStatus(in_room ? P2PState::Connected : P2PState::Failed,
+    SetStatus(gen, in_room ? P2PState::Connected : P2PState::Failed,
               in_room ? "Connected." : "Connected directly, but joining the room failed.");
 }
 
@@ -100,6 +140,9 @@ void ClearFinished(P2PContext& c) {
 }
 
 bool CanStart() {
+    if (g_closing.load() != 0) {
+        return false; // the previous attempt is still releasing its socket; the UI may retry
+    }
     auto member = Network::GetRoomMember().lock();
     return member && member->GetState() != Network::RoomMember::State::Joining &&
            !member->IsConnected();
@@ -122,9 +165,14 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
     options.ApplyTestEnvironment();
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
+    const auto gen = ++c.generation;
+    // The callbacks take the context lock themselves; the session starts its worker here, under our lock,
+    // but the worker blocks on that lock at most until this function returns.
     c.session = P2P::Session::Host(
-        options, OnProgress,
-        [nickname](std::optional<P2P::Connection> conn, P2P::Failure f) { OnDone(conn, f, nickname); });
+        options, [gen](const P2P::Progress& p) { OnProgress(gen, p); },
+        [gen, nickname](std::optional<P2P::Connection> conn, P2P::Failure f) {
+            OnDone(gen, conn, f, nickname);
+        });
     LOG_INFO(Network, "P2P: creating a room");
     return Common::Android::ToJString(env, c.session->Code());
 }
@@ -143,9 +191,12 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     options.ApplyTestEnvironment();
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
+    const auto gen = ++c.generation;
     c.session = P2P::Session::Join(
-        code_text, options, OnProgress,
-        [nickname](std::optional<P2P::Connection> conn, P2P::Failure f) { OnDone(conn, f, nickname); });
+        code_text, options, [gen](const P2P::Progress& p) { OnProgress(gen, p); },
+        [gen, nickname](std::optional<P2P::Connection> conn, P2P::Failure f) {
+            OnDone(gen, conn, f, nickname);
+        });
     LOG_INFO(Network, "P2P: joining a room");
     return JNI_TRUE;
 }
@@ -164,13 +215,15 @@ JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2P
     return static_cast<jint>(c.state);
 }
 
-/// Cancels a running session, or clears a finished one. Joins the worker outside the lock.
+/// Cancels a running session, or clears a finished one. Never blocks the caller: the worker is joined on a
+/// helper thread, and its late callbacks are ignored (older generation).
 JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCancel(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
     std::unique_ptr<P2P::Session> old;
     {
         auto& c = Context();
         std::scoped_lock lock{c.mutex};
+        ++c.generation;
         old = std::move(c.session);
         if (c.state == P2PState::Running) {
             c.state = P2PState::Idle;
@@ -179,10 +232,7 @@ JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2P
             c.state = P2PState::Idle;
         }
     }
-    if (old) {
-        old->Cancel();
-    }
-    old.reset();
+    Reap(std::move(old));
 }
 
 } // extern "C"

@@ -48,6 +48,18 @@ public:
 
     std::string password; ///< The password required to connect to this room.
 
+    /// Direct (P2P) rooms only: the transport tuples allowed in, set before Create and read-only after.
+    /// Empty: anyone (ordinary rooms). A port of 0 allows any port of that address (the local creator).
+    std::vector<ENetAddress> allowed_peers;
+    bool PeerAllowed(const ENetAddress& a) const {
+        if (allowed_peers.empty()) {
+            return true;
+        }
+        return std::any_of(allowed_peers.begin(), allowed_peers.end(), [&](const ENetAddress& p) {
+            return p.host == a.host && (p.port == 0 || p.port == a.port);
+        });
+    }
+
     struct Member {
         std::string nickname; ///< The nickname of the member.
         GameInfo game_info;   ///< The current game of the member
@@ -288,8 +300,13 @@ void Room::RoomImpl::StartLoop() {
                 case ENET_EVENT_TYPE_DISCONNECT:
                     HandleClientDisconnection(event.peer);
                     break;
-                case ENET_EVENT_TYPE_NONE:
                 case ENET_EVENT_TYPE_CONNECT:
+                    // A direct room admits only the verified peer's tuple and the local creator.
+                    if (!PeerAllowed(event.peer->address)) {
+                        enet_peer_disconnect_now(event.peer, 0);
+                    }
+                    break;
+                case ENET_EVENT_TYPE_NONE:
                     break;
                 }
             }
@@ -300,6 +317,10 @@ void Room::RoomImpl::StartLoop() {
 }
 
 void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
+    if (!PeerAllowed(event->peer->address)) {
+        enet_peer_disconnect_now(event->peer, 0); // never reaches the password check
+        return;
+    }
     {
         std::lock_guard lock(member_mutex);
         if (members.size() >= room_information.member_slots) {
@@ -1044,6 +1065,7 @@ bool Room::Create(const std::string& name, const std::string& description,
     // slot open so enet won't reject the incoming connection without telling us
     room_impl->server = enet_host_create(&address, max_connections + 1, NumChannels, 0, 0);
     if (!room_impl->server) {
+        room_impl->allowed_peers.clear();
         return false;
     }
     room_impl->state = State::Open;
@@ -1064,6 +1086,23 @@ bool Room::Create(const std::string& name, const std::string& description,
 
 Room::State Room::GetState() const {
     return room_impl->state;
+}
+
+bool Room::SetAllowedPeers(const std::vector<std::pair<std::string, u16>>& peers) {
+    if (room_impl->state != State::Closed) {
+        return false; // only before Create: the room thread reads the list without a lock
+    }
+    room_impl->allowed_peers.clear();
+    for (const auto& [ip, port] : peers) {
+        ENetAddress a{};
+        if (enet_address_set_host_ip(&a, ip.c_str()) != 0) {
+            room_impl->allowed_peers.clear();
+            return false;
+        }
+        a.port = port;
+        room_impl->allowed_peers.push_back(a);
+    }
+    return true;
 }
 
 const RoomInformation& Room::GetRoomInformation() const {
@@ -1117,6 +1156,7 @@ void Room::Destroy() {
     }
     room_impl->room_information.member_slots = 0;
     room_impl->room_information.name.clear();
+    room_impl->allowed_peers.clear(); // the thread is gone; a later ordinary room admits anyone again
 }
 
 } // namespace Network

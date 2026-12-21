@@ -77,9 +77,8 @@ const char* ToString(NatClass nat_class);
 
 /// True when a direct connection cannot be made between NATs of these classes (no relay by design).
 constexpr bool IsHopeless(NatClass local, NatClass peer) {
-    const auto bad = [](NatClass c) {
-        return c == NatClass::EndpointDependent || c == NatClass::Inconsistent;
-    };
+    // Inconsistent is mixed evidence, treated like Unknown: never hopeless.
+    const auto bad = [](NatClass c) { return c == NatClass::EndpointDependent; };
     return bad(local) && bad(peer);
 }
 

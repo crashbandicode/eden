@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -38,6 +39,9 @@ private:
     bool PrepareMember();
     static Network::P2P::SessionOptions Options();
     void reject() override;
+    /// Ends a session without blocking the UI thread: the worker is joined on a helper thread.
+    static void Reap(std::unique_ptr<Network::P2P::Session> old);
+    bool StillClosing();
 
     Validation validation;
     QLineEdit* nickname = nullptr;
@@ -48,4 +52,6 @@ private:
     QPushButton* join_button = nullptr;
     QPushButton* cancel_button = nullptr;
     std::unique_ptr<Network::P2P::Session> session;
+    /// Bumped on every start and cancel; queued callbacks of an older attempt are ignored.
+    std::uint64_t generation = 0;
 };

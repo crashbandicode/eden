@@ -144,6 +144,13 @@ public:
                 const BanList& ban_list = {});
 
     /**
+     * Direct (P2P) rooms: admit only these transport tuples ("a.b.c.d", port; port 0 = any port of that
+     * address, for the local creator). Must be called before Create; returns false otherwise or on a bad
+     * address. Ordinary rooms never call it and admit anyone with the password.
+     */
+    bool SetAllowedPeers(const std::vector<std::pair<std::string, u16>>& peers);
+
+    /**
      * Sets the verification GUID of the room.
      */
     void SetVerifyUID(const std::string& uid);

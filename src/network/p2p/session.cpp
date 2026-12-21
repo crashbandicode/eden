@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -27,9 +28,9 @@ std::uint64_t NowMs() {
 }
 
 AnnounceKind KindFor(NatClass nat) {
-    return nat == NatClass::EndpointDependent || nat == NatClass::Inconsistent
-               ? AnnounceKind::Symmetric
-               : AnnounceKind::Punchable;
+    // Only clear evidence of endpoint-dependent mapping counts as symmetric. Mixed (Inconsistent) samples, which
+    // a single odd or lying node can cause, are treated like Unknown: punchable, never a reason to refuse.
+    return nat == NatClass::EndpointDependent ? AnnounceKind::Symmetric : AnnounceKind::Punchable;
 }
 
 Role Other(Role role) {
@@ -62,6 +63,8 @@ const char* Describe(Failure failure) {
         return "Another direct connection is already in progress.";
     case Failure::NoRandomness:
         return "The system random number generator is unavailable.";
+    case Failure::NoMemory:
+        return "Not enough memory to set up the connection.";
     case Failure::InvalidCode:
         return "The room code must be eight digits.";
     case Failure::SocketError:
@@ -174,7 +177,12 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     }
 
     set_phase(Phase::DerivingKey);
-    const RoomKeys keys = DeriveRoomKeys(code, options.kdf);
+    RoomKeys keys;
+    try {
+        keys = DeriveRoomKeys(code, options.kdf);
+    } catch (const std::bad_alloc&) {
+        return fail(Failure::NoMemory);
+    }
     if (cancelled) {
         return fail(Failure::Cancelled);
     }
@@ -240,8 +248,9 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     // Our LAN endpoint: the interface the OS routes to the internet through (a route lookup, nothing sent).
     const std::uint32_t route_source = DhtNode::LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
     std::optional<std::uint32_t> broadcast;
+    std::vector<InterfaceInfo> interfaces;
     if (options.same_nat_path) {
-        const auto interfaces = ListInterfaces();
+        interfaces = ListInterfaces();
         broadcast = PickBroadcast(interfaces, route_source);
     }
     progress.lan_broadcast = broadcast.has_value();
@@ -298,21 +307,6 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             return fail(Failure::PunchTimeout);
         }
         const int good = dht.GoodNodes();
-        if (state == PunchMachine::State::Waiting) {
-            const bool no_dht = good == 0 && now >= start + options.dht_join_timeout_ms;
-            if (no_dht && !broadcast) {
-                return fail(Failure::DhtUnreachable);
-            }
-            if (now >= start + wait_limit) {
-                if (found_symmetric_peer) {
-                    return fail(Failure::BothSymmetric);
-                }
-                if (good == 0) {
-                    return fail(Failure::DhtUnreachable);
-                }
-                return fail(role == Role::Host ? Failure::CodeExpired : Failure::CodeNotFound);
-            }
-        }
 
         // DNS: one bootstrap name per pass, so a slow answer never holds up local discovery for long.
         if (next_bootstrap < options.bootstrap_nodes.size()) {
@@ -428,8 +422,9 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             std::all_of(peer_lan_words.begin(), peer_lan_words.end(),
                         [](std::uint16_t v) { return v != 0; })) {
             const Endpoint lan[] = {DecodeLanEndpoint(keys, peer_role, peer_lan_words)};
-            // The same-NAT path only ever targets a private (RFC 1918 / RFC 6598) address.
-            if (lan[0].IsValid() && ScopeOf(lan[0].ip) == AddressScope::Private) {
+            // The same-NAT path only ever targets another host on our own directly connected LAN subnet.
+            if (lan[0].IsValid() && ScopeOf(lan[0].ip) == AddressScope::Private &&
+                OnLanSubnet(interfaces, route_source, lan[0].ip)) {
                 report_candidates("lan-words", lan);
             }
         }
@@ -446,6 +441,23 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         report_candidates("public-punchable", punchable);
         report_candidates("public-symmetric", symmetric);
         progress.candidates = static_cast<int>(punch.Candidates().size());
+
+        // Give-up rules, only after this pass's alternatives (a late entry, a LAN hint) have been added.
+        if (punch.GetState() == PunchMachine::State::Waiting) {
+            const bool no_dht = good == 0 && now >= start + options.dht_join_timeout_ms;
+            if (no_dht && !broadcast) {
+                return fail(Failure::DhtUnreachable);
+            }
+            if (now >= start + wait_limit) {
+                if (found_symmetric_peer) {
+                    return fail(Failure::BothSymmetric);
+                }
+                if (good == 0) {
+                    return fail(Failure::DhtUnreachable);
+                }
+                return fail(role == Role::Host ? Failure::CodeExpired : Failure::CodeNotFound);
+            }
+        }
 
         send_all(punch.Tick(now));
         dht.Poll(20, on_datagram);

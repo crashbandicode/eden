@@ -47,8 +47,8 @@ There is no relay, no server of ours, and no public listing. At most two peers.
 secret (32 bytes) = Argon2id(
     password = the 8 ASCII digits,
     salt     = "eden-p2p-room-v1"        (16 bytes),
-    t (passes)       = 3,
-    m (memory, KiB)  = 32768             (32 MiB; 1 KiB blocks),
+    t (passes)       = 8,
+    m (memory, KiB)  = 4096              (4 MiB; 1 KiB blocks),
     p (lanes)        = 1,
     version          = 0x13,
     tag length       = 32,
@@ -59,9 +59,38 @@ This is RFC 9106 Argon2id. The parameters above are the production parameters an
 The unit tests also use `m = 64, t = 1` (`TestKdfParams`). The implementation clamps m < 8 to 8 and
 t = 0 to 1; production never hits either clamp.
 
-An eight-digit code has about 27 bits, so the DHT ids can be enumerated offline. Argon2id only
-slows that down. The real protection is the mutual proof of the secret (section 6) before any game
-traffic.
+#### 3.1.1 Why 4 MiB × 8 passes (decided 2026-12-21; earlier drafts used 32 MiB × 3)
+
+- **Affordability.** The protocol must also run inside a Switch Skyline plugin, whose heap is small.
+  4 MiB is a single allocation such a plugin can make and free before the DHT starts. Eight passes
+  keep the work at one third of the old 32 MiB × 3 (32 vs 96 MiB of block passes). Expected derive
+  time (inferred, not measured): ~0.05 s on a desktop core, ~0.3–0.6 s on the Switch's A57 cores.
+- **What it costs an attacker (inferred from public GPU Argon2id rates, order of magnitude only).**
+  A current high-end GPU manages roughly 10³–10⁴ evaluations per second at this cost. The whole
+  eight-digit space (10⁸ codes) therefore takes about 3–30 GPU-hours. Because the salt is fixed, that
+  is a **one-time** cost: the resulting table (10⁸ × 4 ids) maps every room id back to its code for
+  as long as these parameters are in use. The old 32 MiB × 3 setting raised this only about threefold.
+  **No setting a Switch plugin can afford makes offline enumeration of eight digits expensive.** The
+  KDF is kept only to stop casual, instant lookups; it is not the security boundary.
+- **What actually limits an attacker who has the table:**
+  1. **Seeing the id at all.** Room ids are visible only to DHT nodes near them or to crawlers that
+     sample infohashes (BEP 51). Such crawlers exist, so assume an id can be seen within minutes.
+  2. **Lifetime.** A host's code expires after 15 minutes (section 7); the guest searches for 90 s.
+  3. **One verified peer.** The host completes the handshake (section 6) with exactly one peer and then
+     refuses every other source, and the room admits only that peer's verified tuple (section 8). An
+     attacker who knows the code can therefore only *race* the real guest for that one slot during
+     the code's lifetime. That leads to a failed or wrong match, which the players see. They cannot
+     join an established room or read its traffic.
+  4. **Privacy.** Whoever has the code can read both sides' published public endpoints and the masked
+     LAN endpoint (section 11).
+- **If stronger resistance is wanted (proposal, not yet part of the protocol).** Length beats memory
+  here:
+  - an optional 12-digit code (10¹² codes) makes the one-time table about 10⁴ times larger
+    (≈ 3×10⁴–3×10⁵ GPU-hours and ≈ 80 TB), which is impractical;
+  - a coarse time epoch in the salt (for example the UTC hour, with the guest also trying the
+    neighbouring hour) would turn the one-time table into a per-hour cost. That needs roughly
+    synchronised clocks and costs the guest two or three derivations.
+  Either is a protocol version change and waits for a decision.
 
 ### 3.2 Keyed hash
 
@@ -78,7 +107,7 @@ the message shown.
 | Name | Value | Use |
 |---|---|---|
 | host punchable id | `KH("dht host punchable", "", 20)` | host announces here if its NAT is not symmetric |
-| host symmetric id | `KH("dht host symmetric", "", 20)` | host announces here if its NAT is symmetric/inconsistent |
+| host symmetric id | `KH("dht host symmetric", "", 20)` | host announces here if its NAT class is EndpointDependent |
 | guest punchable id | `KH("dht guest punchable", "", 20)` | same, guest |
 | guest symmetric id | `KH("dht guest symmetric", "", 20)` | same, guest |
 | host LAN word id *w* (w = 0,1,2) | `KH("dht host lan word", u8(w), 20)` | same-NAT path, section 4.3 |
@@ -124,8 +153,9 @@ that the other side is also symmetric (section 7.4).
 
 ### 4.2 Announce and lookup
 
-Let `own` be our role and `peer` the other role. `kind(nat)` is symmetric if our NAT class is
-EndpointDependent or Inconsistent; otherwise (EndpointIndependent or Unknown) it is punchable.
+Let `own` be our role and `peer` the other role. `kind(nat)` is symmetric only if our NAT class is
+EndpointDependent. Otherwise (EndpointIndependent, Unknown or Inconsistent) it is punchable. Mixed
+samples, which one odd or lying node can cause, are never a reason to refuse (section 7.4).
 
 | What | Id | announce_peer | Cadence |
 |---|---|---|---|
@@ -176,7 +206,10 @@ Values are the compact 6-byte `ip(4) || port(2)` entries of get_peers replies, i
 3. **LAN words.** For each word *w*, take the port of any accepted entry on `peer LAN word id w`
    whose IP equals one of our observed public addresses. Once all three words are known:
    `words = ports XOR peer masks`; `LAN ip = (word0 << 16) | word1`; `LAN port = word2`. The result
-   is used only if its address is Private (section 7.1).
+   is used only if its address is Private (section 7.1) **and** lies on our own directly connected
+   subnet: the subnet of the interface that owns our LAN address, under the same rules as local
+   discovery (section 4.4), and not that subnet's network address, its broadcast address, or our own
+   address. Shared public egress alone never makes us probe an internal address.
 4. **Encoding our own LAN endpoint.** The LAN address is the source address the OS would use
    towards 198.51.100.1:9; this is a route lookup and sends nothing. The port is the room socket's
    local port. Each word = `(ip_hi16, ip_lo16, port)[w] XOR own mask w`. If any word is 0, DHT nodes
@@ -275,7 +308,9 @@ answered nor adopted.
 
 - A candidate comes from an accepted DHT entry (section 4.3), from the decoded LAN endpoint, or from
   the source of any authentic handshake datagram. The last case covers a symmetric NAT on the other
-  side choosing a new port towards us. At most 8 candidates are kept.
+  side choosing a new port towards us. At most 8 candidates are kept. When the list is full, a hint
+  (DHT entry or LAN endpoint) is dropped, but a source proven by an authentic datagram replaces the
+  oldest hint (or, if all are proven, the oldest proven source).
 - With the first candidate, the state becomes **Punching**. Every 100 ms, send the current PROBE to
   every candidate.
 - **Deadline**: the later of two times: 30 s after the newest candidate was added, and (guest only)
@@ -283,8 +318,10 @@ answered nor adopted.
   such as the peer's public mapping behind our own NAT without hairpinning, so it doesn't end the
   session before a later path arrives. **Hard cap**: 120 s after the first candidate. Reaching the
   deadline or the cap means TimedOut, shown as "could not connect through the firewalls".
-- On completion, record the peer endpoint (the source of the completing datagram) and **linger**
-  1 s. Keep answering PROBEs, so the peer can complete too. Then the state is Connected.
+- On completion, record the peer endpoint (the source of the completing datagram) and **linger**.
+  Keep answering PROBEs, so the peer can complete too, even if our ACKs are being lost. The linger
+  ends 1 s after the later of completion and the last authentic datagram from the peer (a complete
+  peer stops probing), and never more than 5 s after completion. Then the state is Connected.
 
 ### 7.3 Waiting limits
 
@@ -293,7 +330,7 @@ answered nor adopted.
 
 ### 7.4 Both symmetric
 
-If our class is symmetric and an entry appears on the peer's **symmetric** id, a direct path is
+If our class is EndpointDependent and an entry appears on the peer's **symmetric** id, a direct path is
 hopeless, because no relay exists. Wait 10 s (the symmetric grace) for another path, such as a
 punchable entry or the LAN words. If none arrives, fail with "both networks use symmetric NAT".
 
@@ -303,7 +340,9 @@ punchable entry or the LAN words. If none arrives, fail with "both networks use 
   while (the UDP mapping timeout of the NATs involved, typically ≥ 30 s), so the next step must
   follow at once.
 - **Who hosts.** The host (code creator) hosts. Eden: `Room::Create` on the same local port, at most
-  2 members, password = room password (section 3.3); then a local join. The guest joins
+  2 members, password = room password (section 3.3); then a local join. The room admits only two
+  transport sources, and checks this before the password: the verified peer endpoint (exact address
+  and port), and the host's own loopback member. The guest joins
   `peer endpoint` with ENet bound to the same local port (`client_port`) and the same password.
 - The room password is a 32-character lowercase hex string. Both sides derive it identically from
   `host_nonce ‖ guest_nonce`, whatever their own role.
@@ -318,30 +357,30 @@ the guest's is 2. The exchange is the four-message transcript of section 6. The 
 computed independently (Python BLAKE2b plus an RFC 9106 Argon2id checked against the RFC's own
 vector), and the unit test checks this code against them.
 
-**Production KDF (m = 32768, t = 3, p = 1)**
+**Production KDF (m = 4096, t = 8, p = 1)**
 
 ```
-secret          99b76de3a14a9c861a31b8eafb4250299b0c258c8c411e4d410c6da4a917504a
-host punchable  fb95f82616d91a682f6ccf9abc0268e43838832f
-host symmetric  d25ba0f2944d58947ead78728a56aa66521e2db7
-guest punchable c805a685dd341309b348aad275f36e5e4b852a67
-guest symmetric 64af1a60466150110e09e256e4d97d48309d8c13
-host LAN ids    02a130ceb4bb92ffeebc13f9d162037183f1bed0
-                c158800993ce91338a30aba1e4c0f28e0a3d7b5c
-                d25e4dbbc3bc59a87d4e2ae18c6c6d6c970c3cd1
-guest LAN ids   25fb51c2e8521a47331ef5ae3665b37f533bf7cc
-                c6e220119e703b81d3fa02c79bd5c014f46e1f8b
-                cad983e44b5fc1bdaa81e67deaf71fc503f5bd2b
-host masks      018b f8d4 7cc6
-guest masks     d6f1 f13e a748
-LAN ports       host 64396, guest 64825
-host PROBE      4544503201010001000102030405060708090a0b0c0d0e0f7fd697cc88271f37bde486cdb4e67bf8
+secret          809acb70ae266ebc5a0c19489065ab6504d317af3234726db47bf6d4de0685f3
+host punchable  e3d523cf5b6916333fe8b1a66551bc36d402beb7
+host symmetric  f1ef426f6d19cc5ab5cc289659409be604624ad3
+guest punchable 86700286c0e67fab00b1a12c5b8500ae0b5778b7
+guest symmetric 2cb7b73a96214fc29ab92c8189e56acfb4bcda21
+host LAN ids    569ae13084fe20c115af7e244ee371968192eaa9
+                0faabee4266302b27a97b076051ed4543e3bd157
+                b8a319a89cc2ab3fce5cbc8733ae19929813adec
+guest LAN ids   620eb80c0c2d80befacdb60de321dab7101bbba4
+                410119a85e2f5c267bf41cdbe1577dbe2548c747
+                e944157046a212f68b4f1261ac7e7a73ed357437
+host masks      3038 c0e8 d73a
+guest masks     cd35 56ba 79e5
+LAN ports       host 59876, guest 52005
+host PROBE      4544503201010001000102030405060708090a0b0c0d0e0fb95b746ddbcfc9ba08d113316c0d8306
 guest ACK       4544503201020102101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f
-                cb64e600472a959a32166dd58bb42156
+                988afcf015926d5ad25ac5939abc1bd3
 host ACK        4544503201020001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
-                d9b6fb600ec489f1e94a86a5841b379d
-room password   5f67b97fab76cc3d79e9ec5446d7d7b3
-host LAN 192.168.1.23:50000 -> announce ports c123 f9c3 bf96
+                604630bd9a64d781dcc603580d7bc9af
+room password   8107df533627470c678900d1b29662a3
+host LAN 192.168.1.23:50000 -> announce ports f090 c1ff 146a
 ```
 
 **Test KDF (m = 64, t = 1, p = 1)**
@@ -371,7 +410,7 @@ Peak memory of the core (informative, this implementation):
 
 | Part | Bound |
 |---|---|
-| Argon2id work area | 32 MiB, freed before the DHT starts. This is the peak. |
+| Argon2id work area | 4 MiB, freed before the DHT starts. This is the peak. |
 | DHT routing table | ≤ 160 buckets × 8 nodes × ~200 B ≈ 250 KiB worst case; typically < 30 KiB |
 | DHT searches | ≤ 16 slots (9 used) × ~3.3 KiB ≈ 53 KiB |
 | Others' announces stored by us | ≤ 64 hashes × 64 peers × 32 B ≈ 128 KiB (build caps; upstream defaults are far larger) |
@@ -386,6 +425,9 @@ Depends on the desktop and Android environment (not part of the protocol):
 
 - `Session` runs the poll loop on one worker thread, so the UI stays responsive. A Switch plugin can
   call the same loop from its own task.
+- Each bootstrap name is resolved on a detached helper thread, and the loop waits at most 3 s for it,
+  because `getaddrinfo` cannot be cancelled. This keeps a cancel prompt. A Switch port can use its
+  resolver's own timeout instead.
 - The LAN address comes from a UDP `connect()` plus `getsockname()` route lookup.
 - Local discovery reads the interface list (`getifaddrs`; `GetAdaptersAddresses` on Windows) and
   needs `SO_BROADCAST` on the room socket. A Switch port must find its own interface, netmask and

@@ -115,6 +115,7 @@ public:
 
 private:
 
+    static constexpr int DnsTimeoutMs = 3'000; ///< Per bootstrap name (BootstrapOne).
     static constexpr std::int64_t SearchStallMs = 90'000;
     static constexpr std::int64_t QueryLifetimeMs = 30'000;
     static constexpr std::size_t MaxOutstanding = 512;

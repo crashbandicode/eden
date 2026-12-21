@@ -5,9 +5,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -38,6 +43,51 @@ namespace Network::P2P {
 namespace {
 
 std::atomic<DhtNode*> g_active{nullptr};
+
+// Desktop only: getaddrinfo cannot be cancelled, so it runs on a detached helper and the caller waits at most
+// `timeout_ms`. A late answer is discarded with the shared state; nothing else outlives the call.
+struct Resolution {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    std::vector<sockaddr_in> addresses;
+};
+std::optional<std::vector<sockaddr_in>> ResolveIpv4Bounded(const std::string& host, const std::string& service,
+                                                           int timeout_ms) {
+    auto state = std::make_shared<Resolution>();
+    try {
+        std::thread([state, host, service] {
+            addrinfo hints{};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_DGRAM;
+            addrinfo* result = nullptr;
+            std::vector<sockaddr_in> found;
+            const bool ok = getaddrinfo(host.c_str(), service.c_str(), &hints, &result) == 0;
+            if (ok) {
+                for (addrinfo* ai = result; ai && found.size() < 16; ai = ai->ai_next) {
+                    if (ai->ai_family == AF_INET && ai->ai_addrlen >= sizeof(sockaddr_in)) {
+                        found.push_back(*reinterpret_cast<const sockaddr_in*>(ai->ai_addr));
+                    }
+                }
+                freeaddrinfo(result);
+            }
+            std::lock_guard lock{state->mutex};
+            state->ok = ok;
+            state->addresses = std::move(found);
+            state->done = true;
+            state->cv.notify_all();
+        }).detach();
+    } catch (const std::system_error&) {
+        return std::nullopt; // no thread available: treat as a failed lookup
+    }
+    std::unique_lock lock{state->mutex};
+    if (!state->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return state->done; }) ||
+        !state->ok) {
+        return std::nullopt;
+    }
+    return state->addresses;
+}
 
 #ifdef _WIN32
 using Native = SOCKET;
@@ -225,26 +275,21 @@ int DhtNode::BootstrapOne(const std::string& entry) {
     }
     const std::string host = entry.substr(0, colon);
     const std::string service = entry.substr(colon + 1);
-    addrinfo hints{};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    addrinfo* result = nullptr;
     const auto dns_start = NowMs();
-    if (getaddrinfo(host.c_str(), service.c_str(), &hints, &result) != 0) {
-        Trace("dns name=" + host + " ms=" + std::to_string(NowMs() - dns_start) + " failed");
+    // Bounded: a hung resolver must not hold the session loop (and so a cancel) for long.
+    const auto found = ResolveIpv4Bounded(host, service, DnsTimeoutMs);
+    if (!found) {
+        Trace("dns name=" + host + " ms=" + std::to_string(NowMs() - dns_start) + " failed-or-timeout");
         return 0;
     }
     int pinged = 0;
-    int addresses = 0;
-    for (addrinfo* ai = result; ai; ai = ai->ai_next) {
-        ++addresses;
-        if (dht_ping_node(ai->ai_addr, static_cast<int>(ai->ai_addrlen)) >= 0) {
+    for (const auto& sin : *found) {
+        if (dht_ping_node(reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) >= 0) {
             ++pinged;
         }
     }
-    freeaddrinfo(result);
     Trace("dns name=" + host + " ms=" + std::to_string(NowMs() - dns_start) + " addrs=" +
-          std::to_string(addresses) + " pinged=" + std::to_string(pinged));
+          std::to_string(found->size()) + " pinged=" + std::to_string(pinged));
     return pinged;
 }
 

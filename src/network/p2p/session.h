@@ -80,6 +80,7 @@ enum class Failure : std::uint8_t {
     BothSymmetric,
     PunchTimeout,
     Cancelled,
+    NoMemory, ///< The key derivation's work area (4 MiB) could not be allocated.
 };
 
 /// Plain text for the user.

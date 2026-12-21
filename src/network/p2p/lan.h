@@ -34,4 +34,9 @@ std::vector<InterfaceInfo> ListInterfaces();
 /// broadcast-capable, not point-to-point or loopback, contiguous prefix /8 to /30.
 std::optional<std::uint32_t> PickBroadcast(std::span<const InterfaceInfo> interfaces, std::uint32_t route_source);
 
+/// True if `target` is another host on that same qualifying interface's subnet: not the network or broadcast
+/// address and not ourselves. A LAN endpoint learnt from the DHT is probed only then, so shared public egress
+/// never turns into probes towards arbitrary internal systems.
+bool OnLanSubnet(std::span<const InterfaceInfo> interfaces, std::uint32_t route_source, std::uint32_t target);
+
 } // namespace Network::P2P

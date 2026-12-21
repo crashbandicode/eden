@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -18,6 +19,10 @@
 #include "network/p2p/nat_probe.h"
 #include "network/p2p/punch.h"
 #include "network/p2p/room_code.h"
+#include "network/p2p/session.h"
+
+#include <chrono>
+#include <thread>
 
 using namespace Network::P2P;
 
@@ -345,7 +350,9 @@ TEST_CASE("P2P NAT classification", "[network][p2p]") {
         o.AddSample(n3, Endpoint{Ip(198, 51, 100, 11), 50000});
         REQUIRE(o.Classify() == NatClass::Inconsistent);
     }
-    REQUIRE(IsHopeless(NatClass::EndpointDependent, NatClass::Inconsistent));
+    REQUIRE(IsHopeless(NatClass::EndpointDependent, NatClass::EndpointDependent));
+    REQUIRE_FALSE(IsHopeless(NatClass::EndpointDependent, NatClass::Inconsistent)); // mixed = unknown
+    REQUIRE_FALSE(IsHopeless(NatClass::Inconsistent, NatClass::Inconsistent));
     REQUIRE_FALSE(IsHopeless(NatClass::EndpointDependent, NatClass::EndpointIndependent));
     REQUIRE_FALSE(IsHopeless(NatClass::Unknown, NatClass::EndpointDependent));
 }
@@ -491,7 +498,8 @@ struct Run {
     std::size_t datagrams = 0;
 };
 
-Run Simulate(Side a, Side b, int loss, std::uint64_t b_delay_ms, PunchConfig cfg = {}) {
+// junk_b: unverified public candidates B already holds before A's entry arrives (a full list).
+Run Simulate(Side a, Side b, int loss, std::uint64_t b_delay_ms, PunchConfig cfg = {}, int junk_b = 0) {
     const auto keys = DeriveRoomKeys("11223344", TestKdfParams);
     Handshake ha{keys, Role::Host, NatClass::Unknown, MakeNonce(7)};
     Handshake hb{keys, Role::Guest, NatClass::Unknown, MakeNonce(8)};
@@ -525,7 +533,11 @@ Run Simulate(Side a, Side b, int loss, std::uint64_t b_delay_ms, PunchConfig cfg
             ma.AddCandidates(cand, now);
         }
         if (now == b_delay_ms) {
-            const Endpoint cand[] = {a.announced};
+            std::vector<Endpoint> cand;
+            for (int j = 0; j < junk_b; ++j) {
+                cand.push_back({Ip(93, 184, 0, static_cast<std::uint8_t>(10 + j)), 6881});
+            }
+            cand.push_back(a.announced);
             mb.AddCandidates(cand, now);
         }
         std::vector<Flight> due;
@@ -616,6 +628,73 @@ TEST_CASE("P2P punching state machine", "[network][p2p]") {
         const auto r = Simulate(a, b, 100, 0, cfg);
         REQUIRE_FALSE(r.connected_a);
         REQUIRE_FALSE(r.connected_b);
+    }
+    SECTION("a full candidate list still takes the verified new port of a symmetric NAT") {
+        // B holds 7 junk hints plus A's announced mapping (8 = full). A is symmetric, so A's probes come from
+        // a new port that is in no list; that verified source must replace a junk hint, not be dropped.
+        Side sa = a;
+        sa.symmetric = true;
+        Side sb = b;
+        sb.address_restricted = true;
+        const auto r = Simulate(sa, sb, 0, 0, {}, 7);
+        REQUIRE(r.connected_a);
+        REQUIRE(r.connected_b);
+        REQUIRE(r.peer_b->port != a.announced.port);
+    }
+}
+
+TEST_CASE("P2P punch linger survives lost final ACKs", "[network][p2p]") {
+    const auto keys = DeriveRoomKeys("11223344", TestKdfParams);
+    Handshake ha{keys, Role::Host, NatClass::Unknown, MakeNonce(7)};
+    Handshake hb{keys, Role::Guest, NatClass::Unknown, MakeNonce(8)};
+    PunchConfig cfg; // linger 1 s, max linger 5 s
+    PunchMachine ma{ha, cfg};
+    PunchMachine mb{hb, cfg};
+    const Endpoint ea{Ip(81, 2, 69, 1), 40000}, eb{Ip(89, 160, 20, 2), 50000};
+    ma.AddCandidates(std::span{&eb, 1}, 0);
+    mb.AddCandidates(std::span{&ea, 1}, 0);
+
+    // A's probe reaches B; B's ACK completes A. B's own probe reaches A, but A's ACK to it is lost.
+    const auto pa = ma.Tick(0);
+    REQUIRE(pa.size() == 1);
+    const auto ack_b = mb.OnDatagram(ea, pa[0].data, 10);
+    REQUIRE(ack_b.size() == 1);
+    (void)ma.OnDatagram(eb, ack_b[0].data, 20);
+    REQUIRE(ma.GetState() == PunchMachine::State::Lingering);
+    const std::uint64_t done = 20;
+
+    // B keeps probing every 100 ms; every answer from A is lost until `until`.
+    const auto exchange = [&](std::uint64_t from_ms, std::uint64_t until, bool deliver_after) {
+        for (std::uint64_t t = from_ms; t <= until; t += 100) {
+            for (const auto& o : mb.Tick(t)) {
+                for (const auto& reply : ma.OnDatagram(eb, o.data, t + 10)) {
+                    if (deliver_after && t >= until) {
+                        (void)mb.OnDatagram(ea, reply.data, t + 20);
+                    }
+                }
+            }
+            (void)ma.Tick(t + 15);
+        }
+    };
+
+    SECTION("A answers for as long as B probes, so B completes after 2.5 s of loss") {
+        exchange(100, 1500, false);
+        // The old fixed one-second linger would have closed A here.
+        REQUIRE(ma.GetState() == PunchMachine::State::Lingering);
+        exchange(1600, 2600, true);
+        REQUIRE(mb.GetState() != PunchMachine::State::Punching);
+        // B stops probing once complete; A ends its linger after one quiet second.
+        (void)ma.Tick(2700);
+        REQUIRE(ma.GetState() == PunchMachine::State::Lingering);
+        (void)ma.Tick(2650 + cfg.linger_ms);
+        REQUIRE(ma.GetState() == PunchMachine::State::Connected);
+    }
+    SECTION("the linger is capped even if B never hears an ACK") {
+        exchange(100, done + cfg.max_linger_ms - 100, false);
+        REQUIRE(ma.GetState() == PunchMachine::State::Lingering);
+        exchange(done + cfg.max_linger_ms, done + cfg.max_linger_ms + 200, false);
+        REQUIRE(ma.GetState() == PunchMachine::State::Connected);
+        REQUIRE(mb.GetState() == PunchMachine::State::Punching);
     }
 }
 
@@ -730,33 +809,63 @@ TEST_CASE("P2P interoperability vectors", "[network][p2p]") {
             .password = "d0f1bb87764f570dc3a5c2eb58677314",
         });
     }
-    SECTION("production KDF parameters (32 MiB, 3 passes)") {
+    SECTION("production KDF parameters (4 MiB, 8 passes)") {
+        REQUIRE(KdfParams{}.memory_kib == 4096);
+        REQUIRE(KdfParams{}.passes == 8);
         CheckVector(Vector{
             .kdf = KdfParams{},
-            .secret = "99b76de3a14a9c861a31b8eafb4250299b0c258c8c411e4d410c6da4a917504a",
-            .ids = {{"fb95f82616d91a682f6ccf9abc0268e43838832f", "d25ba0f2944d58947ead78728a56aa66521e2db7"},
-                    {"c805a685dd341309b348aad275f36e5e4b852a67", "64af1a60466150110e09e256e4d97d48309d8c13"}},
-            .lan_ids = {{"02a130ceb4bb92ffeebc13f9d162037183f1bed0", "c158800993ce91338a30aba1e4c0f28e0a3d7b5c",
-                         "d25e4dbbc3bc59a87d4e2ae18c6c6d6c970c3cd1"},
-                        {"25fb51c2e8521a47331ef5ae3665b37f533bf7cc", "c6e220119e703b81d3fa02c79bd5c014f46e1f8b",
-                         "cad983e44b5fc1bdaa81e67deaf71fc503f5bd2b"}},
-            .masks = {{0x018b, 0xf8d4, 0x7cc6}, {0xd6f1, 0xf13e, 0xa748}},
-            .lan_ports = {64396, 64825},
-            .host_probe = "4544503201010001000102030405060708090a0b0c0d0e0f7fd697cc88271f37bde486cdb4e67bf8",
+            .secret = "809acb70ae266ebc5a0c19489065ab6504d317af3234726db47bf6d4de0685f3",
+            .ids = {{"e3d523cf5b6916333fe8b1a66551bc36d402beb7", "f1ef426f6d19cc5ab5cc289659409be604624ad3"},
+                    {"86700286c0e67fab00b1a12c5b8500ae0b5778b7", "2cb7b73a96214fc29ab92c8189e56acfb4bcda21"}},
+            .lan_ids = {{"569ae13084fe20c115af7e244ee371968192eaa9", "0faabee4266302b27a97b076051ed4543e3bd157",
+                         "b8a319a89cc2ab3fce5cbc8733ae19929813adec"},
+                        {"620eb80c0c2d80befacdb60de321dab7101bbba4", "410119a85e2f5c267bf41cdbe1577dbe2548c747",
+                         "e944157046a212f68b4f1261ac7e7a73ed357437"}},
+            .masks = {{0x3038, 0xc0e8, 0xd73a}, {0xcd35, 0x56ba, 0x79e5}},
+            .lan_ports = {59876, 52005},
+            .host_probe = "4544503201010001000102030405060708090a0b0c0d0e0fb95b746ddbcfc9ba08d113316c0d8306",
             .guest_ack = "4544503201020102101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f"
-                         "cb64e600472a959a32166dd58bb42156",
+                         "988afcf015926d5ad25ac5939abc1bd3",
             .host_ack = "4544503201020001000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-                        "d9b6fb600ec489f1e94a86a5841b379d",
-            .password = "5f67b97fab76cc3d79e9ec5446d7d7b3",
+                        "604630bd9a64d781dcc603580d7bc9af",
+            .password = "8107df533627470c678900d1b29662a3",
         });
         // LAN words: host 192.168.1.23:50000 -> announce ports (0xc0a8, 0x0117, 0xc350) ^ masks.
         const auto keys = DeriveRoomKeys("12345678");
         const auto words = EncodeLanEndpoint(keys, Role::Host, Endpoint{Ip(192, 168, 1, 23), 50000});
         REQUIRE(words.has_value());
-        REQUIRE(*words == std::array<std::uint16_t, 3>{0xc123, 0xf9c3, 0xbf96});
+        REQUIRE(*words == std::array<std::uint16_t, 3>{0xf090, 0xc1ff, 0x146a});
         REQUIRE(DecodeLanEndpoint(keys, Role::Host, *words) == Endpoint{Ip(192, 168, 1, 23), 50000});
     }
 }
+TEST_CASE("P2P session cancel returns promptly and a new session can start", "[network][p2p]") {
+    // Offline: a loopback bootstrap nobody answers. Cancelling mid-session must not wait for any timeout,
+    // and the single DHT socket must be free again for the next attempt.
+    SessionOptions options;
+    options.bootstrap_nodes = {"127.0.0.1:9"};
+    options.allow_loopback = true;
+    options.same_nat_path = false;
+    options.kdf = TestKdfParams;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::atomic<int> done_calls{0};
+        Failure seen = Failure::None;
+        auto session = Session::Join("12345678", options, nullptr,
+                                     [&](std::optional<Connection>, Failure f) {
+                                         seen = f;
+                                         ++done_calls;
+                                     });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const auto t0 = std::chrono::steady_clock::now();
+        session->Cancel();
+        session.reset();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+                            .count();
+        REQUIRE(ms < 1000);
+        REQUIRE(done_calls == 1);
+        REQUIRE(seen == Failure::Cancelled); // not Busy: the previous attempt released the socket
+    }
+}
+
 TEST_CASE("P2P local discovery broadcast address", "[network][p2p]") {
     const auto lan = [](std::uint32_t ip, std::uint32_t mask) {
         InterfaceInfo i;
@@ -771,6 +880,19 @@ TEST_CASE("P2P local discovery broadcast address", "[network][p2p]") {
         const InterfaceInfo list[] = {lan(Ip(192, 168, 0, 20), m24), lan(Ip(10, 1, 2, 3), 0xffff0000u)};
         REQUIRE(PickBroadcast(list, Ip(192, 168, 0, 20)) == Ip(192, 168, 0, 255));
         REQUIRE(PickBroadcast(list, Ip(10, 1, 2, 3)) == Ip(10, 1, 255, 255));
+    }
+    SECTION("a DHT-learnt LAN endpoint is probed only on our own subnet") {
+        auto vpn = lan(Ip(10, 8, 0, 2), m24);
+        vpn.point_to_point = true;
+        const InterfaceInfo list[] = {lan(Ip(192, 168, 0, 20), m24), vpn};
+        const auto src = Ip(192, 168, 0, 20);
+        REQUIRE(OnLanSubnet(list, src, Ip(192, 168, 0, 33)));
+        REQUIRE_FALSE(OnLanSubnet(list, src, Ip(192, 168, 0, 20)));  // ourselves
+        REQUIRE_FALSE(OnLanSubnet(list, src, Ip(192, 168, 0, 0)));   // network address
+        REQUIRE_FALSE(OnLanSubnet(list, src, Ip(192, 168, 0, 255))); // broadcast
+        REQUIRE_FALSE(OnLanSubnet(list, src, Ip(192, 168, 1, 33)));  // another private subnet
+        REQUIRE_FALSE(OnLanSubnet(list, src, Ip(10, 8, 0, 9)));      // the VPN's subnet
+        REQUIRE_FALSE(OnLanSubnet(list, Ip(10, 8, 0, 2), Ip(10, 8, 0, 9))); // route via a tunnel: none
     }
     SECTION("never another interface than the route's") {
         const InterfaceInfo list[] = {lan(Ip(192, 168, 0, 20), m24)};

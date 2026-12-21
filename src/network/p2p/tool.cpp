@@ -186,7 +186,8 @@ int HandOff(const P2P::Connection& c, const Args& args) {
         });
         if (c.role == P2P::Role::Host) {
             room.emplace();
-            if (!room->Create("Direct connection", "", "", c.local_port, c.room_password, 2)) {
+            if (!room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
+                !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2)) {
                 std::printf("ROOM create failed\n");
                 return 4;
             }

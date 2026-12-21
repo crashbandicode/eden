@@ -26,8 +26,9 @@ struct PunchConfig {
     std::uint64_t interval_ms = 100;
     std::uint64_t deadline_ms = 10'000; ///< From the first candidate, extended by each new candidate.
     std::uint64_t max_ms = 120'000;     ///< Hard cap from the first candidate.
-    std::uint64_t linger_ms = 1'000;    ///< After our side completes.
-    std::size_t max_candidates = 8;
+    std::uint64_t linger_ms = 1'000;     ///< After our side completes, until the peer has been quiet this long.
+    std::uint64_t max_linger_ms = 5'000; ///< Linger never lasts longer than this.
+    std::size_t max_candidates = 8;      ///< A verified return path replaces the oldest unverified one when full.
     bool accept_private = true;   ///< Private/shared-space peers (the same-NAT path); off in hairpin tests.
     bool accept_loopback = false; ///< Offline tests only.
 };
@@ -78,7 +79,7 @@ public:
     }
 
 private:
-    void AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms);
+    void AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms, bool verified_source);
     bool InScope(const Endpoint& endpoint) const;
     void CheckComplete(const Endpoint& from, std::uint64_t now_ms);
 
@@ -86,6 +87,8 @@ private:
     PunchConfig config;
     State state = State::Waiting;
     std::vector<Endpoint> candidates;
+    std::vector<bool> verified; ///< Parallel to candidates: learned from an authentic datagram.
+    std::uint64_t last_peer_rx_ms = 0;
     std::optional<Endpoint> peer;
     std::uint64_t started_ms = 0;
     std::uint64_t last_new_ms = 0;

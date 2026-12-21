@@ -24,12 +24,30 @@ bool PunchMachine::InScope(const Endpoint& endpoint) const {
     return false;
 }
 
-void PunchMachine::AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms) {
-    if (!endpoint.IsValid() || !InScope(endpoint) || candidates.size() >= config.max_candidates ||
-        std::find(candidates.begin(), candidates.end(), endpoint) != candidates.end()) {
+void PunchMachine::AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms, bool verified_source) {
+    if (!endpoint.IsValid() || !InScope(endpoint)) {
         return;
     }
+    if (const auto it = std::find(candidates.begin(), candidates.end(), endpoint); it != candidates.end()) {
+        if (verified_source) {
+            verified[static_cast<std::size_t>(it - candidates.begin())] = true;
+        }
+        return;
+    }
+    if (candidates.size() >= config.max_candidates) {
+        if (!verified_source) {
+            return; // unverified hints never displace anything
+        }
+        // An authentic datagram proved this return path (e.g. a symmetric NAT's new port): it replaces the
+        // oldest unverified candidate, or else the oldest verified one, so the list stays bounded.
+        auto victim = std::find(verified.begin(), verified.end(), false);
+        const std::size_t index =
+            victim != verified.end() ? static_cast<std::size_t>(victim - verified.begin()) : 0;
+        candidates.erase(candidates.begin() + static_cast<std::ptrdiff_t>(index));
+        verified.erase(verified.begin() + static_cast<std::ptrdiff_t>(index));
+    }
     candidates.push_back(endpoint);
+    verified.push_back(verified_source);
     last_new_ms = now_ms;
     if (state == State::Waiting) {
         state = State::Punching;
@@ -40,7 +58,7 @@ void PunchMachine::AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms) 
 
 void PunchMachine::AddCandidates(std::span<const Endpoint> endpoints, std::uint64_t now_ms) {
     for (const auto& ep : endpoints) {
-        AddCandidate(ep, now_ms);
+        AddCandidate(ep, now_ms, false);
     }
 }
 
@@ -52,10 +70,13 @@ std::vector<Outgoing> PunchMachine::Tick(std::uint64_t now_ms) {
     case State::TimedOut:
         return out;
     case State::Lingering:
-        if (now_ms >= complete_ms + config.linger_ms) {
+        // The peer probes until it has our ACK; OnDatagram answers each probe. Stay until the peer has been
+        // quiet for linger_ms (so a lost final ACK is re-sent), but never past max_linger_ms.
+        if (now_ms >= std::max(complete_ms, last_peer_rx_ms) + config.linger_ms ||
+            now_ms >= complete_ms + config.max_linger_ms) {
             state = State::Connected;
         }
-        return out; // the peer probes us if it still needs an ACK; OnDatagram answers
+        return out;
     case State::Punching:
         break;
     }
@@ -99,7 +120,15 @@ std::vector<Outgoing> PunchMachine::OnDatagram(const Endpoint& from,
     }
     // An authentic peer reached us from this source, so it is a working path (it may be a new port chosen
     // by a symmetric NAT on the other side).
-    AddCandidate(from, now_ms);
+    last_peer_rx_ms = now_ms;
+    if (state == State::Lingering) {
+        // Only the verified path matters now; answer without changing the list.
+        if (outcome.reply) {
+            out.push_back({from, std::move(*outcome.reply)});
+        }
+        return out;
+    }
+    AddCandidate(from, now_ms, true);
     if (outcome.reply) {
         out.push_back({from, std::move(*outcome.reply)});
     }

@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
 #include <string>
+#include <system_error>
+#include <thread>
 
+#include <QCoreApplication>
 #include <QFont>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -108,9 +112,42 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     connect(cancel_button, &QPushButton::clicked, this, &P2PRoomWindow::CancelSession);
 }
 
+namespace {
+// Sessions being closed on a helper thread. A new attempt waits for zero: only one DHT socket may be open.
+std::atomic<int> g_closing{0};
+} // namespace
+
+void P2PRoomWindow::Reap(std::unique_ptr<P2P::Session> old) {
+    if (!old) {
+        return;
+    }
+    old->Cancel();
+    ++g_closing;
+    try {
+        // The worker notices the cancel within one loop pass (DNS is bounded); its late callbacks find a
+        // newer generation, or no window, and are dropped.
+        std::thread([s = std::move(old)]() mutable {
+            s.reset();
+            --g_closing;
+        }).detach();
+    } catch (const std::system_error&) {
+        // No thread available: the lambda (holding the session) was destroyed with the failed constructor,
+        // which already joined the worker here.
+        --g_closing;
+    }
+}
+
+bool P2PRoomWindow::StillClosing() {
+    if (g_closing.load() == 0) {
+        return false;
+    }
+    status->setText(tr("Closing the previous attempt. Try again in a moment."));
+    return true;
+}
+
 P2PRoomWindow::~P2PRoomWindow() {
-    // Joins the worker; no callback runs after this.
-    session.reset();
+    ++generation;
+    Reap(std::move(session));
 }
 
 void P2PRoomWindow::reject() {
@@ -127,9 +164,9 @@ void P2PRoomWindow::SetBusy(bool busy) {
 }
 
 void P2PRoomWindow::CancelSession() {
+    ++generation; // queued progress/done of the cancelled attempt are now ignored
     if (session) {
-        session->Cancel();
-        session.reset();
+        Reap(std::move(session));
         LOG_INFO(Network, "P2P: cancelled");
     }
     code_label->setVisible(false);
@@ -172,19 +209,22 @@ P2P::SessionOptions P2PRoomWindow::Options() {
 }
 
 void P2PRoomWindow::StartHost() {
-    if (session || !PrepareMember()) {
+    if (session || StillClosing() || !PrepareMember()) {
         return;
     }
     QPointer<P2PRoomWindow> self{this};
+    const auto gen = ++generation;
     session = P2P::Session::Host(
         Options(),
-        [self](const P2P::Progress& p) {
+        [self, gen](const P2P::Progress& p) {
             QMetaObject::invokeMethod(
-                self, [self, p] { if (self) self->OnProgress(p); }, Qt::QueuedConnection);
+                QCoreApplication::instance(), [self, gen, p] { if (self && self->generation == gen) self->OnProgress(p); },
+                Qt::QueuedConnection);
         },
-        [self](std::optional<P2P::Connection> c, P2P::Failure f) {
+        [self, gen](std::optional<P2P::Connection> c, P2P::Failure f) {
             QMetaObject::invokeMethod(
-                self, [self, c, f] { if (self) self->OnDone(c, f); }, Qt::QueuedConnection);
+                QCoreApplication::instance(), [self, gen, c, f] { if (self && self->generation == gen) self->OnDone(c, f); },
+                Qt::QueuedConnection);
         });
     if (session->Code().empty()) {
         return; // OnDone reports the failure
@@ -204,19 +244,22 @@ void P2PRoomWindow::StartJoin() {
         status->setText(QString::fromUtf8(P2P::Describe(P2P::Failure::InvalidCode)));
         return;
     }
-    if (!PrepareMember()) {
+    if (StillClosing() || !PrepareMember()) {
         return;
     }
     QPointer<P2PRoomWindow> self{this};
+    const auto gen = ++generation;
     session = P2P::Session::Join(
         code_input->text().toStdString(), Options(),
-        [self](const P2P::Progress& p) {
+        [self, gen](const P2P::Progress& p) {
             QMetaObject::invokeMethod(
-                self, [self, p] { if (self) self->OnProgress(p); }, Qt::QueuedConnection);
+                QCoreApplication::instance(), [self, gen, p] { if (self && self->generation == gen) self->OnProgress(p); },
+                Qt::QueuedConnection);
         },
-        [self](std::optional<P2P::Connection> c, P2P::Failure f) {
+        [self, gen](std::optional<P2P::Connection> c, P2P::Failure f) {
             QMetaObject::invokeMethod(
-                self, [self, c, f] { if (self) self->OnDone(c, f); }, Qt::QueuedConnection);
+                QCoreApplication::instance(), [self, gen, c, f] { if (self && self->generation == gen) self->OnDone(c, f); },
+                Qt::QueuedConnection);
         });
     SetBusy(true);
     LOG_INFO(Network, "P2P: joining a room");
@@ -257,7 +300,9 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
     const auto c = *connection;
     if (c.role == P2P::Role::Host) {
         if (auto room = Network::GetRoom().lock()) {
-            if (!room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, nick)) {
+            // Admit only the verified peer's punched tuple and our own local member, before the password.
+            if (!room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
+                !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, nick)) {
                 NetworkMessage::ErrorManager::ShowError(
                     NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);
                 LOG_ERROR(Network, "P2P: could not create the room on the punched port");

@@ -8,6 +8,7 @@
 #include <jni.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -127,9 +128,40 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         member->Join(nickname, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
                      c.room_password);
     }
-    const bool in_room = member->IsConnected();
-    SetStatus(gen, in_room ? P2PState::Connected : P2PState::Failed,
-              in_room ? "Connected." : "Connected directly, but joining the room failed.");
+    // Join returns on ENet connect. Admission and room information arrive separately.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    bool in_room = false;
+    while (IsCurrent(gen) && std::chrono::steady_clock::now() < until) {
+        const auto state = member->GetState();
+        if ((state == Network::RoomMember::State::Joined ||
+             state == Network::RoomMember::State::Moderator) &&
+            member->GetMemberCount() == 2) {
+            in_room = true;
+            break;
+        }
+        if (!member->IsConnected()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (in_room) {
+        auto& context = Context();
+        std::scoped_lock lock{context.mutex};
+        if (context.generation == gen) {
+            context.state = P2PState::Connected;
+            context.status = "Connected.";
+            return;
+        }
+    }
+    if (member->IsConnected()) {
+        member->Leave();
+    }
+    if (c.role == P2P::Role::Host) {
+        if (auto room = Network::GetRoom().lock()) {
+            room->Destroy();
+        }
+    }
+    SetStatus(gen, P2PState::Failed, "Direct path verified, but room admission failed.");
 }
 
 // A finished session's worker has made its last call; joining it here (under the lock) is safe.

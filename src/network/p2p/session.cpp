@@ -113,7 +113,7 @@ const char* Describe(Phase phase) {
     case Phase::Punching:
         return "Connecting directly";
     case Phase::Connected:
-        return "Connected";
+        return "Direct path verified. Joining the room...";
     case Phase::Failed:
         return "Failed";
     }

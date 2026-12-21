@@ -60,6 +60,7 @@ public:
     ENetPeer* server = nullptr; ///< The server peer the client is connected to
 
     /// Information about the clients connected to the same room as us.
+    std::atomic<u32> member_count{0};
     MemberList member_information;
     /// Information about the room we're connected to.
     RoomInformation room_information;
@@ -353,6 +354,7 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
             }
         }
     }
+    member_count = num_members;
     Invoke(room_information);
 }
 
@@ -463,6 +465,7 @@ void RoomMember::RoomMemberImpl::HandleModBanListResponsePacket(const ENetEvent*
 }
 
 void RoomMember::RoomMemberImpl::Disconnect() {
+    member_count = 0;
     member_information.clear();
     room_information.member_slots = 0;
     room_information.name.clear();
@@ -569,6 +572,10 @@ RoomMember::State RoomMember::GetState() const {
     return room_member_impl->state;
 }
 
+u32 RoomMember::GetMemberCount() const {
+    return room_member_impl->member_count.load();
+}
+
 const RoomMember::MemberList& RoomMember::GetMemberInformation() const {
     return room_member_impl->member_information;
 }
@@ -623,6 +630,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
     }
 
+    room_member_impl->member_count = 0;
     room_member_impl->SetState(State::Joining);
 
     ENetAddress address{};

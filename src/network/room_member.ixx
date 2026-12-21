@@ -131,6 +131,9 @@ public:
      */
     State GetState() const;
 
+    /// Count from the last completely decoded room update, safe outside the network thread.
+    u32 GetMemberCount() const;
+
     /**
      * Returns information about the members in the room we're currently connected to.
      */

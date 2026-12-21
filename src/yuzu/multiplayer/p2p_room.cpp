@@ -294,7 +294,7 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
              connection->role == P2P::Role::Host ? "host" : "guest",
              P2P::ToString(connection->local_nat), P2P::ToString(connection->peer_nat),
              connection->punch_ms);
-    status->setText(tr("Connected. Joining the room..."));
+    status->setText(tr("Direct path verified. Joining the room..."));
 
     const auto nick = nickname->text().toStdString();
     const auto c = *connection;

@@ -166,6 +166,12 @@ bool WaitFor(const std::function<bool()>& done, std::uint64_t timeout_ms) {
     return true;
 }
 
+bool Admitted(const Network::RoomMember& member) {
+    const auto state = member.GetState();
+    return state == Network::RoomMember::State::Joined ||
+           state == Network::RoomMember::State::Moderator;
+}
+
 int HandOff(const P2P::Connection& c, const Args& args) {
     if (!Network::Init()) {
         std::printf("ROOM init failed\n");
@@ -218,15 +224,16 @@ int HandOff(const P2P::Connection& c, const Args& args) {
                 WaitFor([&] { return member.IsConnected(); }, 3000);
             }
         }
-        const bool joined = WaitFor([&] { return member.IsConnected(); }, 15000);
+        const bool joined = WaitFor([&] { return Admitted(member); }, 15000);
         const auto joined_ms = NowMs() - t0;
         TraceLine("handoff joined=" + std::to_string(joined ? 1 : 0));
-        const bool both = joined && WaitFor([&] { return member.GetMemberInformation().size() >= 2; },
-                                            60000);
-        TraceLine("handoff members=" + std::to_string(member.GetMemberInformation().size()));
+        const bool both = joined && WaitFor(
+            [&] { return Admitted(member) && member.GetMemberCount() == 2; }, 60000);
+        const auto members = static_cast<std::size_t>(member.GetMemberCount());
+        TraceLine("handoff members=" + std::to_string(members));
         std::printf("ROOM joined=%d members=%zu handoff_ms=%llu create_ms=%llu joined_ms=%llu "
                     "state_joined_ms=%llu attempts=%d\n",
-                    joined ? 1 : 0, member.GetMemberInformation().size(),
+                    joined ? 1 : 0, members,
                     static_cast<unsigned long long>(NowMs() - t0),
                     static_cast<unsigned long long>(created_ms),
                     static_cast<unsigned long long>(joined_ms),
@@ -277,12 +284,15 @@ int RunRoomCheck(const Args& args) {
                             WaitFor([&] { return b.GetState() == Network::RoomMember::State::Joined ||
                                                  b.GetState() == Network::RoomMember::State::Moderator; },
                                     5000);
-        const bool both = joined && WaitFor([&] { return a.GetMemberInformation().size() == 2 &&
-                                                         b.GetMemberInformation().size() == 2; },
-                                            5000);
+        const bool both = joined && WaitFor(
+            [&] {
+                return Admitted(a) && Admitted(b) && a.GetMemberCount() == 2 &&
+                       b.GetMemberCount() == 2;
+            }, 5000);
         std::printf("ROOMCHECK ordinary joined=%d members_a=%zu members_b=%zu join_a_ms=%llu join_b_ms=%llu "
                     "state_a=%s state_b=%s\n",
-                    joined ? 1 : 0, a.GetMemberInformation().size(), b.GetMemberInformation().size(),
+                    joined ? 1 : 0, static_cast<std::size_t>(a.GetMemberCount()),
+                    static_cast<std::size_t>(b.GetMemberCount()),
                     static_cast<unsigned long long>(join_a_ms), static_cast<unsigned long long>(join_b_ms),
                     Network::GetStateStr(a.GetState()), Network::GetStateStr(b.GetState()));
         rc = both ? 0 : 5;

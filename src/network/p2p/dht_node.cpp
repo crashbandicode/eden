@@ -277,19 +277,19 @@ int DhtNode::BootstrapOne(const std::string& entry) {
     const std::string service = entry.substr(colon + 1);
     const auto dns_start = NowMs();
     // Bounded: a hung resolver must not hold the session loop (and so a cancel) for long.
-    const auto found = ResolveIpv4Bounded(host, service, DnsTimeoutMs);
-    if (!found) {
+    const auto resolved = ResolveIpv4Bounded(host, service, DnsTimeoutMs);
+    if (!resolved) {
         Trace("dns name=" + host + " ms=" + std::to_string(NowMs() - dns_start) + " failed-or-timeout");
         return 0;
     }
     int pinged = 0;
-    for (const auto& sin : *found) {
+    for (const auto& sin : *resolved) {
         if (dht_ping_node(reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) >= 0) {
             ++pinged;
         }
     }
     Trace("dns name=" + host + " ms=" + std::to_string(NowMs() - dns_start) + " addrs=" +
-          std::to_string(found->size()) + " pinged=" + std::to_string(pinged));
+          std::to_string(resolved->size()) + " pinged=" + std::to_string(pinged));
     return pinged;
 }
 

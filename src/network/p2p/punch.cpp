@@ -10,8 +10,22 @@ namespace Network::P2P {
 PunchMachine::PunchMachine(Handshake& handshake_, PunchConfig config_)
     : handshake{handshake_}, config{config_} {}
 
+bool PunchMachine::InScope(const Endpoint& endpoint) const {
+    switch (ScopeOf(endpoint.ip)) {
+    case AddressScope::PublicUnicast:
+        return true;
+    case AddressScope::Private:
+        return config.accept_private;
+    case AddressScope::Loopback:
+        return config.accept_loopback;
+    case AddressScope::Special:
+        return false;
+    }
+    return false;
+}
+
 void PunchMachine::AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms) {
-    if (!endpoint.IsValid() || candidates.size() >= config.max_candidates ||
+    if (!endpoint.IsValid() || !InScope(endpoint) || candidates.size() >= config.max_candidates ||
         std::find(candidates.begin(), candidates.end(), endpoint) != candidates.end()) {
         return;
     }
@@ -73,8 +87,8 @@ std::vector<Outgoing> PunchMachine::OnDatagram(const Endpoint& from,
                                                std::span<const std::uint8_t> data,
                                                std::uint64_t now_ms) {
     std::vector<Outgoing> out;
-    if (state == State::TimedOut || state == State::Connected) {
-        return out;
+    if (state == State::TimedOut || state == State::Connected || !InScope(from)) {
+        return out; // out-of-scope sources are not answered (e.g. a LAN path while it is switched off)
     }
     auto outcome = handshake.OnDatagram(data);
     if (!outcome.authentic) {

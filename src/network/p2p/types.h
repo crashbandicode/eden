@@ -26,6 +26,36 @@ struct Endpoint {
     }
 };
 
+/// Address scope, for deciding where probes may go.
+enum class AddressScope : std::uint8_t {
+    PublicUnicast,
+    Private,  ///< RFC 1918 or RFC 6598 shared space (100.64/10): only for the same-NAT path.
+    Loopback, ///< 127/8: only for the offline tests.
+    Special,  ///< 0/8, link-local, documentation, benchmark, multicast, reserved, broadcast: never.
+};
+
+constexpr AddressScope ScopeOf(std::uint32_t ip) {
+    const auto in = [ip](std::uint32_t net, int bits) {
+        return bits == 0 || (ip >> (32 - bits)) == (net >> (32 - bits));
+    };
+    const auto v4 = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+        return (a << 24) | (b << 16) | (c << 8) | d;
+    };
+    if (in(v4(127, 0, 0, 0), 8)) {
+        return AddressScope::Loopback;
+    }
+    if (in(v4(10, 0, 0, 0), 8) || in(v4(172, 16, 0, 0), 12) || in(v4(192, 168, 0, 0), 16) ||
+        in(v4(100, 64, 0, 0), 10)) {
+        return AddressScope::Private;
+    }
+    if (in(v4(0, 0, 0, 0), 8) || in(v4(169, 254, 0, 0), 16) || in(v4(192, 0, 0, 0), 24) ||
+        in(v4(192, 0, 2, 0), 24) || in(v4(198, 18, 0, 0), 15) || in(v4(198, 51, 100, 0), 24) ||
+        in(v4(203, 0, 113, 0), 24) || in(v4(224, 0, 0, 0), 4) || in(v4(240, 0, 0, 0), 4)) {
+        return AddressScope::Special; // 240/4 includes 255.255.255.255
+    }
+    return AddressScope::PublicUnicast;
+}
+
 /// Formats an endpoint for the UI. Logs and test evidence must not use it (privacy rule).
 std::string ToString(const Endpoint& endpoint);
 

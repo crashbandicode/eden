@@ -28,6 +28,8 @@ struct PunchConfig {
     std::uint64_t max_ms = 120'000;     ///< Hard cap from the first candidate.
     std::uint64_t linger_ms = 1'000;    ///< After our side completes.
     std::size_t max_candidates = 8;
+    bool accept_private = true;   ///< Private/shared-space peers (the same-NAT path); off in hairpin tests.
+    bool accept_loopback = false; ///< Offline tests only.
 };
 
 struct Outgoing {
@@ -71,6 +73,7 @@ public:
 
 private:
     void AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms);
+    bool InScope(const Endpoint& endpoint) const;
     void CheckComplete(const Endpoint& from, std::uint64_t now_ms);
 
     Handshake& handshake;

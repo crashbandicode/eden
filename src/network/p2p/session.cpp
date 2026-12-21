@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 
 #include "network/p2p/auth.h"
@@ -39,11 +40,15 @@ Role Other(Role role) {
 void SessionOptions::ApplyTestEnvironment() {
     if (const char* port = std::getenv("EDEN_P2P_LOCAL_PORT")) {
         const long value = std::strtol(port, nullptr, 10);
-        if (value > 0 && value < 65536) {
+        // Exact decimal only (strtol would accept prefixes, signs and trailing junk).
+        const std::string_view text{port};
+        const bool digits = !text.empty() && text.size() <= 5 &&
+                            std::all_of(text.begin(), text.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+        if (digits && value > 0 && value < 65536) {
             local_port = static_cast<std::uint16_t>(value);
         }
     }
-    if (const char* no_lan = std::getenv("EDEN_P2P_NO_LAN"); no_lan && no_lan[0] == '1') {
+    if (const char* no_lan = std::getenv("EDEN_P2P_NO_LAN"); no_lan && std::string_view{no_lan} == "1") {
         same_nat_path = false;
     }
 }
@@ -242,7 +247,10 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     progress.local_nat = local_nat;
 
     Handshake handshake{keys, role, local_nat, nonce};
-    PunchMachine punch{handshake, options.punch};
+    PunchConfig punch_config = options.punch;
+    punch_config.accept_private = options.same_nat_path;
+    punch_config.accept_loopback = options.allow_loopback;
+    PunchMachine punch{handshake, punch_config};
 
     const auto send_all = [&](const std::vector<Outgoing>& out) {
         for (const auto& o : out) {
@@ -363,8 +371,21 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             std::all_of(peer_lan_words.begin(), peer_lan_words.end(),
                         [](std::uint16_t v) { return v != 0; })) {
             const Endpoint lan[] = {DecodeLanEndpoint(keys, peer_role, peer_lan_words)};
-            report_candidates("lan-words", lan);
+            // The same-NAT path only ever targets a private (RFC 1918 / RFC 6598) address.
+            if (lan[0].IsValid() && ScopeOf(lan[0].ip) == AddressScope::Private) {
+                report_candidates("lan-words", lan);
+            }
         }
+        // Public entries may only point at public unicast addresses (loopback only in the offline test).
+        const auto keep_public = [&](std::vector<Endpoint>& list) {
+            std::erase_if(list, [&](const Endpoint& ep) {
+                const auto scope = ScopeOf(ep.ip);
+                return !(scope == AddressScope::PublicUnicast ||
+                         (scope == AddressScope::Loopback && options.allow_loopback));
+            });
+        };
+        keep_public(punchable);
+        keep_public(symmetric);
         report_candidates("public-punchable", punchable);
         report_candidates("public-symmetric", symmetric);
         progress.candidates = static_cast<int>(punch.Candidates().size());

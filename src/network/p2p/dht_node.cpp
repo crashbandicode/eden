@@ -323,7 +323,8 @@ std::vector<Endpoint> DhtNode::TakePeers(const Id20& id) {
 }
 
 bool DhtNode::SendTo(const Endpoint& to, std::span<const std::uint8_t> data) {
-    if (socket_handle == -1) {
+    // Probes never go to special addresses (0/8, link-local, documentation, multicast, broadcast, ...).
+    if (socket_handle == -1 || ScopeOf(to.ip) == AddressScope::Special) {
         return false;
     }
     const sockaddr_in sin = ToSockaddr(to);

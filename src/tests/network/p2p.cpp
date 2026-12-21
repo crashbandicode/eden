@@ -109,6 +109,43 @@ TEST_CASE("P2P code to key derivation", "[network][p2p]") {
     }
 }
 
+TEST_CASE("P2P address scope", "[network][p2p]") {
+    REQUIRE(ScopeOf(Ip(81, 2, 69, 1)) == AddressScope::PublicUnicast);
+    REQUIRE(ScopeOf(Ip(8, 8, 8, 8)) == AddressScope::PublicUnicast);
+    REQUIRE(ScopeOf(Ip(10, 1, 2, 3)) == AddressScope::Private);
+    REQUIRE(ScopeOf(Ip(172, 16, 0, 1)) == AddressScope::Private);
+    REQUIRE(ScopeOf(Ip(172, 32, 0, 1)) == AddressScope::PublicUnicast);
+    REQUIRE(ScopeOf(Ip(192, 168, 0, 42)) == AddressScope::Private);
+    REQUIRE(ScopeOf(Ip(100, 64, 0, 1)) == AddressScope::Private);
+    REQUIRE(ScopeOf(Ip(100, 128, 0, 1)) == AddressScope::PublicUnicast);
+    REQUIRE(ScopeOf(Ip(127, 0, 0, 1)) == AddressScope::Loopback);
+    for (const auto ip : {Ip(0, 1, 2, 3), Ip(169, 254, 1, 1), Ip(192, 0, 2, 1), Ip(198, 18, 0, 1),
+                          Ip(198, 51, 100, 1), Ip(203, 0, 113, 1), Ip(224, 0, 0, 1),
+                          Ip(239, 255, 255, 250), Ip(240, 0, 0, 1), Ip(255, 255, 255, 255)}) {
+        REQUIRE(ScopeOf(ip) == AddressScope::Special);
+    }
+}
+
+TEST_CASE("P2P punch machine refuses out-of-scope endpoints", "[network][p2p]") {
+    const auto keys = DeriveRoomKeys("55667788", TestKdfParams);
+    Handshake host{keys, Role::Host, NatClass::Unknown, MakeNonce(11)};
+    Handshake guest{keys, Role::Guest, NatClass::Unknown, MakeNonce(12)};
+    PunchConfig cfg;
+    cfg.accept_private = false;
+    PunchMachine m{host, cfg};
+    const Endpoint bad[] = {{Ip(192, 168, 0, 5), 4000}, {Ip(255, 255, 255, 255), 4000},
+                            {Ip(127, 0, 0, 1), 4000}, {Ip(198, 51, 100, 7), 4000}};
+    m.AddCandidates(bad, 0);
+    REQUIRE(m.Candidates().empty());
+    REQUIRE(m.GetState() == PunchMachine::State::Waiting);
+    // An authentic probe from a private source is not answered while the LAN path is off.
+    REQUIRE(m.OnDatagram({Ip(192, 168, 0, 5), 4000}, guest.MakeProbe(), 0).empty());
+    REQUIRE(m.Candidates().empty());
+    // A public one is.
+    REQUIRE_FALSE(m.OnDatagram({Ip(81, 2, 69, 9), 4000}, guest.MakeProbe(), 0).empty());
+    REQUIRE(m.Candidates().size() == 1);
+}
+
 TEST_CASE("P2P LAN endpoint words", "[network][p2p]") {
     const auto keys = DeriveRoomKeys("13572468", TestKdfParams);
     const auto other = DeriveRoomKeys("13572469", TestKdfParams);
@@ -423,8 +460,9 @@ Run Simulate(Side a, Side b, int loss, std::uint64_t b_delay_ms, PunchConfig cfg
 } // namespace
 
 TEST_CASE("P2P punching state machine", "[network][p2p]") {
-    const Side a{.announced = {Ip(198, 51, 100, 1), 40000}};
-    const Side b{.announced = {Ip(203, 0, 113, 2), 50000}};
+    // Ordinary public-range values (simulation only; documentation ranges are refused as Special).
+    const Side a{.announced = {Ip(81, 2, 69, 1), 40000}};
+    const Side b{.announced = {Ip(89, 160, 20, 2), 50000}};
 
     SECTION("port-restricted cone on both sides, simultaneous") {
         const auto r = Simulate(a, b, 0, 0);

@@ -147,6 +147,8 @@ int HandOff(const P2P::Connection& c, const Args& args) {
     }
     int rc = 0;
     const auto t0 = NowMs();
+    std::uint64_t created_ms = 0;
+    int attempts = 0;
     {
         std::optional<Network::Room> room;
         Network::RoomMember member;
@@ -156,23 +158,29 @@ int HandOff(const P2P::Connection& c, const Args& args) {
                 std::printf("ROOM create failed\n");
                 return 4;
             }
+            created_ms = NowMs() - t0;
+            attempts = 1;
             member.Join("p2p-host", "127.0.0.1", c.local_port, 0, Network::NoPreferredIP,
                         c.room_password);
         } else {
             // The host's room needs a moment to bind the punched port; ENet retries the connect itself.
             const auto ip = DottedIp(c.peer.ip);
-            for (int attempt = 0; attempt < 3 && !member.IsConnected(); ++attempt) {
+            for (attempts = 0; attempts < 3 && !member.IsConnected();) {
+                ++attempts;
                 member.Join("p2p-guest", ip.c_str(), c.peer.port, c.local_port,
                             Network::NoPreferredIP, c.room_password);
                 WaitFor([&] { return member.IsConnected(); }, 3000);
             }
         }
         const bool joined = WaitFor([&] { return member.IsConnected(); }, 15000);
+        const auto joined_ms = NowMs() - t0;
         const bool both = joined && WaitFor([&] { return member.GetMemberInformation().size() >= 2; },
                                             60000);
-        std::printf("ROOM joined=%d members=%zu handoff_ms=%llu\n", joined ? 1 : 0,
-                    member.GetMemberInformation().size(),
-                    static_cast<unsigned long long>(NowMs() - t0));
+        std::printf("ROOM joined=%d members=%zu handoff_ms=%llu create_ms=%llu joined_ms=%llu attempts=%d\n",
+                    joined ? 1 : 0, member.GetMemberInformation().size(),
+                    static_cast<unsigned long long>(NowMs() - t0),
+                    static_cast<unsigned long long>(created_ms),
+                    static_cast<unsigned long long>(joined_ms), attempts);
         std::fflush(stdout);
         rc = both ? 0 : 5;
         if (both && args.hold > 0) {

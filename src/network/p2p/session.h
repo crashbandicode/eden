@@ -34,6 +34,8 @@ struct SessionOptions {
     std::uint16_t local_port = 0;                 ///< 0: the OS picks.
     bool allow_loopback = false;                  ///< Tests only.
     int min_good_nodes = 8;                       ///< Before announcing.
+    int min_good_nodes_settled = 2;               ///< Enough after dht_settle_ms.
+    std::uint64_t dht_settle_ms = 6'000;
     std::uint64_t dht_join_timeout_ms = 30'000;
     std::uint64_t nat_wait_ms = 10'000;           ///< Extra time to collect BEP 42 samples.
     std::uint64_t host_lifetime_ms = 15 * 60'000; ///< The code expires after this.

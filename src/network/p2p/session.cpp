@@ -185,7 +185,12 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         if (cancelled) {
             return fail(Failure::Cancelled);
         }
-        if (NowMs() >= join_start + options.dht_join_timeout_ms) {
+        const auto elapsed = NowMs() - join_start;
+        if (elapsed >= options.dht_join_timeout_ms) {
+            break;
+        }
+        // Iterative searches work with a handful of nodes; don't wait for a full table.
+        if (elapsed >= options.dht_settle_ms && dht.GoodNodes() >= options.min_good_nodes_settled) {
             break;
         }
         dht.Poll(100, keep_early);
@@ -261,13 +266,15 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         if (state == PunchMachine::State::TimedOut) {
             return fail(Failure::PunchTimeout);
         }
-        if (state == PunchMachine::State::Waiting) {
-            if (now >= wait_start + wait_limit) {
-                if (found_symmetric_peer) {
-                    return fail(Failure::BothSymmetric);
-                }
-                return fail(role == Role::Host ? Failure::CodeExpired : Failure::CodeNotFound);
+        if (state == PunchMachine::State::Waiting && now >= wait_start + wait_limit) {
+            if (found_symmetric_peer) {
+                return fail(Failure::BothSymmetric);
             }
+            return fail(role == Role::Host ? Failure::CodeExpired : Failure::CodeNotFound);
+        }
+        // Keep announcing and searching while punching: another path (a same-LAN hint, the peer's other
+        // entry) may arrive after the first candidate.
+        if (state == PunchMachine::State::Waiting || state == PunchMachine::State::Punching) {
             if (now >= next_announce) {
                 // Announcing (with implied_port) publishes the NAT mapping of this very socket. The LAN
                 // hint publishes its local port, for a peer behind the same NAT.
@@ -281,7 +288,8 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                 dht.Search(peer_lan_id, false);
                 next_search = now + options.search_interval_ms;
             }
-        } else if (progress.phase == Phase::WaitingForPeer) {
+        }
+        if (state != PunchMachine::State::Waiting && progress.phase == Phase::WaitingForPeer) {
             set_phase(Phase::Punching);
         }
 

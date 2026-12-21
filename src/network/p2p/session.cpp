@@ -12,6 +12,7 @@
 
 #include "network/p2p/auth.h"
 #include "network/p2p/dht_node.h"
+#include "network/p2p/lan.h"
 #include "network/p2p/os_random.h"
 #include "network/p2p/session.h"
 
@@ -186,67 +187,23 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     set_phase(Phase::JoiningDht);
     DhtNode dht;
     std::string error;
-    if (!dht.Open(options.local_port, options.allow_loopback, error)) {
+    // Prefer our role's code-derived port, so a peer on the same LAN knows where to send its broadcast PROBE;
+    // fall back to an OS-chosen port if it is taken. A fixed test port (EDEN_P2P_LOCAL_PORT) wins.
+    const Role peer_role = Other(role);
+    const std::uint16_t preferred_port =
+        options.local_port != 0 ? options.local_port : (options.same_nat_path ? keys.LanPortFor(role) : 0);
+    bool opened = dht.Open(preferred_port, options.allow_loopback, error);
+    if (!opened && !error.starts_with("another") && options.local_port == 0 && preferred_port != 0) {
+        opened = dht.Open(0, options.allow_loopback, error);
+    }
+    if (!opened) {
         return fail(error.starts_with("another") ? Failure::Busy : Failure::SocketError);
     }
     const std::uint16_t local_port = dht.LocalPort();
     dht.SetMinReporters(options.min_value_reporters);
-    if (dht.Bootstrap(options.bootstrap_nodes) == 0) {
-        return fail(Failure::DhtUnreachable);
-    }
 
-    // Datagrams of ours that arrive before the punch machine exists are kept and replayed.
-    std::vector<std::pair<Endpoint, std::vector<std::uint8_t>>> early;
-    const auto keep_early = [&](const Endpoint& from, std::span<const std::uint8_t> data) {
-        if (early.size() < 32) {
-            early.emplace_back(from, std::vector<std::uint8_t>(data.begin(), data.end()));
-        }
-    };
-
-    const std::uint64_t join_start = NowMs();
-    while (dht.GoodNodes() < options.min_good_nodes) {
-        if (cancelled) {
-            return fail(Failure::Cancelled);
-        }
-        const auto elapsed = NowMs() - join_start;
-        if (elapsed >= options.dht_join_timeout_ms) {
-            break;
-        }
-        // Iterative searches work with a handful of nodes; don't wait for a full table.
-        if (elapsed >= options.dht_settle_ms && dht.GoodNodes() >= options.min_good_nodes_settled) {
-            break;
-        }
-        dht.Poll(100, keep_early);
-        progress.dht_nodes = dht.GoodNodes();
-        progress.nat_samples = static_cast<int>(dht.Nat().DistinctNodes());
-        report(false);
-    }
-    if (dht.GoodNodes() == 0) {
-        return fail(Failure::DhtUnreachable);
-    }
-
-    // BEP 42: nodes that answered us reported the address they saw. Searching our own announce ids also
-    // contacts more nodes, which adds samples; give the classifier a short while to reach three.
-    set_phase(Phase::DetectingNat);
-    // Warm up on the peer's id (searched later anyway), not our own: a running pure search would hold back
-    // our announce on the same id until it ends.
-    const Id20 warm_id = keys.IdFor(Other(role), AnnounceKind::Punchable);
-    dht.Search(warm_id, false);
-    const std::uint64_t nat_start = NowMs();
-    while (dht.Nat().Classify() == NatClass::Unknown &&
-           NowMs() < nat_start + options.nat_wait_ms) {
-        if (cancelled) {
-            return fail(Failure::Cancelled);
-        }
-        dht.Poll(100, keep_early);
-        progress.dht_nodes = dht.GoodNodes();
-        progress.nat_samples = static_cast<int>(dht.Nat().DistinctNodes());
-        report(false);
-    }
-    const NatClass local_nat = dht.Nat().Classify();
-    progress.local_nat = local_nat;
-
-    Handshake handshake{keys, role, local_nat, nonce};
+    // The handshake starts with an unknown NAT class; the class is filled in once it settles.
+    Handshake handshake{keys, role, NatClass::Unknown, nonce};
     PunchConfig punch_config = options.punch;
     punch_config.accept_private = options.same_nat_path;
     punch_config.accept_loopback = options.allow_loopback;
@@ -260,32 +217,38 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     const auto on_datagram = [&](const Endpoint& from, std::span<const std::uint8_t> data) {
         send_all(punch.OnDatagram(from, data, NowMs()));
     };
-    for (const auto& [from, data] : early) {
-        on_datagram(from, data);
-    }
-    early.clear();
 
-    set_phase(Phase::WaitingForPeer);
-    const Id20& own_id = keys.IdFor(role, KindFor(local_nat));
-    const Role peer_role = Other(role);
+    // Our LAN endpoint: the interface the OS routes to the internet through (a route lookup, nothing sent).
+    const std::uint32_t route_source = DhtNode::LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
+    std::optional<std::uint32_t> broadcast;
+    if (options.same_nat_path) {
+        const auto interfaces = ListInterfaces();
+        broadcast = PickBroadcast(interfaces, route_source);
+    }
+    progress.lan_broadcast = broadcast.has_value();
+    const Endpoint own_lan{route_source, local_port};
+    const auto own_lan_words = options.same_nat_path && own_lan.IsValid() ? EncodeLanEndpoint(keys, role, own_lan)
+                                                                          : std::optional<std::array<std::uint16_t, 3>>{};
+    std::array<std::uint16_t, 3> peer_lan_words{};
     const Id20& peer_punchable = keys.IdFor(peer_role, AnnounceKind::Punchable);
     const Id20& peer_symmetric = keys.IdFor(peer_role, AnnounceKind::Symmetric);
-    // Our LAN endpoint: the interface the OS routes to the internet through (a route lookup, nothing sent).
-    const Endpoint own_lan{DhtNode::LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9}),
-                           local_port};
-    const auto own_lan_words = options.same_nat_path && own_lan.IsValid() ? EncodeLanEndpoint(keys, role, own_lan)
-                                                 : std::optional<std::array<std::uint16_t, 3>>{};
-    std::array<std::uint16_t, 3> peer_lan_words{};
-    const bool local_hopeless = KindFor(local_nat) == AnnounceKind::Symmetric;
 
-    const std::uint64_t wait_start = NowMs();
+    const std::uint64_t start = NowMs();
     const std::uint64_t wait_limit =
         role == Role::Host ? options.host_lifetime_ms : options.guest_find_timeout_ms;
     // The guest keeps searching for its whole find window; punching a first, unworkable path must not cut it
     // short. (The host's window is the code lifetime; its punching stays bounded by the deadline and cap.)
     if (role == Role::Guest) {
-        punch.SetDiscoveryOpenUntil(wait_start + wait_limit);
+        punch.SetDiscoveryOpenUntil(start + wait_limit);
     }
+
+    std::size_t next_bootstrap = 0;
+    int bootstrap_pinged = 0;
+    std::uint64_t first_node_ms = 0;
+    bool nat_settled = false;
+    NatClass local_nat = NatClass::Unknown;
+    std::optional<AnnounceKind> announced_kind;
+    std::uint64_t next_broadcast = 0;
     std::uint64_t next_announce = 0;
     std::uint64_t next_search = 0;
     bool found_symmetric_peer = false;
@@ -303,27 +266,69 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         if (state == PunchMachine::State::TimedOut) {
             return fail(Failure::PunchTimeout);
         }
-        if (state == PunchMachine::State::Waiting && now >= wait_start + wait_limit) {
-            if (found_symmetric_peer) {
-                return fail(Failure::BothSymmetric);
+        const int good = dht.GoodNodes();
+        if (state == PunchMachine::State::Waiting) {
+            const bool no_dht = good == 0 && now >= start + options.dht_join_timeout_ms;
+            if (no_dht && !broadcast) {
+                return fail(Failure::DhtUnreachable);
             }
-            return fail(role == Role::Host ? Failure::CodeExpired : Failure::CodeNotFound);
+            if (now >= start + wait_limit) {
+                if (found_symmetric_peer) {
+                    return fail(Failure::BothSymmetric);
+                }
+                if (good == 0) {
+                    return fail(Failure::DhtUnreachable);
+                }
+                return fail(role == Role::Host ? Failure::CodeExpired : Failure::CodeNotFound);
+            }
+        }
+
+        // DNS: one bootstrap name per pass, so a slow answer never holds up local discovery for long.
+        if (next_bootstrap < options.bootstrap_nodes.size()) {
+            bootstrap_pinged += dht.BootstrapOne(options.bootstrap_nodes[next_bootstrap++]);
+            if (next_bootstrap == options.bootstrap_nodes.size() && bootstrap_pinged == 0 && !broadcast) {
+                return fail(Failure::DhtUnreachable);
+            }
+        }
+        if (good > 0 && first_node_ms == 0) {
+            first_node_ms = now;
+        }
+        // NAT class (BEP 42), alongside everything else. Until it settles we count as punchable.
+        if (!nat_settled) {
+            const NatClass c = dht.Nat().Classify();
+            if (c != NatClass::Unknown || (first_node_ms != 0 && now >= first_node_ms + options.nat_wait_ms)) {
+                nat_settled = true;
+                local_nat = c;
+                handshake.SetLocalNat(c);
+                progress.local_nat = c;
+            }
+        }
+        const AnnounceKind own_kind = KindFor(nat_settled ? local_nat : dht.Nat().Classify());
+
+        const bool discovering =
+            state == PunchMachine::State::Waiting || state == PunchMachine::State::Punching;
+        // Local discovery: an authenticated PROBE to the LAN broadcast address, at the peer's derived port.
+        if (discovering && broadcast && now >= next_broadcast) {
+            dht.SendBroadcast(*broadcast, keys.LanPortFor(peer_role), handshake.MakeProbe());
+            next_broadcast = now + options.broadcast_interval_ms;
         }
         // Keep announcing and searching while punching: another path (a same-LAN hint, the peer's other
         // entry) may arrive after the first candidate.
-        if (state == PunchMachine::State::Waiting || state == PunchMachine::State::Punching) {
-            if (now >= next_announce) {
+        if (discovering && good > 0) {
+            if (now >= next_announce || announced_kind != own_kind) {
                 // Announcing (with implied_port) publishes the NAT mapping of this very socket. The LAN words
                 // publish the masked LAN endpoint, for a peer behind the same NAT.
-                dht.Search(own_id, true);
+                dht.Search(keys.IdFor(role, own_kind), true);
                 if (own_lan_words) { // empty when the same-NAT path is off
                     for (int w = 0; w < RoomKeys::LanWords; ++w) {
                         dht.Search(keys.LanIdFor(role, w), true, false, (*own_lan_words)[w]);
                     }
                 }
+                announced_kind = own_kind;
                 next_announce = now + options.announce_interval_ms;
             }
             if (now >= next_search) {
+                // Search() never restarts a running lookup, so this only restarts finished ones.
                 dht.Search(peer_punchable, false);
                 dht.Search(peer_symmetric, false);
                 for (int w = 0; w < RoomKeys::LanWords && options.same_nat_path; ++w) {
@@ -332,15 +337,26 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                 next_search = now + options.search_interval_ms;
             }
         }
-        if (state != PunchMachine::State::Waiting && progress.phase == Phase::WaitingForPeer) {
-            set_phase(Phase::Punching);
+        {
+            Phase shown = Phase::WaitingForPeer;
+            if (state != PunchMachine::State::Waiting) {
+                shown = Phase::Punching;
+            } else if (good == 0) {
+                shown = Phase::JoiningDht;
+            } else if (!nat_settled) {
+                shown = Phase::DetectingNat;
+            }
+            if (shown != progress.phase) {
+                set_phase(shown);
+            }
         }
 
         auto punchable = dht.TakePeers(peer_punchable);
         auto symmetric = dht.TakePeers(peer_symmetric);
+        const bool local_hopeless = nat_settled && KindFor(local_nat) == AnnounceKind::Symmetric;
         if (!symmetric.empty() && local_hopeless) {
             // Two symmetric NATs cannot be punched. Refuse soon, unless another path (a punchable entry or a
-            // same-LAN hint) shows up within a few seconds.
+            // local discovery) shows up within the grace time.
             if (!found_symmetric_peer) {
                 found_symmetric_peer = true;
                 symmetric_found_ms = now;
@@ -348,12 +364,11 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             symmetric.clear();
         }
         if (found_symmetric_peer && punch.GetState() == PunchMachine::State::Waiting &&
-            now >= symmetric_found_ms + options.search_interval_ms * 2) {
+            now >= symmetric_found_ms + options.symmetric_grace_ms) {
             return fail(Failure::BothSymmetric);
         }
-        // Same-NAT path: the peer's three LAN words, taken only from entries published from our own public
-        // address (the peer shares our NAT, whose public endpoint we cannot reach without hairpinning). Both
-        // sides then probe each other's LAN endpoint directly, which also opens host firewalls.
+        // Same-NAT path over the DHT (a fallback when broadcasts are blocked): the peer's three LAN words, taken
+        // only from entries published from our own public address.
         for (int w = 0; w < RoomKeys::LanWords; ++w) {
             for (const auto& entry : dht.TakePeers(keys.LanIdFor(peer_role, w))) {
                 if (dht.Nat().SawPublicIp(entry.ip)) {
@@ -406,7 +421,6 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         progress.searches = static_cast<int>(dht.RunningSearches());
         report(false);
     }
-
     const auto peer = punch.PeerEndpoint();
     if (!peer) {
         return fail(Failure::PunchTimeout);

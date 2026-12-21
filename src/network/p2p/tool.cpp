@@ -209,9 +209,7 @@ int RunSession(const Args& args) {
     if (args.test_kdf) {
         options.kdf = P2P::TestKdfParams;
     }
-    if (args.min_nodes >= 0) {
-        options.min_good_nodes = args.min_nodes;
-    }
+    // --min-nodes is accepted for old scripts and ignored: the session no longer waits for a node count.
     if (args.nat_wait >= 0) {
         options.nat_wait_ms = static_cast<std::uint64_t>(args.nat_wait);
     }
@@ -235,11 +233,11 @@ int RunSession(const Args& args) {
     const auto t0 = NowMs();
 
     const auto on_progress = [t0](const P2P::Progress& p) {
-        std::printf("PHASE t=%llu %s nodes=%d samples=%d nat=%s peer_nat=%s candidates=%d values=%d reports=%d searches=%d\n",
+        std::printf("PHASE t=%llu %s nodes=%d samples=%d nat=%s peer_nat=%s candidates=%d values=%d reports=%d searches=%d lan_broadcast=%d\n",
                     static_cast<unsigned long long>(NowMs() - t0), P2P::Describe(p.phase),
                     p.dht_nodes, p.nat_samples, P2P::ToString(p.local_nat),
                     P2P::ToString(p.peer_nat), p.candidates, p.peer_values, p.peer_value_reports,
-                    p.searches);
+                    p.searches, p.lan_broadcast ? 1 : 0);
         std::fflush(stdout);
     };
     const auto on_done = [&](std::optional<P2P::Connection> c, P2P::Failure f) {

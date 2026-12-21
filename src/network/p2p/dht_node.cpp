@@ -157,6 +157,10 @@ bool DhtNode::Open(std::uint16_t port, bool allow_loopback, std::string& error) 
         g_active = nullptr;
         return false;
     }
+    // Local discovery sends PROBEs to one directed broadcast address (SendBroadcast); without this option
+    // the OS refuses such a send.
+    const int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on));
     SocketLen len = sizeof(sin);
     getsockname(s, reinterpret_cast<sockaddr*>(&sin), &len);
     local_port = ntohs(sin.sin_port);
@@ -205,28 +209,34 @@ void DhtNode::Close() {
     g_active.compare_exchange_strong(self, nullptr);
 }
 
+int DhtNode::BootstrapOne(const std::string& entry) {
+    const auto colon = entry.rfind(':');
+    if (colon == std::string::npos || !dht_started) {
+        return 0;
+    }
+    const std::string host = entry.substr(0, colon);
+    const std::string service = entry.substr(colon + 1);
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    addrinfo* result = nullptr;
+    if (getaddrinfo(host.c_str(), service.c_str(), &hints, &result) != 0) {
+        return 0;
+    }
+    int pinged = 0;
+    for (addrinfo* ai = result; ai; ai = ai->ai_next) {
+        if (dht_ping_node(ai->ai_addr, static_cast<int>(ai->ai_addrlen)) >= 0) {
+            ++pinged;
+        }
+    }
+    freeaddrinfo(result);
+    return pinged;
+}
+
 int DhtNode::Bootstrap(const std::vector<std::string>& nodes) {
     int pinged = 0;
     for (const auto& entry : nodes) {
-        const auto colon = entry.rfind(':');
-        if (colon == std::string::npos) {
-            continue;
-        }
-        const std::string host = entry.substr(0, colon);
-        const std::string service = entry.substr(colon + 1);
-        addrinfo hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_DGRAM;
-        addrinfo* result = nullptr;
-        if (getaddrinfo(host.c_str(), service.c_str(), &hints, &result) != 0) {
-            continue;
-        }
-        for (addrinfo* ai = result; ai; ai = ai->ai_next) {
-            if (dht_ping_node(ai->ai_addr, static_cast<int>(ai->ai_addrlen)) >= 0) {
-                ++pinged;
-            }
-        }
-        freeaddrinfo(result);
+        pinged += BootstrapOne(entry);
     }
     return pinged;
 }
@@ -304,10 +314,8 @@ void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::siz
             continue;
         }
         // Some DHT nodes answer any get_peers with made-up values. A real announce sits on several of the
-        // nodes closest to the id, so wait until enough distinct nodes report the same value.
-        // Entries from our own public address are the same-NAT case. Many nodes (libtorrent) leave out stored
-        // peers whose address equals the requester's, so such an entry usually reaches us from one node only;
-        // and a spammer cannot plausibly guess our address, so one report is enough for those.
+        // nodes closest to the id, so wait until nodes at enough distinct IPs report the same value. No
+        // exceptions: a peer behind our own NAT is found by local discovery (lan.h), not by relaxing this.
         // Bounded memory: spam nodes can send any number of made-up values.
         if (!by_value.contains(key(ep)) && by_value.size() >= MaxValuesPerId) {
             continue;
@@ -317,8 +325,7 @@ void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::siz
         if (reporters.size() < MaxReportersPerValue) {
             reporters.insert(current_from.ip);
         }
-        const std::size_t needed = nat.SawPublicIp(ep.ip) ? 1 : min_reporters;
-        if (reporters.size() >= needed) {
+        if (reporters.size() >= min_reporters) {
             done.insert(key(ep));
             found[id].push_back(ep);
         }
@@ -367,6 +374,19 @@ bool DhtNode::SendTo(const Endpoint& to, std::span<const std::uint8_t> data) {
         return false;
     }
     const sockaddr_in sin = ToSockaddr(to);
+    return sendto(ToNative(socket_handle), reinterpret_cast<const char*>(data.data()),
+                  static_cast<int>(data.size()), 0, reinterpret_cast<const sockaddr*>(&sin),
+                  sizeof(sin)) >= 0;
+}
+
+bool DhtNode::SendBroadcast(std::uint32_t broadcast_ip, std::uint16_t port, std::span<const std::uint8_t> data) {
+    // Only our own handshake datagrams, only to the address PickBroadcast chose (checked by the caller), only
+    // to a private directed broadcast (never 255.255.255.255).
+    if (socket_handle == -1 || !IsP2PDatagram(data) || port == 0 ||
+        ScopeOf(broadcast_ip) != AddressScope::Private) {
+        return false;
+    }
+    const sockaddr_in sin = ToSockaddr(Endpoint{broadcast_ip, port});
     return sendto(ToNative(socket_handle), reinterpret_cast<const char*>(data.data()),
                   static_cast<int>(data.size()), 0, reinterpret_cast<const sockaddr*>(&sin),
                   sizeof(sin)) >= 0;

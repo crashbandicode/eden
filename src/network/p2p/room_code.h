@@ -54,6 +54,12 @@ struct RoomKeys {
     static constexpr int LanWords = 3;
     Id20 lan_ids[2][LanWords]{};
     std::uint16_t lan_masks[2][LanWords]{};
+    /// Preferred local UDP port of each role (49152..65535), so a peer on the same LAN knows where to send its
+    /// broadcast PROBE. A side binds it if free, else an OS-chosen port. By Role.
+    std::uint16_t lan_ports[2]{};
+    std::uint16_t LanPortFor(Role role) const {
+        return lan_ports[static_cast<int>(role)];
+    }
     const Id20& LanIdFor(Role role, int word) const {
         return lan_ids[static_cast<int>(role)][word];
     }

@@ -11,6 +11,8 @@ add_library(network_p2p STATIC
     auth.h
     dht_node.cpp
     dht_node.h
+    lan.cpp
+    lan.h
     nat_probe.cpp
     nat_probe.h
     os_random.cpp
@@ -45,7 +47,7 @@ set_source_files_properties(
     PROPERTIES COMPILE_DEFINITIONS "DHT_MAX_SEARCHES=16;DHT_MAX_HASHES=64;DHT_MAX_PEERS=64")
 
 if (WIN32)
-    target_link_libraries(network_p2p PRIVATE ws2_32 bcrypt)
+    target_link_libraries(network_p2p PRIVATE ws2_32 bcrypt iphlpapi)
 endif()
 if (SOLARIS)
     target_link_libraries(network_p2p PRIVATE socket nsl)

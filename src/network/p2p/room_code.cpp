@@ -105,6 +105,9 @@ RoomKeys DeriveRoomKeys(std::string_view code, const KdfParams& params) {
             KeyedHash(keys.secret, label, &index, 1, keys.lan_ids[r][w].data(), 20);
             keys.lan_masks[r][w] = static_cast<std::uint16_t>((mask[2 * w] << 8) | mask[2 * w + 1]);
         }
+        std::uint8_t port[2];
+        KeyedHash(keys.secret, r == 0 ? "lan port host" : "lan port guest", nullptr, 0, port, sizeof(port));
+        keys.lan_ports[r] = static_cast<std::uint16_t>(49152 + (((port[0] << 8) | port[1]) % 16384));
     }
     return keys;
 }

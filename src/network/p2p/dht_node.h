@@ -47,6 +47,8 @@ public:
 
     /// Resolves "host:port" entries (IPv4) and pings them. Returns how many addresses were pinged.
     int Bootstrap(const std::vector<std::string>& nodes);
+    /// One "host:port" entry; lets the caller keep its loop running between DNS lookups.
+    int BootstrapOne(const std::string& entry);
 
     /// Waits up to timeout_ms for one datagram and runs DHT maintenance. Datagrams that are neither DHT nor
     /// from a blocked source go to the handler.
@@ -90,6 +92,8 @@ public:
     }
 
     bool SendTo(const Endpoint& to, std::span<const std::uint8_t> data);
+    /// Sends one of our handshake datagrams to a private directed broadcast address (local discovery).
+    bool SendBroadcast(std::uint32_t broadcast_ip, std::uint16_t port, std::span<const std::uint8_t> data);
 
     /// Called from the jech/dht callback.
     void OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size);

@@ -40,15 +40,16 @@ struct SessionOptions {
     /// to one seat) and EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning).
     void ApplyTestEnvironment();
 
-    int min_good_nodes = 8;                       ///< Before announcing.
-    int min_good_nodes_settled = 2;               ///< Enough after dht_settle_ms.
-    std::uint64_t dht_settle_ms = 6'000;
-    std::uint64_t dht_join_timeout_ms = 30'000;
-    std::uint64_t nat_wait_ms = 10'000;           ///< Extra time to collect BEP 42 samples.
+    // Nothing waits for anything else: local discovery starts at once, the DHT announces and looks up as soon
+    // as one node has answered, and the NAT class settles alongside.
+    std::uint64_t dht_join_timeout_ms = 30'000;   ///< No DHT node by then and no local path: DHT unreachable.
+    std::uint64_t nat_wait_ms = 10'000;           ///< After the first DHT node: give up on a NAT class.
     std::uint64_t host_lifetime_ms = 15 * 60'000; ///< The code expires after this.
     std::uint64_t guest_find_timeout_ms = 90'000;
-    std::uint64_t search_interval_ms = 5'000;
+    std::uint64_t search_interval_ms = 2'000;     ///< Restart a finished lookup this often (never a running one).
     std::uint64_t announce_interval_ms = 30'000;
+    std::uint64_t broadcast_interval_ms = 500;    ///< Local discovery PROBE to the LAN broadcast address.
+    std::uint64_t symmetric_grace_ms = 10'000;    ///< Both symmetric: wait this long for another path.
     PunchConfig punch{.interval_ms = 100, .deadline_ms = 30'000, .max_ms = 120'000, .linger_ms = 1'000};
     /// Tests: called when a candidate source yields an endpoint ("public", "lan-words"). Never log the endpoint.
     std::function<void(const char* source, const Endpoint& endpoint)> on_candidate;
@@ -93,6 +94,7 @@ struct Progress {
     int peer_values = 0;        ///< Diagnostics: distinct raw DHT values on the peer's punchable id.
     int peer_value_reports = 0; ///< Diagnostics: most DHT nodes reporting one of them.
     int searches = 0;           ///< Diagnostics: DHT searches still running.
+    bool lan_broadcast = false; ///< Local discovery is active (a qualifying LAN interface was found).
 };
 
 struct Connection {

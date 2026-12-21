@@ -14,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "network/p2p/auth.h"
+#include "network/p2p/lan.h"
 #include "network/p2p/nat_probe.h"
 #include "network/p2p/punch.h"
 #include "network/p2p/room_code.h"
@@ -622,6 +623,7 @@ struct Vector {
     const char* ids[2][2];  // [role][AnnounceKind]
     const char* lan_ids[2][3];
     std::uint16_t masks[2][3];
+    std::uint16_t lan_ports[2];
     const char* host_probe;
     const char* guest_ack;
     const char* host_ack;
@@ -639,6 +641,7 @@ void CheckVector(const Vector& v) {
             REQUIRE(Hex(keys.LanIdFor(static_cast<Role>(r), w)) == v.lan_ids[r][w]);
             REQUIRE(keys.lan_masks[r][w] == v.masks[r][w]);
         }
+        REQUIRE(keys.LanPortFor(static_cast<Role>(r)) == v.lan_ports[r]);
     }
 
     // One full exchange: host EI (1), guest symmetric (2), host nonce 00..0f, guest nonce 10..1f.
@@ -691,6 +694,7 @@ TEST_CASE("P2P interoperability vectors", "[network][p2p]") {
                         {"6c257505660a4f0a78a6d069f07c9da6f75e26d0", "1e7bce3283670310ab3d9f910ab7c4b1c258868b",
                          "62ac874783eb01cd5867d5cef96c7c0b7f6d7f45"}},
             .masks = {{0x1a36, 0xac8e, 0x634b}, {0x0341, 0xc8b6, 0x3df9}},
+            .lan_ports = {55008, 58275},
             .host_probe = "4544503201010001000102030405060708090a0b0c0d0e0f4011c92201263ba47c0d5cd6d23e8463",
             .guest_ack = "4544503201020102101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f"
                          "397a96632f2c1de6eb62936f5d2501fa",
@@ -710,6 +714,7 @@ TEST_CASE("P2P interoperability vectors", "[network][p2p]") {
                         {"25fb51c2e8521a47331ef5ae3665b37f533bf7cc", "c6e220119e703b81d3fa02c79bd5c014f46e1f8b",
                          "cad983e44b5fc1bdaa81e67deaf71fc503f5bd2b"}},
             .masks = {{0x018b, 0xf8d4, 0x7cc6}, {0xd6f1, 0xf13e, 0xa748}},
+            .lan_ports = {64396, 64825},
             .host_probe = "4544503201010001000102030405060708090a0b0c0d0e0f7fd697cc88271f37bde486cdb4e67bf8",
             .guest_ack = "4544503201020102101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f"
                          "cb64e600472a959a32166dd58bb42156",
@@ -723,5 +728,48 @@ TEST_CASE("P2P interoperability vectors", "[network][p2p]") {
         REQUIRE(words.has_value());
         REQUIRE(*words == std::array<std::uint16_t, 3>{0xc123, 0xf9c3, 0xbf96});
         REQUIRE(DecodeLanEndpoint(keys, Role::Host, *words) == Endpoint{Ip(192, 168, 1, 23), 50000});
+    }
+}
+TEST_CASE("P2P local discovery broadcast address", "[network][p2p]") {
+    const auto lan = [](std::uint32_t ip, std::uint32_t mask) {
+        InterfaceInfo i;
+        i.ip = ip;
+        i.mask = mask;
+        i.up = true;
+        i.broadcast = true;
+        return i;
+    };
+    const std::uint32_t m24 = 0xffffff00u;
+    SECTION("the route's own Ethernet/Wi-Fi interface") {
+        const InterfaceInfo list[] = {lan(Ip(192, 168, 0, 20), m24), lan(Ip(10, 1, 2, 3), 0xffff0000u)};
+        REQUIRE(PickBroadcast(list, Ip(192, 168, 0, 20)) == Ip(192, 168, 0, 255));
+        REQUIRE(PickBroadcast(list, Ip(10, 1, 2, 3)) == Ip(10, 1, 255, 255));
+    }
+    SECTION("never another interface than the route's") {
+        const InterfaceInfo list[] = {lan(Ip(192, 168, 0, 20), m24)};
+        REQUIRE_FALSE(PickBroadcast(list, Ip(192, 168, 7, 1)).has_value());
+        REQUIRE_FALSE(PickBroadcast(list, 0).has_value());
+    }
+    SECTION("tunnels, loopback, down or non-broadcast interfaces are refused") {
+        auto vpn = lan(Ip(10, 8, 0, 2), m24);
+        vpn.point_to_point = true;
+        auto down = lan(Ip(192, 168, 1, 2), m24);
+        down.up = false;
+        auto nobc = lan(Ip(172, 16, 0, 2), m24);
+        nobc.broadcast = false;
+        const InterfaceInfo list[] = {vpn, down, nobc};
+        REQUIRE_FALSE(PickBroadcast(list, Ip(10, 8, 0, 2)).has_value());
+        REQUIRE_FALSE(PickBroadcast(list, Ip(192, 168, 1, 2)).has_value());
+        REQUIRE_FALSE(PickBroadcast(list, Ip(172, 16, 0, 2)).has_value());
+    }
+    SECTION("public, carrier (100.64/10) and odd prefixes are refused") {
+        const InterfaceInfo list[] = {lan(Ip(81, 2, 69, 1), m24), lan(Ip(100, 64, 3, 4), m24),
+                                      lan(Ip(192, 168, 5, 1), 0xfffffffeu), lan(Ip(192, 168, 6, 1), 0xff00ff00u),
+                                      lan(Ip(10, 9, 9, 9), 0xfe000000u)};
+        REQUIRE_FALSE(PickBroadcast(list, Ip(81, 2, 69, 1)).has_value());
+        REQUIRE_FALSE(PickBroadcast(list, Ip(100, 64, 3, 4)).has_value());
+        REQUIRE_FALSE(PickBroadcast(list, Ip(192, 168, 5, 1)).has_value());
+        REQUIRE_FALSE(PickBroadcast(list, Ip(192, 168, 6, 1)).has_value());
+        REQUIRE_FALSE(PickBroadcast(list, Ip(10, 9, 9, 9)).has_value());
     }
 }

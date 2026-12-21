@@ -192,12 +192,17 @@ TEST_CASE("P2P peer authentication", "[network][p2p]") {
         REQUIRE(guest.PeerVerified());
         REQUIRE(r2.reply.has_value());
 
+        // The guest's ACK echoes the host's nonce: the host verifies the guest and answers once.
         auto r3 = host.OnDatagram(*r2.reply);
         REQUIRE(r3.authentic);
         REQUIRE(host.Complete());
         REQUIRE(guest.Complete());
-        // No ping-pong: the host does not answer an ACK once it has verified the peer.
-        REQUIRE_FALSE(r3.reply.has_value());
+        REQUIRE(r3.reply.has_value());
+        // No ping-pong: a verified side does not answer further ACKs.
+        auto r4 = guest.OnDatagram(*r3.reply);
+        REQUIRE(r4.authentic);
+        REQUIRE_FALSE(r4.reply.has_value());
+        REQUIRE_FALSE(host.OnDatagram(*r2.reply).reply.has_value());
 
         REQUIRE(host.PeerNat() == NatClass::EndpointDependent);
         REQUIRE(guest.PeerNat() == NatClass::EndpointIndependent);
@@ -235,8 +240,14 @@ TEST_CASE("P2P peer authentication", "[network][p2p]") {
         REQUIRE(ack_from_guest2.has_value());
         REQUIRE_FALSE(host.OnDatagram(*ack_from_guest2).authentic);
     }
-    SECTION("a second peer is refused once verified") {
-        REQUIRE(host.OnDatagram(guest.MakeProbe()).authentic);
+    SECTION("a probe alone does not verify; a second peer is refused once verified") {
+        const auto ack = host.OnDatagram(guest.MakeProbe()).reply;
+        REQUIRE(ack.has_value());
+        REQUIRE_FALSE(host.PeerVerified());
+        const auto guest_ack = guest.OnDatagram(*ack).reply;
+        REQUIRE(guest_ack.has_value());
+        REQUIRE(host.OnDatagram(*guest_ack).authentic);
+        REQUIRE(host.PeerVerified());
         Handshake guest2{keys, Role::Guest, NatClass::Unknown, MakeNonce(5)};
         REQUIRE_FALSE(host.OnDatagram(guest2.MakeProbe()).authentic);
     }

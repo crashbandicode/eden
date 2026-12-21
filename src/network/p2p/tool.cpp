@@ -191,6 +191,9 @@ int RunSession(const Args& args) {
     P2P::SessionOptions options;
     options.bootstrap_nodes = args.bootstrap;
     options.allow_loopback = args.loopback;
+    if (args.loopback) {
+        options.min_value_reporters = 1; // a one-node test DHT
+    }
     options.local_port = static_cast<std::uint16_t>(args.port);
     if (args.test_kdf) {
         options.kdf = P2P::TestKdfParams;

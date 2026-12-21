@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -59,6 +60,11 @@ public:
     /// Peer endpoints found for the id since the last call.
     std::vector<Endpoint> TakePeers(const Id20& id);
 
+    /// Values count only once this many distinct DHT nodes reported them (spam filter). 1 for a tiny test DHT.
+    void SetMinReporters(std::size_t n) {
+        min_reporters = n == 0 ? 1 : n;
+    }
+
     int GoodNodes() const;
     const NatObserver& Nat() const {
         return nat;
@@ -72,6 +78,10 @@ public:
 
 private:
     static constexpr std::int64_t SearchStallMs = 90'000;
+    std::size_t min_reporters = 2;
+    Endpoint current_from{}; ///< Source of the DHT packet being processed.
+    std::map<Id20, std::map<std::uint64_t, std::set<std::uint64_t>>> reports; ///< value -> reporting nodes
+    std::map<Id20, std::set<std::uint64_t>> delivered;
     std::map<Id20, std::int64_t> running; ///< Search start times until SEARCH_DONE.
     std::intptr_t socket_handle = -1;
     std::uint16_t local_port = 0;

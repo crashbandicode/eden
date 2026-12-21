@@ -188,6 +188,8 @@ void DhtNode::Close() {
     }
     found.clear();
     running.clear();
+    reports.clear();
+    delivered.clear();
     DhtNode* self = this;
     g_active.compare_exchange_strong(self, nullptr);
 }
@@ -278,15 +280,25 @@ void DhtNode::OnSearchDone(const std::uint8_t* info_hash) {
 void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size) {
     Id20 id;
     std::memcpy(id.data(), info_hash, id.size());
-    auto& list = found[id];
+    const auto key = [](const Endpoint& e) { return (std::uint64_t{e.ip} << 16) | e.port; };
+    auto& by_value = reports[id];
+    auto& done = delivered[id];
     const auto* bytes = static_cast<const std::uint8_t*>(data);
     for (std::size_t off = 0; off + 6 <= size; off += 6) {
         Endpoint ep;
         ep.ip = (std::uint32_t{bytes[off]} << 24) | (std::uint32_t{bytes[off + 1]} << 16) |
                 (std::uint32_t{bytes[off + 2]} << 8) | std::uint32_t{bytes[off + 3]};
         ep.port = static_cast<std::uint16_t>((bytes[off + 4] << 8) | bytes[off + 5]);
-        if (ep.IsValid()) {
-            list.push_back(ep);
+        if (!ep.IsValid() || done.contains(key(ep))) {
+            continue;
+        }
+        // Some DHT nodes answer any get_peers with made-up values. A real announce sits on several of the
+        // nodes closest to the id, so wait until enough distinct nodes report the same value.
+        auto& reporters = by_value[key(ep)];
+        reporters.insert(key(current_from));
+        if (reporters.size() >= min_reporters) {
+            done.insert(key(ep));
+            found[id].push_back(ep);
         }
     }
 }
@@ -355,8 +367,10 @@ void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
             if (const auto observed = ParseBep42Ip(data)) {
                 nat.AddSample(FromSockaddr(from), *observed);
             }
+            current_from = FromSockaddr(from); // values callbacks run inside, for this packet
             dht_periodic(buf, static_cast<size_t>(got), reinterpret_cast<sockaddr*>(&from),
                          sizeof(from), &tosleep, DhtCallback, this);
+            current_from = {};
             sleep_until_ms = NowMs() + static_cast<std::int64_t>(tosleep) * 1000;
         }
         // Anything else (stray ENet, scans) is dropped.

@@ -172,6 +172,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         return fail(error.starts_with("another") ? Failure::Busy : Failure::SocketError);
     }
     const std::uint16_t local_port = dht.LocalPort();
+    dht.SetMinReporters(options.min_value_reporters);
     if (dht.Bootstrap(options.bootstrap_nodes) == 0) {
         return fail(Failure::DhtUnreachable);
     }

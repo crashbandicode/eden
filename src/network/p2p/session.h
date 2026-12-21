@@ -33,6 +33,8 @@ struct SessionOptions {
     KdfParams kdf{};
     std::uint16_t local_port = 0;                 ///< 0: the OS picks.
     bool allow_loopback = false;                  ///< Tests only.
+    std::size_t min_value_reporters = 2;          ///< DHT nodes that must report a peer entry (spam filter).
+
     int min_good_nodes = 8;                       ///< Before announcing.
     int min_good_nodes_settled = 2;               ///< Enough after dht_settle_ms.
     std::uint64_t dht_settle_ms = 6'000;

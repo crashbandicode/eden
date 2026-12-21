@@ -178,6 +178,15 @@
     <string name="multiplayer">Multiplayer</string>
     <string name="multiplayer_description">Host your own game room or join an existing one to play with people</string>
     <string name="multiplayer_create_room">Create</string>
+    <string name="multiplayer_p2p">Direct connection (P2P)</string>
+    <string name="multiplayer_p2p_explain">Play with one other person without a room server. One player creates a room and tells the other the eight-digit code; the other joins with it.</string>
+    <string name="multiplayer_p2p_privacy">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The code expires after 15 minutes. There is no relay: if both networks use symmetric NAT, a direct connection is not possible.</string>
+    <string name="multiplayer_p2p_create">Create room</string>
+    <string name="multiplayer_p2p_join">Join</string>
+    <string name="multiplayer_p2p_code_hint">Room code (8 digits)</string>
+    <string name="multiplayer_p2p_code_is">Your room code: %1$s\nTell the other player this code.</string>
+    <string name="multiplayer_p2p_invalid_code">The room code must be eight digits.</string>
+    <string name="multiplayer_p2p_busy">Leave the current room before starting a direct connection.</string>
     <string name="multiplayer_join_room">Join</string>
     <string name="multiplayer_public_room">Browse Public Rooms</string>
     <string name="multiplayer_username">Username</string>

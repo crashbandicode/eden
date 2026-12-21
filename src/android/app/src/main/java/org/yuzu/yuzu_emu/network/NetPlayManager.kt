@@ -50,6 +50,15 @@ object NetPlayManager {
     external fun netPlayUnbanUser(username: String)
     external fun netPlayGetPublicRooms(): Array<String>
 
+    // Decentralized two-player rooms (DHT rendezvous + UDP hole punching).
+    /** Starts a room; returns the eight-digit code, or "" when one cannot be started now. */
+    external fun netPlayP2PCreate(username: String): String
+    external fun netPlayP2PJoin(code: String, username: String): Boolean
+    external fun netPlayP2PStatus(): String
+    /** 0 idle, 1 running, 2 connected (in the room), 3 failed. */
+    external fun netPlayP2PState(): Int
+    external fun netPlayP2PCancel()
+
     data class RoomInfo(
         val name: String,
         val hasPassword: Boolean,

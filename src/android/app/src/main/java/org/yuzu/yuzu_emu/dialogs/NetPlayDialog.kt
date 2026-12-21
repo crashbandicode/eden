@@ -110,6 +110,10 @@ class NetPlayDialog(context: Context) : BottomSheetDialog(context) {
                         showNetPlayInputDialog(false)
                         dismiss()
                     }
+                    btnDirectP2p.setOnClickListener {
+                        P2PRoomDialog(context).show()
+                        dismiss()
+                    }
                     btnLobbyBrowser.setOnClickListener {
                         if (!NetDataValidators.username()) {
                             Toast.makeText(

@@ -35,6 +35,13 @@ struct SessionOptions {
     bool allow_loopback = false;                  ///< Tests only.
     std::size_t min_value_reporters = 2;          ///< DHT nodes that must report a peer entry (spam filter).
     bool same_nat_path = true;                    ///< Publish/use the masked LAN endpoint (tests turn it off).
+    /// Test mode B0 (Ruling 566, opt-in only, never the default): ONE lookup target, B0Target(code) =
+    /// SHA-1("EDEN-P2P-B0-v1:" + the eight digits), which both sides announce (implied_port) and look up in ONE
+    /// traversal on the one socket; the first valid non-self public value becomes a punch candidate (one
+    /// report). No role/class ids, no class switching or symmetric refusal, no LAN path. The handshake, its
+    /// keys (Argon2id), the scope filter, probing and the room hand-off are unchanged: a DHT value is only ever
+    /// a hint until the authenticated handshake completes. EDEN_P2P_MODE=b0 sets it.
+    bool baseline_b0 = false;
 
     /// Test switches from the environment: EDEN_P2P_LOCAL_PORT (fixed UDP port, so router rules can be scoped
     /// to one seat) and EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning).

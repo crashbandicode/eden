@@ -16,6 +16,7 @@
 #include "network/p2p/lan.h"
 #include "network/p2p/os_random.h"
 #include "network/p2p/session.h"
+#include "network/p2p/sha1.h"
 
 namespace Network::P2P {
 
@@ -52,6 +53,9 @@ void SessionOptions::ApplyTestEnvironment() {
     }
     if (const char* no_lan = std::getenv("EDEN_P2P_NO_LAN"); no_lan && std::string_view{no_lan} == "1") {
         same_nat_path = false;
+    }
+    if (const char* mode = std::getenv("EDEN_P2P_MODE"); mode && std::string_view{mode} == "b0") {
+        baseline_b0 = true;
     }
 }
 
@@ -177,12 +181,22 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     }
 
     set_phase(Phase::DerivingKey);
+    const bool b0 = options.baseline_b0;
+    if (b0) {
+        options.same_nat_path = false; // B0 has no LAN path
+    }
+    // B0: the lookup target is computed apart from the handshake keys (timed separately in the trace).
+    const std::uint64_t target_start = NowMs();
+    const Id20 b0_target = b0 ? B0Target(code) : Id20{};
+    const std::uint64_t target_ms = NowMs() - target_start;
+    const std::uint64_t kdf_start = NowMs();
     RoomKeys keys;
     try {
         keys = DeriveRoomKeys(code, options.kdf);
     } catch (const std::bad_alloc&) {
         return fail(Failure::NoMemory);
     }
+    const std::uint64_t kdf_ms = NowMs() - kdf_start;
     if (cancelled) {
         return fail(Failure::Cancelled);
     }
@@ -201,6 +215,9 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         KeyedHash(keys.secret, tag_label, nullptr, 0, config.tag_key.data(), config.tag_key.size());
         // Role-absolute labels, so the host's and guest's traces name the same id the same way.
         const char* kind_names[2] = {"p", "s"};
+        if (b0) {
+            config.labels.emplace_back(b0_target, "b0");
+        }
         for (int k = 0; k < 2; ++k) {
             config.labels.emplace_back(keys.host_ids[k], std::string{"host-"} + kind_names[k]);
             config.labels.emplace_back(keys.guest_ids[k], std::string{"guest-"} + kind_names[k]);
@@ -227,7 +244,8 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         return fail(error.starts_with("another") ? Failure::Busy : Failure::SocketError);
     }
     const std::uint16_t local_port = dht.LocalPort();
-    dht.SetMinReporters(options.min_value_reporters);
+    // B0: one report makes a candidate (a hint only; the handshake still gates the hand-off).
+    dht.SetMinReporters(b0 ? 1 : options.min_value_reporters);
 
     // The handshake starts with an unknown NAT class; the class is filled in once it settles.
     Handshake handshake{keys, role, NatClass::Unknown, nonce};
@@ -268,7 +286,9 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     };
     const std::uint64_t start = NowMs();
     strace(std::string{"start role="} + (role == Role::Host ? "host" : "guest") +
-           " broadcast=" + (broadcast ? "1" : "0") + " lan_words=" + (own_lan_words ? "1" : "0"));
+           " broadcast=" + (broadcast ? "1" : "0") + " lan_words=" + (own_lan_words ? "1" : "0") +
+           " mode=" + (b0 ? "b0" : "head") + " target_ms=" + std::to_string(target_ms) +
+           " kdf_ms=" + std::to_string(kdf_ms));
     auto last_state = PunchMachine::State::Waiting;
     const std::uint64_t wait_limit =
         role == Role::Host ? options.host_lifetime_ms : options.guest_find_timeout_ms;
@@ -345,7 +365,14 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         }
         // Keep announcing and searching while punching: another path (a same-LAN hint, the peer's other
         // entry) may arrive after the first candidate.
-        if (discovering && good > 0) {
+        if (discovering && good > 0 && b0) {
+            // B0: ONE traversal of the one target, announcing (implied_port) and collecting values. Search()
+            // never restarts a running lookup, so this only starts the next one after the last has finished.
+            if (now >= next_search) {
+                dht.Search(b0_target, true);
+                next_search = now + options.search_interval_ms;
+            }
+        } else if (discovering && good > 0) {
             if (now >= next_announce || announced_kind != own_kind) {
                 // Announcing (with implied_port) publishes the NAT mapping of this very socket. The LAN words
                 // publish the masked LAN endpoint, for a peer behind the same NAT.
@@ -383,8 +410,29 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             }
         }
 
-        auto punchable = dht.TakePeers(peer_punchable);
-        auto symmetric = dht.TakePeers(peer_symmetric);
+        std::vector<Endpoint> punchable;
+        std::vector<Endpoint> symmetric;
+        if (b0) {
+            punchable = dht.TakePeers(b0_target);
+            // Our own entry comes back under the shared target: drop it by the exact mapped address AND port
+            // (never by address alone: two seats can share one public address). Unknown mapping: kept as a hint
+            // and counted, since the handshake rejects a self-probe anyway.
+            const auto self = dht.Nat().PublicEndpoint();
+            for (auto it = punchable.begin(); it != punchable.end();) {
+                if (self && *it == *self) {
+                    strace("b0 self-drop node=" + dht.Tag(*it));
+                    it = punchable.erase(it);
+                } else {
+                    if (!self) {
+                        strace("b0 self-unknown node=" + dht.Tag(*it));
+                    }
+                    ++it;
+                }
+            }
+        } else {
+            punchable = dht.TakePeers(peer_punchable);
+            symmetric = dht.TakePeers(peer_symmetric);
+        }
         const bool local_hopeless = nat_settled && KindFor(local_nat) == AnnounceKind::Symmetric;
         if (!symmetric.empty() && local_hopeless) {
             // Two symmetric NATs cannot be punched. Refuse soon, unless another path (a punchable entry or a
@@ -443,7 +491,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         };
         keep_public(punchable);
         keep_public(symmetric);
-        report_candidates("public-punchable", punchable);
+        report_candidates(b0 ? "b0" : "public-punchable", punchable);
         report_candidates("public-symmetric", symmetric);
         progress.candidates = static_cast<int>(punch.Candidates().size());
 

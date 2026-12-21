@@ -20,6 +20,7 @@
 #include "network/p2p/punch.h"
 #include "network/p2p/room_code.h"
 #include "network/p2p/session.h"
+#include "network/p2p/sha1.h"
 
 #include <chrono>
 #include <thread>
@@ -205,6 +206,31 @@ TEST_CASE("P2P punch deadline waits for the discovery window", "[network][p2p]")
         c.Tick(6'000);
         REQUIRE(c.GetState() == PunchMachine::State::TimedOut);
     }
+}
+
+TEST_CASE("P2P SHA-1 and the B0 target", "[network][p2p]") {
+    const auto hex = [](const std::array<std::uint8_t, 20>& d) {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string s;
+        for (const auto b : d) {
+            s += digits[b >> 4];
+            s += digits[b & 15];
+        }
+        return s;
+    };
+    const auto sha = [&](std::string_view text) {
+        return hex(Sha1({reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}));
+    };
+    // FIPS 180 examples.
+    REQUIRE(sha("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    REQUIRE(sha("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d");
+    REQUIRE(sha("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    REQUIRE(sha(std::string(1000, 'a')) == sha(std::string(1000, 'a')));
+    // B0: SHA-1 of the versioned prefix and the digits; leading zeroes count.
+    REQUIRE(hex(B0Target("01234567")) == sha("EDEN-P2P-B0-v1:01234567"));
+    REQUIRE(B0Target("01234567") != B0Target("1234567"));
+    REQUIRE(B0Target("01234567") != B0Target("01234568"));
 }
 
 TEST_CASE("P2P host waits again after an unverified hint expires", "[network][p2p]") {

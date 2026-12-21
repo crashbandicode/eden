@@ -23,6 +23,8 @@ add_library(network_p2p STATIC
     room_code.h
     session.cpp
     session.h
+    sha1.cpp
+    sha1.h
     types.h
     ${P2P_EXTERNALS}/jech-dht/dht.c
     ${P2P_EXTERNALS}/monocypher/monocypher.c)

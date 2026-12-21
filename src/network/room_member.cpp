@@ -5,6 +5,7 @@
 
 module;
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <list>
@@ -643,9 +644,14 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     int net = 0;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(ConnectionTimeoutMs);
-    while (net == 0 && std::chrono::steady_clock::now() < deadline) {
+    for (auto now = std::chrono::steady_clock::now(); net == 0 && now < deadline;
+         now = std::chrono::steady_clock::now()) {
+        // The last slice is clamped so the whole wait stays within ConnectionTimeoutMs.
+        const auto left =
+            std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
         event = {};
-        net = enet_host_service(room_member_impl->client, &event, ConnectionSliceMs);
+        net = enet_host_service(room_member_impl->client, &event,
+                                static_cast<u32>(std::min<long long>(left, ConnectionSliceMs)));
     }
     if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
         room_member_impl->nickname = nick;

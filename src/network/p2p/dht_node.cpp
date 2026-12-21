@@ -523,7 +523,18 @@ void DhtNode::TraceInventory(std::int64_t now) {
             // The first 8 live nodes have replied: an announcing search now waits on acks, else on its next step.
             waiting = info.port_set && info.announcing ? "acks" : info.port_set ? "announce-step" : "step";
         }
-        Trace("inv id=" + trace.labels[label].second + " age_ms=" + std::to_string(now - started) +
+        // Checked every second; logged when the blocker state changes (a transition) or every 10 s.
+        const std::string key = std::string{waiting} + "|" + waiting_on + "|" + std::to_string(live_replied) + "|" +
+                                std::to_string(live) + "|" + std::to_string(tokens) + "|" +
+                                std::to_string(info.done) + "|" + std::to_string(info.announcing);
+        auto& last = inventory_last[id];
+        const bool changed = last.first != key;
+        if (!changed && now < last.second + InventoryFullMs) {
+            continue;
+        }
+        last = {key, now};
+        Trace(std::string{"inv id="} + trace.labels[label].second + (changed ? " change=1" : " change=0") +
+              " age_ms=" + std::to_string(now - started) +
               " step_age=" + std::to_string(info.step_age) + " done=" + std::to_string(info.done) +
               " announcing=" + std::to_string(info.announcing) + " port=" + std::to_string(info.port_set) +
               " n=" + std::to_string(info.numnodes) + " live8_replied=" + std::to_string(live_replied) + "/" +

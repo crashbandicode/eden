@@ -135,9 +135,12 @@ private:
     int LabelOf(const Id20& id) const;
     static const char* TokenClass(int size);
     static std::string TidHex(const KrpcMeta& meta);
-    /// Trace: the shortlist of each labelled running search (jech state), every InventoryTraceMs.
+    /// Trace: the shortlist of each labelled running search (jech state), checked every InventoryTraceMs and
+    /// logged on a blocker transition or every InventoryFullMs.
     void TraceInventory(std::int64_t now);
-    static constexpr std::int64_t InventoryTraceMs = 10'000;
+    static constexpr std::int64_t InventoryTraceMs = 1'000;
+    static constexpr std::int64_t InventoryFullMs = 10'000;
+    std::map<Id20, std::pair<std::string, std::int64_t>> inventory_last;
     TraceConfig trace;
     bool tracing = false;
     std::int64_t next_table_trace_ms = 0;

@@ -205,7 +205,9 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     // BEP 42: nodes that answered us reported the address they saw. Searching our own announce ids also
     // contacts more nodes, which adds samples; give the classifier a short while to reach three.
     set_phase(Phase::DetectingNat);
-    const Id20 warm_id = keys.IdFor(role, AnnounceKind::Punchable);
+    // Warm up on the peer's id (searched later anyway), not our own: a running pure search would hold back
+    // our announce on the same id until it ends.
+    const Id20 warm_id = keys.IdFor(Other(role), AnnounceKind::Punchable);
     dht.Search(warm_id, false);
     const std::uint64_t nat_start = NowMs();
     while (dht.Nat().Classify() == NatClass::Unknown &&

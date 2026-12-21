@@ -65,8 +65,11 @@ public:
 
     /// Called from the jech/dht callback.
     void OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size);
+    void OnSearchDone(const std::uint8_t* info_hash);
 
 private:
+    static constexpr std::int64_t SearchStallMs = 90'000;
+    std::map<Id20, std::int64_t> running; ///< Search start times until SEARCH_DONE.
     std::intptr_t socket_handle = -1;
     std::uint16_t local_port = 0;
     bool dht_started = false;

@@ -75,8 +75,13 @@ sockaddr_in ToSockaddr(const Endpoint& ep) {
 
 void DhtCallback(void* closure, int event, const unsigned char* info_hash, const void* data,
                  size_t data_len) {
-    if (event == DHT_EVENT_VALUES && closure) {
+    if (!closure) {
+        return;
+    }
+    if (event == DHT_EVENT_VALUES) {
         static_cast<DhtNode*>(closure)->OnValues(info_hash, data, data_len);
+    } else if (event == DHT_EVENT_SEARCH_DONE) {
+        static_cast<DhtNode*>(closure)->OnSearchDone(info_hash);
     }
 }
 
@@ -185,6 +190,7 @@ void DhtNode::Close() {
         socket_handle = -1;
     }
     found.clear();
+    running.clear();
     DhtNode* self = this;
     g_active.compare_exchange_strong(self, nullptr);
 }
@@ -228,10 +234,25 @@ bool DhtNode::Search(const Id20& id, bool announce, bool implied_port) {
     if (!dht_started) {
         return false;
     }
+    // dht_search on a running search resets every node's state, so restarting a lookup before it ends
+    // keeps it from ever reaching the closest nodes. Start again only after SEARCH_DONE (or a stall).
+    const auto now = NowMs();
+    if (const auto it = running.find(id); it != running.end() && now < it->second + SearchStallMs) {
+        return true;
+    }
     dht_announce_implied_port = implied_port ? 1 : 0;
     const int rc = dht_search(id.data(), announce ? local_port : 0, AF_INET, DhtCallback, this);
     dht_announce_implied_port = 1;
+    if (rc >= 0) {
+        running[id] = now;
+    }
     return rc >= 0;
+}
+
+void DhtNode::OnSearchDone(const std::uint8_t* info_hash) {
+    Id20 id;
+    std::memcpy(id.data(), info_hash, id.size());
+    running.erase(id);
 }
 
 void DhtNode::OnValues(const std::uint8_t* info_hash, const void* data, std::size_t size) {

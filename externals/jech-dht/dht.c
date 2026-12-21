@@ -171,6 +171,7 @@ struct search {
     unsigned char id[20];
     unsigned short port;        /* 0 for pure searches */
     int implied_port;           /* Eden: announce with implied_port (BEP 5) */
+    int announcing;             /* Eden: announce_peer already sent by search_check */
     int done;
     struct search_node nodes[SEARCH_NODES];
     int numnodes;
@@ -1191,6 +1192,40 @@ add_search_node(const unsigned char *id, const struct sockaddr *sa, int salen)
 /* When a search is in progress, we periodically call search_step to send
    further requests. */
 static void
+search_step(struct search *sr, dht_callback_t *callback, void *closure);
+
+/* Eden: event-driven completion. Upstream finishes a search (and sends its announces) only from the periodic
+   timer, 6-20 s after the previous step, even when every reply is already in. Called after each reply to sr:
+   once the first 8 live nodes have replied, a pure search finishes at once; an announcing search sends its
+   announce_peer messages once (retransmissions stay on the timer) and finishes when the last ack arrives. */
+static void
+search_check(struct search *sr, dht_callback_t *callback, void *closure)
+{
+    int i, j = 0, all_done = 1, all_acked = 1;
+    if(sr->done)
+        return;
+    for(i = 0; i < sr->numnodes && j < 8; i++) {
+        struct search_node *n = &sr->nodes[i];
+        if(n->pinged >= 3)
+            continue;
+        if(!n->replied) {
+            all_done = 0;
+            break;
+        }
+        if(n->token_len != 0 && !n->acked)
+            all_acked = 0;
+        j++;
+    }
+    if(!all_done)
+        return;
+    if(sr->port == 0 || all_acked || !sr->announcing) {
+        if(sr->port != 0)
+            sr->announcing = 1;
+        search_step(sr, callback, closure);
+    }
+}
+
+static void
 search_step(struct search *sr, dht_callback_t *callback, void *closure)
 {
     int i, j;
@@ -1412,6 +1447,7 @@ dht_search(const unsigned char *id, int port, int af,
 
     sr->port = port;
     sr->implied_port = dht_announce_implied_port;
+    sr->announcing = 0;
 
     insert_search_bucket(b, sr);
 
@@ -2179,6 +2215,7 @@ dht_periodic(const void *buf, size_t buflen,
                                             (void*)m.values6, m.values6_len);
                         }
                     }
+                    search_check(sr, callback, closure); /* Eden */
                 }
             } else if(tid_match(m.tid, "ap", &ttid)) {
                 struct search *sr;
@@ -2200,6 +2237,7 @@ dht_periodic(const void *buf, size_t buflen,
                         }
                     /* See comment for gp above. */
                     search_send_get_peers(sr, NULL);
+                    search_check(sr, callback, closure); /* Eden */
                 }
             } else {
                 debugf("Unexpected reply: ");

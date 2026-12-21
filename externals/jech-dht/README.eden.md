@@ -12,3 +12,9 @@
   other peer needs for hole punching. With 0, they record the given port. Eden uses this for the same-NAT
   path, which publishes the masked LAN endpoint as three announce ports.
 - `dht_allow_loopback` (default 0): when set, `is_martian` accepts 127.0.0.0/8. Only the local two-process test sets it.
+- Event-driven completion (`search_check`): after each get_peers or announce_peer reply, a search whose first 8
+  live nodes have all replied finishes at once (pure search) or sends its announces once (announcing search).
+  It then finishes when the last ack arrives. Upstream does both only from the periodic timer, 6–20 s after the
+  previous step. Retransmissions are unchanged.
+- Build-time limits (`src/network/p2p/CMakeLists.txt`): `DHT_MAX_SEARCHES=16`, `DHT_MAX_HASHES=64`,
+  `DHT_MAX_PEERS=64`.

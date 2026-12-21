@@ -29,6 +29,7 @@ struct PunchConfig {
     std::uint64_t linger_ms = 1'000;     ///< After our side completes, until the peer has been quiet this long.
     std::uint64_t max_linger_ms = 5'000; ///< Linger never lasts longer than this.
     std::size_t max_candidates = 8;      ///< A verified return path replaces the oldest unverified one when full.
+    std::size_t max_tried = 64;          ///< Expired unverified hints remembered so they are not probed again.
     bool accept_private = true;   ///< Private/shared-space peers (the same-NAT path); off in hairpin tests.
     bool accept_loopback = false; ///< Offline tests only.
 };
@@ -57,6 +58,18 @@ public:
     /// end punching before it. The hard cap (max_ms) still applies.
     void SetDiscoveryOpenUntil(std::uint64_t ms) {
         discovery_open_until_ms = ms;
+    }
+
+    /// Until this time, punching that never received an authentic datagram (only unverified DHT hints, which
+    /// may be stale or forged) goes back to Waiting when its deadline passes instead of ending in TimedOut.
+    /// The expired hints are remembered and not probed again; a verified source is always accepted. The host
+    /// sets this to its code lifetime so an early junk entry cannot end the room before the guest arrives.
+    void SetHintRetryUntil(std::uint64_t ms) {
+        hint_retry_until_ms = ms;
+    }
+    /// Unverified hints that expired and were dropped (for tracing).
+    std::size_t ExpiredHints() const {
+        return expired_hints;
     }
 
     std::vector<Outgoing> Tick(std::uint64_t now_ms);
@@ -96,6 +109,9 @@ private:
     std::uint64_t connect_ms = 0;
     std::uint64_t next_probe_ms = 0;
     std::uint64_t discovery_open_until_ms = 0;
+    std::uint64_t hint_retry_until_ms = 0;
+    std::vector<Endpoint> tried; ///< Expired unverified hints, oldest first, at most max_tried.
+    std::size_t expired_hints = 0;
 };
 
 } // namespace Network::P2P

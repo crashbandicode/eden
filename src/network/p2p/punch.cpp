@@ -28,6 +28,12 @@ void PunchMachine::AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms, 
     if (!endpoint.IsValid() || !InScope(endpoint)) {
         return;
     }
+    if (const auto t = std::find(tried.begin(), tried.end(), endpoint); t != tried.end()) {
+        if (!verified_source) {
+            return; // an expired hint is not probed again unless the peer proves it
+        }
+        tried.erase(t);
+    }
     if (const auto it = std::find(candidates.begin(), candidates.end(), endpoint); it != candidates.end()) {
         if (verified_source) {
             verified[static_cast<std::size_t>(it - candidates.begin())] = true;
@@ -85,6 +91,20 @@ std::vector<Outgoing> PunchMachine::Tick(std::uint64_t now_ms) {
     // our own NAT, without hairpinning) must not end the session before the working one is found.
     const std::uint64_t deadline = std::max(last_new_ms + config.deadline_ms, discovery_open_until_ms);
     if (now_ms >= deadline || now_ms >= started_ms + config.max_ms) {
+        if (last_peer_rx_ms == 0 && now_ms < hint_retry_until_ms) {
+            // Nothing authentic ever arrived: these were only hints. Forget them and wait for the real peer.
+            for (const auto& ep : candidates) {
+                if (tried.size() >= config.max_tried) {
+                    tried.erase(tried.begin());
+                }
+                tried.push_back(ep);
+            }
+            expired_hints += candidates.size();
+            candidates.clear();
+            verified.clear();
+            state = State::Waiting;
+            return out;
+        }
         state = State::TimedOut;
         return out;
     }

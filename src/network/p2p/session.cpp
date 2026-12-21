@@ -276,6 +276,10 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     // short. (The host's window is the code lifetime; its punching stays bounded by the deadline and cap.)
     if (role == Role::Guest) {
         punch.SetDiscoveryOpenUntil(start + wait_limit);
+    } else {
+        // An unverified entry under the guest's ids (stale, forged, or from before the guest started) must not
+        // end the room: when its punch deadline passes without any authentic datagram, wait again.
+        punch.SetHintRetryUntil(start + wait_limit);
     }
 
     std::size_t next_bootstrap = 0;
@@ -297,7 +301,8 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         const auto now = NowMs();
         const auto state = punch.GetState();
         if (state != last_state) {
-            strace("punch state=" + std::to_string(static_cast<int>(state)));
+            strace("punch state=" + std::to_string(static_cast<int>(state)) +
+                   " expired_hints=" + std::to_string(punch.ExpiredHints()));
             last_state = state;
         }
         if (state == PunchMachine::State::Connected) {

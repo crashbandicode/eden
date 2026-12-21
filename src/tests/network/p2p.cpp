@@ -207,6 +207,65 @@ TEST_CASE("P2P punch deadline waits for the discovery window", "[network][p2p]")
     }
 }
 
+TEST_CASE("P2P host waits again after an unverified hint expires", "[network][p2p]") {
+    // A junk entry under the guest's id (stale, forged, or from before the guest started) must not end the
+    // host's room. Measured in c561a: three hosts failed this way, one 30 s before the guest started.
+    const auto keys = DeriveRoomKeys("24681357", TestKdfParams);
+    Handshake host{keys, Role::Host, NatClass::EndpointIndependent, MakeNonce(31)};
+    Handshake guest{keys, Role::Guest, NatClass::EndpointIndependent, MakeNonce(32)};
+    PunchConfig cfg;
+    cfg.deadline_ms = 1'000;
+    cfg.max_ms = 120'000;
+    const Endpoint junk[] = {{Ip(81, 2, 69, 1), 4000}};
+
+    SECTION("without a retry window it times out as before") {
+        PunchMachine m{host, cfg};
+        m.AddCandidates(junk, 1'000);
+        m.Tick(2'000);
+        REQUIRE(m.GetState() == PunchMachine::State::TimedOut);
+    }
+    SECTION("after the retry window it times out") {
+        PunchMachine m{host, cfg};
+        m.SetHintRetryUntil(1'500);
+        m.AddCandidates(junk, 1'000);
+        m.Tick(2'000);
+        REQUIRE(m.GetState() == PunchMachine::State::TimedOut);
+    }
+    SECTION("inside the window the hint is dropped and the real guest still connects") {
+        PunchMachine m{host, cfg};
+        m.SetHintRetryUntil(100'000);
+        m.AddCandidates(junk, 1'000);
+        REQUIRE(m.GetState() == PunchMachine::State::Punching);
+        m.Tick(2'000);
+        REQUIRE(m.GetState() == PunchMachine::State::Waiting);
+        REQUIRE(m.ExpiredHints() == 1);
+        REQUIRE(m.Candidates().empty());
+        m.AddCandidates(junk, 3'000); // the same hint again: not probed again
+        REQUIRE(m.GetState() == PunchMachine::State::Waiting);
+        REQUIRE(m.Tick(3'100).empty());
+
+        // The guest arrives from the expired endpoint itself: an authentic datagram proves it.
+        const Endpoint g = junk[0];
+        auto out = m.OnDatagram(g, guest.MakeProbe(), 50'000);
+        for (int i = 0; i < 4 && m.GetState() != PunchMachine::State::Lingering; ++i) {
+            std::vector<Outgoing> next;
+            for (const auto& o : out) {
+                if (o.to != g) {
+                    continue;
+                }
+                const auto r = guest.OnDatagram(o.data);
+                if (r.reply) {
+                    auto more = m.OnDatagram(g, *r.reply, 50'010 + static_cast<std::uint64_t>(i));
+                    next.insert(next.end(), more.begin(), more.end());
+                }
+            }
+            out = std::move(next);
+        }
+        REQUIRE(m.GetState() == PunchMachine::State::Lingering);
+        REQUIRE(m.PeerEndpoint() == g);
+    }
+}
+
 TEST_CASE("P2P LAN endpoint words", "[network][p2p]") {
     const auto keys = DeriveRoomKeys("13572468", TestKdfParams);
     const auto other = DeriveRoomKeys("13572469", TestKdfParams);

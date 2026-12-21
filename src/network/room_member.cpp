@@ -648,9 +648,13 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     // ENet resends an unanswered CONNECT after its round-trip estimate (500 ms by default, then doubling).
     // In a direct connection both peers hand off at about the same moment, so the first CONNECT can arrive a
     // few ms before the host's room has bound the punched port: start the estimate at 50 ms so it is resent
-    // after 50, 100, 200 ms... Measured RTTs replace the estimate once connected; the 5 s limit is unchanged.
-    room_member_impl->server->roundTripTime = InitialRoundTripMs;
-    room_member_impl->server->roundTripTimeVariance = 0;
+    // after 50, 100, 200 ms... Measured RTTs replace the estimate once connected, and the steady deadline below
+    // still bounds the whole Join. Only the punched guest binds an explicit client port; ordinary lobby joins and
+    // the host's own loopback member pass 0 and keep ENet's default.
+    if (client_port != 0) {
+        room_member_impl->server->roundTripTime = InitialRoundTripMs;
+        room_member_impl->server->roundTripTimeVariance = 0;
+    }
 
     // Service in short slices. A single enet_host_service call with the whole timeout blocks in
     // enet_socket_wait until a datagram arrives, so a lost CONNECT is never retransmitted and the

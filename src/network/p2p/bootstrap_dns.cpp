@@ -56,10 +56,8 @@ std::size_t BootstrapResolver::Start(const std::vector<std::string>& names, std:
             shared->finished.push_back(Answer{i, false, 0, {}});
             continue;
         }
-        std::string host = entry.substr(0, colon);
-        std::string service = entry.substr(colon + 1);
         try {
-            std::thread([state = shared, i, host = std::move(host), service = std::move(service),
+            std::thread([state = shared, i, host = entry.substr(0, colon), service = entry.substr(colon + 1),
                          begin = start_ms] {
 #ifdef _WIN32
                 // Reference-counted: keeps Winsock up for this helper even if the session has already ended.

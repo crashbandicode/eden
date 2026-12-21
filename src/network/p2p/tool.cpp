@@ -5,7 +5,10 @@
 //   eden-p2p-tool bootstrap --port P                       a DHT node for offline tests (loopback allowed)
 //   eden-p2p-tool host [options] --code-out FILE           create a room; the code goes to FILE only
 //   eden-p2p-tool join [options] --code-in FILE            join with the code read from FILE
-// Options: --bootstrap HOST:PORT (repeatable; default: the public BitTorrent routers), --loopback,
+//   eden-p2p-tool roomcheck [--port P]                     ordinary room join (two members, client port 0) and a
+//                                                          join to an unreachable endpoint, timed (127.0.0.1 only)
+// Options: --release-file FILE (pre-staged: start the session only once FILE exists; the code is read then),
+//          --bootstrap HOST:PORT (repeatable; default: the public BitTorrent routers), --loopback,
 //          --test-kdf, --port P, --min-nodes N, --nat-wait MS, --find-timeout MS, --room (hand off to an
 //          Eden room and wait until both members are in it), --hold MS (keep the room up after that),
 //          --trace (timing lines; endpoints only as tags keyed by the room secret, never addresses).
@@ -89,6 +92,7 @@ struct Args {
     long hold = 0;
     std::string code_out;
     std::string code_in;
+    std::string release_file;
 };
 
 bool Parse(int argc, char** argv, Args& args) {
@@ -124,6 +128,8 @@ bool Parse(int argc, char** argv, Args& args) {
             args.code_out = v;
         } else if (a == "--code-in" && (v = next())) {
             args.code_in = v;
+        } else if (a == "--release-file" && (v = next())) {
+            args.release_file = v;
         } else {
             std::fprintf(stderr, "bad argument: %s\n", a.c_str());
             return false;
@@ -241,6 +247,71 @@ int HandOff(const P2P::Connection& c, const Args& args) {
     return rc;
 }
 
+// Regression evidence for RoomMember::Join (80235c4489): an ordinary join (client port 0, no allowlist) of two
+// members, and a join to an endpoint where nothing listens, both on 127.0.0.1. Prints timings and states only.
+int RunRoomCheck(const Args& args) {
+    if (!Network::Init()) {
+        std::printf("ROOMCHECK init failed\n");
+        return 4;
+    }
+    const auto port = static_cast<std::uint16_t>(args.port != 0 ? args.port : 41234);
+    int rc = 0;
+    {
+        Network::Room room;
+        if (!room.Create("Room check", "", "", port, "", 4)) {
+            std::printf("ROOMCHECK create failed\n");
+            Network::Shutdown();
+            return 4;
+        }
+        Network::RoomMember a;
+        Network::RoomMember b;
+        const auto ta = NowMs();
+        a.Join("check-a", "127.0.0.1", port);
+        const auto join_a_ms = NowMs() - ta;
+        const auto tb = NowMs();
+        b.Join("check-b", "127.0.0.1", port);
+        const auto join_b_ms = NowMs() - tb;
+        const bool joined = WaitFor([&] { return a.GetState() == Network::RoomMember::State::Joined ||
+                                                 a.GetState() == Network::RoomMember::State::Moderator; },
+                                    5000) &&
+                            WaitFor([&] { return b.GetState() == Network::RoomMember::State::Joined ||
+                                                 b.GetState() == Network::RoomMember::State::Moderator; },
+                                    5000);
+        const bool both = joined && WaitFor([&] { return a.GetMemberInformation().size() == 2 &&
+                                                         b.GetMemberInformation().size() == 2; },
+                                            5000);
+        std::printf("ROOMCHECK ordinary joined=%d members_a=%zu members_b=%zu join_a_ms=%llu join_b_ms=%llu "
+                    "state_a=%s state_b=%s\n",
+                    joined ? 1 : 0, a.GetMemberInformation().size(), b.GetMemberInformation().size(),
+                    static_cast<unsigned long long>(join_a_ms), static_cast<unsigned long long>(join_b_ms),
+                    Network::GetStateStr(a.GetState()), Network::GetStateStr(b.GetState()));
+        rc = both ? 0 : 5;
+        a.Leave();
+        b.Leave();
+        room.Destroy();
+    }
+    {
+        // Nothing listens on port + 1 (the room above is gone; only its own port was ever bound).
+        Network::RoomMember c;
+        std::atomic<int> error{-1};
+        const auto handle = c.BindOnError([&](const Network::RoomMember::Error& e) { error = static_cast<int>(e); });
+        const auto t0 = NowMs();
+        c.Join("check-c", "127.0.0.1", static_cast<std::uint16_t>(port + 1));
+        const auto elapsed = NowMs() - t0;
+        const bool could_not = error == static_cast<int>(Network::RoomMember::Error::CouldNotConnect);
+        std::printf("ROOMCHECK unreachable elapsed_ms=%llu state=%s error=%s\n",
+                    static_cast<unsigned long long>(elapsed), Network::GetStateStr(c.GetState()),
+                    could_not ? "CouldNotConnect" : "other");
+        c.Unbind(handle);
+        if (!could_not || elapsed > 5200 || c.IsConnected()) {
+            rc = rc == 0 ? 6 : rc;
+        }
+    }
+    std::fflush(stdout);
+    Network::Shutdown();
+    return rc;
+}
+
 int RunSession(const Args& args) {
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
@@ -297,6 +368,15 @@ int RunSession(const Args& args) {
         cv.notify_all();
     };
 
+    if (!args.release_file.empty()) {
+        // Pre-staged: the process is loaded and waiting; the harness releases it at the exact moment it wants
+        // the session to start (e.g. the host's first ACK). The session's own start trace follows at once.
+        TraceLine("staged");
+        while (!std::ifstream{args.release_file}.good()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        TraceLine("released");
+    }
     std::unique_ptr<P2P::Session> session;
     if (args.mode == "host") {
         session = P2P::Session::Host(options, on_progress, on_done);
@@ -337,11 +417,14 @@ int main(int argc, char** argv) {
     g_trace_t0 = NowMs();
     Args args;
     if (!Parse(argc, argv, args) ||
-        (args.mode != "bootstrap" && args.mode != "host" && args.mode != "join") ||
+        (args.mode != "bootstrap" && args.mode != "host" && args.mode != "join" && args.mode != "roomcheck") ||
         (args.mode == "host" && args.code_out.empty()) ||
         (args.mode == "join" && args.code_in.empty())) {
-        std::fprintf(stderr, "usage: eden-p2p-tool bootstrap|host|join [options]\n");
+        std::fprintf(stderr, "usage: eden-p2p-tool bootstrap|host|join|roomcheck [options]\n");
         return 1;
+    }
+    if (args.mode == "roomcheck") {
+        return RunRoomCheck(args);
     }
     return args.mode == "bootstrap" ? RunBootstrap(args) : RunSession(args);
 }

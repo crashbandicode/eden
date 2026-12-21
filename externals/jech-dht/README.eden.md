@@ -9,6 +9,6 @@
 - `send_announce_peer` sends `implied_port` (BEP 5). It is set per search from the global
   `dht_announce_implied_port` (default 1) at the moment `dht_search` starts or restarts the search. With 1,
   DHT nodes record the source port they observe. Behind a NAT, that is the mapped public port, which the
-  other peer needs for hole punching. With 0, they record the given port. Eden uses this to publish the
-  socket's local port for the same-LAN path.
+  other peer needs for hole punching. With 0, they record the given port. Eden uses this for the same-NAT
+  path, which publishes the masked LAN endpoint as three announce ports.
 - `dht_allow_loopback` (default 0): when set, `is_martian` accepts 127.0.0.0/8. Only the local two-process test sets it.

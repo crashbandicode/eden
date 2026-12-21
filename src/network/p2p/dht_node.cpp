@@ -154,9 +154,6 @@ bool DhtNode::Open(std::uint16_t port, bool allow_loopback, std::string& error) 
         g_active = nullptr;
         return false;
     }
-    // Same-LAN path: authenticated probes to the peer's local port by LAN broadcast.
-    const int on = 1;
-    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on));
     SocketLen len = sizeof(sin);
     getsockname(s, reinterpret_cast<sockaddr*>(&sin), &len);
     local_port = ntohs(sin.sin_port);
@@ -230,7 +227,29 @@ int DhtNode::GoodNodes() const {
     return good;
 }
 
-bool DhtNode::Search(const Id20& id, bool announce, bool implied_port) {
+std::uint32_t DhtNode::LocalAddressTowards(const Endpoint& remote) {
+    const Native s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == InvalidNative) {
+        return 0;
+    }
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(remote.ip);
+    to.sin_port = htons(remote.port);
+    std::uint32_t result = 0;
+    // connect() on UDP only picks the route and source address.
+    if (connect(s, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0) {
+        sockaddr_in local{};
+        SocketLen len = sizeof(local);
+        if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) == 0) {
+            result = ntohl(local.sin_addr.s_addr);
+        }
+    }
+    CloseNative(s);
+    return result;
+}
+
+bool DhtNode::Search(const Id20& id, bool announce, bool implied_port, std::uint16_t port) {
     if (!dht_started) {
         return false;
     }
@@ -241,7 +260,8 @@ bool DhtNode::Search(const Id20& id, bool announce, bool implied_port) {
         return true;
     }
     dht_announce_implied_port = implied_port ? 1 : 0;
-    const int rc = dht_search(id.data(), announce ? local_port : 0, AF_INET, DhtCallback, this);
+    const std::uint16_t announce_port = port != 0 ? port : local_port;
+    const int rc = dht_search(id.data(), announce ? announce_port : 0, AF_INET, DhtCallback, this);
     dht_announce_implied_port = 1;
     if (rc >= 0) {
         running[id] = now;

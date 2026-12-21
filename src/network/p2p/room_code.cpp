@@ -3,6 +3,7 @@
 
 #include "network/p2p/room_code.h"
 
+#include <string>
 #include <vector>
 
 #include "monocypher.h"
@@ -93,9 +94,43 @@ RoomKeys DeriveRoomKeys(std::string_view code, const KdfParams& params) {
         KeyedHash(keys.secret, Labels[0][kind], nullptr, 0, keys.host_ids[kind].data(), 20);
         KeyedHash(keys.secret, Labels[1][kind], nullptr, 0, keys.guest_ids[kind].data(), 20);
     }
-    KeyedHash(keys.secret, "dht host lan port", nullptr, 0, keys.lan_ids[0].data(), 20);
-    KeyedHash(keys.secret, "dht guest lan port", nullptr, 0, keys.lan_ids[1].data(), 20);
+    for (int r = 0; r < 2; ++r) {
+        const std::string_view who = r == 0 ? "host" : "guest";
+        std::uint8_t mask[2 * RoomKeys::LanWords];
+        KeyedHash(keys.secret, r == 0 ? "lan mask host" : "lan mask guest", nullptr, 0, mask,
+                  sizeof(mask));
+        for (int w = 0; w < RoomKeys::LanWords; ++w) {
+            const std::uint8_t index = static_cast<std::uint8_t>(w);
+            const std::string label = std::string{"dht "} + std::string{who} + " lan word";
+            KeyedHash(keys.secret, label, &index, 1, keys.lan_ids[r][w].data(), 20);
+            keys.lan_masks[r][w] = static_cast<std::uint16_t>((mask[2 * w] << 8) | mask[2 * w + 1]);
+        }
+    }
     return keys;
+}
+
+std::optional<std::array<std::uint16_t, 3>> EncodeLanEndpoint(const RoomKeys& keys, Role role,
+                                                              const Endpoint& lan) {
+    const int r = static_cast<int>(role);
+    const std::array<std::uint16_t, 3> words{static_cast<std::uint16_t>(lan.ip >> 16),
+                                             static_cast<std::uint16_t>(lan.ip & 0xffff), lan.port};
+    std::array<std::uint16_t, 3> out{};
+    for (int w = 0; w < 3; ++w) {
+        out[w] = static_cast<std::uint16_t>(words[w] ^ keys.lan_masks[r][w]);
+        if (out[w] == 0) {
+            return std::nullopt;
+        }
+    }
+    return out;
+}
+
+Endpoint DecodeLanEndpoint(const RoomKeys& keys, Role role, const std::array<std::uint16_t, 3>& ports) {
+    const int r = static_cast<int>(role);
+    std::uint16_t w[3];
+    for (int i = 0; i < 3; ++i) {
+        w[i] = static_cast<std::uint16_t>(ports[i] ^ keys.lan_masks[r][i]);
+    }
+    return Endpoint{(std::uint32_t{w[0]} << 16) | w[1], w[2]};
 }
 
 } // namespace Network::P2P

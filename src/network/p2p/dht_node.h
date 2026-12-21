@@ -50,8 +50,11 @@ public:
     void Poll(int timeout_ms, const DatagramHandler& handler);
 
     /// Starts a get_peers search for the id; with announce, also announces this socket on it.
-    /// implied_port=false announces the socket's local port instead of the NAT mapping (same-LAN hint).
-    bool Search(const Id20& id, bool announce, bool implied_port = true);
+    /// implied_port=false announces `port` (default: the socket's local port) instead of the NAT mapping.
+    bool Search(const Id20& id, bool announce, bool implied_port = true, std::uint16_t port = 0);
+
+    /// The local interface address the OS would use towards `remote` (0 when unknown). No packet is sent.
+    static std::uint32_t LocalAddressTowards(const Endpoint& remote);
 
     /// Peer endpoints found for the id since the last call.
     std::vector<Endpoint> TakePeers(const Id20& id);

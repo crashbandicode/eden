@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <optional>
 #include <utility>
 
 #include "network/p2p/auth.h"
@@ -244,8 +247,12 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     const Role peer_role = Other(role);
     const Id20& peer_punchable = keys.IdFor(peer_role, AnnounceKind::Punchable);
     const Id20& peer_symmetric = keys.IdFor(peer_role, AnnounceKind::Symmetric);
-    const Id20& own_lan_id = keys.LanIdFor(role);
-    const Id20& peer_lan_id = keys.LanIdFor(peer_role);
+    // Our LAN endpoint: the interface the OS routes to the internet through (a route lookup, nothing sent).
+    const Endpoint own_lan{DhtNode::LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9}),
+                           local_port};
+    const auto own_lan_words = own_lan.IsValid() ? EncodeLanEndpoint(keys, role, own_lan)
+                                                 : std::optional<std::array<std::uint16_t, 3>>{};
+    std::array<std::uint16_t, 3> peer_lan_words{};
     const bool local_hopeless = KindFor(local_nat) == AnnounceKind::Symmetric;
 
     const std::uint64_t wait_start = NowMs();
@@ -278,16 +285,22 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         // entry) may arrive after the first candidate.
         if (state == PunchMachine::State::Waiting || state == PunchMachine::State::Punching) {
             if (now >= next_announce) {
-                // Announcing (with implied_port) publishes the NAT mapping of this very socket. The LAN
-                // hint publishes its local port, for a peer behind the same NAT.
+                // Announcing (with implied_port) publishes the NAT mapping of this very socket. The LAN words
+                // publish the masked LAN endpoint, for a peer behind the same NAT.
                 dht.Search(own_id, true);
-                dht.Search(own_lan_id, true, false);
+                if (own_lan_words) {
+                    for (int w = 0; w < RoomKeys::LanWords; ++w) {
+                        dht.Search(keys.LanIdFor(role, w), true, false, (*own_lan_words)[w]);
+                    }
+                }
                 next_announce = now + options.announce_interval_ms;
             }
             if (now >= next_search) {
                 dht.Search(peer_punchable, false);
                 dht.Search(peer_symmetric, false);
-                dht.Search(peer_lan_id, false);
+                for (int w = 0; w < RoomKeys::LanWords; ++w) {
+                    dht.Search(keys.LanIdFor(peer_role, w), false);
+                }
                 next_search = now + options.search_interval_ms;
             }
         }
@@ -310,16 +323,22 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             now >= symmetric_found_ms + options.search_interval_ms * 2) {
             return fail(Failure::BothSymmetric);
         }
-        // Same public address as ours: the peer shares our NAT. Without hairpinning its public endpoint is
-        // unreachable from here, so probe its local port by LAN broadcast; the reply's source is its LAN
-        // address, which the punch machine then adopts.
-        std::vector<Endpoint> lan;
-        for (const auto& hint : dht.TakePeers(peer_lan_id)) {
-            if (dht.Nat().SawPublicIp(hint.ip)) {
-                lan.push_back(Endpoint{0xFFFFFFFFu, hint.port});
+        // Same-NAT path: the peer's three LAN words, taken only from entries published from our own public
+        // address (the peer shares our NAT, whose public endpoint we cannot reach without hairpinning). Both
+        // sides then probe each other's LAN endpoint directly, which also opens host firewalls.
+        for (int w = 0; w < RoomKeys::LanWords; ++w) {
+            for (const auto& entry : dht.TakePeers(keys.LanIdFor(peer_role, w))) {
+                if (dht.Nat().SawPublicIp(entry.ip)) {
+                    peer_lan_words[w] = entry.port;
+                }
             }
         }
-        punch.AddCandidates(lan, now);
+        if (std::all_of(peer_lan_words.begin(), peer_lan_words.end(),
+                        [](std::uint16_t v) { return v != 0; })) {
+            const Endpoint lan = DecodeLanEndpoint(keys, peer_role, peer_lan_words);
+            const Endpoint candidates[] = {lan};
+            punch.AddCandidates(candidates, now);
+        }
         punch.AddCandidates(punchable, now);
         punch.AddCandidates(symmetric, now);
         progress.candidates = static_cast<int>(punch.Candidates().size());

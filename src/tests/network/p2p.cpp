@@ -89,10 +89,14 @@ TEST_CASE("P2P code to key derivation", "[network][p2p]") {
         REQUIRE(a1.host_ids[0] != b.host_ids[0]);
     }
     SECTION("the four DHT ids are distinct and do not reveal the secret") {
-        const std::set<Id20> ids{a1.host_ids[0], a1.host_ids[1], a1.guest_ids[0], a1.guest_ids[1],
-                                 a1.lan_ids[0],  a1.lan_ids[1]};
-        REQUIRE(ids.size() == 6);
-        REQUIRE(a1.LanIdFor(Role::Guest) == a1.lan_ids[1]);
+        std::set<Id20> ids{a1.host_ids[0], a1.host_ids[1], a1.guest_ids[0], a1.guest_ids[1]};
+        for (int r = 0; r < 2; ++r) {
+            for (int w = 0; w < RoomKeys::LanWords; ++w) {
+                ids.insert(a1.lan_ids[r][w]);
+            }
+        }
+        REQUIRE(ids.size() == 10);
+        REQUIRE(a1.LanIdFor(Role::Guest, 2) == a1.lan_ids[1][2]);
         for (const auto& id : ids) {
             REQUIRE(std::memcmp(id.data(), a1.secret.data(), id.size()) != 0);
         }
@@ -103,6 +107,28 @@ TEST_CASE("P2P code to key derivation", "[network][p2p]") {
         const auto heavier = DeriveRoomKeys("12345678", KdfParams{128, 1});
         REQUIRE(heavier.secret != a1.secret);
     }
+}
+
+TEST_CASE("P2P LAN endpoint words", "[network][p2p]") {
+    const auto keys = DeriveRoomKeys("13572468", TestKdfParams);
+    const auto other = DeriveRoomKeys("13572469", TestKdfParams);
+    const Endpoint lan{Ip(192, 168, 0, 42), 51234};
+    int encoded = 0;
+    for (const Role role : {Role::Host, Role::Guest}) {
+        const auto words = EncodeLanEndpoint(keys, role, lan);
+        if (!words) {
+            continue; // a word masked to 0 (probability ~3/65536)
+        }
+        ++encoded;
+        REQUIRE(DecodeLanEndpoint(keys, role, *words) == lan);
+        // Masked: the announced ports are not the plain address words.
+        REQUIRE((*words)[2] != lan.port);
+        // Another code (or the other role) does not decode it.
+        REQUIRE_FALSE(DecodeLanEndpoint(other, role, *words) == lan);
+        const Role flipped = role == Role::Host ? Role::Guest : Role::Host;
+        REQUIRE_FALSE(DecodeLanEndpoint(keys, flipped, *words) == lan);
+    }
+    REQUIRE(encoded >= 1);
 }
 
 TEST_CASE("P2P BEP 42 ip field", "[network][p2p]") {

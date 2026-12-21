@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -47,11 +48,14 @@ struct RoomKeys {
     Id20 host_ids[2]{};  ///< DHT infohashes the host announces on, by AnnounceKind.
     Id20 guest_ids[2]{}; ///< DHT infohashes the guest announces on, by AnnounceKind.
 
-    /// Announced without implied_port: the entry holds the public address and the socket's *local* port, for
-    /// peers behind the same NAT (LAN broadcast to that port, no hairpinning needed). By Role.
-    Id20 lan_ids[2]{};
-    const Id20& LanIdFor(Role role) const {
-        return lan_ids[static_cast<int>(role)];
+    /// Same-NAT path. A side publishes its LAN address and port (48 bits) as three announce ports, one per id,
+    /// announced without implied_port; each 16-bit word is XORed with a code-derived mask, so only holders of
+    /// the code can read it. By Role, then word.
+    static constexpr int LanWords = 3;
+    Id20 lan_ids[2][LanWords]{};
+    std::uint16_t lan_masks[2][LanWords]{};
+    const Id20& LanIdFor(Role role, int word) const {
+        return lan_ids[static_cast<int>(role)][word];
     }
     const Id20& IdFor(Role role, AnnounceKind kind) const {
         return role == Role::Host ? host_ids[static_cast<int>(kind)]
@@ -60,6 +64,12 @@ struct RoomKeys {
 };
 
 /// Derives the keys for a normalized eight-digit code. Deterministic for a code and parameter set.
+/// LAN endpoint <-> the three masked announce ports. Encode fails (nullopt) when a word would be port 0, which
+/// DHT nodes refuse; the same-NAT path is then skipped.
+std::optional<std::array<std::uint16_t, 3>> EncodeLanEndpoint(const RoomKeys& keys, Role role,
+                                                              const Endpoint& lan);
+Endpoint DecodeLanEndpoint(const RoomKeys& keys, Role role, const std::array<std::uint16_t, 3>& ports);
+
 RoomKeys DeriveRoomKeys(std::string_view code, const KdfParams& params = {});
 
 /// Keyed BLAKE2b with a domain label, truncated to out_size (1..64).

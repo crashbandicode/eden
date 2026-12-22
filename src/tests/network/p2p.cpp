@@ -308,6 +308,106 @@ TEST_CASE("P2P discovery timeout distinguishes a missing record from an unusable
             "One player's network may use strict NAT.");
 }
 
+TEST_CASE("P2P code display maps worker snapshots and fails closed", "[network][p2p]") {
+    using State = CodeDisplay::State;
+    const std::array<std::uint8_t, 8> digits{'1', '2', '3', '4', '5', '6', '7', '8'};
+    const std::array<std::uint8_t, 8> zeros{};
+
+    // Current: the digits and the ceiling seconds, both from the one snapshot.
+    const auto current = CodeDisplayFromWorker(2, 27, digits);
+    REQUIRE(current.state == State::Current);
+    REQUIRE(current.HasCode());
+    REQUIRE(current.code == "12345678");
+    REQUIRE(current.remaining_seconds == std::optional<std::uint32_t>{27});
+    // A current code always shows at least one second.
+    REQUIRE(CodeDisplayFromWorker(2, 0, digits).remaining_seconds == std::optional<std::uint32_t>{1});
+    REQUIRE(CodeDisplayFromWorker(2, 30, digits).remaining_seconds == std::optional<std::uint32_t>{30});
+
+    // Refreshing and inactive carry no code and no seconds, whatever bytes the worker left behind.
+    for (const std::uint32_t state : {0u, 1u, 3u, 0xffffffffu}) {
+        const auto shown = CodeDisplayFromWorker(state, 12, digits);
+        REQUIRE(shown.state == (state == 1 ? State::Refreshing : State::Inactive));
+        REQUIRE_FALSE(shown.HasCode());
+        REQUIRE(shown.code.empty());
+        REQUIRE_FALSE(shown.remaining_seconds.has_value());
+    }
+    // A "current" snapshot without eight ASCII digits is never shown or copied.
+    auto bad = digits;
+    bad[7] = 'x';
+    for (const auto& bytes : {bad, zeros}) {
+        const auto shown = CodeDisplayFromWorker(2, 12, bytes);
+        REQUIRE(shown.state == State::Refreshing);
+        REQUIRE(shown.code.empty());
+        REQUIRE_FALSE(shown.remaining_seconds.has_value());
+    }
+
+    // Ceiling seconds, as an authenticator shows them.
+    REQUIRE(CeilSeconds(0) == 0);
+    REQUIRE(CeilSeconds(1) == 1);
+    REQUIRE(CeilSeconds(999) == 1);
+    REQUIRE(CeilSeconds(1'000) == 1);
+    REQUIRE(CeilSeconds(1'001) == 2);
+    REQUIRE(CeilSeconds(29'001) == 30);
+    REQUIRE(CeilSeconds(30'000) == 30);
+    REQUIRE(CeilSeconds(~std::uint64_t{0}) == UINT32_MAX);
+
+    REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} == "Room code invalid or expired.");
+}
+
+TEST_CASE("P2P session code display follows the session (current scheme)", "[network][p2p]") {
+    using State = CodeDisplay::State;
+    SessionOptions options;
+    options.kdf = TestKdfParams;
+    options.allow_loopback = true;
+    options.same_nat_path = false;
+    options.bootstrap_nodes = {"127.0.0.1:9"}; // nobody answers; the session waits until cancelled
+
+    std::promise<Failure> host_done;
+    std::atomic<bool> inactive_at_done{false};
+    std::atomic<Session*> host_ptr{nullptr};
+    auto host = Session::Host(options, nullptr, [&](std::optional<Connection>, Failure f) {
+        // The caller hears the result only after the code has stopped. (Unset pointer: an unexpected early
+        // failure, which the Cancelled check below reports.)
+        if (const auto* s = host_ptr.load()) {
+            inactive_at_done = s->CodeDisplaySnapshot().state == State::Inactive;
+        }
+        host_done.set_value(f);
+    });
+    host_ptr = host.get();
+    // The host's code is shown at once, with no countdown: the current scheme does not rotate. The copy value
+    // is the displayed code.
+    const auto shown = host->CodeDisplaySnapshot();
+    REQUIRE(shown.state == State::Current);
+    REQUIRE(shown.HasCode());
+    REQUIRE(shown.code == host->Code());
+    REQUIRE_FALSE(shown.remaining_seconds.has_value());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the worker is running, the code still shown
+    REQUIRE(host->CodeDisplaySnapshot().code == shown.code);
+
+    host->Cancel();
+    auto result = host_done.get_future();
+    REQUIRE(result.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+    REQUIRE(result.get() == Failure::Cancelled);
+    REQUIRE(inactive_at_done);
+    const auto after = host->CodeDisplaySnapshot();
+    REQUIRE(after.state == State::Inactive);
+    REQUIRE_FALSE(after.HasCode());
+    REQUIRE(after.code.empty());
+    host.reset(); // releases the DHT socket before the guest starts
+
+    // A guest never shows a code.
+    std::promise<Failure> guest_done;
+    auto guest = Session::Join("1234 5678", options, nullptr,
+                               [&](std::optional<Connection>, Failure f) { guest_done.set_value(f); });
+    REQUIRE(guest->CodeDisplaySnapshot().state == State::Inactive);
+    REQUIRE(guest->CodeDisplaySnapshot().code.empty());
+    guest->Cancel();
+    auto guest_result = guest_done.get_future();
+    REQUIRE(guest_result.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+    REQUIRE(guest->CodeDisplaySnapshot().state == State::Inactive);
+}
+
 TEST_CASE("P2P LAN-word ids wait for the main record's first acknowledgement", "[network][p2p]") {
     REQUIRE_FALSE(LanWordsAdmitted(std::uint32_t{0})); // main record not yet stored anywhere
     REQUIRE(LanWordsAdmitted(std::uint32_t{1}));

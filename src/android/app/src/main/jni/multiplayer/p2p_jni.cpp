@@ -312,6 +312,28 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
     return Common::Android::ToJString(env, c.status);
 }
 
+/// R635: the host's code snapshot in one string, so what is shown and what is copied cannot differ:
+/// "state,seconds,code". state 0 inactive, 1 refreshing, 2 current; seconds 0 means no countdown (the code does
+/// not rotate); code is eight digits for state 2 and empty otherwise. Never logged.
+JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCodeDisplay(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    P2P::CodeDisplay shown;
+    {
+        auto& c = Context();
+        std::scoped_lock lock{c.mutex};
+        if (c.session && c.state == P2PState::Running) {
+            shown = c.session->CodeDisplaySnapshot();
+        }
+    }
+    std::string text = "0,0,";
+    if (shown.HasCode()) {
+        text = "2," + std::to_string(shown.remaining_seconds.value_or(0)) + "," + shown.code;
+    } else if (shown.state == P2P::CodeDisplay::State::Refreshing) {
+        text = "1,0,";
+    }
+    return Common::Android::ToJString(env, text);
+}
+
 JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PState(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
     auto& c = Context();

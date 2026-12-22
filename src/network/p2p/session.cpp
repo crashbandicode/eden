@@ -126,8 +126,47 @@ const char* Describe(Failure failure) {
         return "Cancelled.";
     case Failure::BackendUnavailable:
         return "This build does not include the mainline DHT backend that was requested.";
+    case Failure::CodeInvalidOrExpired:
+        return "Room code invalid or expired.";
     }
     return "Unknown error.";
+}
+
+std::uint32_t CeilSeconds(std::uint64_t remaining_ms) {
+    const std::uint64_t seconds = remaining_ms / 1000 + (remaining_ms % 1000 != 0 ? 1 : 0);
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(seconds, UINT32_MAX));
+}
+
+CodeDisplay CodeDisplayFromWorker(std::uint32_t state, std::uint32_t remaining_seconds,
+                                  std::span<const std::uint8_t, 8> code) {
+    CodeDisplay out;
+    if (state == static_cast<std::uint32_t>(CodeDisplay::State::Refreshing)) {
+        out.state = CodeDisplay::State::Refreshing;
+        return out;
+    }
+    if (state != static_cast<std::uint32_t>(CodeDisplay::State::Current)) {
+        return out; // Inactive, or a state this build does not know
+    }
+    const bool digits = std::all_of(code.begin(), code.end(),
+                                    [](std::uint8_t ch) { return ch >= '0' && ch <= '9'; });
+    if (!digits) {
+        out.state = CodeDisplay::State::Refreshing;
+        return out;
+    }
+    out.state = CodeDisplay::State::Current;
+    out.code.assign(code.begin(), code.end());
+    out.remaining_seconds = std::max<std::uint32_t>(remaining_seconds, 1);
+    return out;
+}
+
+CodeDisplay Session::CodeDisplaySnapshot() const {
+    std::scoped_lock lock{display_mutex};
+    return display;
+}
+
+void Session::PublishCodeDisplay(CodeDisplay snapshot) {
+    std::scoped_lock lock{display_mutex};
+    display = std::move(snapshot);
 }
 
 const char* Describe(Phase phase) {
@@ -177,6 +216,11 @@ Session::Session(Role role_, std::string code_, SessionOptions options_, Progres
     if (options.bootstrap_nodes.empty()) {
         options.bootstrap_nodes = DefaultBootstrapNodes();
     }
+    // The current scheme: the host's one code, shown at once and without a countdown until the session ends.
+    if (role == Role::Host && code.size() == 8) {
+        display.state = CodeDisplay::State::Current;
+        display.code = code;
+    }
 }
 
 Session::~Session() {
@@ -189,6 +233,8 @@ Session::~Session() {
 void Session::Run() {
     Failure failure = Failure::None;
     auto connection = RunInner(failure);
+    // The code stops before the caller hears the result: admitted, failed or cancelled, nothing is shown or copied.
+    PublishCodeDisplay(CodeDisplay{});
     if (on_done) {
         on_done(std::move(connection), failure);
     }

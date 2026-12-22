@@ -88,12 +88,21 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     // R577: a copy button next to the code. It copies the digits only and never logs them.
     copy_button = new QPushButton(tr("Copy"), this);
     copy_button->setToolTip(tr("Copy the room code to the clipboard"));
+    // R635: the seconds left of a rotating code, under the code like an authenticator app.
+    countdown_label = new QLabel(this);
+    countdown_label->setAlignment(Qt::AlignCenter);
+    auto* code_column = new QVBoxLayout;
+    code_column->addWidget(code_label);
+    code_column->addWidget(countdown_label);
     auto* code_row = new QHBoxLayout;
     code_row->addStretch(1);
-    code_row->addWidget(code_label);
+    code_row->addLayout(code_column);
     code_row->addWidget(copy_button);
     code_row->addStretch(1);
     layout->addLayout(code_row);
+    code_timer = new QTimer(this);
+    code_timer->setInterval(250);
+    connect(code_timer, &QTimer::timeout, this, &P2PRoomWindow::UpdateCodeDisplay);
     ShowCode(false);
 
     auto* join_row = new QHBoxLayout;
@@ -156,13 +165,44 @@ void P2PRoomWindow::ShowCode(bool visible) {
     code_label->setVisible(visible);
     copy_button->setVisible(visible);
     copy_button->setText(tr("Copy"));
+    if (visible) {
+        UpdateCodeDisplay();
+        code_timer->start();
+    } else {
+        code_timer->stop();
+        code_label->clear();
+        countdown_label->clear();
+        countdown_label->setVisible(false);
+        shown_code.clear();
+    }
+}
+
+void P2PRoomWindow::UpdateCodeDisplay() {
+    // One snapshot: what is drawn and what the copy button copies come from it together.
+    const auto shown = session ? session->CodeDisplaySnapshot() : P2P::CodeDisplay{};
+    if (shown.HasCode()) {
+        code_label->setText(FormatCode(shown.code));
+        shown_code = QString::fromStdString(shown.code);
+        copy_button->setEnabled(true);
+        if (shown.remaining_seconds) {
+            countdown_label->setText(tr("New code in %1 s").arg(*shown.remaining_seconds));
+        }
+        countdown_label->setVisible(shown.remaining_seconds.has_value());
+        return;
+    }
+    // Refreshing: the next code is not ready to be shared yet. Inactive: the room no longer takes a code.
+    code_label->setText(shown.state == P2P::CodeDisplay::State::Refreshing ? tr("Refreshing code...")
+                                                                            : QString{});
+    shown_code.clear();
+    copy_button->setEnabled(false);
+    countdown_label->setVisible(false);
 }
 
 void P2PRoomWindow::CopyCode() {
-    if (!session || session->Code().empty()) {
+    if (shown_code.size() != 8) {
         return;
     }
-    QGuiApplication::clipboard()->setText(QString::fromStdString(session->Code()));
+    QGuiApplication::clipboard()->setText(shown_code);
     copy_button->setText(tr("Copied"));
     QPointer<QPushButton> button{copy_button};
     QTimer::singleShot(1500, this, [button] {
@@ -230,7 +270,6 @@ void P2PRoomWindow::CancelSession() {
         LOG_INFO(Network, "P2P: cancelled");
     }
     ShowCode(false);
-    code_label->clear();
     status->setText(tr("Cancelled."));
     SetBusy(false);
 }
@@ -291,8 +330,7 @@ void P2PRoomWindow::StartHost() {
     if (session->Code().empty()) {
         return; // OnDone reports the failure
     }
-    code_label->setText(FormatCode(session->Code()));
-    ShowCode(true);
+    ShowCode(true); // shows the session's code snapshot and follows it
     status->setText(tr("Tell the other player this code."));
     SetBusy(true);
 }

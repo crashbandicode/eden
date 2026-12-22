@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -119,6 +121,9 @@ enum class Failure : std::uint8_t {
     NoMemory, ///< The key derivation's work area (4 MiB) could not be allocated.
     BackendUnavailable, ///< The requested DHT backend is not in this build.
     NoDirectRoute,
+    /// R635: the authenticated attempt failed against a rotating code (a wrong code, or one whose window and
+    /// grace have passed). Only a backend that can tell reports it; the current scheme never does.
+    CodeInvalidOrExpired,
 };
 
 /// Waiting ended with a reachable DHT. Public records are hints, not proof of a live peer.
@@ -145,6 +150,35 @@ struct Progress {
     int searches = 0;           ///< Diagnostics: DHT searches still running.
     bool lan_broadcast = false; ///< Local discovery is active (a qualifying LAN interface was found).
 };
+
+/// R633/R635: what the host screen shows for its room code, one snapshot at a time. The UI renders the code AND
+/// takes the copy value from the same snapshot, so it never copies a code it is not showing. The states and the
+/// numbers mirror the adapter's eden_room_v3_display out struct {u32 state; u32 remaining_seconds; u8 code[8]}.
+struct CodeDisplay {
+    enum class State : std::uint32_t {
+        Inactive = 0,   ///< No code: a guest, or the room ended (connected, failed, cancelled).
+        Refreshing = 1, ///< The next code is not acknowledged yet: no digits, copy disabled.
+        Current = 2,    ///< `code` holds the eight digits to show and copy.
+    };
+    State state = State::Inactive;
+    /// Current only: whole seconds left in the code's window, rounded up (at least 1). nullopt when the code does
+    /// not rotate (the current scheme), which shows no countdown.
+    std::optional<std::uint32_t> remaining_seconds;
+    std::string code; ///< Current only: eight ASCII digits. Empty otherwise.
+
+    bool HasCode() const {
+        return state == State::Current && code.size() == 8;
+    }
+};
+
+/// Seconds left as an authenticator shows them: rounded up, so the last partial second shows 1, not 0.
+std::uint32_t CeilSeconds(std::uint64_t remaining_ms);
+
+/// Maps a worker snapshot laid out as the adapter's eden_room_v3_display (state, ceiling seconds, eight bytes) to
+/// a CodeDisplay. Fails closed: an unknown state is Inactive, a Current snapshot whose bytes are not eight ASCII
+/// digits is Refreshing (never show or copy garbage), and only Current keeps digits and seconds (0 becomes 1).
+CodeDisplay CodeDisplayFromWorker(std::uint32_t state, std::uint32_t remaining_seconds,
+                                  std::span<const std::uint8_t, 8> code);
 
 struct Connection {
     Role role = Role::Host;
@@ -176,9 +210,15 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
+    /// The code this session started with (the guest's typed code, the host's first code). The host screen shows
+    /// CodeDisplaySnapshot() instead, which follows a rotating code.
     const std::string& Code() const {
         return code;
     }
+    /// R635: the host's code as the screen should show it now; safe from any thread, poll it (a few times a
+    /// second). With the current, non-rotating scheme: the code with no countdown while the room waits, Inactive
+    /// once the session has ended. Always Inactive for a guest.
+    CodeDisplay CodeDisplaySnapshot() const;
     void Cancel() {
         cancelled = true;
     }
@@ -188,9 +228,13 @@ private:
             DoneFn on_done);
     void Run();
     std::optional<Connection> RunInner(Failure& failure);
+    /// The worker publishes each new snapshot here (the rotating backend: from eden_room_v3_display each tick).
+    void PublishCodeDisplay(CodeDisplay snapshot);
 
     Role role;
     std::string code;
+    mutable std::mutex display_mutex;
+    CodeDisplay display; ///< Guarded by display_mutex.
     SessionOptions options;
     ProgressFn on_progress;
     DoneFn on_done;

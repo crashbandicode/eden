@@ -8,6 +8,7 @@
 #include <optional>
 
 #include <QDialog>
+#include <QString>
 
 #include "network/p2p/session.h"
 #include "yuzu/multiplayer/validation.h"
@@ -15,6 +16,7 @@
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QTimer;
 
 /// Create or join a decentralized two-player room by eight-digit code (DHT rendezvous + UDP hole punching).
 /// On success the ordinary room transport takes over: the creator hosts a two-member room on the punched
@@ -44,12 +46,18 @@ private:
     bool StillClosing();
     void CopyCode();
     void ShowCode(bool visible);
+    /// R635: renders the session's current code snapshot (code, countdown, refreshing) and keeps its copy value.
+    void UpdateCodeDisplay();
 
     Validation validation;
     QLineEdit* nickname = nullptr;
     QLineEdit* code_input = nullptr;
     QLabel* code_label = nullptr;
+    QLabel* countdown_label = nullptr;  ///< Seconds left of a rotating code; hidden when the code does not rotate.
     QPushButton* copy_button = nullptr; ///< Copies the room code (digits only) to the clipboard (R577).
+    QTimer* code_timer = nullptr;       ///< Polls the code snapshot while a created room waits.
+    /// The digits of the snapshot on screen; the copy button copies exactly these (empty: nothing to copy).
+    QString shown_code;
     QLabel* status = nullptr;
     QPushButton* create_button = nullptr;
     QPushButton* join_button = nullptr;

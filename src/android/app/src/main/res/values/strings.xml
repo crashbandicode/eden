@@ -192,6 +192,8 @@
     <string name="multiplayer_p2p_copied">Copied</string>
     <string name="multiplayer_p2p_copy_description">Copy the room code</string>
     <string name="multiplayer_p2p_clip_label">Room code</string>
+    <string name="multiplayer_p2p_refreshing">Refreshing code…</string>
+    <string name="multiplayer_p2p_countdown">New code in %1$d s</string>
     <string name="multiplayer_join_room">Join</string>
     <string name="multiplayer_public_room">Browse Public Rooms</string>
     <string name="multiplayer_username">Username</string>

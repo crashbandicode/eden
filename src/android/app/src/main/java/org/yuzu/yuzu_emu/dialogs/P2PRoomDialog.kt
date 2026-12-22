@@ -41,7 +41,10 @@ class P2PRoomDialog(private val context: Context) {
     private lateinit var codeRow: LinearLayout
     private lateinit var codeView: TextView
     private lateinit var copyButton: Button
+    private lateinit var countdownView: TextView
     private lateinit var scroll: ScrollView
+
+    /** The digits on screen, from the last code snapshot; the copy button copies exactly these. */
     private var roomCode = ""
 
     /** Keeps only the digits of typed or pasted text. */
@@ -79,11 +82,24 @@ class P2PRoomDialog(private val context: Context) {
             setText(R.string.multiplayer_p2p_copy)
             contentDescription = context.getString(R.string.multiplayer_p2p_copy_description)
         }
+        // R635: the seconds left of a rotating code, under the code like an authenticator app (hidden when the
+        // code does not rotate).
+        countdownView = TextView(context).apply {
+            textSize = 16f
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+        }
+        val codeBlock = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(codeView)
+            addView(countdownView)
+        }
         codeRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             visibility = View.GONE
-            addView(codeView)
+            addView(codeBlock)
             addView(copyButton, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -152,13 +168,12 @@ class P2PRoomDialog(private val context: Context) {
                 showStatus(context.getString(R.string.multiplayer_p2p_busy))
                 return@setOnClickListener
             }
-            roomCode = code
-            codeView.text = code.substring(0, 4) + " " + code.substring(4)
             copyButton.setText(R.string.multiplayer_p2p_copy)
             codeRow.visibility = View.VISIBLE
+            showCode()
             showStatus(context.getString(R.string.multiplayer_p2p_tell))
             setBusy(true)
-            poll(dialog, codeLine = context.getString(R.string.multiplayer_p2p_tell))
+            poll(dialog, codeLine = context.getString(R.string.multiplayer_p2p_tell), delayMs = 250)
         }
         copyButton.setOnClickListener {
             // Digits only; the code is never logged.
@@ -187,7 +202,7 @@ class P2PRoomDialog(private val context: Context) {
                 return@setOnClickListener
             }
             setBusy(true)
-            poll(dialog, codeLine = "")
+            poll(dialog, codeLine = "", delayMs = 500)
         }
         dialog.show()
     }
@@ -207,7 +222,9 @@ class P2PRoomDialog(private val context: Context) {
         status.post {
             // Show the whole status when it fits; otherwise its first line.
             val visible = scroll.height - scroll.paddingTop - scroll.paddingBottom
-            val target = if (status.height <= visible) status.bottom - visible else status.top
+            var target = if (status.height <= visible) status.bottom - visible else status.top
+            // R635: while a created room waits, its code and countdown stay in view above the status.
+            if (codeRow.visibility == View.VISIBLE) target = minOf(target, codeRow.top)
             scroll.smoothScrollTo(0, target.coerceAtLeast(0))
         }
     }
@@ -218,22 +235,54 @@ class P2PRoomDialog(private val context: Context) {
         codeInput.isEnabled = !busy
     }
 
-    private fun poll(dialog: androidx.appcompat.app.AlertDialog, codeLine: String) {
+    /**
+     * R635: renders one code snapshot ("state,seconds,code"). The digits shown and the digits the copy button
+     * copies come from the same snapshot; refreshing or no code shows no digits and disables copying.
+     */
+    private fun showCode() {
+        val parts = NetPlayManager.netPlayP2PCodeDisplay().split(',')
+        val state = parts.getOrNull(0)?.toIntOrNull() ?: 0
+        val seconds = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        val code = parts.getOrNull(2).orEmpty()
+        if (state == 2 && code.length == 8 && code.all { it in '0'..'9' }) {
+            roomCode = code
+            codeView.textSize = 28f
+            codeView.text = code.substring(0, 4) + " " + code.substring(4)
+            copyButton.isEnabled = true
+            if (seconds > 0) {
+                countdownView.text = context.getString(R.string.multiplayer_p2p_countdown, seconds)
+                countdownView.visibility = View.VISIBLE
+            } else {
+                countdownView.visibility = View.GONE
+            }
+            return
+        }
+        roomCode = ""
+        codeView.textSize = 18f
+        codeView.text = if (state == 1) context.getString(R.string.multiplayer_p2p_refreshing) else ""
+        copyButton.isEnabled = false
+        countdownView.visibility = View.GONE
+    }
+
+    private fun poll(dialog: androidx.appcompat.app.AlertDialog, codeLine: String, delayMs: Long) {
         handler.postDelayed({
             val state = NetPlayManager.netPlayP2PState()
             val text = NetPlayManager.netPlayP2PStatus()
+            if (state == 1 && codeRow.visibility == View.VISIBLE) {
+                showCode()
+            } else if (state != 1 && state != 2) {
+                // The attempt ended: its code is no longer valid. Hidden first, so the status scrolls into view.
+                codeRow.visibility = View.GONE
+                codeView.text = ""
+                countdownView.visibility = View.GONE
+                roomCode = ""
+                setBusy(false)
+            }
             showStatus(if (codeLine.isEmpty()) text else "$codeLine\n\n$text")
             when (state) {
-                1 -> poll(dialog, codeLine)
+                1 -> poll(dialog, codeLine, delayMs)
                 2 -> dialog.dismiss()
-                else -> {
-                    // The attempt ended: its code is no longer valid.
-                    codeRow.visibility = View.GONE
-                    codeView.text = ""
-                    roomCode = ""
-                    setBusy(false)
-                }
             }
-        }, 500)
+        }, delayMs)
     }
 }

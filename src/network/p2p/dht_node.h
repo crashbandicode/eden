@@ -77,7 +77,8 @@ public:
         }
         std::size_t most = 0;
         for (const auto& [value, nodes] : it->second) {
-            most = std::max(most, nodes.size());
+            // Parenthesised: a translation unit that includes <windows.h> without NOMINMAX defines a max macro.
+            most = (std::max)(most, nodes.size());
         }
         return {it->second.size(), most};
     }

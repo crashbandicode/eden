@@ -4,9 +4,10 @@
 // A decentralized two-peer room: the creator gets an eight-digit code; the joiner enters it. Discovery, public
 // endpoint detection and rendezvous use the BitTorrent mainline DHT only (no servers of ours, no relay, no
 // public listing). On success the caller hands the result to Eden's ordinary room transport:
-//   host:  Room::Create on connection.local_port with connection.room_password, max 2 members, then join it
-//          locally;
-//   guest: RoomMember::Join(peer address, peer port, client_port = connection.local_port, password).
+//   host:  Room::Create on connection.local_port with connection.room_password, max 2 members, adopting
+//          connection.socket (R644), then join it locally;
+//   guest: RoomMember::Join(peer address, peer port, client_port = connection.local_port, password, adopting
+//          connection.socket).
 //
 // Privacy: creating or joining publishes this device's public IP address and port to DHT nodes and to anyone
 // who looks up the code.
@@ -32,6 +33,7 @@
 #include <thread>
 #include <vector>
 
+#include "network/adopted_socket.h"
 #include "network/p2p/direct_path.h"
 #include "network/p2p/punch.h"
 #include "network/p2p/room_code.h"
@@ -232,9 +234,17 @@ void SetGameplayTimeline(std::shared_ptr<StepTimeline> timeline);
 /// The LDN-connected step without core (tests); core reports through Network::LdnSessionHook.
 void NoteLdnSessionConnected();
 
+/// Move-only: a secure-room connection owns the adapter's socket until the room adopts it.
 struct Connection {
     Role role = Role::Host;
-    std::uint16_t local_port = 0; ///< Bind Eden's room transport to this port (socket already closed).
+    /// The punched local port. Secure room: the port `socket` is bound to (the room adopts the socket itself).
+    /// Legacy path: bind Eden's room transport to this port (the session's socket is already closed).
+    std::uint16_t local_port = 0;
+    /// R644 secure room: the adapter's own bound, nonblocking UDP socket (DHT, punch and handshake), taken with
+    /// eden_room_v3_take_socket. Hand it to Room::Create (host) or RoomMember::Join (guest), which adopt it into
+    /// ENet: the port is never closed and bound again. Closed once here if it is never handed over. Empty on the
+    /// legacy path.
+    Network::AdoptedSocket socket;
     Endpoint peer;                ///< The peer's punched endpoint.
     /// The Eden room password, set by the session itself (secure room: the adapter's R636 exporter). Pass it to
     /// Room::Create and RoomMember::Join as is; never show or log it. WipeRoomPassword() once it is handed over.

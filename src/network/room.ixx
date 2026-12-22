@@ -11,6 +11,7 @@ module;
 #include <string>
 #include <vector>
 
+#include "network/adopted_socket.h"
 #include "network/raw_intercept.h"
 
 export module network:room;
@@ -137,13 +138,17 @@ public:
     /**
      * Creates the socket for this room. Will bind to default address if
      * server is empty string.
+     *
+     * R644 direct rooms: with a valid adopted_socket (the P2P adapter's bound UDP socket) the room's ENet host
+     * adopts that socket instead of binding server/server_port; server_port, when nonzero, must be its bound port.
+     * ENet then owns the socket and Destroy closes it. When Create fails, the socket is closed once on return.
      */
     bool Create(const std::string& name, const std::string& description = "",
                 const std::string& server = "", u16 server_port = DefaultRoomPort,
                 const std::string& password = "",
                 const u32 max_connections = MaxConcurrentConnections,
                 const std::string& host_username = "", const GameInfo = {},
-                const BanList& ban_list = {});
+                const BanList& ban_list = {}, AdoptedSocket adopted_socket = {});
 
     /**
      * Direct (P2P) rooms: admit only these transport tuples ("a.b.c.d", port; port 0 = any port of that

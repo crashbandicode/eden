@@ -12,6 +12,7 @@ module;
 #include <string>
 #include <vector>
 
+#include "network/adopted_socket.h"
 #include "network/raw_intercept.h"
 
 export module network:member;
@@ -184,11 +185,16 @@ public:
 
     /**
      * Attempts to join a room at the specified address and port, using the specified nickname.
+     *
+     * R644 direct joins: with a valid adopted_socket (the P2P adapter's bound UDP socket) the member's ENet host
+     * adopts that socket instead of binding client_port; client_port, when nonzero, must be its bound port. ENet
+     * then owns the socket (Leave closes it). When the join fails, the socket is closed once before Join returns.
      */
     void Join(const std::string& nickname, const char* server_addr = "127.0.0.1",
               u16 server_port = DefaultRoomPort, u16 client_port = 0,
               const IPv4Address& preferred_fake_ip = NoPreferredIP,
-              const std::string& password = "", const std::string& token = "");
+              const std::string& password = "", const std::string& token = "",
+              AdoptedSocket adopted_socket = {});
 
     /**
      * Sends a Proxy packet to the room.

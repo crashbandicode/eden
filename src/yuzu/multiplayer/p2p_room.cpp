@@ -334,8 +334,11 @@ void P2PRoomWindow::StartHost() {
                 Qt::QueuedConnection);
         },
         [self, gen](std::optional<P2P::Connection> c, P2P::Failure f) {
+            // Shared: the queued call must stay copyable, and the connection is move-only (R644).
+            auto held = std::make_shared<std::optional<P2P::Connection>>(std::move(c));
             QMetaObject::invokeMethod(
-                QCoreApplication::instance(), [self, gen, c, f] { if (self && self->generation == gen) self->OnDone(c, f); },
+                QCoreApplication::instance(),
+                [self, gen, held, f] { if (self && self->generation == gen) self->OnDone(std::move(*held), f); },
                 Qt::QueuedConnection);
         });
     // The code arrives through the snapshot (Refreshing until the secure room's first acknowledged code); a
@@ -368,8 +371,11 @@ void P2PRoomWindow::StartJoin() {
                 Qt::QueuedConnection);
         },
         [self, gen](std::optional<P2P::Connection> c, P2P::Failure f) {
+            // Shared: the queued call must stay copyable, and the connection is move-only (R644).
+            auto held = std::make_shared<std::optional<P2P::Connection>>(std::move(c));
             QMetaObject::invokeMethod(
-                QCoreApplication::instance(), [self, gen, c, f] { if (self && self->generation == gen) self->OnDone(c, f); },
+                QCoreApplication::instance(),
+                [self, gen, held, f] { if (self && self->generation == gen) self->OnDone(std::move(*held), f); },
                 Qt::QueuedConnection);
         });
     SetBusy(true);
@@ -409,63 +415,68 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
     const auto nick = nickname->text().toStdString();
     // The room password is the session's own (the adapter's R636 exporter): never typed, shown or logged. Eden
     // passes it to Create and Join below and wipes its copies once they are handed over.
-    auto c = *connection;
+    // Shared, so the copyable task below can carry the move-only connection (it owns the adapter's socket until
+    // the room or the member adopts it; R644). Destroying the last copy closes a socket nobody adopted.
+    const auto c = std::make_shared<P2P::Connection>(std::move(*connection));
     connection->WipeRoomPassword();
-    if (c.role == P2P::Role::Host) {
+    if (c->role == P2P::Role::Host) {
         if (auto room = Network::GetRoom().lock()) {
             // R576 event hand-off: answer the peer's late PROBEs on the punched port. The responder ends on its
             // own lifetime (10 s, wiped on the room's service loop) or at Destroy.
-            if (c.responder) {
-                room->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+            if (c->responder) {
+                room->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c->responder));
             }
-            // Admit only the verified peer's punched tuple and our own local member, before the password.
-            if (!room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
-                !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, nick)) {
+            // Admit only the verified peer's punched tuple and our own local member, before the password. The
+            // room adopts the adapter's socket (R644); a failed Create closes it.
+            if (!room->SetAllowedPeers({{DottedIp(c->peer.ip), c->peer.port}, {"127.0.0.1", 0}}) ||
+                !room->Create("Direct connection", "", "", c->local_port, c->room_password, 2, nick, {}, {},
+                              std::move(c->socket))) {
                 room->ClearRawIntercept(); // never left pending for a later ordinary room
                 NetworkMessage::ErrorManager::ShowError(
                     NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);
                 LOG_ERROR(Network, "P2P: could not create the room on the punched port");
-                c.WipeRoomPassword();
+                c->WipeRoomPassword();
                 return;
             }
         }
     }
     // Join off the GUI thread: the ENet connect blocks for up to several seconds.
-    (void)QtConcurrent::run([c, nick]() mutable {
+    (void)QtConcurrent::run([c, nick]() {
         auto member = Network::GetRoomMember().lock();
         if (!member) {
+            c->WipeRoomPassword();
             return;
         }
-        if (c.role == P2P::Role::Host) {
-            member->Join(nick, "127.0.0.1", c.local_port, 0, Network::NoPreferredIP,
-                         c.room_password);
+        if (c->role == P2P::Role::Host) {
+            member->Join(nick, "127.0.0.1", c->local_port, 0, Network::NoPreferredIP,
+                         c->room_password);
         } else {
-            // From the punched port to the peer's punched endpoint. ENet retransmits its connect for several
-            // seconds, which covers the moment the host takes to bind its room.
-            const auto ip = DottedIp(c.peer.ip);
-            if (c.responder) {
-                member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+            // From the punched port (the adapter's own socket, adopted: R644) to the peer's punched endpoint. ENet
+            // retransmits its connect for several seconds, which covers the moment the host takes to create its
+            // room.
+            const auto ip = DottedIp(c->peer.ip);
+            if (c->responder) {
+                member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c->responder));
             }
-            member->Join(nick, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
-                         c.room_password);
+            member->Join(nick, ip.c_str(), c->peer.port, c->local_port, Network::NoPreferredIP,
+                         c->room_password, "", std::move(c->socket));
         }
-        c.WipeRoomPassword();
+        c->WipeRoomPassword();
         // R636: the room admitted both players (timing mark only; the room UI follows its own signals).
-        if (c.timeline) {
+        if (c->timeline) {
             const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             while (std::chrono::steady_clock::now() < until && member->IsConnected()) {
                 const auto state = member->GetState();
                 if ((state == Network::RoomMember::State::Joined ||
                      state == Network::RoomMember::State::Moderator) &&
                     member->GetMemberCount() == 2) {
-                    c.timeline->MarkOnce("room_admitted", "room");
-                    P2P::SetGameplayTimeline(c.timeline);
+                    c->timeline->MarkOnce("room_admitted", "room");
+                    P2P::SetGameplayTimeline(c->timeline);
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         }
     });
-    c.WipeRoomPassword();
     close();
 }

@@ -28,6 +28,7 @@ module;
 #endif
 
 #include "enet/enet.h"
+#include "network/enet_adopt.h"
 #define EDEN_RAW_INTERCEPT_ENET
 #include "network/raw_intercept.h"
 
@@ -1132,17 +1133,26 @@ bool Room::Create(const std::string& name, const std::string& description,
                   const std::string& server_address, u16 server_port, const std::string& password,
                   const u32 max_connections, const std::string& host_username,
                   const GameInfo preferred_game,
-                  const Room::BanList& ban_list) {
-    ENetAddress address;
-    address.host = ENET_HOST_ANY;
-    if (!server_address.empty()) {
-        enet_address_set_host(&address, server_address.c_str());
-    }
-    address.port = server_port;
-
+                  const Room::BanList& ban_list, AdoptedSocket adopted_socket) {
     // In order to send the room is full message to the connecting client, we need to leave one
     // slot open so enet won't reject the incoming connection without telling us
-    room_impl->server = enet_host_create(&address, max_connections + 1, NumChannels, 0, 0);
+    if (adopted_socket.Valid()) {
+        // R644: the P2P adapter's bound socket, adopted as it is (no close and rebind of the punched port). On
+        // failure adopted_socket still owns it and closes it once when Create returns.
+        room_impl->server =
+            AdoptEnetHost(adopted_socket, server_port, max_connections + 1, NumChannels, 0, 0);
+        if (room_impl->server) {
+            server_port = room_impl->server->address.port;
+        }
+    } else {
+        ENetAddress address;
+        address.host = ENET_HOST_ANY;
+        if (!server_address.empty()) {
+            enet_address_set_host(&address, server_address.c_str());
+        }
+        address.port = server_port;
+        room_impl->server = enet_host_create(&address, max_connections + 1, NumChannels, 0, 0);
+    }
     if (!room_impl->server) {
         room_impl->allowed_peers.clear();
         room_impl->raw_intercept = {};

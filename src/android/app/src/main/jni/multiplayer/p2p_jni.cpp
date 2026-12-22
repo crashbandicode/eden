@@ -155,9 +155,11 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         if (room && c.responder) {
             room->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
         }
-        // Admit only the verified peer's punched tuple and our own local member, before the password.
+        // Admit only the verified peer's punched tuple and our own local member, before the password. The room
+        // adopts the adapter's socket (R644: no close and rebind); a failed Create, or none, closes it once.
         if (!room || !room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
-            !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, nickname)) {
+            !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, nickname, {}, {},
+                          std::move(c.socket))) {
             if (room) {
                 room->ClearRawIntercept();
             }
@@ -172,8 +174,9 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         if (c.responder) {
             member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
         }
+        // From the adapter's own socket, adopted by the member's ENet host (R644).
         member->Join(nickname, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
-                     c.room_password);
+                     c.room_password, "", std::move(c.socket));
     }
     c.WipeRoomPassword();
     // Join returns on ENet connect. Admission and room information arrive separately.
@@ -287,7 +290,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     c.session = P2P::Session::Host(
         options, [gen](const P2P::Progress& p) { OnProgress(gen, p); },
         [gen, nickname](std::optional<P2P::Connection> conn, P2P::Failure f) {
-            OnDone(gen, conn, f, nickname);
+            OnDone(gen, std::move(conn), f, nickname);
         });
     return JNI_TRUE;
 }
@@ -313,7 +316,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     c.session = P2P::Session::Join(
         code_text, options, [gen](const P2P::Progress& p) { OnProgress(gen, p); },
         [gen, nickname](std::optional<P2P::Connection> conn, P2P::Failure f) {
-            OnDone(gen, conn, f, nickname);
+            OnDone(gen, std::move(conn), f, nickname);
         });
     return JNI_TRUE;
 }

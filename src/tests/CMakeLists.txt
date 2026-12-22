@@ -39,8 +39,8 @@ add_test(NAME tests COMMAND tests)
 add_executable(network-p2p-tests network/p2p.cpp network/p2p_room_v3.cpp)
 target_link_libraries(network-p2p-tests PRIVATE network_p2p Catch2::Catch2WithMain)
 add_test(NAME network-p2p-tests COMMAND network-p2p-tests)
-# Room admission (direct-room nicknames) on 127.0.0.1: the room module and ENet only.
-add_executable(network-room-tests network/room.cpp)
+# Room admission (direct-room nicknames) and the R644 socket adoption on 127.0.0.1: the room module and ENet only.
+add_executable(network-room-tests network/room.cpp network/socket_adopt.cpp)
 target_link_libraries(network-room-tests PRIVATE network common enet::enet Catch2::Catch2WithMain)
 if (WIN32)
     target_link_libraries(network-room-tests PRIVATE winmm) # ENet's timer calls

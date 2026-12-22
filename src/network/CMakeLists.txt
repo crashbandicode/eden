@@ -31,6 +31,17 @@ create_target_directory_groups(network)
 
 target_link_libraries(network PRIVATE common enet::enet Boost::headers)
 
+# R644: the owner of the P2P adapter's socket on its way into the room's ENet host (plain C++, no module), shared by
+# the room module and the p2p library.
+add_library(network_socket STATIC
+    adopted_socket.cpp
+    adopted_socket.h)
+create_target_directory_groups(network_socket)
+if (WIN32)
+    target_link_libraries(network_socket PRIVATE ws2_32)
+endif()
+target_link_libraries(network PUBLIC network_socket)
+
 add_subdirectory(p2p)
 
 # Solaris uses /lib/amd64/libsocket.so and /lib/amd64/libnsl.so

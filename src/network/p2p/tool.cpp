@@ -177,7 +177,7 @@ bool Admitted(const Network::RoomMember& member) {
            state == Network::RoomMember::State::Moderator;
 }
 
-int HandOff(const P2P::Connection& c, const Args& args) {
+int HandOff(P2P::Connection& c, const Args& args) {
     if (!Network::Init()) {
         std::printf("ROOM init failed\n");
         return 4;
@@ -207,7 +207,8 @@ int HandOff(const P2P::Connection& c, const Args& args) {
                 room->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
             }
             if (!room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
-                !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2)) {
+                !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, "", {}, {},
+                              std::move(c.socket))) { // R644: adopts the adapter's socket
                 std::printf("ROOM create failed\n");
                 return 4;
             }
@@ -220,7 +221,8 @@ int HandOff(const P2P::Connection& c, const Args& args) {
             TraceLine("handoff join_return attempt=1 connected=" +
                       std::to_string(member.IsConnected() ? 1 : 0));
         } else {
-            // The host's room needs a moment to bind the punched port; ENet retries the connect itself.
+            // The host's room needs a moment to start; ENet retries the connect itself. The first Join adopts the
+            // adapter's socket (R644); a retry reuses that client (same port), so nothing is bound again.
             const auto ip = DottedIp(c.peer.ip);
             for (attempts = 0; attempts < 3 && !member.IsConnected();) {
                 ++attempts;
@@ -229,7 +231,7 @@ int HandOff(const P2P::Connection& c, const Args& args) {
                     member.SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
                 }
                 member.Join("p2p-guest", ip.c_str(), c.peer.port, c.local_port,
-                            Network::NoPreferredIP, c.room_password);
+                            Network::NoPreferredIP, c.room_password, "", std::move(c.socket));
                 TraceLine("handoff join_return attempt=" + std::to_string(attempts) +
                           " connected=" + std::to_string(member.IsConnected() ? 1 : 0));
                 WaitFor([&] { return member.IsConnected(); }, 3000);

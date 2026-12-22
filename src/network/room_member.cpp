@@ -25,6 +25,7 @@ module;
 #endif
 
 #include "enet/enet.h"
+#include "network/enet_adopt.h"
 #define EDEN_RAW_INTERCEPT_ENET
 #include "network/raw_intercept.h"
 
@@ -595,6 +596,11 @@ RoomMember::~RoomMember() {
     ASSERT_MSG(!IsConnected(), "RoomMember is being destroyed while connected");
     if (room_member_impl->loop_thread) {
         Leave();
+    } else if (room_member_impl->client) {
+        // A client kept after a failed or never-serviced join: its socket closes once here.
+        RawInterceptRegistry::Remove(room_member_impl->client);
+        enet_host_destroy(room_member_impl->client);
+        room_member_impl->client = nullptr;
     }
 }
 
@@ -638,7 +644,8 @@ RoomInformation RoomMember::GetRoomInformation() const {
 
 void RoomMember::Join(const std::string& nick, const char* server_addr, u16 server_port,
                       u16 client_port, const IPv4Address& preferred_fake_ip,
-                      const std::string& password, const std::string& token) {
+                      const std::string& password, const std::string& token,
+                      AdoptedSocket adopted_socket) {
     // Take the next hook before Leave clears the previous join. A failed
     // bind must also release the pending context rather than leak it to a retry.
     auto next_intercept = std::move(room_member_impl->raw_intercept);
@@ -654,13 +661,25 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     }
 
     // A nonzero client_port binds the local side (a punched port for direct connections). Recreate the
-    // client when the wanted binding differs from the existing one.
-    if (room_member_impl->client && room_member_impl->client->address.port != client_port) {
+    // client when the wanted binding differs from the existing one, and always for an adopted socket.
+    const bool adopting = adopted_socket.Valid();
+    if (room_member_impl->client &&
+        (adopting || room_member_impl->client->address.port != client_port)) {
         RawInterceptRegistry::Remove(room_member_impl->client);
         enet_host_destroy(room_member_impl->client);
         room_member_impl->client = nullptr;
     }
-    if (!room_member_impl->client) {
+    if (adopting) {
+        // R644: the P2P adapter's bound socket, adopted as it is (no close and rebind of the punched port). On
+        // failure adopted_socket still owns it and closes it once when Join returns.
+        room_member_impl->client = AdoptEnetHost(adopted_socket, client_port, 1, NumChannels, 0, 0);
+        if (!room_member_impl->client) {
+            room_member_impl->SetState(State::Idle);
+            room_member_impl->SetError(Error::UnknownError);
+            return;
+        }
+        client_port = room_member_impl->client->address.port;
+    } else if (!room_member_impl->client) {
         ENetAddress local{};
         local.host = ENET_HOST_ANY;
         local.port = client_port;

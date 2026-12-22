@@ -56,6 +56,7 @@ set_source_files_properties(
     ${P2P_EXTERNALS}/jech-dht/dht.c
     PROPERTIES COMPILE_DEFINITIONS "DHT_MAX_SEARCHES=16;DHT_MAX_HASHES=64;DHT_MAX_PEERS=64")
 
+target_link_libraries(network_p2p PUBLIC network_socket) # Connection::socket (R644)
 if (WIN32)
     target_link_libraries(network_p2p PRIVATE ws2_32 bcrypt iphlpapi)
 endif()
@@ -163,15 +164,21 @@ if (_p2p_lib OR _p2p_inc)
         target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_V3)
         message(STATUS "P2P: secure room (eden_room_v3, EDP3 revision 3)")
         # R641 pin (e00fe520) or later: step marks, the room-password exporter and the connect-timing trace marks
-        # (12-22) are required.
+        # (12-22) are required. R644 pin or later: the socket hand-off (eden_room_v3_take_socket), which gives Eden's
+        # room the adapter's bound socket instead of closing it for a rebind.
         file(READ "${_p2p_inc}/eden_room_v3.h" _p2p_v3_header)
         string(FIND "${_p2p_v3_header}" "eden_room_v3_room_password" _p2p_v3_password)
         string(FIND "${_p2p_v3_header}" "eden_room_v3_next_mark" _p2p_v3_marks)
         string(FIND "${_p2p_v3_header}" "EDEN_ROOM_V3_MARK_HELLO_RETRY_ADVANCED" _p2p_v3_timing)
+        string(FIND "${_p2p_v3_header}" "eden_room_v3_take_socket" _p2p_v3_take_socket)
         if (_p2p_v3_password EQUAL -1 OR _p2p_v3_marks EQUAL -1 OR _p2p_v3_timing EQUAL -1)
             message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R641 (no next_mark, room-password "
-                                "exporter or connect-timing marks). Stage the r640/connect-timing e00fe520 adapter "
-                                "or later.")
+                                "exporter or connect-timing marks). Stage the R644 socket hand-off adapter.")
+        endif()
+        if (_p2p_v3_take_socket EQUAL -1)
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates the R644 pin (no "
+                                "eden_room_v3_take_socket): its take closes the socket and Eden would rebind the "
+                                "port. Stage the R644 socket hand-off adapter (eden_room_v3_take_socket) or later.")
         endif()
     elseif (EDEN_P2P_ALLOW_LEGACY_ROOM)
         message(WARNING "P2P: the adapter has no eden_room_v3.h; built with the legacy EDP2 room protocol "

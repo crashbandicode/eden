@@ -17,6 +17,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+
+#include "network/adopted_socket.h"
 #include "network/ldn_session_hook.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/room_v3.h"
@@ -30,6 +39,22 @@ std::uint64_t SteadyMs() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
                                           .count());
+}
+
+/// The port a native socket (fd or SOCKET, as the adapter ABI carries it) is bound to; 0 when it is not.
+std::uint16_t BoundPort(Network::AdoptedSocket::Native native) {
+    sockaddr_in address{};
+#ifdef _WIN32
+    int size = sizeof(address);
+    const auto s = static_cast<SOCKET>(native);
+#else
+    socklen_t size = sizeof(address);
+    const auto s = static_cast<int>(native);
+#endif
+    if (getsockname(s, reinterpret_cast<sockaddr*>(&address), &size) != 0 || address.sin_family != AF_INET) {
+        return 0;
+    }
+    return ntohs(address.sin_port);
 }
 
 /// One jech node on loopback, served on its own thread.
@@ -178,6 +203,17 @@ TEST_CASE("P2P secure room: connect on loopback, same room password, marks in or
     REQUIRE(host_connection->peer.port == guest_connection->local_port);
     REQUIRE(host_connection->responder != nullptr); // the final-reply repair rides on the room's socket
     REQUIRE(guest_connection->responder == nullptr);
+    // R644: each side holds the adapter's own socket, still bound to the port it punched from, for the room to
+    // adopt. Here nobody adopts it, so the owners close each exactly once.
+    REQUIRE(host_connection->socket.Valid());
+    REQUIRE(guest_connection->socket.Valid());
+    REQUIRE(BoundPort(host_connection->socket.Get()) == host_connection->local_port);
+    REQUIRE(BoundPort(guest_connection->socket.Get()) == guest_connection->local_port);
+    const auto closed = Network::AdoptedSocket::ClosedCount();
+    host_connection->socket.Close();
+    guest_connection->socket.Close();
+    host_connection->socket.Close(); // already empty: no second close
+    REQUIRE(Network::AdoptedSocket::ClosedCount() == closed + 2);
     REQUIRE(host_connection->timeline == host->Timeline());
     // The code stops before the result is reported.
     REQUIRE(host->CodeDisplaySnapshot().state == CodeDisplay::State::Inactive);

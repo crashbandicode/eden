@@ -223,6 +223,21 @@ Failure GuestEnd(const eden_room_v3_poll& polled, std::uint32_t contacts, bool o
     return Failure::CodeInvalidOrExpired;
 }
 
+/// The one adapter call that moves the socket (R644 ABI): the output starts at the sentinel, and the owner is armed
+/// only on success, so a failed take changes neither. A success without a socket is treated as a failure.
+std::uint32_t TakeSocket(eden_room_v3_handle* handle, eden_room_v3_handoff& handoff, Network::AdoptedSocket& owner) {
+    std::uintptr_t native = Network::AdoptedSocket::Invalid;
+    const auto rc = eden_room_v3_take_socket(handle, &handoff, &native);
+    if (rc != EDEN_DHT_OK) {
+        return rc;
+    }
+    if (native == Network::AdoptedSocket::Invalid) {
+        return EDEN_DHT_INVALID;
+    }
+    owner = Network::AdoptedSocket{native};
+    return EDEN_DHT_OK;
+}
+
 struct HandleGuard {
     eden_room_v3_handle* handle = nullptr;
     ~HandleGuard() {
@@ -482,16 +497,18 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         std::this_thread::sleep_for(TickPeriod);
     }
 
-    // Hand-off: take() stops DHT reads and frees the socket, so Eden's room binds the same port next.
+    // Hand-off (R644): take_socket stops DHT reads and gives us the adapter's bound socket itself; the room adopts
+    // it into ENet, so the port is never closed and bound again. Until then `connection.socket` owns it and closes
+    // it once on any failure. The handle keeps its marks and the replay state; stop never closes the socket.
     eden_room_v3_handoff handoff{};
-    rc = eden_room_v3_take(handle, &handoff);
+    Connection connection;
+    rc = TakeSocket(handle, handoff, connection.socket);
     drain();
     if (rc != EDEN_DHT_OK) {
         crypto_wipe(handoff.key, sizeof(handoff.key));
         strace("take rc=" + std::to_string(rc));
         return fail(Failure::SocketError);
     }
-    Connection connection;
     connection.role = role;
     connection.local_port = FromAbi(handoff.binding).port;
     connection.peer = FromAbi(handoff.peer);

@@ -308,6 +308,19 @@ TEST_CASE("P2P discovery timeout distinguishes a missing record from an unusable
             "One player's network may use strict NAT.");
 }
 
+TEST_CASE("P2P LAN-word ids wait for the main record's first acknowledgement", "[network][p2p]") {
+    REQUIRE_FALSE(LanWordsAdmitted(std::uint32_t{0})); // main record not yet stored anywhere
+    REQUIRE(LanWordsAdmitted(std::uint32_t{1}));
+    REQUIRE(LanWordsAdmitted(std::uint32_t{8}));
+    REQUIRE(LanWordsAdmitted(std::nullopt)); // backend without acknowledgement counts (jech): no wait
+
+    // The jech backend reports no counts; the default interface answers nullopt.
+    std::string chosen;
+    const auto jech = MakeDhtBackend("jech", chosen);
+    REQUIRE(jech != nullptr);
+    REQUIRE_FALSE(jech->Publication(Id20{}).has_value());
+}
+
 TEST_CASE("P2P an unavailable explicit backend fails instead of switching", "[network][p2p]") {
     if (MainlineDhtAvailable()) {
         SUCCEED("mainline is built in; the failure path is covered by builds without it");

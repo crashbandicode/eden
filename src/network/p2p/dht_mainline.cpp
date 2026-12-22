@@ -128,7 +128,9 @@ void MainlineDht::Close() {
         for (const auto& [what, n] : trace_counts) {
             counts += " [" + what + "]=" + std::to_string(n);
         }
-        Trace("ml close ms=" + std::to_string(SteadyMs() - open_ms) + counts);
+        Trace("ml close ms=" + std::to_string(SteadyMs() - open_ms) + counts +
+              " deferred=" + std::to_string(last_send_failures) +
+              " refusals=" + std::to_string(last_traversal_refusals));
     }
     eden_dht_stop(&handle); // synchronous: the socket is released on return
     handle = nullptr;
@@ -209,13 +211,14 @@ bool MainlineDht::Search(const Id20& id, bool announce, bool implied_port, std::
 void MainlineDht::Poll(int timeout_ms, const DatagramHandler& handler) {
     const std::int64_t deadline = SteadyMs() + std::max(0, timeout_ms);
     while (handle != nullptr) {
-        eden_dht_poll_result result{};
+        eden_dht_poll_result_v2 result_v2{};
         const std::uint32_t value_cap =
             static_cast<std::uint32_t>(value_bytes.size() / sizeof(eden_dht_endpoint));
-        const std::uint32_t rc = eden_dht_poll(
+        const std::uint32_t rc = eden_dht_poll_v2(
             handle, events.data(), static_cast<std::uint32_t>(events.size()),
             reinterpret_cast<eden_dht_endpoint*>(value_bytes.data()), value_cap, raw_bytes.data(),
-            static_cast<std::uint32_t>(raw_bytes.size()), &result);
+            static_cast<std::uint32_t>(raw_bytes.size()), &result_v2);
+        const eden_dht_poll_result& result = result_v2.base;
         if (rc == EDEN_DHT_PANIC) {
             Poisoned("poll");
             return;
@@ -224,15 +227,19 @@ void MainlineDht::Poll(int timeout_ms, const DatagramHandler& handler) {
             ++trace_counts[std::string{"poll-"} + StatusName(rc)];
             return;
         }
-        if (tracing && (result.dropped_events != last_dropped || result.dropped_raw != last_dropped_raw ||
-                        result.send_failures != last_send_failures)) {
+        // Cumulative counters. Deferrals and traversal refusals change on most passes under load, so they are
+        // traced only when an event is dropped (a loss) or at close, not on every change.
+        if (tracing && (result.dropped_events != last_dropped || result.dropped_raw != last_dropped_raw)) {
             Trace("ml drops events=" + std::to_string(result.dropped_events) +
                   " raw=" + std::to_string(result.dropped_raw) +
-                  " send_failures=" + std::to_string(result.send_failures));
+                  " deferred=" + std::to_string(result.send_failures) +
+                  " refusals=" + std::to_string(result_v2.traversal_refusals) + " ms=" +
+                  std::to_string(SteadyMs() - open_ms));
         }
         last_dropped = result.dropped_events;
         last_dropped_raw = result.dropped_raw;
         last_send_failures = result.send_failures;
+        last_traversal_refusals = result_v2.traversal_refusals;
 
         // Written events are valid even on SHORT; process them, then make room for the blocked one.
         values_scratch.resize(std::min<std::size_t>(result.value_count, value_cap));
@@ -429,6 +436,18 @@ void MainlineDht::Release(const Id20& id, const Endpoint& endpoint) {
     if (const auto it = delivered.find(id); it != delivered.end()) {
         it->second.erase(Key(endpoint));
     }
+}
+
+std::optional<DhtBackend::PublicationCounts> MainlineDht::Publication(const Id20& id) const {
+    const auto it = generations.find(id);
+    if (handle == nullptr || it == generations.end()) {
+        return PublicationCounts{};
+    }
+    eden_dht_publication_counts counts{};
+    if (eden_dht_publication_stats(handle, id.data(), it->second, &counts) != EDEN_DHT_OK) {
+        return PublicationCounts{};
+    }
+    return PublicationCounts{counts.acks, counts.published};
 }
 
 std::pair<std::size_t, std::size_t> MainlineDht::RawValueStats(const Id20& id) const {

@@ -89,6 +89,10 @@ Failure DiscoveryTimeout(Role role, std::size_t punchable_values, std::size_t sy
     return punchable_values || symmetric_values ? Failure::NoDirectRoute : Failure::CodeNotFound;
 }
 
+bool LanWordsAdmitted(std::optional<std::uint32_t> own_main_acks) {
+    return !own_main_acks || *own_main_acks > 0;
+}
+
 const char* Describe(Failure failure) {
     switch (failure) {
     case Failure::None:
@@ -378,6 +382,10 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     std::uint64_t next_search = 0;
     bool found_symmetric_peer = false;
     std::uint64_t symmetric_found_ms = 0;
+    bool lan_admitted = false;  // LAN-word ids may start (after the main id's first acknowledged copy)
+    bool lan_announced = false; // LAN words announced at least once since admission
+    bool lan_looked_up = false; // LAN-word lookups started at least once since admission
+    std::uint32_t traced_published = 0;
 
     while (true) {
         if (cancelled) {
@@ -445,27 +453,46 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                 next_search = now + options.search_interval_ms;
             }
         } else if (discovering && search_ready) {
-            if (now >= next_announce || announced_kind != own_kind) {
+            // The LAN-word ids (three announces, three lookups) share the adapter's send and announce budgets
+            // with the main ids. They wait for the main id's first acknowledged copy, so they never delay it
+            // (R600: with them racing, the main record reached its close nodes up to 15 s late). A backend that
+            // does not report acknowledgements admits them at once. The LAN broadcast is not affected.
+            if (!lan_admitted && options.same_nat_path) {
+                const auto own = dht.Publication(keys.IdFor(role, own_kind));
+                if (LanWordsAdmitted(own ? std::optional<std::uint32_t>{own->acks} : std::nullopt)) {
+                    lan_admitted = true;
+                    strace("lan-words admitted");
+                }
+            }
+            const bool announce_lan = own_lan_words && lan_admitted; // empty when the same-NAT path is off
+            if (now >= next_announce || announced_kind != own_kind || (announce_lan && !lan_announced)) {
                 // Announcing (with implied_port) publishes the NAT mapping of this very socket. The LAN words
                 // publish the masked LAN endpoint, for a peer behind the same NAT.
                 dht.Search(keys.IdFor(role, own_kind), true);
-                if (own_lan_words) { // empty when the same-NAT path is off
+                if (announce_lan) {
                     for (int w = 0; w < RoomKeys::LanWords; ++w) {
                         dht.Search(keys.LanIdFor(role, w), true, false, (*own_lan_words)[w]);
                     }
+                    lan_announced = true;
                 }
-                strace(std::string{"announce kind="} + (own_kind == AnnounceKind::Punchable ? "p" : "s"));
-                announced_kind = own_kind;
-                next_announce = now + options.announce_interval_ms;
+                if (now >= next_announce || announced_kind != own_kind) {
+                    strace(std::string{"announce kind="} + (own_kind == AnnounceKind::Punchable ? "p" : "s"));
+                    announced_kind = own_kind;
+                    next_announce = now + options.announce_interval_ms;
+                }
             }
-            if (now >= next_search) {
+            const bool lookup_lan = options.same_nat_path && lan_admitted;
+            if (now >= next_search || (lookup_lan && !lan_looked_up)) {
                 // Search() never restarts a running lookup, so this only restarts finished ones.
                 dht.Search(peer_punchable, false);
                 dht.Search(peer_symmetric, false);
-                for (int w = 0; w < RoomKeys::LanWords && options.same_nat_path; ++w) {
+                for (int w = 0; w < RoomKeys::LanWords && lookup_lan; ++w) {
                     dht.Search(keys.LanIdFor(peer_role, w), false);
                 }
-                next_search = now + options.search_interval_ms;
+                lan_looked_up = lookup_lan;
+                if (now >= next_search) {
+                    next_search = now + options.search_interval_ms;
+                }
             }
         }
         {
@@ -633,6 +660,14 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
 
         send_all(punch.Tick(now));
         dht.Poll(20, on_datagram);
+        if (options.trace) {
+            // Counts only: how many DHT nodes hold a fresh acknowledged copy of our main record.
+            const auto pub = dht.Publication(keys.IdFor(role, own_kind));
+            if (pub && pub->published > traced_published) {
+                traced_published = pub->published;
+                strace("published n=" + std::to_string(pub->published) + " acks=" + std::to_string(pub->acks));
+            }
+        }
         progress.dht_nodes = dht.GoodNodes();
         progress.nat_samples = static_cast<int>(dht.Nat().DistinctNodes());
         progress.peer_nat = handshake.PeerNat();

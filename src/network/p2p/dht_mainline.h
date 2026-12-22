@@ -52,6 +52,7 @@ public:
     std::vector<Endpoint> TakePeers(const Id20& id) override;
     std::vector<PeerHint> TakeHints(const Id20& id) override;
     void Release(const Id20& id, const Endpoint& endpoint) override;
+    std::optional<PublicationCounts> Publication(const Id20& id) const override;
     std::size_t RunningSearches() const override {
         return generations.size();
     }
@@ -119,6 +120,7 @@ private:
     std::uint32_t last_dropped = 0;
     std::uint32_t last_dropped_raw = 0;
     std::uint32_t last_send_failures = 0;
+    std::uint32_t last_traversal_refusals = 0;
 };
 
 } // namespace Network::P2P

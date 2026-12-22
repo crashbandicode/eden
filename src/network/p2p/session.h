@@ -121,6 +121,10 @@ enum class Failure : std::uint8_t {
 /// Waiting ended with a reachable DHT. Public records are hints, not proof of a live peer.
 Failure DiscoveryTimeout(Role role, std::size_t punchable_values, std::size_t symmetric_values);
 
+/// Whether the LAN-word ids may start: once our main record has an acknowledged copy (R600), or at once when the
+/// backend does not report acknowledgements (own_main_acks is empty).
+bool LanWordsAdmitted(std::optional<std::uint32_t> own_main_acks);
+
 /// Plain text for the user.
 const char* Describe(Failure failure);
 const char* Describe(Phase phase);

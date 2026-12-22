@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -74,6 +75,16 @@ public:
     }
     /// V2: the session did not keep this value (evicted before any probe), so a later report may deliver it again.
     virtual void Release(const Id20& /*id*/, const Endpoint& /*endpoint*/) {}
+
+    /// Announce acknowledgements for an id this socket publishes: matched store replies (refreshes included) and
+    /// the distinct nodes currently holding a fresh copy. nullopt when the backend does not report them.
+    struct PublicationCounts {
+        std::uint32_t acks = 0;
+        std::uint32_t published = 0;
+    };
+    virtual std::optional<PublicationCounts> Publication(const Id20& /*id*/) const {
+        return std::nullopt;
+    }
 
     virtual std::size_t RunningSearches() const = 0;
     /// Diagnostics (counts only): distinct raw values seen for `id`, and the most reporters any of them had.

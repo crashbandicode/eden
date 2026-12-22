@@ -77,6 +77,11 @@ void Reap(std::unique_ptr<P2P::Session> old) {
 /// is Unix ms (to align with the other seat's trace).
 void EnableTrace(P2P::SessionOptions& options) {
     char value[PROP_VALUE_MAX] = {};
+    // Test switch, the Android form of EDEN_P2P_NO_LAN=1 (setprop debug.eden.p2p.nolan 1).
+    if (__system_property_get("debug.eden.p2p.nolan", value) > 0 && std::string_view{value} == "1") {
+        options.same_nat_path = false;
+    }
+    value[0] = '\0';
     if (__system_property_get("debug.eden.p2p.trace", value) <= 0 || std::string_view{value} != "1") {
         return;
     }

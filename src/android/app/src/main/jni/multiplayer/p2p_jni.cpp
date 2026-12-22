@@ -138,7 +138,9 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         LOG_INFO(Network, "P2P: connected after cancel; not joining");
         return;
     }
-    const auto& c = *connection;
+    // The room password is the session's own (the adapter's R636 exporter): never typed, shown or logged.
+    // Eden passes it to Create and Join below, then wipes it.
+    auto& c = *connection;
     LOG_INFO(Network, "P2P: connected as {} local_nat={} peer_nat={} punch_ms={}",
              c.role == P2P::Role::Host ? "host" : "guest", P2P::ToString(c.local_nat),
              P2P::ToString(c.peer_nat), c.punch_ms);
@@ -159,6 +161,7 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
             if (room) {
                 room->ClearRawIntercept();
             }
+            c.WipeRoomPassword();
             SetStatus(gen, P2PState::Failed, "Could not create the room on the connected port.");
             return;
         }
@@ -172,6 +175,7 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         member->Join(nickname, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
                      c.room_password);
     }
+    c.WipeRoomPassword();
     // Join returns on ENet connect. Admission and room information arrive separately.
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     bool in_room = false;
@@ -198,6 +202,10 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         } else {
             member->ClearRawIntercept();
         }
+    }
+    if (in_room && c.timeline) {
+        c.timeline->MarkOnce("room_admitted", "room"); // R636
+        P2P::SetGameplayTimeline(c.timeline);
     }
     if (in_room) {
         auto& context = Context();
@@ -236,6 +244,13 @@ void ClearFinished(P2PContext& c) {
     }
 }
 
+/// R636 product-clock step marks in the log: a step name and elapsed ms only (always on; nothing sensitive).
+void EnableMarks(P2P::SessionOptions& options) {
+    options.on_mark = [](std::string_view step, std::uint64_t ms, std::string_view source) {
+        LOG_INFO(Network, "P2P mark step={} ms={} src={}", step, ms, source);
+    };
+}
+
 bool CanStart() {
     if (g_closing.load() != 0) {
         return false; // the previous attempt is still releasing its socket; the UI may retry
@@ -249,18 +264,20 @@ bool CanStart() {
 
 extern "C" {
 
-JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCreate(
+/// Starts a room. The code (rotating, in the secure room) is read with netPlayP2PCodeDisplay; never returned here.
+JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCreate(
     JNIEnv* env, [[maybe_unused]] jobject obj, jstring username) {
     auto& c = Context();
     std::scoped_lock lock{c.mutex};
     ClearFinished(c);
     if (c.session || !CanStart()) {
-        return Common::Android::ToJString(env, "");
+        return JNI_FALSE;
     }
     const auto nickname = Common::Android::GetJString(env, username);
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
     EnableTrace(options);
+    EnableMarks(options);
     LOG_INFO(Network, "P2P: creating a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
@@ -272,7 +289,7 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
         [gen, nickname](std::optional<P2P::Connection> conn, P2P::Failure f) {
             OnDone(gen, conn, f, nickname);
         });
-    return Common::Android::ToJString(env, c.session->Code());
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PJoin(
@@ -288,6 +305,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
     EnableTrace(options);
+    EnableMarks(options);
     LOG_INFO(Network, "P2P: joining a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
@@ -332,6 +350,22 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
         text = "1,0,";
     }
     return Common::Android::ToJString(env, text);
+}
+
+/// R636: the dialog has just put a new code on screen.
+JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PMarkCodeShown(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    std::shared_ptr<P2P::StepTimeline> timeline;
+    {
+        auto& c = Context();
+        std::scoped_lock lock{c.mutex};
+        if (c.session && c.state == P2PState::Running) {
+            timeline = c.session->Timeline();
+        }
+    }
+    if (timeline) {
+        timeline->Mark("code_shown", "ui");
+    }
 }
 
 JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PState(

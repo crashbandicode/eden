@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <mutex>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -12,12 +14,14 @@
 #include <string_view>
 #include <utility>
 
+#include "monocypher.h"
 #include "network/p2p/auth.h"
 #include "network/p2p/bootstrap_dns.h"
 #include "network/p2p/dht_backend.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/lan.h"
 #include "network/p2p/os_random.h"
+#include "network/p2p/room_v3.h"
 #include "network/p2p/session.h"
 #include "network/p2p/sha1.h"
 
@@ -128,9 +132,91 @@ const char* Describe(Failure failure) {
         return "This build does not include the mainline DHT backend that was requested.";
     case Failure::CodeInvalidOrExpired:
         return "Room code invalid or expired.";
+    case Failure::NoSecureAnswer:
+        return "A room with this code was found, but it did not complete the secure connection. The code may "
+               "have expired (ask for the current one), or no direct route was available.";
+    case Failure::IncompatibleVersion:
+        return "The other player's Eden uses an incompatible direct-connection version. Both players need a "
+               "current version.";
     }
     return "Unknown error.";
 }
+
+StepTimeline::StepTimeline(Sink sink_, Clock clock_)
+    : sink{std::move(sink_)}, clock{clock_ ? std::move(clock_) : Clock{NowMs}}, origin{clock()} {}
+
+std::uint64_t StepTimeline::Now() const {
+    return clock();
+}
+
+std::uint64_t StepTimeline::Elapsed() const {
+    const auto now = clock();
+    return now > origin ? now - origin : 0;
+}
+
+void StepTimeline::Mark(std::string_view step, std::string_view source) {
+    MarkAt(step, Elapsed(), source);
+}
+
+void StepTimeline::MarkAt(std::string_view step, std::uint64_t ms, std::string_view source) {
+    if (sink) {
+        sink(step, ms, source);
+    }
+}
+
+void StepTimeline::MarkOnce(std::string_view step, std::string_view source) {
+    const auto ms = Elapsed();
+    {
+        std::scoped_lock lock{mutex};
+        if (std::find(once.begin(), once.end(), step) != once.end()) {
+            return;
+        }
+        once.emplace_back(step);
+    }
+    MarkAt(step, ms, source);
+}
+
+namespace {
+std::mutex g_gameplay_mutex;
+std::shared_ptr<StepTimeline> g_gameplay_timeline;
+std::atomic<bool> g_gameplay_pending{false};
+} // namespace
+
+void Connection::WipeRoomPassword() noexcept {
+    crypto_wipe(room_password.data(), room_password.size());
+    room_password.clear();
+}
+
+void SetGameplayTimeline(std::shared_ptr<StepTimeline> timeline) {
+    std::scoped_lock lock{g_gameplay_mutex};
+    g_gameplay_pending = timeline != nullptr;
+    g_gameplay_timeline = std::move(timeline);
+}
+
+void MarkFirstGameplayFrame() {
+    if (!g_gameplay_pending.load(std::memory_order_relaxed)) {
+        return; // the common case every frame: one atomic load
+    }
+    if (!g_gameplay_pending.exchange(false)) {
+        return;
+    }
+    std::shared_ptr<StepTimeline> timeline;
+    {
+        std::scoped_lock lock{g_gameplay_mutex};
+        timeline = std::move(g_gameplay_timeline);
+    }
+    if (timeline) {
+        timeline->MarkOnce("first_gameplay_frame", "core");
+    }
+}
+
+namespace {
+/// The secure room runs whenever the session resolves to the mainline backend in a build that links it. The
+/// legacy EDP2 path stays for the explicit jech and B0 test switches and adapter-less builds.
+bool UsesSecureRoom(const SessionOptions& options) {
+    return RoomV3Available() && !options.baseline_b0 && ResolveDhtBackend(options.dht_backend) == "mainline";
+}
+} // namespace
 
 std::uint32_t CeilSeconds(std::uint64_t remaining_ms) {
     const std::uint64_t seconds = remaining_ms / 1000 + (remaining_ms % 1000 != 0 ? 1 : 0);
@@ -191,7 +277,8 @@ const char* Describe(Phase phase) {
 
 std::unique_ptr<Session> Session::Host(SessionOptions options, ProgressFn on_progress,
                                        DoneFn on_done) {
-    auto code = GenerateRoomCode();
+    // The secure room's adapter draws its own (rotating) codes; only the legacy path has one fixed code.
+    auto code = UsesSecureRoom(options) ? std::optional<std::string>{} : GenerateRoomCode();
     std::unique_ptr<Session> session{new Session(Role::Host, code.value_or(std::string{}),
                                                  std::move(options), std::move(on_progress),
                                                  std::move(on_done))};
@@ -216,8 +303,25 @@ Session::Session(Role role_, std::string code_, SessionOptions options_, Progres
     if (options.bootstrap_nodes.empty()) {
         options.bootstrap_nodes = DefaultBootstrapNodes();
     }
-    // The current scheme: the host's one code, shown at once and without a countdown until the session ends.
-    if (role == Role::Host && code.size() == 8) {
+    secure = UsesSecureRoom(options);
+    // R636: the product accepted Create/Join now; every mark counts from here.
+    timeline = std::make_shared<StepTimeline>(
+        [on_mark = options.on_mark, trace = options.trace](std::string_view step, std::uint64_t ms,
+                                                           std::string_view source) {
+            if (on_mark) {
+                on_mark(step, ms, source);
+            } else if (trace) {
+                trace("mark step=" + std::string{step} + " ms=" + std::to_string(ms) + " src=" +
+                      std::string{source});
+            }
+        },
+        options.clock_ms);
+    timeline->MarkAt("accepted", 0, "caller");
+    if (role == Role::Host && secure) {
+        // No code until the adapter's first one is acknowledged by a close DHT node.
+        display.state = CodeDisplay::State::Refreshing;
+    } else if (role == Role::Host && code.size() == 8) {
+        // Legacy path: the host's one code, shown at once and without a countdown until the session ends.
         display.state = CodeDisplay::State::Current;
         display.code = code;
     }
@@ -232,7 +336,7 @@ Session::~Session() {
 
 void Session::Run() {
     Failure failure = Failure::None;
-    auto connection = RunInner(failure);
+    auto connection = secure ? RunSecure(failure) : RunInner(failure);
     // The code stops before the caller hears the result: admitted, failed or cancelled, nothing is shown or copied.
     PublishCodeDisplay(CodeDisplay{});
     if (on_done) {

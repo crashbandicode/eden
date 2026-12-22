@@ -354,9 +354,10 @@ TEST_CASE("P2P code display maps worker snapshots and fails closed", "[network][
     REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} == "Room code invalid or expired.");
 }
 
-TEST_CASE("P2P session code display follows the session (current scheme)", "[network][p2p]") {
+TEST_CASE("P2P session code display follows the session (legacy scheme)", "[network][p2p]") {
     using State = CodeDisplay::State;
     SessionOptions options;
+    options.dht_backend = "jech"; // the legacy EDP2 path: one fixed code (the secure room is p2p_room_v3.cpp)
     options.kdf = TestKdfParams;
     options.allow_loopback = true;
     options.same_nat_path = false;

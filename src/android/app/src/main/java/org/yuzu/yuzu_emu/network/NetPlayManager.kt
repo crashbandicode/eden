@@ -51,8 +51,8 @@ object NetPlayManager {
     external fun netPlayGetPublicRooms(): Array<String>
 
     // Decentralized two-player rooms (DHT rendezvous + UDP hole punching).
-    /** Starts a room; returns the eight-digit code, or "" when one cannot be started now. */
-    external fun netPlayP2PCreate(username: String): String
+    /** Starts a room; false when one cannot be started now. The code comes from netPlayP2PCodeDisplay. */
+    external fun netPlayP2PCreate(username: String): Boolean
     external fun netPlayP2PJoin(code: String, username: String): Boolean
     external fun netPlayP2PStatus(): String
     /** 0 idle, 1 running, 2 connected (in the room), 3 failed. */
@@ -63,6 +63,8 @@ object NetPlayManager {
      * 1 refreshing (no code, copy disabled), 2 current (eight digits); seconds 0 means no countdown.
      */
     external fun netPlayP2PCodeDisplay(): String
+    /** R636 timing: the dialog has just put a new code on screen (no code is passed). */
+    external fun netPlayP2PMarkCodeShown()
     /** False only in builds configured with EDEN_P2P_ALLOW_JECH_ONLY=ON (the slower fallback DHT node). */
     external fun netPlayP2PMainlineAvailable(): Boolean
 

@@ -10,6 +10,12 @@
 //
 // Privacy: creating or joining publishes this device's public IP address and port to DHT nodes and to anyone
 // who looks up the code.
+//
+// Protocols (R635): with the mainline backend (every product build) the session runs the secure room, EDP3
+// revision 3 through the adapter's eden_room_v3 API: SPAKE2 with mutual confirmation and a host code that rotates
+// every 30 s (15 s grace for the previous code). There is no fallback to the old protocol. The EDP2 path below
+// (Eden's own punch machine and MAC handshake) remains only for the explicit test switches EDEN_P2P_DHT=jech and
+// EDEN_P2P_MODE=b0 and for builds configured without the adapter; it cannot talk to a secure room.
 
 #pragma once
 
@@ -22,6 +28,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -59,6 +66,13 @@ struct SessionOptions {
     bool test_drop_final_ack = false;
     /// Bootstrap names resolve in parallel off the packet loop; a name not answered by then counts as failed.
     std::uint64_t bootstrap_dns_timeout_ms = 3'000;
+    /// R636 step marks (see StepTimeline): step name, ms since the product accepted Create/Join, and where the
+    /// mark came from ("adapter", "worker", "ui", "room"). Never a code, address, port or id. Empty: no marks
+    /// (they still reach `trace` as "mark ..." lines when that is set).
+    std::function<void(std::string_view step, std::uint64_t ms, std::string_view source)> on_mark;
+    /// Tests only: the monotonic millisecond clock of the secure room (rotation and grace without real waiting).
+    /// Empty: the steady clock.
+    std::function<std::uint64_t()> clock_ms;
 
     /// Test switches from the environment: EDEN_P2P_LOCAL_PORT (fixed UDP port, so router rules can be scoped
     /// to one seat), EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning),
@@ -121,9 +135,13 @@ enum class Failure : std::uint8_t {
     NoMemory, ///< The key derivation's work area (4 MiB) could not be allocated.
     BackendUnavailable, ///< The requested DHT backend is not in this build.
     NoDirectRoute,
-    /// R635: the authenticated attempt failed against a rotating code (a wrong code, or one whose window and
-    /// grace have passed). Only a backend that can tell reports it; the current scheme never does.
+    /// R635: no room answers to this code: a wrong code, or one whose 30 s window and 15 s grace have passed.
     CodeInvalidOrExpired,
+    /// R635: a room record for this code was found, but no secure handshake completed with it (an expired code
+    /// still cached by the DHT, or no direct route). The adapter does not say which.
+    NoSecureAnswer,
+    /// R635: the other side speaks an incompatible direct-connection protocol revision.
+    IncompatibleVersion,
 };
 
 /// Waiting ended with a reachable DHT. Public records are hints, not proof of a live peer.
@@ -180,11 +198,44 @@ std::uint32_t CeilSeconds(std::uint64_t remaining_ms);
 CodeDisplay CodeDisplayFromWorker(std::uint32_t state, std::uint32_t remaining_seconds,
                                   std::span<const std::uint8_t, 8> code);
 
+/// R636: product-clock step timing. The origin is the moment the product accepted Create or Join; every mark is a
+/// step name and the milliseconds since then, on the product's own monotonic clock. Thread-safe; it outlives the
+/// session (the room admission and first gameplay frame are marked after the hand-off).
+class StepTimeline {
+public:
+    using Sink = std::function<void(std::string_view step, std::uint64_t ms, std::string_view source)>;
+    using Clock = std::function<std::uint64_t()>;
+    StepTimeline(Sink sink, Clock clock);
+
+    std::uint64_t Now() const; ///< The clock (ms).
+    std::uint64_t Elapsed() const;
+    void Mark(std::string_view step, std::string_view source);
+    void MarkAt(std::string_view step, std::uint64_t ms, std::string_view source);
+    /// Marks a step at most once (room admission, first gameplay frame).
+    void MarkOnce(std::string_view step, std::string_view source);
+
+private:
+    Sink sink;
+    Clock clock;
+    std::uint64_t origin = 0;
+    std::mutex mutex;
+    std::vector<std::string> once;
+};
+
+/// Hook for the first gameplay frame after a direct connection (R636): marks "first_gameplay_frame" once on the
+/// timeline of the most recent connected session, if any. Cheap; callable from any thread every frame.
+void MarkFirstGameplayFrame();
+/// Registers the timeline MarkFirstGameplayFrame() uses (the room hand-off calls it; nullptr clears it).
+void SetGameplayTimeline(std::shared_ptr<StepTimeline> timeline);
+
 struct Connection {
     Role role = Role::Host;
     std::uint16_t local_port = 0; ///< Bind Eden's room transport to this port (socket already closed).
     Endpoint peer;                ///< The peer's punched endpoint.
+    /// The Eden room password, set by the session itself (secure room: the adapter's R636 exporter). Pass it to
+    /// Room::Create and RoomMember::Join as is; never show or log it. WipeRoomPassword() once it is handed over.
     std::string room_password;
+    void WipeRoomPassword() noexcept;
     NatClass local_nat = NatClass::Unknown;
     NatClass peer_nat = NatClass::Unknown;
     std::uint64_t punch_ms = 0;
@@ -192,6 +243,7 @@ struct Connection {
     /// (DirectPathResponder::MakeIntercept) and Retire() on admission. Null with the linger.
     std::shared_ptr<DirectPathResponder> responder;
     std::uint32_t send_failures = 0; ///< Handshake datagrams whose send failed (incl. the final ACK).
+    std::shared_ptr<StepTimeline> timeline; ///< R636: mark "room_admitted" on it once both members are in.
 };
 
 class Session {
@@ -210,15 +262,24 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
-    /// The code this session started with (the guest's typed code, the host's first code). The host screen shows
-    /// CodeDisplaySnapshot() instead, which follows a rotating code.
+    /// The guest's typed code, or the host's code on the legacy (EDP2) path. Empty for a secure (R635) host: its
+    /// code rotates and only CodeDisplaySnapshot() shows it.
     const std::string& Code() const {
         return code;
     }
     /// R635: the host's code as the screen should show it now; safe from any thread, poll it (a few times a
-    /// second). With the current, non-rotating scheme: the code with no countdown while the room waits, Inactive
-    /// once the session has ended. Always Inactive for a guest.
+    /// second). Secure room: Refreshing until the adapter's first acknowledged code, then the current code with
+    /// its ceiling seconds. Legacy path: the one code without a countdown. Inactive once the session has ended,
+    /// and always for a guest.
     CodeDisplay CodeDisplaySnapshot() const;
+    /// R636 step marks of this attempt (the UI marks "code_shown" on it when it presents a new code).
+    const std::shared_ptr<StepTimeline>& Timeline() const {
+        return timeline;
+    }
+    /// True when this session runs the R635 secure room (EDP3 revision 3 through the adapter).
+    bool SecureRoom() const {
+        return secure;
+    }
     void Cancel() {
         cancelled = true;
     }
@@ -228,11 +289,15 @@ private:
             DoneFn on_done);
     void Run();
     std::optional<Connection> RunInner(Failure& failure);
+    /// The R635 secure room (room_v3.cpp): the adapter does discovery, punching and the handshake.
+    std::optional<Connection> RunSecure(Failure& failure);
     /// The worker publishes each new snapshot here (the rotating backend: from eden_room_v3_display each tick).
     void PublishCodeDisplay(CodeDisplay snapshot);
 
     Role role;
+    bool secure = false;
     std::string code;
+    std::shared_ptr<StepTimeline> timeline;
     mutable std::mutex display_mutex;
     CodeDisplay display; ///< Guarded by display_mutex.
     SessionOptions options;

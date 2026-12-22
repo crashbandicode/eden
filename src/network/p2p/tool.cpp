@@ -3,7 +3,8 @@
 
 // Test driver for decentralized rooms.
 //   eden-p2p-tool bootstrap --port P                       a DHT node for offline tests (loopback allowed)
-//   eden-p2p-tool host [options] --code-out FILE           create a room; the code goes to FILE only
+//   eden-p2p-tool host [options] --code-out FILE           create a room; the code goes to FILE only (rewritten
+//                                                          whenever the secure room shows a new one)
 //   eden-p2p-tool join [options] --code-in FILE            join with the code read from FILE
 //   eden-p2p-tool roomcheck [--port P]                     ordinary room join (two members, client port 0) and a
 //                                                          join to an unreachable endpoint, timed, and the R576
@@ -13,7 +14,8 @@
 //          --test-kdf, --port P, --min-nodes N, --nat-wait MS, --find-timeout MS, --room (hand off to an
 //          Eden room and wait until both members are in it), --hold MS (keep the room up after that),
 //          --trace (timing lines; endpoints only as tags keyed by the room secret, never addresses).
-// Output never contains the code, addresses or ports: only phases, NAT classes, counts and timings.
+// Output never contains the code, addresses or ports: only phases, NAT classes, counts, timings and the R636
+// step marks (MARK step=... ms=... src=...).
 
 #include <atomic>
 #include <chrono>
@@ -243,6 +245,9 @@ int HandOff(const P2P::Connection& c, const Args& args) {
         }
         const bool both = joined && WaitFor(
             [&] { return Admitted(member) && member.GetMemberCount() == 2; }, 60000);
+        if (both && c.timeline) {
+            c.timeline->MarkOnce("room_admitted", "room"); // R636
+        }
         const auto members = static_cast<std::size_t>(member.GetMemberCount());
         TraceLine("handoff members=" + std::to_string(members));
         if (c.responder) {
@@ -486,23 +491,41 @@ int RunSession(const Args& args) {
         }
         TraceLine("released");
     }
+    options.on_mark = [](std::string_view step, std::uint64_t ms, std::string_view source) {
+        std::printf("MARK step=%.*s ms=%llu src=%.*s\n", static_cast<int>(step.size()), step.data(),
+                    static_cast<unsigned long long>(ms), static_cast<int>(source.size()), source.data());
+        std::fflush(stdout);
+    };
     std::unique_ptr<P2P::Session> session;
+    std::string written; // the code last written to --code-out (never printed)
     if (args.mode == "host") {
         session = P2P::Session::Host(options, on_progress, on_done);
-        if (!args.code_out.empty() && !session->Code().empty()) {
-            const auto tmp = args.code_out + ".tmp";
-            std::ofstream{tmp} << session->Code() << '\n';
-            std::rename(tmp.c_str(), args.code_out.c_str());
-        }
     } else {
         std::string code;
         std::ifstream{args.code_in} >> code;
         session = P2P::Session::Join(code, options, on_progress, on_done);
     }
+    std::printf("PROTOCOL %s\n", session->SecureRoom() ? "secure-v3" : "legacy-edp2");
+    std::fflush(stdout);
 
     {
         std::unique_lock lock{mutex};
-        cv.wait(lock, [&] { return done; });
+        while (!cv.wait_for(lock, std::chrono::milliseconds(20), [&] { return done; })) {
+            if (args.mode != "host") {
+                continue;
+            }
+            // The host's code goes to --code-out only, whenever a new one is shown (it rotates every 30 s).
+            const auto shown = session->CodeDisplaySnapshot();
+            if (shown.HasCode() && shown.code != written) {
+                written = shown.code;
+                const auto tmp = args.code_out + ".tmp";
+                std::ofstream{tmp} << written << '\n';
+                std::rename(tmp.c_str(), args.code_out.c_str());
+                session->Timeline()->Mark("code_shown", "ui");
+                std::printf("CODE shown remaining_s=%u\n", shown.remaining_seconds.value_or(0));
+                std::fflush(stdout);
+            }
+        }
     }
     session.reset();
 

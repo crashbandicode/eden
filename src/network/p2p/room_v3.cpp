@@ -1,0 +1,496 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The R635 secure room on the session worker (adapter pin r628/room-code-hardening). One adapter handle per
+// attempt, ticked only from this worker; the host's handle moves to the room's ENet thread after the hand-off for
+// the bounded final-reply repair. Logs and marks never carry a code, address, port, key or id.
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <new>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "network/p2p/room_v3.h"
+#include "network/p2p/session.h"
+
+namespace Network::P2P {
+
+std::string_view RoomV3MarkName(std::uint32_t step) {
+    // The R636 step numbers (EDEN_ROOM_V3_MARK_*), frozen with the caller API.
+    switch (step) {
+    case 0:
+        return "overflow";
+    case 1:
+        return "derive";
+    case 2:
+        return "published";
+    case 3:
+        return "code_ready";
+    case 4:
+        return "peer_seen";
+    case 5:
+        return "punch_sent";
+    case 6:
+        return "punch_received";
+    case 7:
+        return "confirmed";
+    case 8:
+        return "next_prepared";
+    case 9:
+        return "next_ack";
+    case 10:
+        return "next_ready";
+    case 11:
+        return "refreshing";
+    }
+    return "unknown";
+}
+
+} // namespace Network::P2P
+
+#ifndef EDEN_P2P_ROOM_V3
+
+// Built without the secure room (an adapter without eden_room_v3.h, EDEN_P2P_ALLOW_LEGACY_ROOM=ON, or no adapter):
+// sessions use the legacy path; nothing here is reachable.
+namespace Network::P2P {
+
+bool RoomV3Available() {
+    return false;
+}
+
+RoomV3Replay::RoomV3Replay(void* handle_, Clock clock_) : handle{handle_}, clock{std::move(clock_)} {}
+
+RoomV3Replay::~RoomV3Replay() = default;
+
+bool RoomV3Replay::Reply(const Endpoint&, std::span<const std::uint8_t>,
+                         std::array<std::uint8_t, RoomV3PacketLen>&) noexcept {
+    return false;
+}
+
+void RoomV3Replay::Stop() noexcept {}
+
+std::optional<Connection> Session::RunSecure(Failure& failure) {
+    failure = Failure::BackendUnavailable;
+    return std::nullopt;
+}
+
+} // namespace Network::P2P
+
+#else
+
+#include "eden_room_v3.h"
+#include "monocypher.h"
+#include "network/p2p/bootstrap_dns.h"
+#include "network/p2p/dht_node.h"
+#include "network/p2p/direct_path.h"
+#include "network/p2p/lan.h"
+#include "network/p2p/os_random.h"
+#include "network/p2p/room_code.h"
+
+static_assert(EDEN_ROOM_V3_PACKET_LEN == Network::P2P::RoomV3PacketLen);
+// RoomV3MarkName's table (compiled in every build) follows these step numbers.
+static_assert(EDEN_ROOM_V3_MARK_OVERFLOW == 0 && EDEN_ROOM_V3_MARK_DERIVE == 1 &&
+              EDEN_ROOM_V3_MARK_PUBLISHED == 2 && EDEN_ROOM_V3_MARK_READY == 3 &&
+              EDEN_ROOM_V3_MARK_PEER_SEEN == 4 && EDEN_ROOM_V3_MARK_PUNCH_SENT == 5 &&
+              EDEN_ROOM_V3_MARK_PUNCH_RECEIVED == 6 && EDEN_ROOM_V3_MARK_CONFIRMED == 7 &&
+              EDEN_ROOM_V3_MARK_NEXT_PREPARED == 8 && EDEN_ROOM_V3_MARK_NEXT_ACK == 9 &&
+              EDEN_ROOM_V3_MARK_NEXT_READY == 10 && EDEN_ROOM_V3_MARK_REFRESHING == 11);
+
+namespace Network::P2P {
+
+namespace {
+
+/// The adapter's LAN ports (secure/driver.rs HOST_LAN_PORT / GUEST_LAN_PORT): the host's LAN Ready broadcast goes
+/// to the guest's port, so a same-LAN guest must bind it. Taken ports fall back to an OS-chosen one.
+constexpr std::uint16_t HostLanPort = 52'362;
+constexpr std::uint16_t GuestLanPort = 52'363;
+/// Worker tick period. The adapter's own timers (punch, retransmit, rotation) run off the clock passed to tick.
+constexpr auto TickPeriod = std::chrono::milliseconds(10);
+constexpr std::uint64_t ContactsEveryMs = 500;
+
+std::uint64_t SteadyMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+std::uint64_t UtcSeconds() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count());
+}
+
+/// OS entropy for the adapter (codes, nonces, PAKE scalars): getrandom, BCryptGenRandom or arc4random_buf through
+/// OsRandomBytes. Zero is success.
+std::uint32_t OsEntropy(void* /*context*/, std::uint8_t* out, std::size_t size) {
+    return OsRandomBytes(out, size) ? 0 : 1;
+}
+
+eden_dht_endpoint ToAbi(const Endpoint& e) {
+    eden_dht_endpoint out{};
+    out.ip[0] = static_cast<std::uint8_t>(e.ip >> 24);
+    out.ip[1] = static_cast<std::uint8_t>(e.ip >> 16);
+    out.ip[2] = static_cast<std::uint8_t>(e.ip >> 8);
+    out.ip[3] = static_cast<std::uint8_t>(e.ip);
+    out.port_be[0] = static_cast<std::uint8_t>(e.port >> 8);
+    out.port_be[1] = static_cast<std::uint8_t>(e.port);
+    return out;
+}
+
+Endpoint FromAbi(const eden_dht_endpoint& e) {
+    return Endpoint{(std::uint32_t{e.ip[0]} << 24) | (std::uint32_t{e.ip[1]} << 16) |
+                        (std::uint32_t{e.ip[2]} << 8) | std::uint32_t{e.ip[3]},
+                    static_cast<std::uint16_t>((e.port_be[0] << 8) | e.port_be[1])};
+}
+
+void PutIpv4(std::uint8_t (&out)[4], std::uint32_t ip) {
+    out[0] = static_cast<std::uint8_t>(ip >> 24);
+    out[1] = static_cast<std::uint8_t>(ip >> 16);
+    out[2] = static_cast<std::uint8_t>(ip >> 8);
+    out[3] = static_cast<std::uint8_t>(ip);
+}
+
+/// The Eden room password (R636 exporter, the derivation SSC shares): 32 lowercase hex characters from the
+/// confirmed session key. Eden passes it to Room::Create and RoomMember::Join itself; it is never shown or logged.
+bool RoomPassword(const eden_room_v3_handoff& handoff, std::string& out) {
+    std::uint8_t hex[32]{};
+    const auto rc = eden_room_v3_room_password(&handoff, hex);
+    if (rc == EDEN_DHT_OK) {
+        out.assign(reinterpret_cast<const char*>(hex), sizeof(hex));
+    }
+    crypto_wipe(hex, sizeof(hex));
+    return rc == EDEN_DHT_OK;
+}
+
+/// A contiguous prefix of /16 to /30, as the adapter's LanConfig requires.
+bool AdapterLanMask(std::uint32_t mask) {
+    const auto ones = std::popcount(mask);
+    return ones >= 16 && ones <= 30 && mask == (0xFFFFFFFFu << (32 - ones));
+}
+
+/// Why a guest's join window ended without a hand-off, from what the adapter reports.
+Failure GuestEnd(const eden_room_v3_poll& polled, std::uint32_t contacts, bool offline) {
+    if (polled.incompatible_frames > 0) {
+        return Failure::IncompatibleVersion;
+    }
+    if ((polled.progress_flags & EDEN_ROOM_V3_PEER_RECORD_SEEN) != 0) {
+        return Failure::NoSecureAnswer;
+    }
+    if ((polled.progress_flags & EDEN_ROOM_V3_SYMMETRIC_PEER_SEEN) != 0) {
+        return Failure::NoDirectRoute;
+    }
+    if (contacts == 0 && !offline) {
+        return Failure::DhtUnreachable;
+    }
+    return Failure::CodeInvalidOrExpired;
+}
+
+struct HandleGuard {
+    eden_room_v3_handle* handle = nullptr;
+    ~HandleGuard() {
+        if (handle != nullptr) {
+            eden_room_v3_stop(&handle);
+        }
+    }
+    eden_room_v3_handle* Release() {
+        return std::exchange(handle, nullptr);
+    }
+};
+
+} // namespace
+
+bool RoomV3Available() {
+    return true;
+}
+
+RoomV3Replay::RoomV3Replay(void* handle_, Clock clock_)
+    : handle{handle_}, clock{clock_ ? std::move(clock_) : Clock{SteadyMs}} {}
+
+RoomV3Replay::~RoomV3Replay() {
+    Stop();
+}
+
+bool RoomV3Replay::Reply(const Endpoint& from, std::span<const std::uint8_t> datagram,
+                         std::array<std::uint8_t, RoomV3PacketLen>& reply) noexcept {
+    if (handle == nullptr || datagram.size() != RoomV3PacketLen) {
+        return false;
+    }
+    using Packet = const std::uint8_t[EDEN_ROOM_V3_PACKET_LEN];
+    using Out = std::uint8_t[EDEN_ROOM_V3_PACKET_LEN];
+    const auto rc = eden_room_v3_replay(static_cast<eden_room_v3_handle*>(handle), ToAbi(from),
+                                        reinterpret_cast<Packet*>(datagram.data()), clock(),
+                                        reinterpret_cast<Out*>(reply.data()));
+    return rc == EDEN_DHT_OK;
+}
+
+void RoomV3Replay::Stop() noexcept {
+    if (handle != nullptr) {
+        auto* h = static_cast<eden_room_v3_handle*>(handle);
+        eden_room_v3_stop(&h);
+        handle = nullptr;
+    }
+}
+
+std::optional<Connection> Session::RunSecure(Failure& failure) {
+    const std::function<std::uint64_t()> now_ms =
+        options.clock_ms ? options.clock_ms : std::function<std::uint64_t()>{SteadyMs};
+    const bool host = role == Role::Host;
+    Progress progress;
+    std::uint64_t last_report = 0;
+    const auto report = [&](bool force) {
+        const auto now = SteadyMs();
+        if (on_progress && (force || now >= last_report + 500)) {
+            last_report = now;
+            on_progress(progress);
+        }
+    };
+    const auto set_phase = [&](Phase phase) {
+        if (progress.phase != phase) {
+            progress.phase = phase;
+            report(true);
+        }
+    };
+    const auto fail = [&](Failure why) -> std::optional<Connection> {
+        failure = why;
+        progress.phase = Phase::Failed;
+        report(true);
+        return std::nullopt;
+    };
+    const auto strace = [&](const std::string& line) {
+        if (options.trace) {
+            options.trace("secure " + line);
+        }
+    };
+
+    std::array<std::uint8_t, 8> digits{};
+    if (!host) {
+        if (code.size() != digits.size()) {
+            return fail(Failure::InvalidCode);
+        }
+        std::copy(code.begin(), code.end(), digits.begin());
+    }
+
+    // Bootstrap DNS runs alongside the key derivation; contacts are seeded as the answers arrive.
+    BootstrapResolver resolver;
+    resolver.Start(options.bootstrap_nodes, options.bootstrap_dns_timeout_ms);
+    progress.phase = Phase::DerivingKey;
+    report(true);
+
+    eden_room_v3_config config{};
+    config.version = EDEN_ROOM_V3;
+    config.size = sizeof(config);
+    config.host = host ? 1 : 0;
+    config.entropy = &OsEntropy;
+    config.entropy_context = nullptr;
+    std::uint16_t port = options.local_port;
+    if (options.allow_loopback) {
+        // Offline tests only: a loopback-bound transport. The adapter lets only such a handle use loopback seeds
+        // and peers, and accepts loopback seeds only in LAN mode, so a synthetic private LAN stands in.
+        config.bind = ToAbi(Endpoint{0x7F000001u, 0});
+        config.use_lan = 1;
+        PutIpv4(config.lan_ipv4, 0x0AFFFF01u);
+        PutIpv4(config.lan_mask, 0xFFFFFF00u);
+    } else if (options.same_nat_path) {
+        // Same-NAT path: the on-link interface the internet route uses, when it qualifies (lan.h) and its prefix
+        // is one the adapter accepts.
+        const std::uint32_t route_source = LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
+        const auto interfaces = ListInterfaces();
+        if (PickBroadcast(interfaces, route_source)) {
+            for (const auto& i : interfaces) {
+                if (i.ip == route_source && AdapterLanMask(i.mask)) {
+                    config.use_lan = 1;
+                    PutIpv4(config.lan_ipv4, i.ip);
+                    PutIpv4(config.lan_mask, i.mask);
+                    break;
+                }
+            }
+        }
+        if (port == 0 && config.use_lan == 1) {
+            port = host ? HostLanPort : GuestLanPort;
+        }
+    }
+    progress.lan_broadcast = config.use_lan == 1 && !options.allow_loopback;
+
+    // R636: adapter marks count from the now_ms given to open; the product's acceptance came earlier. The offset
+    // between the two is carried once, as the "open" mark, and added to every adapter mark.
+    std::uint64_t open_offset = 0;
+    eden_room_v3_handle* raw = nullptr;
+    const auto open_room = [&](std::uint16_t bind_port) {
+        config.bind = ToAbi(Endpoint{options.allow_loopback ? 0x7F000001u : 0u, bind_port});
+        open_offset = timeline->Elapsed();
+        const std::uint64_t now = timeline->Now();
+        const std::uint8_t(*code_in)[8] =
+            host ? nullptr : reinterpret_cast<const std::uint8_t(*)[8]>(digits.data());
+        return eden_room_v3_open(&config, nullptr, 0, code_in, nullptr, UtcSeconds(), now, &raw);
+    };
+    std::uint32_t rc = open_room(port);
+    if (rc == EDEN_DHT_IO_ERROR && port != 0 && options.local_port == 0) {
+        rc = open_room(0); // the LAN port is taken: any port (a same-LAN guest then relies on the DHT)
+    }
+    crypto_wipe(digits.data(), digits.size());
+    if (rc != EDEN_DHT_OK || raw == nullptr) {
+        strace("open rc=" + std::to_string(rc));
+        if (rc == EDEN_DHT_INVALID) {
+            return fail(host ? Failure::SocketError : Failure::InvalidCode);
+        }
+        return fail(Failure::SocketError);
+    }
+    HandleGuard guard{raw};
+    eden_room_v3_handle* const handle = raw;
+    timeline->MarkAt("open", open_offset, "caller");
+
+    // R636 step marks: the adapter's exact transition times (ms from open's now_ms), drained after open, after
+    // every tick including the terminal one, and after take. An overflow mark means marks were dropped, so the
+    // timing row is invalid; it is traced and passed on as the "overflow" step.
+    bool overflowed = false;
+    const auto drain = [&] {
+        eden_room_v3_mark mark{};
+        while (eden_room_v3_next_mark(handle, &mark) == EDEN_DHT_OK) {
+            if (mark.step == EDEN_ROOM_V3_MARK_OVERFLOW && !overflowed) {
+                overflowed = true;
+                strace("marks overflowed: this attempt's timing row is invalid");
+            }
+            timeline->MarkAt(RoomV3MarkName(mark.step), open_offset + mark.elapsed_ms, "adapter");
+        }
+    };
+    drain();
+    strace(std::string{"open role="} + (host ? "host" : "guest") + " lan=" + std::to_string(config.use_lan));
+    set_phase(Phase::JoiningDht);
+
+    int seeded = 0;
+    std::uint32_t contacts = 0;
+    std::uint64_t next_contacts = 0;
+    bool marked_peer = false;
+    eden_room_v3_poll polled{}; // last tick's result
+
+    while (true) {
+        if (cancelled) {
+            eden_room_v3_local_state(handle, 2, now_ms());
+            drain();
+            return fail(Failure::Cancelled);
+        }
+        if (!resolver.Done() || seeded == 0) {
+            for (const auto& answer : resolver.Take()) {
+                if (!answer.ok || answer.addresses.empty()) {
+                    continue;
+                }
+                std::vector<eden_dht_endpoint> seeds;
+                for (const auto& address : answer.addresses) {
+                    if (seeds.size() < EDEN_DHT_MAX_CONTACTS) {
+                        seeds.push_back(ToAbi(address));
+                    }
+                }
+                if (eden_room_v3_seed(handle, seeds.data(), static_cast<std::uint32_t>(seeds.size())) ==
+                    EDEN_DHT_OK) {
+                    seeded += static_cast<int>(seeds.size());
+                }
+            }
+        }
+
+        rc = eden_room_v3_tick(handle, UtcSeconds(), now_ms(), &polled);
+        drain();
+        if (rc != EDEN_DHT_OK) {
+            strace("tick rc=" + std::to_string(rc));
+            return fail(Failure::SocketError);
+        }
+        if (host) {
+            eden_room_v3_display_state shown{};
+            if (eden_room_v3_display(handle, &shown) == EDEN_DHT_OK) {
+                auto snapshot = CodeDisplayFromWorker(shown.state, shown.remaining_seconds,
+                                                      std::span<const std::uint8_t, 8>{shown.code});
+                crypto_wipe(shown.code, sizeof(shown.code));
+                if (snapshot.HasCode()) {
+                    set_phase(progress.phase == Phase::Punching ? Phase::Punching : Phase::WaitingForPeer);
+                }
+                PublishCodeDisplay(std::move(snapshot));
+            }
+        }
+        const std::uint32_t flags = polled.progress_flags;
+        if ((flags & (EDEN_ROOM_V3_PEER_RECORD_SEEN | EDEN_ROOM_V3_SYMMETRIC_PEER_SEEN)) != 0 && !marked_peer) {
+            marked_peer = true;
+            set_phase(Phase::Punching);
+        }
+        if ((flags & EDEN_ROOM_V3_HANDOFF_READY) != 0) {
+            break;
+        }
+
+        const auto now_real = SteadyMs();
+        if (now_real >= next_contacts) {
+            next_contacts = now_real + ContactsEveryMs;
+            std::uint32_t count = 0;
+            (void)eden_room_v3_contacts(handle, nullptr, 0, &count); // capacity 0: the count only
+            contacts = count;
+            progress.dht_nodes = static_cast<int>(count);
+            if (count > 0 && progress.phase == Phase::JoiningDht && !host) {
+                set_phase(Phase::WaitingForPeer);
+            }
+        }
+
+        if (polled.availability != 0) {
+            strace("ended availability=" + std::to_string(polled.availability) +
+                   " incompatible=" + std::to_string(polled.incompatible_frames) + " flags=" + std::to_string(flags));
+            if (!host) {
+                return fail(GuestEnd(polled, contacts, options.allow_loopback));
+            }
+            if (polled.incompatible_frames > 0) {
+                return fail(Failure::IncompatibleVersion);
+            }
+            return fail(polled.availability == 2 ? Failure::CodeExpired : Failure::SocketError);
+        }
+        if (resolver.Done() && seeded == 0 && config.use_lan == 0) {
+            return fail(Failure::DhtUnreachable);
+        }
+        report(false);
+        std::this_thread::sleep_for(TickPeriod);
+    }
+
+    // Hand-off: take() stops DHT reads and frees the socket, so Eden's room binds the same port next.
+    eden_room_v3_handoff handoff{};
+    rc = eden_room_v3_take(handle, &handoff);
+    drain();
+    if (rc != EDEN_DHT_OK) {
+        crypto_wipe(handoff.key, sizeof(handoff.key));
+        strace("take rc=" + std::to_string(rc));
+        return fail(Failure::SocketError);
+    }
+    Connection connection;
+    connection.role = role;
+    connection.local_port = FromAbi(handoff.binding).port;
+    connection.peer = FromAbi(handoff.peer);
+    const bool password_ok = RoomPassword(handoff, connection.room_password);
+    crypto_wipe(handoff.key, sizeof(handoff.key));
+    if (!password_ok) {
+        strace("room password unavailable");
+        return fail(Failure::SocketError);
+    }
+    connection.punch_ms = timeline->Elapsed() - open_offset; // open to confirmed hand-off
+    connection.timeline = timeline;
+    if (host && handoff.can_replay != 0) {
+        // The guest may still be waiting for our final reply: the room's socket answers its retransmitted
+        // confirmation with the exact reply until admission or the adapter's bounded repair ends.
+        try {
+            auto replay = std::make_shared<RoomV3Replay>(guard.handle, now_ms);
+            guard.Release();
+            connection.responder = std::make_shared<DirectPathResponder>(std::move(replay), connection.peer);
+        } catch (const std::bad_alloc&) {
+            return fail(Failure::NoMemory);
+        }
+    }
+    strace(std::string{"handoff replay="} + (connection.responder ? "1" : "0") +
+           " ms=" + std::to_string(connection.punch_ms));
+    set_phase(Phase::Connected);
+    return connection;
+}
+
+} // namespace Network::P2P
+
+#endif // EDEN_P2P_ROOM_V3

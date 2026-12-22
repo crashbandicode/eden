@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -134,8 +135,9 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     auto* privacy = new QLabel(
         tr("<small>Privacy: creating or joining a room publishes your public IP address and "
            "port on the BitTorrent DHT, where anyone who looks up the code can see them. The "
-           "code expires after 15 minutes and works once. There is no relay: if both networks "
-           "use symmetric NAT, a direct connection is not possible.</small>"),
+           "room code changes every 30 seconds; the previous code still works for 15 seconds "
+           "after it changes, and the room admits one player. There is no relay: if both "
+           "networks use symmetric NAT, a direct connection is not possible.</small>"),
         this);
     privacy->setWordWrap(true);
     layout->addWidget(privacy);
@@ -181,9 +183,14 @@ void P2PRoomWindow::UpdateCodeDisplay() {
     // One snapshot: what is drawn and what the copy button copies come from it together.
     const auto shown = session ? session->CodeDisplaySnapshot() : P2P::CodeDisplay{};
     if (shown.HasCode()) {
+        const auto code = QString::fromStdString(shown.code);
+        const bool fresh = code != shown_code;
         code_label->setText(FormatCode(shown.code));
-        shown_code = QString::fromStdString(shown.code);
+        shown_code = code;
         copy_button->setEnabled(true);
+        if (fresh && session) {
+            session->Timeline()->Mark("code_shown", "ui"); // R636: a new code is on screen
+        }
         if (shown.remaining_seconds) {
             countdown_label->setText(tr("New code in %1 s").arg(*shown.remaining_seconds));
         }
@@ -304,6 +311,10 @@ P2P::SessionOptions P2PRoomWindow::Options() {
     // Defaults: the public BitTorrent bootstrap routers, a local port chosen by the OS.
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
+    // R636 product-clock step marks: a step name and elapsed ms only.
+    options.on_mark = [](std::string_view step, std::uint64_t ms, std::string_view source) {
+        LOG_INFO(Network, "P2P mark step={} ms={} src={}", step, ms, source);
+    };
     return options;
 }
 
@@ -327,9 +338,8 @@ void P2PRoomWindow::StartHost() {
                 QCoreApplication::instance(), [self, gen, c, f] { if (self && self->generation == gen) self->OnDone(c, f); },
                 Qt::QueuedConnection);
         });
-    if (session->Code().empty()) {
-        return; // OnDone reports the failure
-    }
+    // The code arrives through the snapshot (Refreshing until the secure room's first acknowledged code); a
+    // failed start is reported by OnDone.
     ShowCode(true); // shows the session's code snapshot and follows it
     status->setText(tr("Tell the other player this code."));
     SetBusy(true);
@@ -397,7 +407,10 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
     status->setText(tr("Direct path verified. Joining the room..."));
 
     const auto nick = nickname->text().toStdString();
-    const auto c = *connection;
+    // The room password is the session's own (the adapter's R636 exporter): never typed, shown or logged. Eden
+    // passes it to Create and Join below and wipes its copies once they are handed over.
+    auto c = *connection;
+    connection->WipeRoomPassword();
     if (c.role == P2P::Role::Host) {
         if (auto room = Network::GetRoom().lock()) {
             // R576 event hand-off: answer the peer's late PROBEs on the punched port. The responder ends on its
@@ -412,12 +425,13 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
                 NetworkMessage::ErrorManager::ShowError(
                     NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);
                 LOG_ERROR(Network, "P2P: could not create the room on the punched port");
+                c.WipeRoomPassword();
                 return;
             }
         }
     }
     // Join off the GUI thread: the ENet connect blocks for up to several seconds.
-    (void)QtConcurrent::run([c, nick] {
+    (void)QtConcurrent::run([c, nick]() mutable {
         auto member = Network::GetRoomMember().lock();
         if (!member) {
             return;
@@ -425,16 +439,33 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
         if (c.role == P2P::Role::Host) {
             member->Join(nick, "127.0.0.1", c.local_port, 0, Network::NoPreferredIP,
                          c.room_password);
-            return;
+        } else {
+            // From the punched port to the peer's punched endpoint. ENet retransmits its connect for several
+            // seconds, which covers the moment the host takes to bind its room.
+            const auto ip = DottedIp(c.peer.ip);
+            if (c.responder) {
+                member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+            }
+            member->Join(nick, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
+                         c.room_password);
         }
-        // From the punched port to the peer's punched endpoint. ENet retransmits its connect for several
-        // seconds, which covers the moment the host takes to bind its room.
-        const auto ip = DottedIp(c.peer.ip);
-        if (c.responder) {
-            member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
+        c.WipeRoomPassword();
+        // R636: the room admitted both players (timing mark only; the room UI follows its own signals).
+        if (c.timeline) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (std::chrono::steady_clock::now() < until && member->IsConnected()) {
+                const auto state = member->GetState();
+                if ((state == Network::RoomMember::State::Joined ||
+                     state == Network::RoomMember::State::Moderator) &&
+                    member->GetMemberCount() == 2) {
+                    c.timeline->MarkOnce("room_admitted", "room");
+                    P2P::SetGameplayTimeline(c.timeline);
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
         }
-        member->Join(nick, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
-                     c.room_password);
     });
+    c.WipeRoomPassword();
     close();
 }

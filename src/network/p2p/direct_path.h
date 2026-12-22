@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -26,12 +27,20 @@
 
 namespace Network::P2P {
 
+class RoomV3Replay;
+
 class DirectPathResponder {
 public:
     static constexpr std::uint64_t DefaultLifetimeMs = 10'000;
     static constexpr std::uint32_t DefaultMaxReplies = 20;
 
     DirectPathResponder(const FrozenHandshake& frozen, const Endpoint& peer,
+                        std::uint64_t lifetime_ms = DefaultLifetimeMs,
+                        std::uint32_t max_replies = DefaultMaxReplies);
+    /// R635 secure room (host): every EDP2/EDP3 datagram is consumed; a 136-byte datagram from the verified peer
+    /// goes to the adapter's replay, which answers only the exact retransmitted confirmation. Retirement or expiry
+    /// stops the adapter handle on the service thread.
+    DirectPathResponder(std::shared_ptr<RoomV3Replay> replay, const Endpoint& peer,
                         std::uint64_t lifetime_ms = DefaultLifetimeMs,
                         std::uint32_t max_replies = DefaultMaxReplies);
     ~DirectPathResponder();
@@ -72,6 +81,8 @@ private:
     bool CheckActive() noexcept;
 
     FrozenHandshake frozen; ///< Read and wiped on the service thread only (or in the destructor).
+    std::shared_ptr<RoomV3Replay> v3;              ///< Secure room only; stopped like `frozen` is wiped.
+    std::array<std::uint8_t, 136> v3_reply{};      ///< The reply handed to the socket (service thread).
     Endpoint peer;
     std::chrono::steady_clock::time_point expires;
     std::uint32_t max_replies;

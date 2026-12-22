@@ -180,7 +180,7 @@
     <string name="multiplayer_create_room">Create</string>
     <string name="multiplayer_p2p">Direct connection (P2P)</string>
     <string name="multiplayer_p2p_explain">Play with one other person without a room server. One player creates a room and tells the other the eight-digit code; the other joins with it.</string>
-    <string name="multiplayer_p2p_privacy">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The code expires after 15 minutes. There is no relay: if both networks use symmetric NAT, a direct connection is not possible.</string>
+    <string name="multiplayer_p2p_privacy">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The room code changes every 30 seconds; the previous code still works for 15 seconds after it changes, and the room admits one player. There is no relay: if both networks use symmetric NAT, a direct connection is not possible.</string>
     <string name="multiplayer_p2p_slow_backend">This build lacks the mainline DHT backend. Rooms use the older, slower DHT node and can take much longer to connect.</string>
     <string name="multiplayer_p2p_create">Create room</string>
     <string name="multiplayer_p2p_join">Join</string>

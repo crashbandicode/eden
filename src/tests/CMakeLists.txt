@@ -36,7 +36,7 @@ target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain
 add_test(NAME tests COMMAND tests)
 
 # Decentralized rooms: fast, offline, no Eden core needed.
-add_executable(network-p2p-tests network/p2p.cpp)
+add_executable(network-p2p-tests network/p2p.cpp network/p2p_room_v3.cpp)
 target_link_libraries(network-p2p-tests PRIVATE network_p2p Catch2::Catch2WithMain)
 add_test(NAME network-p2p-tests COMMAND network-p2p-tests)
 # Room admission (direct-room nicknames) on 127.0.0.1: the room module and ENet only.

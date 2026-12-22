@@ -163,8 +163,7 @@ class P2PRoomDialog(private val context: Context) {
         val username = StringSetting.WEB_USERNAME.getString()
         createButton.setOnClickListener {
             if (!checkReady(username)) return@setOnClickListener
-            val code = NetPlayManager.netPlayP2PCreate(username)
-            if (code.isEmpty()) {
+            if (!NetPlayManager.netPlayP2PCreate(username)) {
                 showStatus(context.getString(R.string.multiplayer_p2p_busy))
                 return@setOnClickListener
             }
@@ -245,6 +244,7 @@ class P2PRoomDialog(private val context: Context) {
         val seconds = parts.getOrNull(1)?.toIntOrNull() ?: 0
         val code = parts.getOrNull(2).orEmpty()
         if (state == 2 && code.length == 8 && code.all { it in '0'..'9' }) {
+            val fresh = code != roomCode
             roomCode = code
             codeView.textSize = 28f
             codeView.text = code.substring(0, 4) + " " + code.substring(4)
@@ -255,6 +255,7 @@ class P2PRoomDialog(private val context: Context) {
             } else {
                 countdownView.visibility = View.GONE
             }
+            if (fresh) NetPlayManager.netPlayP2PMarkCodeShown() // R636: a new code is on screen
             return
         }
         roomCode = ""

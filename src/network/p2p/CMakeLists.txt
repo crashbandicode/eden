@@ -27,6 +27,8 @@ add_library(network_p2p STATIC
     punch.h
     room_code.cpp
     room_code.h
+    room_v3.cpp
+    room_v3.h
     session.cpp
     session.h
     sha1.cpp
@@ -60,7 +62,8 @@ endif()
 
 # Mainline DHT backend (Ruling 572; the default backend since R582): the Rust adapter, prebuilt offline from the
 # pinned bundle as one static library per target, plus its C header. Give either
-#   EDEN_P2P_MAINLINE_ROOT  a directory laid out as <root>/include/eden_dht.h and <root>/<rust target>/<library>
+#   EDEN_P2P_MAINLINE_ROOT  a directory laid out as <root>/include/eden_dht.h (+ eden_room_v3.h) and
+#                           <root>/<rust target>/<library>
 #                           (the Rust target follows from the CMake target, e.g. ANDROID_ABI), or
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
@@ -69,6 +72,7 @@ endif()
 # silently fell back to it would look normal. EDEN_P2P_ALLOW_JECH_ONLY=ON builds without it on purpose; the
 # P2P dialog then says so.
 option(EDEN_P2P_ALLOW_JECH_ONLY "Build P2P rooms without the mainline DHT adapter (slow jech node only)" OFF)
+option(EDEN_P2P_ALLOW_LEGACY_ROOM "Allow an adapter without eden_room_v3.h (legacy EDP2 rooms, baselines only)" OFF)
 set(EDEN_P2P_MAINLINE_ROOT "" CACHE PATH "Adapter staging directory: include/eden_dht.h and <rust target>/<library>")
 set(EDEN_P2P_MAINLINE_LIB "" CACHE FILEPATH "Prebuilt eden-mainline-adapter static library (release)")
 set(EDEN_P2P_MAINLINE_LIB_DEBUG "" CACHE FILEPATH "Optional Debug build of the adapter library")
@@ -152,6 +156,27 @@ if (_p2p_lib OR _p2p_inc)
     target_compile_definitions(network_p2p PRIVATE EDEN_P2P_MAINLINE)
     target_link_libraries(network_p2p PRIVATE eden_mainline_adapter)
     message(STATUS "P2P: mainline DHT backend (default) from ${_p2p_lib}")
+    # R635 secure room: an adapter from r628/room-code-hardening on ships eden_room_v3.h next to eden_dht.h, and
+    # every product build needs it (no fallback to the old protocol at run time). An older adapter builds only with
+    # EDEN_P2P_ALLOW_LEGACY_ROOM=ON, for comparison baselines.
+    if (EXISTS "${_p2p_inc}/eden_room_v3.h")
+        target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_V3)
+        message(STATUS "P2P: secure room (eden_room_v3, EDP3 revision 3)")
+        # R636 pin (d2c1a7e6) or later: step marks and the room-password exporter are required.
+        file(READ "${_p2p_inc}/eden_room_v3.h" _p2p_v3_header)
+        string(FIND "${_p2p_v3_header}" "eden_room_v3_room_password" _p2p_v3_password)
+        string(FIND "${_p2p_v3_header}" "eden_room_v3_next_mark" _p2p_v3_marks)
+        if (_p2p_v3_password EQUAL -1 OR _p2p_v3_marks EQUAL -1)
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R636 (no next_mark or room-password "
+                                "exporter). Stage the r628/room-code-hardening d2c1a7e6 adapter or later.")
+        endif()
+    elseif (EDEN_P2P_ALLOW_LEGACY_ROOM)
+        message(WARNING "P2P: the adapter has no eden_room_v3.h; built with the legacy EDP2 room protocol "
+                        "(EDEN_P2P_ALLOW_LEGACY_ROOM=ON). It cannot connect to a secure room.")
+    else()
+        message(FATAL_ERROR "P2P: '${_p2p_inc}' has no eden_room_v3.h. Stage an adapter from r628/room-code-hardening "
+                            "or later, or configure with -DEDEN_P2P_ALLOW_LEGACY_ROOM=ON for a legacy baseline.")
+    endif()
 elseif (EDEN_P2P_ALLOW_JECH_ONLY)
     message(WARNING "P2P: built WITHOUT the mainline DHT adapter (EDEN_P2P_ALLOW_JECH_ONLY=ON). Rooms use the slow "
                     "jech node and the P2P dialog says so.")

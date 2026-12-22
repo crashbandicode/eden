@@ -1152,12 +1152,12 @@ TEST_CASE("P2P V2 a replayed PROBE is not proof of a return path", "[network][p2
     for (int i = 0; i < 30; ++i) {
         replies += static_cast<int>(m.OnDatagram(HintEp(200), probe, 30'000 + i).size());
     }
-    REQUIRE(replies == static_cast<int>(cfg.replies_per_source_per_s));
+    REQUIRE(replies == static_cast<int>(cfg.replies_per_source_per_s) - 1);
     replies = 0;
     for (int i = 0; i < 200; ++i) {
         replies += static_cast<int>(m.OnDatagram(HintEp(300 + i), probe, 40'000).size());
     }
-    REQUIRE(replies == static_cast<int>(cfg.replies_per_s));
+    REQUIRE(replies == static_cast<int>(cfg.replies_per_s) - 1);
     // An unverified event guest answers a PROBE with its own PROBE: those are bounded the same way.
     Handshake gh{keys, Role::Guest, NatClass::Unknown, MakeNonce(4)};
     PunchConfig gcfg = cfg;
@@ -1170,11 +1170,59 @@ TEST_CASE("P2P V2 a replayed PROBE is not proof of a return path", "[network][p2
         const auto out = gm.OnDatagram(HintEp(300 + i), host_probe, 50'000);
         replies += static_cast<int>(out.size());
     }
-    REQUIRE(replies == static_cast<int>(cfg.replies_per_s));
+    REQUIRE(replies == static_cast<int>(cfg.replies_per_s) - 1);
     // Nothing above handed off: completion needs an ACK echoing our current nonce.
     REQUIRE(m.GetState() == PunchMachine::State::Punching);
     REQUIRE(gm.GetState() == PunchMachine::State::Punching);
     REQUIRE(m.GetV2Stats().replies_dropped > 0);
+}
+
+TEST_CASE("P2P V2 reserves the completing reply and rejects a late ACK", "[network][p2p]") {
+    const RoomKeys keys{};
+    Handshake guest{keys, Role::Guest, NatClass::Unknown, MakeNonce(1)};
+    Handshake host{keys, Role::Host, NatClass::Unknown, MakeNonce(2)};
+    auto cfg = V2Config();
+    cfg.handoff_on_complete = true;
+    PunchMachine m{guest, cfg};
+    m.SetRoomDeadline(5000);
+    const auto opening = host.MakeProbe();
+    const auto ack = host.OnDatagram(guest.MakeProbe());
+    REQUIRE(ack.reply.has_value());
+    SECTION("reserve a slot across both caps") {
+        for (int i = 0; i < 100; ++i) {
+            (void)m.OnDatagram(HintEp(1 + i / 10), opening, 1);
+        }
+        REQUIRE(m.GetV2Stats().replies == cfg.replies_per_s - 1);
+        REQUIRE(!guest.Complete());
+        const auto out = m.OnDatagram(HintEp(1), *ack.reply, 2);
+        REQUIRE(out.size() == 1);
+        REQUIRE(m.GetV2Stats().replies == cfg.replies_per_s);
+        REQUIRE(m.GetState() == PunchMachine::State::Connected);
+        REQUIRE(host.OnDatagram(out[0].data).authentic);
+        REQUIRE(host.Complete());
+    }
+    SECTION("deadline between poll and tick") {
+        REQUIRE(m.OnDatagram(HintEp(1), *ack.reply, 5000).empty());
+        REQUIRE(m.GetState() == PunchMachine::State::TimedOut);
+        REQUIRE(!guest.Complete());
+    }
+}
+
+TEST_CASE("P2P V2 replay cannot renew priority by filling history", "[network][p2p]") {
+    const RoomKeys keys{};
+    Handshake host{keys, Role::Host, NatClass::Unknown, MakeNonce(1)};
+    Handshake guest{keys, Role::Guest, NatClass::Unknown, MakeNonce(2)};
+    auto cfg = V2Config();
+    cfg.v2_seen_max = 2;
+    PunchMachine m{host, cfg};
+    const auto probe = guest.MakeProbe();
+    for (int i = 1; i <= 3; ++i) {
+        (void)m.OnDatagram(HintEp(i), probe, 0);
+    }
+    (void)m.Tick(cfg.verified_window_ms);
+    REQUIRE(m.OnDatagram(HintEp(1), probe, cfg.verified_window_ms + 1).size() == 1);
+    REQUIRE(m.Tick(cfg.verified_window_ms + 2).empty());
+    REQUIRE(!host.Complete());
 }
 
 TEST_CASE("P2P V2 the room deadline alone ends punching", "[network][p2p]") {

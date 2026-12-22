@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <set>
 #include <span>
@@ -87,6 +88,8 @@ private:
 
     eden_dht_handle* handle = nullptr;
     bool lan = false;
+    bool offline_loopback = false;
+    std::map<Id20, std::deque<std::uint64_t>> report_order;
     std::uint16_t local_port = 0;
     std::uint64_t next_generation = 1;
     std::map<Id20, std::uint64_t> generations; ///< One generation per id, shared by its lookup and announce.

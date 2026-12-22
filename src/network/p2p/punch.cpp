@@ -299,8 +299,10 @@ bool PunchMachine::AllowReply(const Endpoint& to, std::uint64_t now_ms) {
     std::erase_if(reply_log, [&](const auto& entry) { return entry.second + 1000 <= now_ms; });
     const auto from_source = std::count_if(reply_log.begin(), reply_log.end(),
                                            [&](const auto& entry) { return entry.first == to; });
-    if (reply_log.size() >= config.replies_per_s ||
-        static_cast<std::size_t>(from_source) >= config.replies_per_source_per_s) {
+    // The first verified ACK needs one reply even when PROBEs saturate both buckets.
+    const std::size_t reserve = handshake.Complete() ? 0 : 1;
+    if (reply_log.size() + reserve >= config.replies_per_s ||
+        static_cast<std::size_t>(from_source) + reserve >= config.replies_per_source_per_s) {
         ++v2_stats.replies_dropped;
         return false;
     }
@@ -471,6 +473,10 @@ std::vector<Outgoing> PunchMachine::OnDatagramV2(const Endpoint& from, std::span
     if (state == State::TimedOut || state == State::Connected || !InScope(from)) {
         return out;
     }
+    if (now_ms >= room_deadline_ms) {
+        state = State::TimedOut;
+        return out;
+    }
     auto outcome = handshake.OnDatagram(data);
     if (!outcome.authentic) {
         return out;
@@ -484,10 +490,10 @@ std::vector<Outgoing> PunchMachine::OnDatagramV2(const Endpoint& from, std::span
             const bool known = std::any_of(seen.begin(), seen.end(), [&](const Seen& s) {
                 return s.ep == from && s.nonce == outcome.sender_nonce;
             });
-            if (!known) {
-                if (seen.size() >= config.v2_seen_max) {
-                    seen.erase(seen.begin());
-                }
+            // Never let churn evict replay history and buy another ten-second slot.
+            // At capacity, keep answering under the reply budget. A fresh ACK
+            // that echoes our nonce still completes immediately.
+            if (!known && seen.size() < config.v2_seen_max) {
                 seen.push_back(Seen{from, outcome.sender_nonce});
                 grant = true;
             }

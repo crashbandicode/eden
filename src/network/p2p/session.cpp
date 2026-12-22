@@ -278,7 +278,11 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     }
     const std::uint16_t local_port = dht.LocalPort();
     // B0: one report makes a candidate (a hint only; the handshake still gates the hand-off).
-    dht.SetMinReporters(b0 ? 1 : options.min_value_reporters);
+    // Rolling back to the old puncher must also restore its reporter floor.
+    // It lacks V2's first-send and retry budgets for single-source hints.
+    const auto reporter_floor = options.punch.v2 ? options.min_value_reporters
+                                                 : std::max<std::size_t>(2, options.min_value_reporters);
+    dht.SetMinReporters(b0 ? 1 : reporter_floor);
 
     // The handshake starts with an unknown NAT class; the class is filled in once it settles.
     Handshake handshake{keys, role, NatClass::Unknown, nonce};

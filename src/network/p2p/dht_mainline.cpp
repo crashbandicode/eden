@@ -95,6 +95,7 @@ bool MainlineDht::Open(std::uint16_t port, bool allow_loopback, std::string& err
     config.bind = ToAbi(Endpoint{allow_loopback ? 0x7F000001u : 0u, port});
     // Loopback seeds and peers exist only in offline tests, which run in LAN mode.
     config.lan = (lan || allow_loopback) ? 1 : 0;
+    offline_loopback = allow_loopback;
     const std::uint32_t rc = eden_dht_start(&config, nullptr, 0, &handle);
     if (rc != EDEN_DHT_OK || handle == nullptr) {
         handle = nullptr;
@@ -139,6 +140,7 @@ void MainlineDht::Close() {
     generations.clear();
     found.clear();
     reports.clear();
+    report_order.clear();
     delivered.clear();
     contacts = 0;
 }
@@ -360,14 +362,27 @@ bool MainlineDht::HandleEvent(const eden_dht_event& event, std::span<const Endpo
 void MainlineDht::OnPeers(const Id20& target, const Endpoint& reporter, std::span<const Endpoint> values) {
     auto& by_value = reports[target];
     auto& done = delivered[target];
+    auto& order = report_order[target];
     for (const auto& ep : values) {
-        if (!ep.IsValid()) {
+        // Even masked LAN words arrive under the issuer-observed public address.
+        const auto scope = ScopeOf(ep.ip);
+        if (!ep.IsValid() || !(scope == AddressScope::PublicUnicast ||
+                               (offline_loopback && scope == AddressScope::Loopback))) {
             continue;
         }
-        // Same rule as the jech node: a value counts once enough distinct reporter IPs returned it (spam
-        // filter, Session::min_value_reporters). Bounded memory against made-up values.
-        if (!by_value.contains(Key(ep)) && by_value.size() >= MaxValuesPerId) {
-            continue;
+        const auto key = Key(ep);
+        if (!by_value.contains(key)) {
+            // The cap bounds storage. It must not freeze admission for this room.
+            if (order.size() >= MaxValuesPerId) {
+                const auto oldest = order.front();
+                order.pop_front();
+                by_value.erase(oldest);
+                done.erase(oldest);
+                if (auto it = found.find(target); it != found.end()) {
+                    std::erase_if(it->second, [oldest](const PeerHint& h) { return Key(h.ep) == oldest; });
+                }
+            }
+            order.push_back(key);
         }
         auto& reporters = by_value[Key(ep)];
         if (reporters.size() < MaxReportersPerValue) {

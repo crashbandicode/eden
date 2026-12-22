@@ -9,6 +9,7 @@ import android.content.Context
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.text.InputFilter
 import android.text.InputType
 import android.text.Spanned
@@ -50,7 +51,7 @@ class P2PRoomDialog(private val context: Context) {
             dstart: Int,
             dend: Int
         ): CharSequence? {
-            val digits = source.subSequence(start, end).filter { it.isDigit() }
+            val digits = source.subSequence(start, end).filter { it in '0'..'9' }
             return if (digits.length == end - start) null else digits
         }
     }
@@ -68,7 +69,8 @@ class P2PRoomDialog(private val context: Context) {
         codeView = TextView(context).apply {
             textSize = 28f
             setTypeface(typeface, Typeface.BOLD)
-            setTextIsSelectable(true)
+            // Route copying through the button so the clip is always marked sensitive.
+            setTextIsSelectable(false)
         }
         copyButton = Button(context).apply {
             setText(R.string.multiplayer_p2p_copy)
@@ -112,6 +114,9 @@ class P2PRoomDialog(private val context: Context) {
             .create()
         dialog.setOnDismissListener {
             handler.removeCallbacksAndMessages(null)
+            roomCode = ""
+            codeView.text = ""
+            codeInput.text.clear()
             // Leaves a connected room alone; stops a search that is still running.
             if (NetPlayManager.netPlayP2PState() == 1) {
                 NetPlayManager.netPlayP2PCancel()
@@ -137,16 +142,22 @@ class P2PRoomDialog(private val context: Context) {
         copyButton.setOnClickListener {
             // Digits only; the code is never logged.
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(
-                ClipData.newPlainText(context.getString(R.string.multiplayer_p2p_clip_label), roomCode)
+            if (roomCode.length != 8) return@setOnClickListener
+            val clip = ClipData.newPlainText(
+                context.getString(R.string.multiplayer_p2p_clip_label),
+                roomCode
             )
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+            clipboard.setPrimaryClip(clip)
             copyButton.setText(R.string.multiplayer_p2p_copied)
             handler.postDelayed({ copyButton.setText(R.string.multiplayer_p2p_copy) }, 1500)
         }
         joinButton.setOnClickListener {
             if (!checkReady(username)) return@setOnClickListener
-            val code = codeInput.text.toString().filter { it.isDigit() }
-            if (code.length != 8) {
+            val code = codeInput.text.toString()
+            if (code.length != 8 || code.any { it !in '0'..'9' }) {
                 status.setText(R.string.multiplayer_p2p_invalid_code)
                 return@setOnClickListener
             }
@@ -185,6 +196,7 @@ class P2PRoomDialog(private val context: Context) {
                 else -> {
                     // The attempt ended: its code is no longer valid.
                     codeRow.visibility = View.GONE
+                    codeView.text = ""
                     roomCode = ""
                     setBusy(false)
                 }

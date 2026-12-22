@@ -196,11 +196,10 @@ many nodes omit peers with the requester's IP, and the public path would need ha
 
 Values are the compact 6-byte `ip(4) || port(2)` entries of get_peers replies, in network order.
 
-1. **Reporter filter.** Some DHT nodes answer every get_peers with invented values. A value is
-   accepted only once DHT nodes at 2 distinct IP addresses have reported it for that id. Several
-   nodes on one IP count once. There is no exception: a peer behind our own NAT is found by local
-   discovery (section 4.4). Under discussion: one run accepted a spam value from 2 colluding IPs,
-   so the rule may become distinct /16s.
+1. **Reporter policy.** One report provides an unverified hint. A second independent
+   reporter IP raises its scheduling priority. Neither establishes identity or permits
+   hand-off. Mainline retains up to 256 in-scope values per target in insertion order.
+   A new value replaces the oldest at capacity. The session's probe credits remain shared.
 2. **Scope filter for public entries** (punchable and symmetric ids). Only public unicast addresses
    are accepted (section 7.1). Loopback is allowed only in offline tests.
 3. **LAN words.** For each word *w*, take the port of any accepted entry on `peer LAN word id w`
@@ -317,18 +316,19 @@ answered nor adopted.
 
 ### 7.2 Candidates and timers
 
-- A candidate comes from an accepted DHT entry (section 4.3), from the decoded LAN endpoint, or from
-  the source of any authentic handshake datagram. The last case covers a symmetric NAT on the other
-  side choosing a new port towards us. At most 8 candidates are kept. When the list is full, a hint
-  (DHT entry or LAN endpoint) is dropped, but a source proven by an authentic datagram replaces the
-  oldest hint (or, if all are proven, the oldest proven source).
-- With the first candidate, the state becomes **Punching**. Every 100 ms, send the current PROBE to
-  every candidate.
-- **Deadline**: the later of two times: 30 s after the newest candidate was added, and (guest only)
-  the end of its find window (section 7.3). The second case covers a first path that cannot work,
-  such as the peer's public mapping behind our own NAT without hairpinning, so it doesn't end the
-  session before a later path arrives. **Hard cap**: 120 s after the first candidate. Reaching the
-  deadline or the cap means TimedOut, shown as "could not connect through the firewalls".
+- V2 keeps at most 64 pending hints and 8 active hints. On overload an unprobed
+  eviction can be offered again. Up to three corroborated hints may precede a
+  waiting single report. First sends have eight credits and refill two per second.
+  Retries have sixteen credits and refill one per second. A hint may retry at
+  one and three seconds and expires five seconds after its first send.
+- A MAC-valid PROBE can earn one ten-second probing window per source and nonce.
+  Up to four sources receive probes every 100 ms. At 256 remembered pairs new
+  PROBEs still receive budgeted replies without granting fresh priority. An ACK
+  echoing our current nonce is required for hand-off.
+- During punching the rolling one-second reply ceilings are 10 per endpoint and
+  40 in total. One slot under each ceiling is reserved for the completing ACK.
+  Discovery continues until authentication, cancellation, transport failure or
+  the absolute room deadline (section 7.3). Hints never reset that deadline.
 - On completion, record the peer endpoint (the source of the completing datagram), send the final
   ACK, and hand off at once (**event hand-off**, the default since R576). The state is Connected.
   The room socket then carries a bounded responder that answers only a MAC-valid PROBE from the
@@ -349,14 +349,13 @@ answered nor adopted.
 
 ### 7.3 Waiting limits
 
-- The host waits up to 15 min for a candidate ("code expired").
+- The host waits up to 15 min for the handshake ("code expired").
 - The guest waits up to 90 s ("no room with this code").
 
 ### 7.4 Both symmetric
 
-If our class is EndpointDependent and an entry appears on the peer's **symmetric** id, a direct path is
-hopeless, because no relay exists. Wait 10 s (the symmetric grace) for another path, such as a
-punchable entry or the LAN words. If none arrives, fail with "both networks use symmetric NAT".
+V2 records symmetric reports as telemetry and continues to try eligible paths.
+An unverified symmetric entry cannot end discovery early.
 
 ## 8. Hand-off to the room transport
 

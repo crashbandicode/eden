@@ -13,6 +13,11 @@
 #include <bcrypt.h>
 #elif defined(__APPLE__)
 #include <stdlib.h>
+#elif defined(__ANDROID__) && __ANDROID_API__ < 28
+// Bionic declares getrandom() only from API 28 (the chromeOS flavor targets API 24).
+// arc4random_buf is available at every API level and is a kernel-seeded ChaCha20 CSPRNG.
+#include <stdlib.h>
+#define EDEN_P2P_OS_RANDOM_ARC4 1
 #else
 #include <cerrno>
 #include <sys/random.h>
@@ -24,7 +29,7 @@ bool OsRandomBytes(void* buffer, std::size_t size) {
 #ifdef _WIN32
     return BCryptGenRandom(nullptr, static_cast<PUCHAR>(buffer), static_cast<ULONG>(size),
                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(EDEN_P2P_OS_RANDOM_ARC4)
     arc4random_buf(buffer, size);
     return true;
 #else

@@ -6,7 +6,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -270,12 +272,41 @@ TEST_CASE("P2P bootstrap names resolve off the loop", "[network][p2p]") {
 
 TEST_CASE("P2P DHT backend selection", "[network][p2p]") {
     std::string chosen;
+    const std::string_view fallback = MainlineDhtAvailable() ? "mainline" : "jech";
+    // jech only on explicit request
     REQUIRE(MakeDhtBackend("jech", chosen) != nullptr);
     REQUIRE(chosen == "jech");
+    // the default and unknown names: mainline whenever it is built in
+    REQUIRE(SessionOptions{}.dht_backend.empty());
+    REQUIRE(MakeDhtBackend("", chosen) != nullptr);
+    REQUIRE(chosen == fallback);
     REQUIRE(MakeDhtBackend("unknown", chosen) != nullptr);
-    REQUIRE(chosen == "jech");
-    REQUIRE(MakeDhtBackend("mainline", chosen) != nullptr);
-    REQUIRE(chosen == (MainlineDhtAvailable() ? "mainline" : "jech"));
+    REQUIRE(chosen == fallback);
+    // an explicit mainline request never turns into jech
+    if (MainlineDhtAvailable()) {
+        REQUIRE(MakeDhtBackend("mainline", chosen) != nullptr);
+        REQUIRE(chosen == "mainline");
+    } else {
+        REQUIRE(MakeDhtBackend("mainline", chosen) == nullptr);
+        REQUIRE(chosen.empty());
+        REQUIRE(ResolveDhtBackend("mainline").empty());
+    }
+}
+
+TEST_CASE("P2P an unavailable explicit backend fails instead of switching", "[network][p2p]") {
+    if (MainlineDhtAvailable()) {
+        SUCCEED("mainline is built in; the failure path is covered by builds without it");
+        return;
+    }
+    SessionOptions options;
+    options.dht_backend = "mainline";
+    options.allow_loopback = true;
+    std::promise<Failure> done;
+    auto session = Session::Host(options, nullptr,
+                                 [&](std::optional<Connection>, Failure f) { done.set_value(f); });
+    auto result = done.get_future();
+    REQUIRE(result.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+    REQUIRE(result.get() == Failure::BackendUnavailable);
 }
 
 TEST_CASE("P2P host waits again after an unverified hint expires", "[network][p2p]") {

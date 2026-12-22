@@ -24,6 +24,7 @@
 
 #include "common/logging.h"
 #include "core/internal_network/network_interface.h"
+#include "network/p2p/dht_backend.h"
 #include "qt_common/config/uisettings.h"
 #include "yuzu/multiplayer/message.h"
 #include "yuzu/multiplayer/p2p_room.h"
@@ -37,6 +38,12 @@ namespace {
 
 QString FormatCode(const std::string& code) {
     return QString::fromStdString(code.substr(0, 4) + " " + code.substr(4));
+}
+
+/// The DHT backend a session with these options uses, for the log ("unavailable" when it is not built in).
+std::string_view BackendLabel(const P2P::SessionOptions& options) {
+    const auto name = P2P::ResolveDhtBackend(options.dht_backend);
+    return name.empty() ? std::string_view{"unavailable"} : name;
 }
 
 std::string DottedIp(std::uint32_t ip) {
@@ -123,6 +130,16 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
         this);
     privacy->setWordWrap(true);
     layout->addWidget(privacy);
+
+    // Only builds configured with EDEN_P2P_ALLOW_JECH_ONLY=ON lack mainline; say so instead of hiding it.
+    if (!P2P::MainlineDhtAvailable()) {
+        auto* fallback = new QLabel(
+            tr("<small><b>This build lacks the mainline DHT backend.</b> Rooms use the older, slower "
+               "DHT node and can take much longer to connect.</small>"),
+            this);
+        fallback->setWordWrap(true);
+        layout->addWidget(fallback);
+    }
 
     cancel_button = new QPushButton(tr("Cancel"), this);
     cancel_button->setEnabled(false);
@@ -257,8 +274,10 @@ void P2PRoomWindow::StartHost() {
     }
     QPointer<P2PRoomWindow> self{this};
     const auto gen = ++generation;
+    const auto options = Options();
+    LOG_INFO(Network, "P2P: creating a room backend={}", BackendLabel(options));
     session = P2P::Session::Host(
-        Options(),
+        options,
         [self, gen](const P2P::Progress& p) {
             QMetaObject::invokeMethod(
                 QCoreApplication::instance(), [self, gen, p] { if (self && self->generation == gen) self->OnProgress(p); },
@@ -276,7 +295,6 @@ void P2PRoomWindow::StartHost() {
     ShowCode(true);
     status->setText(tr("Tell the other player this code."));
     SetBusy(true);
-    LOG_INFO(Network, "P2P: creating a room");
 }
 
 void P2PRoomWindow::StartJoin() {
@@ -292,8 +310,10 @@ void P2PRoomWindow::StartJoin() {
     }
     QPointer<P2PRoomWindow> self{this};
     const auto gen = ++generation;
+    const auto options = Options();
+    LOG_INFO(Network, "P2P: joining a room backend={}", BackendLabel(options));
     session = P2P::Session::Join(
-        code_input->text().toStdString(), Options(),
+        code_input->text().toStdString(), options,
         [self, gen](const P2P::Progress& p) {
             QMetaObject::invokeMethod(
                 QCoreApplication::instance(), [self, gen, p] { if (self && self->generation == gen) self->OnProgress(p); },
@@ -305,7 +325,6 @@ void P2PRoomWindow::StartJoin() {
                 Qt::QueuedConnection);
         });
     SetBusy(true);
-    LOG_INFO(Network, "P2P: joining a room");
 }
 
 void P2PRoomWindow::OnProgress(const P2P::Progress& p) {

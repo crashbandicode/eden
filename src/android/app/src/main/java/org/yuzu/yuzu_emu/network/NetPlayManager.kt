@@ -58,6 +58,8 @@ object NetPlayManager {
     /** 0 idle, 1 running, 2 connected (in the room), 3 failed. */
     external fun netPlayP2PState(): Int
     external fun netPlayP2PCancel()
+    /** False only in builds configured with EDEN_P2P_ALLOW_JECH_ONLY=ON (the slower fallback DHT node). */
+    external fun netPlayP2PMainlineAvailable(): Boolean
 
     data class RoomInfo(
         val name: String,

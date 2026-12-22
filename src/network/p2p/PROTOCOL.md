@@ -126,6 +126,12 @@ that the other side is also symmetric (section 7.4).
 
 ### 4.1 Node
 
+- Implementation: the Rust mainline adapter (bundle 05, C ABI `eden_dht.h`) is the default on every platform.
+  Each build links it as a prebuilt static library for its target (`EDEN_P2P_MAINLINE_ROOT/<rust target>/`), and
+  configuring without it fails. The older jech node runs only on explicit request (`EDEN_P2P_DHT=jech`) or in a
+  build configured with `EDEN_P2P_ALLOW_JECH_ONLY=ON`, whose dialog says that it lacks mainline. Asking for
+  `mainline` in such a build fails with `BackendUnavailable` instead of switching. The UI logs
+  `P2P: creating a room backend=<name>` (or `joining`) for each attempt.
 - Standard BEP 5 mainline DHT, IPv4 only, over the one room socket bound to `0.0.0.0:<port>`.
   `<port>` is our role's LAN port (section 3.3). If that port is taken, the OS chooses one. Router
   tests fix it, and with the same-NAT path off the OS always chooses.

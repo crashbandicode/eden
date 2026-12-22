@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "common/logging.h"
+#include "network/p2p/dht_backend.h"
 #include "network/p2p/session.h"
 
 import common.android;
@@ -41,6 +42,12 @@ struct P2PContext {
 P2PContext& Context() {
     static P2PContext context;
     return context;
+}
+
+/// The DHT backend a session with these options uses, for the log ("unavailable" when it is not built in).
+std::string_view BackendLabel(const P2P::SessionOptions& options) {
+    const auto name = P2P::ResolveDhtBackend(options.dht_backend);
+    return name.empty() ? std::string_view{"unavailable"} : name;
 }
 
 // Cancelled sessions still being joined on a helper thread; a new attempt waits for zero, since only one DHT
@@ -216,6 +223,7 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
     const auto nickname = Common::Android::GetJString(env, username);
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
+    LOG_INFO(Network, "P2P: creating a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
     const auto gen = ++c.generation;
@@ -226,7 +234,6 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
         [gen, nickname](std::optional<P2P::Connection> conn, P2P::Failure f) {
             OnDone(gen, conn, f, nickname);
         });
-    LOG_INFO(Network, "P2P: creating a room");
     return Common::Android::ToJString(env, c.session->Code());
 }
 
@@ -242,6 +249,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     const auto nickname = Common::Android::GetJString(env, username);
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
+    LOG_INFO(Network, "P2P: joining a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
     const auto gen = ++c.generation;
@@ -250,8 +258,12 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
         [gen, nickname](std::optional<P2P::Connection> conn, P2P::Failure f) {
             OnDone(gen, conn, f, nickname);
         });
-    LOG_INFO(Network, "P2P: joining a room");
     return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PMainlineAvailable(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return P2P::MainlineDhtAvailable() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PStatus(

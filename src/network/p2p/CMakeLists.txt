@@ -58,23 +58,107 @@ if (WIN32)
     target_link_libraries(network_p2p PRIVATE ws2_32 bcrypt iphlpapi)
 endif()
 
-# Optional mainline DHT backend (Ruling 572): the Rust adapter, prebuilt offline from the pinned bundle as a
-# static library, plus its C header. Selected at run time with EDEN_P2P_DHT=mainline.
-set(EDEN_P2P_MAINLINE_LIB "" CACHE FILEPATH "Prebuilt eden-mainline-adapter static library")
+# Mainline DHT backend (Ruling 572; the default backend since R582): the Rust adapter, prebuilt offline from the
+# pinned bundle as one static library per target, plus its C header. Give either
+#   EDEN_P2P_MAINLINE_ROOT  a directory laid out as <root>/include/eden_dht.h and <root>/<rust target>/<library>
+#                           (the Rust target follows from the CMake target, e.g. ANDROID_ABI), or
+#   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
+# EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
+# release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
+# Without the adapter the configure step fails: the jech node is the slow path it replaced, and a build that
+# silently fell back to it would look normal. EDEN_P2P_ALLOW_JECH_ONLY=ON builds without it on purpose; the
+# P2P dialog then says so.
+option(EDEN_P2P_ALLOW_JECH_ONLY "Build P2P rooms without the mainline DHT adapter (slow jech node only)" OFF)
+set(EDEN_P2P_MAINLINE_ROOT "" CACHE PATH "Adapter staging directory: include/eden_dht.h and <rust target>/<library>")
+set(EDEN_P2P_MAINLINE_LIB "" CACHE FILEPATH "Prebuilt eden-mainline-adapter static library (release)")
+set(EDEN_P2P_MAINLINE_LIB_DEBUG "" CACHE FILEPATH "Optional Debug build of the adapter library")
 set(EDEN_P2P_MAINLINE_INCLUDE "" CACHE PATH "Directory holding eden_dht.h")
-if (EDEN_P2P_MAINLINE_LIB AND EDEN_P2P_MAINLINE_INCLUDE)
-    target_sources(network_p2p PRIVATE dht_mainline.cpp dht_mainline.h)
-    target_compile_definitions(network_p2p PRIVATE EDEN_P2P_MAINLINE)
-    target_include_directories(network_p2p PRIVATE ${EDEN_P2P_MAINLINE_INCLUDE})
-    target_link_libraries(network_p2p PRIVATE ${EDEN_P2P_MAINLINE_LIB})
+
+set(_p2p_rust_target "")
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _p2p_cpu)
+if (ANDROID)
+    if (ANDROID_ABI STREQUAL "arm64-v8a")
+        set(_p2p_rust_target aarch64-linux-android)
+    elseif (ANDROID_ABI STREQUAL "x86_64")
+        set(_p2p_rust_target x86_64-linux-android)
+    endif()
+elseif (WIN32 AND MSVC)
+    if (_p2p_cpu MATCHES "^(amd64|x86_64)$")
+        set(_p2p_rust_target x86_64-pc-windows-msvc)
+    elseif (_p2p_cpu MATCHES "^(arm64|aarch64)$")
+        set(_p2p_rust_target aarch64-pc-windows-msvc)
+    endif()
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if (_p2p_cpu MATCHES "^(amd64|x86_64)$")
+        set(_p2p_rust_target x86_64-unknown-linux-gnu)
+    elseif (_p2p_cpu MATCHES "^(arm64|aarch64)$")
+        set(_p2p_rust_target aarch64-unknown-linux-gnu)
+    endif()
+elseif (APPLE)
+    if (_p2p_cpu MATCHES "^(arm64|aarch64)$")
+        set(_p2p_rust_target aarch64-apple-darwin)
+    else()
+        set(_p2p_rust_target x86_64-apple-darwin)
+    endif()
+endif()
+
+set(_p2p_lib "${EDEN_P2P_MAINLINE_LIB}")
+set(_p2p_inc "${EDEN_P2P_MAINLINE_INCLUDE}")
+if (EDEN_P2P_MAINLINE_ROOT AND NOT _p2p_lib)
+    if (NOT _p2p_rust_target)
+        message(FATAL_ERROR "P2P: no adapter target is known for ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}; "
+                            "set EDEN_P2P_MAINLINE_LIB and EDEN_P2P_MAINLINE_INCLUDE explicitly")
+    endif()
+    if (MSVC)
+        set(_p2p_lib "${EDEN_P2P_MAINLINE_ROOT}/${_p2p_rust_target}/eden_mainline_adapter.lib")
+    else()
+        set(_p2p_lib "${EDEN_P2P_MAINLINE_ROOT}/${_p2p_rust_target}/libeden_mainline_adapter.a")
+    endif()
+endif()
+if (EDEN_P2P_MAINLINE_ROOT AND NOT _p2p_inc)
+    set(_p2p_inc "${EDEN_P2P_MAINLINE_ROOT}/include")
+endif()
+
+if (_p2p_lib OR _p2p_inc)
+    if (NOT EXISTS "${_p2p_lib}")
+        message(FATAL_ERROR "P2P: adapter library not found: '${_p2p_lib}' (target ${_p2p_rust_target})")
+    endif()
+    if (NOT EXISTS "${_p2p_inc}/eden_dht.h")
+        message(FATAL_ERROR "P2P: eden_dht.h not found in '${_p2p_inc}'")
+    endif()
+
+    # GLOBAL: network_p2p is static, so the executables in other directories link this target too.
+    add_library(eden_mainline_adapter STATIC IMPORTED GLOBAL)
+    set_target_properties(eden_mainline_adapter PROPERTIES
+        IMPORTED_LOCATION "${_p2p_lib}"
+        INTERFACE_INCLUDE_DIRECTORIES "${_p2p_inc}")
+    if (EDEN_P2P_MAINLINE_LIB_DEBUG)
+        set_target_properties(eden_mainline_adapter PROPERTIES IMPORTED_LOCATION_DEBUG "${EDEN_P2P_MAINLINE_LIB_DEBUG}")
+    endif()
+    # The platform libraries rustc reports for the staticlib (--print=native-static-libs).
     if (WIN32)
-        target_link_libraries(network_p2p PRIVATE userenv ntdll)
-    elseif (NOT APPLE)
-        target_link_libraries(network_p2p PRIVATE ${CMAKE_DL_LIBS} m)
+        set(_p2p_native kernel32 ntdll userenv ws2_32 dbghelp)
+    elseif (ANDROID)
+        set(_p2p_native log ${CMAKE_DL_LIBS} m)
+    elseif (APPLE)
+        set(_p2p_native "-framework CoreFoundation" "-framework Security" iconv)
+    else()
+        set(_p2p_native ${CMAKE_DL_LIBS} m)
     endif()
     find_package(Threads REQUIRED)
-    target_link_libraries(network_p2p PRIVATE Threads::Threads)
-    message(STATUS "P2P: mainline DHT backend from ${EDEN_P2P_MAINLINE_LIB}")
+    set_property(TARGET eden_mainline_adapter PROPERTY INTERFACE_LINK_LIBRARIES ${_p2p_native} Threads::Threads)
+
+    target_sources(network_p2p PRIVATE dht_mainline.cpp dht_mainline.h)
+    target_compile_definitions(network_p2p PRIVATE EDEN_P2P_MAINLINE)
+    target_link_libraries(network_p2p PRIVATE eden_mainline_adapter)
+    message(STATUS "P2P: mainline DHT backend (default) from ${_p2p_lib}")
+elseif (EDEN_P2P_ALLOW_JECH_ONLY)
+    message(WARNING "P2P: built WITHOUT the mainline DHT adapter (EDEN_P2P_ALLOW_JECH_ONLY=ON). Rooms use the slow "
+                    "jech node and the P2P dialog says so.")
+else()
+    message(FATAL_ERROR "P2P: the mainline DHT adapter is required (target ${_p2p_rust_target}). Set "
+                        "EDEN_P2P_MAINLINE_ROOT (or EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE), or configure "
+                        "with -DEDEN_P2P_ALLOW_JECH_ONLY=ON to build the slow jech-only variant on purpose.")
 endif()
 if (SOLARIS)
     target_link_libraries(network_p2p PRIVATE socket nsl)

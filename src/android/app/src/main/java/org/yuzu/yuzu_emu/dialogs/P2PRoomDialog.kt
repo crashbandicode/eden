@@ -106,6 +106,14 @@ class P2PRoomDialog(private val context: Context) {
             setText(R.string.multiplayer_p2p_privacy)
             textSize = 12f
         })
+        // Only builds configured with EDEN_P2P_ALLOW_JECH_ONLY=ON lack mainline; say so instead of hiding it.
+        if (!NetPlayManager.netPlayP2PMainlineAvailable()) {
+            layout.addView(TextView(context).apply {
+                setText(R.string.multiplayer_p2p_slow_backend)
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+            })
+        }
 
         val dialog = MaterialAlertDialogBuilder(context)
             .setTitle(R.string.multiplayer_p2p)

@@ -47,9 +47,10 @@ struct SessionOptions {
     /// keys (Argon2id), the scope filter, probing and the room hand-off are unchanged: a DHT value is only ever
     /// a hint until the authenticated handshake completes. EDEN_P2P_MODE=b0 sets it.
     bool baseline_b0 = false;
-    /// DHT implementation: "jech" (the measured control) or "mainline" (when built in; Ruling 572).
-    /// EDEN_P2P_DHT sets it.
-    std::string dht_backend = "jech";
+    /// DHT implementation (ResolveDhtBackend): empty is the default, mainline (Ruling 572), which every build
+    /// links unless configured with EDEN_P2P_ALLOW_JECH_ONLY=ON. "jech" is the explicit opt-in to the old node;
+    /// "mainline" on a build without it fails with BackendUnavailable. EDEN_P2P_DHT sets it.
+    std::string dht_backend;
     /// Tests only (EDEN_P2P_TEST_DROP_FINAL_ACK=1): do not send the ACK that completes our handshake, so the peer
     /// must complete through a later PROBE (the linger, or the R576 responder after hand-off).
     bool test_drop_final_ack = false;
@@ -112,6 +113,7 @@ enum class Failure : std::uint8_t {
     PunchTimeout,
     Cancelled,
     NoMemory, ///< The key derivation's work area (4 MiB) could not be allocated.
+    BackendUnavailable, ///< The requested DHT backend is not in this build.
 };
 
 /// Plain text for the user.

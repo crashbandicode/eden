@@ -78,7 +78,7 @@ void SessionOptions::ApplyTestEnvironment() {
         const std::string_view name{dht};
         if (name == "jech" || name == "mainline") {
             dht_backend = std::string{name};
-        }
+        } // anything else keeps the default
     }
 }
 
@@ -110,6 +110,8 @@ const char* Describe(Failure failure) {
                "the networks' firewalls.";
     case Failure::Cancelled:
         return "Cancelled.";
+    case Failure::BackendUnavailable:
+        return "This build does not include the mainline DHT backend that was requested.";
     }
     return "Unknown error.";
 }
@@ -235,6 +237,9 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
 
     set_phase(Phase::JoiningDht);
     std::string backend_name;
+    if (ResolveDhtBackend(options.dht_backend).empty()) {
+        return fail(Failure::BackendUnavailable);
+    }
     const std::unique_ptr<DhtBackend> dht_owned = MakeDhtBackend(options.dht_backend, backend_name);
     if (!dht_owned) {
         return fail(Failure::NoMemory);

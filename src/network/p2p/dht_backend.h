@@ -99,8 +99,14 @@ public:
     virtual std::string Tag(const Endpoint& endpoint) const = 0;
 };
 
-/// "jech" (default) or "mainline" (when built in). Unknown or unavailable names fall back to jech, and
-/// `chosen` says which one was made.
+/// The backend a request resolves to. "" (and any unknown name) means the default: "mainline" whenever it is
+/// built in, which every build is unless it was configured with EDEN_P2P_ALLOW_JECH_ONLY=ON; only then "jech".
+/// "jech" is the explicit opt-in to the old node (EDEN_P2P_DHT=jech). Returns "" when "mainline" is asked for
+/// explicitly but this build lacks it: that is an error, never a silent switch to jech.
+std::string_view ResolveDhtBackend(std::string_view requested);
+
+/// Makes the backend ResolveDhtBackend picks and names it in `chosen`. nullptr when that backend is not in
+/// this build (`chosen` is then empty) or memory ran out.
 std::unique_ptr<DhtBackend> MakeDhtBackend(std::string_view name, std::string& chosen);
 
 /// True when this build contains the mainline backend.

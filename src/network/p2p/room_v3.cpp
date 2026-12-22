@@ -74,6 +74,14 @@ std::string_view RoomV3MarkName(std::uint32_t step) {
         return "challenge_received";
     case 22:
         return "hello_retry_advanced";
+    // R645 cold work (23-28 unassigned): what became of a promoted Hello retry. Names only; an adapter without
+    // these marks never emits them.
+    case 29:
+        return "hello_retry_sent";
+    case 30:
+        return "hello_retry_deferred";
+    case 31:
+        return "hello_retry_refused";
     }
     return "unknown";
 }

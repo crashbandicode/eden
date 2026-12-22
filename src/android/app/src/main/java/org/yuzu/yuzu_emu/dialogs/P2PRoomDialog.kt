@@ -6,6 +6,7 @@ package org.yuzu.yuzu_emu.dialogs
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
@@ -18,6 +19,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.yuzu.yuzu_emu.R
@@ -39,6 +41,7 @@ class P2PRoomDialog(private val context: Context) {
     private lateinit var codeRow: LinearLayout
     private lateinit var codeView: TextView
     private lateinit var copyButton: Button
+    private lateinit var scroll: ScrollView
     private var roomCode = ""
 
     /** Keeps only the digits of typed or pasted text. */
@@ -115,11 +118,21 @@ class P2PRoomDialog(private val context: Context) {
             })
         }
 
-        val dialog = MaterialAlertDialogBuilder(context)
+        // R604: in landscape (the in-game menu forces it) the content is taller than the dialog, so it scrolls,
+        // and every status change brings the status line into view. The default top/bottom background insets
+        // are also trimmed there; they cost a fifth of a landscape phone's height.
+        scroll = ScrollView(context).apply {
+            isFillViewport = true
+            addView(layout)
+        }
+        val builder = MaterialAlertDialogBuilder(context)
             .setTitle(R.string.multiplayer_p2p)
-            .setView(layout)
+            .setView(scroll)
             .setNegativeButton(android.R.string.cancel) { _, _ -> }
-            .create()
+        if (context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            builder.setBackgroundInsetTop(pad / 2).setBackgroundInsetBottom(pad / 2)
+        }
+        val dialog = builder.create()
         dialog.setOnDismissListener {
             handler.removeCallbacksAndMessages(null)
             roomCode = ""
@@ -136,14 +149,14 @@ class P2PRoomDialog(private val context: Context) {
             if (!checkReady(username)) return@setOnClickListener
             val code = NetPlayManager.netPlayP2PCreate(username)
             if (code.isEmpty()) {
-                status.setText(R.string.multiplayer_p2p_busy)
+                showStatus(context.getString(R.string.multiplayer_p2p_busy))
                 return@setOnClickListener
             }
             roomCode = code
             codeView.text = code.substring(0, 4) + " " + code.substring(4)
             copyButton.setText(R.string.multiplayer_p2p_copy)
             codeRow.visibility = View.VISIBLE
-            status.setText(R.string.multiplayer_p2p_tell)
+            showStatus(context.getString(R.string.multiplayer_p2p_tell))
             setBusy(true)
             poll(dialog, codeLine = context.getString(R.string.multiplayer_p2p_tell))
         }
@@ -166,11 +179,11 @@ class P2PRoomDialog(private val context: Context) {
             if (!checkReady(username)) return@setOnClickListener
             val code = codeInput.text.toString()
             if (code.length != 8 || code.any { it !in '0'..'9' }) {
-                status.setText(R.string.multiplayer_p2p_invalid_code)
+                showStatus(context.getString(R.string.multiplayer_p2p_invalid_code))
                 return@setOnClickListener
             }
             if (!NetPlayManager.netPlayP2PJoin(code, username)) {
-                status.setText(R.string.multiplayer_p2p_busy)
+                showStatus(context.getString(R.string.multiplayer_p2p_busy))
                 return@setOnClickListener
             }
             setBusy(true)
@@ -181,10 +194,22 @@ class P2PRoomDialog(private val context: Context) {
 
     private fun checkReady(username: String): Boolean {
         if (!NetDataValidators.username(username)) {
-            status.setText(R.string.multiplayer_nickname_invalid)
+            showStatus(context.getString(R.string.multiplayer_nickname_invalid))
             return false
         }
         return true
+    }
+
+    /** Sets the status line; a changed text is scrolled into view (R604: landscape hid failures). */
+    private fun showStatus(text: CharSequence) {
+        if (status.text.toString() == text.toString()) return
+        status.text = text
+        status.post {
+            // Show the whole status when it fits; otherwise its first line.
+            val visible = scroll.height - scroll.paddingTop - scroll.paddingBottom
+            val target = if (status.height <= visible) status.bottom - visible else status.top
+            scroll.smoothScrollTo(0, target.coerceAtLeast(0))
+        }
     }
 
     private fun setBusy(busy: Boolean) {
@@ -197,7 +222,7 @@ class P2PRoomDialog(private val context: Context) {
         handler.postDelayed({
             val state = NetPlayManager.netPlayP2PState()
             val text = NetPlayManager.netPlayP2PStatus()
-            status.text = if (codeLine.isEmpty()) text else "$codeLine\n\n$text"
+            showStatus(if (codeLine.isEmpty()) text else "$codeLine\n\n$text")
             when (state) {
                 1 -> poll(dialog, codeLine)
                 2 -> dialog.dismiss()

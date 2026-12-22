@@ -55,6 +55,7 @@
 #include "input_common/drivers/tas_input.h"
 #include "input_common/drivers/touch_screen.h"
 #include "input_common/main.h"
+#include "network/p2p/session.h"
 #include "qt_common/qt_common.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
@@ -162,6 +163,7 @@ GRenderWindow::~GRenderWindow() {
 }
 
 void GRenderWindow::OnFrameDisplayed() {
+    Network::P2P::MarkFirstGameplayFrame(); // R636 timing: one atomic load unless armed
     {
         std::scoped_lock lock{macro_callback_mutex};
         if (macro_frame_callback) macro_frame_callback();

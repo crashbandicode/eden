@@ -22,6 +22,7 @@
 #include "input_common/main.h"
 #include "jni/emu_window/emu_window.h"
 #include "jni/native.h"
+#include "network/p2p/session.h"
 
 import common.settings;
 import common.android;
@@ -68,6 +69,7 @@ void EmuWindow_Android::OnTouchReleased(int id) {
 }
 
 void EmuWindow_Android::OnFrameDisplayed() {
+    Network::P2P::MarkFirstGameplayFrame(); // R636 timing: one atomic load unless armed
     UpdateObservedFrameRate();
     UpdateFrameRateHint();
 

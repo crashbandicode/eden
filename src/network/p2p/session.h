@@ -222,11 +222,15 @@ private:
     std::vector<std::string> once;
 };
 
-/// Hook for the first gameplay frame after a direct connection (R636): marks "first_gameplay_frame" once on the
-/// timeline of the most recent connected session, if any. Cheap; callable from any thread every frame.
+/// R636 "first gameplay frame": the first frame presented after the room admitted both players AND the game's LDN
+/// session in that room connected (Network::LdnSessionHook, reported by core's LDN service). Marks
+/// "first_gameplay_frame" once on the admitted session's timeline. Called by the frontends for every presented
+/// frame: one relaxed atomic load unless armed.
 void MarkFirstGameplayFrame();
-/// Registers the timeline MarkFirstGameplayFrame() uses (the room hand-off calls it; nullptr clears it).
+/// Arms the mark on room admission with the session's timeline (nullptr disarms it).
 void SetGameplayTimeline(std::shared_ptr<StepTimeline> timeline);
+/// The LDN-connected step without core (tests); core reports through Network::LdnSessionHook.
+void NoteLdnSessionConnected();
 
 struct Connection {
     Role role = Role::Host;

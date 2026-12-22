@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "monocypher.h"
+#include "network/ldn_session_hook.h"
 #include "network/p2p/auth.h"
 #include "network/p2p/bootstrap_dns.h"
 #include "network/p2p/dht_backend.h"
@@ -177,9 +178,18 @@ void StepTimeline::MarkOnce(std::string_view step, std::string_view source) {
 }
 
 namespace {
+// R636 first gameplay frame: Idle -> (room admitted) AwaitingLdn -> (the game's LDN session in the room connects)
+// AwaitingFrame -> (next presented frame) Idle. The frame path reads one atomic; only the frame that wins the
+// AwaitingFrame -> Idle exchange takes the mutex, once.
+enum : int { GameplayIdle, GameplayAwaitingLdn, GameplayAwaitingFrame };
 std::mutex g_gameplay_mutex;
 std::shared_ptr<StepTimeline> g_gameplay_timeline;
-std::atomic<bool> g_gameplay_pending{false};
+std::atomic<int> g_gameplay_state{GameplayIdle};
+
+void OnLdnSessionConnected() noexcept {
+    int expected = GameplayAwaitingLdn;
+    g_gameplay_state.compare_exchange_strong(expected, GameplayAwaitingFrame);
+}
 } // namespace
 
 void Connection::WipeRoomPassword() noexcept {
@@ -188,18 +198,29 @@ void Connection::WipeRoomPassword() noexcept {
 }
 
 void SetGameplayTimeline(std::shared_ptr<StepTimeline> timeline) {
-    std::scoped_lock lock{g_gameplay_mutex};
-    g_gameplay_pending = timeline != nullptr;
-    g_gameplay_timeline = std::move(timeline);
+    std::shared_ptr<StepTimeline> old;
+    {
+        std::scoped_lock lock{g_gameplay_mutex};
+        const bool armed = timeline != nullptr;
+        old = std::exchange(g_gameplay_timeline, std::move(timeline));
+        g_gameplay_state = armed ? GameplayAwaitingLdn : GameplayIdle;
+        Network::LdnSessionHook::Set(armed ? &OnLdnSessionConnected : nullptr);
+    }
+}
+
+void NoteLdnSessionConnected() {
+    OnLdnSessionConnected();
 }
 
 void MarkFirstGameplayFrame() {
-    if (!g_gameplay_pending.load(std::memory_order_relaxed)) {
+    if (g_gameplay_state.load(std::memory_order_relaxed) != GameplayAwaitingFrame) {
         return; // the common case every frame: one atomic load
     }
-    if (!g_gameplay_pending.exchange(false)) {
+    int expected = GameplayAwaitingFrame;
+    if (!g_gameplay_state.compare_exchange_strong(expected, GameplayIdle)) {
         return;
     }
+    Network::LdnSessionHook::Set(nullptr);
     std::shared_ptr<StepTimeline> timeline;
     {
         std::scoped_lock lock{g_gameplay_mutex};

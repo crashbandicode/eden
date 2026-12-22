@@ -9,6 +9,7 @@
 #include "core/hle/service/ldn/lan_discovery.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
+#include "network/ldn_session_hook.h"
 
 import common.settings;
 
@@ -626,6 +627,8 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
         }
 
         UpdateNodes();
+        // R636: a station joined this access point over the room (direct-connection timing only).
+        Network::LdnSessionHook::NotifyConnected();
 
         break;
     }
@@ -661,6 +664,10 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
             std::memcpy(&info, packet.data.data(), sizeof(NetworkInfo));
 
             OnSyncNetwork(info);
+            if (state == State::StationConnected) {
+                // R636: connected to the host's LDN network over the room (direct-connection timing only).
+                Network::LdnSessionHook::NotifyConnected();
+            }
         } else {
             LOG_INFO(Frontend, "SyncNetwork packet received but in wrong State!");
         }

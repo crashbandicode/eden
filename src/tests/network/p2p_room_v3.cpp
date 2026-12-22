@@ -17,6 +17,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "network/ldn_session_hook.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/room_v3.h"
 #include "network/p2p/session.h"
@@ -366,4 +367,47 @@ TEST_CASE("P2P secure room mark names", "[network][p2p][v3]") {
     REQUIRE(RoomV3MarkName(7) == "confirmed");
     REQUIRE(RoomV3MarkName(11) == "refreshing");
     REQUIRE(RoomV3MarkName(12) == "unknown");
+}
+
+TEST_CASE("P2P first gameplay frame waits for admission and the LDN session", "[network][p2p][v3]") {
+    Marks marks;
+    std::uint64_t now = 100;
+    auto timeline = std::make_shared<StepTimeline>(marks.Sink(), [&now] { return now; });
+    const auto count = [&] {
+        const auto names = marks.Names();
+        return std::count(names.begin(), names.end(), "first_gameplay_frame");
+    };
+
+    // Not armed: neither frames nor an LDN session mark anything.
+    Network::LdnSessionHook::NotifyConnected();
+    MarkFirstGameplayFrame();
+    REQUIRE(count() == 0);
+
+    // Admitted, but the game has not connected its LDN session in the room yet (menus): no mark.
+    SetGameplayTimeline(timeline);
+    now = 150;
+    MarkFirstGameplayFrame();
+    MarkFirstGameplayFrame();
+    REQUIRE(count() == 0);
+
+    // The LDN session connects; the next presented frame is the mark, once.
+    now = 400;
+    Network::LdnSessionHook::NotifyConnected();
+    REQUIRE(count() == 0);
+    now = 416;
+    MarkFirstGameplayFrame();
+    now = 432;
+    MarkFirstGameplayFrame();
+    Network::LdnSessionHook::NotifyConnected(); // later LDN syncs do not re-arm
+    MarkFirstGameplayFrame();
+    REQUIRE(count() == 1);
+    REQUIRE(marks.At("first_gameplay_frame") == std::optional<std::uint64_t>{316});
+
+    // A new admission disarmed by nullptr never marks.
+    Marks other;
+    SetGameplayTimeline(std::make_shared<StepTimeline>(other.Sink(), [&now] { return now; }));
+    SetGameplayTimeline(nullptr);
+    Network::LdnSessionHook::NotifyConnected();
+    MarkFirstGameplayFrame();
+    REQUIRE(other.Names().empty());
 }

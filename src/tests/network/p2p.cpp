@@ -777,7 +777,9 @@ TEST_CASE("P2P punch linger survives lost final ACKs", "[network][p2p]") {
     const auto keys = DeriveRoomKeys("11223344", TestKdfParams);
     Handshake ha{keys, Role::Host, NatClass::Unknown, MakeNonce(7)};
     Handshake hb{keys, Role::Guest, NatClass::Unknown, MakeNonce(8)};
-    PunchConfig cfg = SessionOptions{}.punch; // the shipped linger (300 ms quiet), max linger 5 s
+    PunchConfig cfg = SessionOptions{}.punch; // the linger (300 ms quiet), max linger 5 s
+    REQUIRE(cfg.handoff_on_complete);         // shipped default: event hand-off (R576)
+    cfg.handoff_on_complete = false;          // this fixture pins the legacy linger (EDEN_P2P_HANDOFF=linger)
     REQUIRE(cfg.linger_ms > 2 * cfg.interval_ms); // a peer still probing always keeps the linger alive
     PunchMachine ma{ha, cfg};
     PunchMachine mb{hb, cfg};

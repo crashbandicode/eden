@@ -33,7 +33,8 @@ struct PunchConfig {
     bool accept_private = true;   ///< Private/shared-space peers (the same-NAT path); off in hairpin tests.
     bool accept_loopback = false; ///< Offline tests only.
     /// R576: report Connected as soon as the handshake completes (no linger); the caller must then install a
-    /// DirectPathResponder on the room socket. Off by default (EDEN_P2P_HANDOFF=event).
+    /// DirectPathResponder on the room socket. Off for a bare machine; SessionOptions ships it on
+    /// (EDEN_P2P_HANDOFF=linger turns it off).
     bool handoff_on_complete = false;
 };
 

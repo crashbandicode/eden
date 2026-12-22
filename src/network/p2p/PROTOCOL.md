@@ -329,10 +329,23 @@ answered nor adopted.
   such as the peer's public mapping behind our own NAT without hairpinning, so it doesn't end the
   session before a later path arrives. **Hard cap**: 120 s after the first candidate. Reaching the
   deadline or the cap means TimedOut, shown as "could not connect through the firewalls".
-- On completion, record the peer endpoint (the source of the completing datagram) and **linger**.
-  Keep answering PROBEs, so the peer can complete too, even if our ACKs are being lost. The linger
-  ends 1 s after the later of completion and the last authentic datagram from the peer (a complete
-  peer stops probing), and never more than 5 s after completion. Then the state is Connected.
+- On completion, record the peer endpoint (the source of the completing datagram), send the final
+  ACK, and hand off at once (**event hand-off**, the default since R576). The state is Connected.
+  The room socket then carries a bounded responder that answers only a MAC-valid PROBE from the
+  verified peer tuple carrying the verified peer nonce, with the precomputed ACK. It allows at
+  most 20 replies and lives at most 10 s, it is retired when the second member is admitted, and
+  its secret is wiped on expiry. A peer whose final ACK was lost therefore still completes through
+  its next PROBE.
+- Recovery switch `EDEN_P2P_HANDOFF=linger` (the pre-R576 behaviour): **linger** instead. Keep
+  answering PROBEs, so the peer can complete too, even if our ACKs are being lost. The linger ends
+  300 ms (1 s before R575) after the later of completion and the last authentic datagram from the
+  peer (a complete peer stops probing), and never more than 5 s after completion. Then the state is
+  Connected.
+- Known limits of the event default:
+  - Crossed LAN/public routes (section 6, event mode) are covered only by the compiled
+    two-event-peer regression test, not by a live run. All live runs so far had the LAN path off.
+  - A mixed pair, one legacy (linger) peer and one event peer, has not been run live. A legacy
+    guest can still select a different route from the one the host completed on.
 
 ### 7.3 Waiting limits
 

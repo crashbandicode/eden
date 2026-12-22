@@ -60,8 +60,13 @@ void SessionOptions::ApplyTestEnvironment() {
     if (const char* mode = std::getenv("EDEN_P2P_MODE"); mode && std::string_view{mode} == "b0") {
         baseline_b0 = true;
     }
-    if (const char* handoff = std::getenv("EDEN_P2P_HANDOFF"); handoff && std::string_view{handoff} == "event") {
-        punch.handoff_on_complete = true;
+    if (const char* handoff = std::getenv("EDEN_P2P_HANDOFF")) {
+        const std::string_view mode{handoff};
+        if (mode == "event") {
+            punch.handoff_on_complete = true;
+        } else if (mode == "linger") { // recovery switch: the pre-R576 linger hand-off
+            punch.handoff_on_complete = false;
+        }
     }
     if (const char* drop = std::getenv("EDEN_P2P_TEST_DROP_FINAL_ACK"); drop && std::string_view{drop} == "1") {
         test_drop_final_ack = true;

@@ -54,7 +54,7 @@ struct SessionOptions {
 
     /// Test switches from the environment: EDEN_P2P_LOCAL_PORT (fixed UDP port, so router rules can be scoped
     /// to one seat), EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning),
-    /// EDEN_P2P_MODE=b0 and EDEN_P2P_DHT=jech|mainline.
+    /// EDEN_P2P_MODE=b0, EDEN_P2P_DHT=jech|mainline and EDEN_P2P_HANDOFF=event|linger (event is the default).
     void ApplyTestEnvironment();
 
     // Nothing waits for anything else: local discovery starts at once, the DHT announces and looks up as soon
@@ -67,9 +67,15 @@ struct SessionOptions {
     std::uint64_t announce_interval_ms = 30'000;
     std::uint64_t broadcast_interval_ms = 500;    ///< Local discovery PROBE to the LAN broadcast address.
     std::uint64_t symmetric_grace_ms = 10'000;    ///< Both symmetric: wait this long for another path.
-    /// Linger: hand off once the peer has been quiet for 300 ms (three of its 100 ms retransmit intervals, so
-    /// two lost final ACKs are still answered). It was 1 s, which delayed every connection by a second (R575).
-    PunchConfig punch{.interval_ms = 100, .deadline_ms = 30'000, .max_ms = 120'000, .linger_ms = 300};
+    /// Shipped hand-off (R576): event-driven. The punch closes as soon as the handshake completes and a bounded
+    /// DirectPathResponder on the room socket answers a lost final ACK. EDEN_P2P_HANDOFF=linger restores the
+    /// linger for recovery: hand off once the peer has been quiet for 300 ms (three of its 100 ms retransmit
+    /// intervals, so two lost final ACKs are still answered; it was 1 s, R575).
+    PunchConfig punch{.interval_ms = 100,
+                      .deadline_ms = 30'000,
+                      .max_ms = 120'000,
+                      .linger_ms = 300,
+                      .handoff_on_complete = true};
     /// Tests: called when a candidate source yields an endpoint ("public", "lan-words"). Never log the endpoint.
     std::function<void(const char* source, const Endpoint& endpoint)> on_candidate;
     /// Tests: timing trace lines (no addresses; endpoints appear only as tags keyed by the room secret, so both

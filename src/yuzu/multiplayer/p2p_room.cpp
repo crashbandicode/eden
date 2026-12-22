@@ -93,8 +93,9 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     code_input = new QLineEdit(this);
     code_input->setPlaceholderText(tr("Room code (8 digits)"));
     // Accepts a pasted code in any form ("1234 5678", "1234-5678", "Code: 12345678"): keeps the digits only, at
-    // most eight. Filtering after the edit (not a validator) lets a paste with spaces or dashes through.
-    connect(code_input, &QLineEdit::textEdited, this, [this](const QString& text) {
+    // most eight. Filtering after the change (not a validator) lets a paste with spaces or dashes through, and
+    // textChanged covers every path (typing, paste, accessibility tools); the re-set text is already clean.
+    connect(code_input, &QLineEdit::textChanged, this, [this](const QString& text) {
         QString digits;
         for (const QChar ch : text) {
             if (ch >= QLatin1Char('0') && ch <= QLatin1Char('9') && digits.size() < 8) {

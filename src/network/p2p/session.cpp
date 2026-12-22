@@ -82,6 +82,13 @@ void SessionOptions::ApplyTestEnvironment() {
     }
 }
 
+Failure DiscoveryTimeout(Role role, std::size_t punchable_values, std::size_t symmetric_values) {
+    if (role == Role::Host) {
+        return Failure::CodeExpired;
+    }
+    return punchable_values || symmetric_values ? Failure::NoDirectRoute : Failure::CodeNotFound;
+}
+
 const char* Describe(Failure failure) {
     switch (failure) {
     case Failure::None:
@@ -101,6 +108,9 @@ const char* Describe(Failure failure) {
     case Failure::CodeNotFound:
         return "No room with this code was found. Check the code and that the other player is "
                "still waiting.";
+    case Failure::NoDirectRoute:
+        return "A room record was found, but no direct route was available. "
+               "One player's network may use strict NAT.";
     case Failure::CodeExpired:
         return "Nobody joined before the room code expired.";
     case Failure::BothSymmetric:
@@ -614,7 +624,10 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                 if (good == 0) {
                     return fail(Failure::DhtUnreachable);
                 }
-                return fail(role == Role::Host ? Failure::CodeExpired : Failure::CodeNotFound);
+                // V2 can retire every hint before the deadline. Check both peer IDs, not the
+                // current candidate list or the shared B0 target (which can include ourselves).
+                return fail(DiscoveryTimeout(role, dht.RawValueStats(peer_punchable).first,
+                                             dht.RawValueStats(peer_symmetric).first));
             }
         }
 

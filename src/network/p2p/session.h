@@ -14,6 +14,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -114,7 +115,11 @@ enum class Failure : std::uint8_t {
     Cancelled,
     NoMemory, ///< The key derivation's work area (4 MiB) could not be allocated.
     BackendUnavailable, ///< The requested DHT backend is not in this build.
+    NoDirectRoute,
 };
+
+/// Waiting ended with a reachable DHT. Public records are hints, not proof of a live peer.
+Failure DiscoveryTimeout(Role role, std::size_t punchable_values, std::size_t symmetric_values);
 
 /// Plain text for the user.
 const char* Describe(Failure failure);

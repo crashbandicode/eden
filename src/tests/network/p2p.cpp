@@ -293,6 +293,21 @@ TEST_CASE("P2P DHT backend selection", "[network][p2p]") {
     }
 }
 
+TEST_CASE("P2P discovery timeout distinguishes a missing record from an unusable route", "[network][p2p]") {
+    REQUIRE(DiscoveryTimeout(Role::Guest, 0, 0) == Failure::CodeNotFound);
+    REQUIRE(DiscoveryTimeout(Role::Host, 0, 0) == Failure::CodeExpired);
+    REQUIRE(DiscoveryTimeout(Role::Host, 1, 1) == Failure::CodeExpired);
+
+    // Both strict-NAT rows ended with zero active candidates, despite earlier public values.
+    REQUIRE(DiscoveryTimeout(Role::Guest, 12, 0) == Failure::NoDirectRoute);
+    REQUIRE(DiscoveryTimeout(Role::Guest, 1, 0) == Failure::NoDirectRoute);
+    REQUIRE(DiscoveryTimeout(Role::Guest, 0, 1) == Failure::NoDirectRoute);
+    REQUIRE(DiscoveryTimeout(Role::Guest, 1, 1) == Failure::NoDirectRoute);
+    REQUIRE(std::string{Describe(Failure::NoDirectRoute)} ==
+            "A room record was found, but no direct route was available. "
+            "One player's network may use strict NAT.");
+}
+
 TEST_CASE("P2P an unavailable explicit backend fails instead of switching", "[network][p2p]") {
     if (MainlineDhtAvailable()) {
         SUCCEED("mainline is built in; the failure path is covered by builds without it");

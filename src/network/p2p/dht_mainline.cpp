@@ -384,7 +384,7 @@ void MainlineDht::OnPeers(const Id20& target, const Endpoint& reporter, std::spa
                 const auto oldest = order.front();
                 order.pop_front();
                 by_value.erase(oldest);
-                done.erase(oldest);
+                done.Forget(oldest);
                 if (auto it = found.find(target); it != found.end()) {
                     std::erase_if(it->second, [oldest](const PeerHint& h) { return Key(h.ep) == oldest; });
                 }
@@ -396,16 +396,20 @@ void MainlineDht::OnPeers(const Id20& target, const Endpoint& reporter, std::spa
             reporters.insert(reporter.ip);
         }
         const std::size_t n = reporters.size();
-        const auto sent = done.find(Key(ep));
-        // Delivered when admitted, and once more when a second independent reporter corroborates a value that
-        // was admitted on one report (V2 priority upgrade). Released values are delivered again on any report.
-        const bool admit = sent == done.end() && n >= min_reporters;
-        const bool upgrade = sent != done.end() && sent->second < 2 && n >= 2;
-        if (admit || upgrade) {
-            done[Key(ep)] = n;
-            found[target].push_back(PeerHint{ep, static_cast<int>(n)});
+        // Delivered when admitted, once more when a second independent reporter corroborates a value that was
+        // admitted on one report (V2 priority upgrade), and again when a later lookup still reports it at least
+        // rereport_ms after its last delivery (R632 re-arm evidence). Released values are delivered again on any
+        // report.
+        const auto kind = done.OnReport(Key(ep), n, min_reporters, rereport_ms,
+                                        static_cast<std::uint64_t>(SteadyMs()));
+        if (kind != ValueDeliveries::Kind::None) {
+            const bool rereport = kind == ValueDeliveries::Kind::Rereport;
+            found[target].push_back(PeerHint{ep, static_cast<int>(n), rereport});
             if (tracing) {
-                Trace(std::string{admit ? "admit" : "upgrade"} + " id=" + Label(target) + " value=" + Tag(ep) +
+                const char* what = kind == ValueDeliveries::Kind::Admit     ? "admit"
+                                   : kind == ValueDeliveries::Kind::Upgrade ? "upgrade"
+                                                                            : "rereport";
+                Trace(std::string{what} + " id=" + Label(target) + " value=" + Tag(ep) +
                       " reporters=" + std::to_string(n) + " ms=" + std::to_string(SteadyMs() - open_ms));
             }
         }
@@ -434,7 +438,7 @@ std::vector<Endpoint> MainlineDht::TakePeers(const Id20& id) {
 
 void MainlineDht::Release(const Id20& id, const Endpoint& endpoint) {
     if (const auto it = delivered.find(id); it != delivered.end()) {
-        it->second.erase(Key(endpoint));
+        it->second.Forget(Key(endpoint));
     }
 }
 

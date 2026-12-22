@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -61,10 +62,12 @@ public:
     virtual std::vector<Endpoint> TakePeers(const Id20& id) = 0;
 
     /// V2 candidate validation: a value with its count of distinct reporter IPs. A value is delivered once when
-    /// admitted and once more when a second independent reporter corroborates it (an upgrade).
+    /// admitted, once more when a second independent reporter corroborates it (an upgrade), and again as a
+    /// re-report when a later lookup still finds it (see SetRereportMs and ValueDeliveries).
     struct PeerHint {
         Endpoint ep;
         int reporters = 1;
+        bool rereport = false; ///< Delivered before; reported again at least the re-report interval later.
     };
     virtual std::vector<PeerHint> TakeHints(const Id20& id) {
         std::vector<PeerHint> out;
@@ -75,6 +78,9 @@ public:
     }
     /// V2: the session did not keep this value (evicted before any probe), so a later report may deliver it again.
     virtual void Release(const Id20& /*id*/, const Endpoint& /*endpoint*/) {}
+    /// V2 (R632): a delivered value that DHT nodes report again at least `ms` after its last delivery is delivered
+    /// once more, flagged as a re-report. 0 (the default) never re-delivers. Backends without re-reports ignore it.
+    virtual void SetRereportMs(std::uint64_t /*ms*/) {}
 
     /// Announce acknowledgements for an id this socket publishes: matched store replies (refreshes included) and
     /// the distinct nodes currently holding a fresh copy. nullopt when the backend does not report them.
@@ -108,6 +114,30 @@ public:
     };
     virtual void SetTrace(TraceConfig config) = 0;
     virtual std::string Tag(const Endpoint& endpoint) const = 0;
+};
+
+/// Which reports of one id's values reach the session (V2; the mainline backend's bookkeeping, pure so it can be
+/// tested). A value is delivered when it is admitted (min_reporters distinct reporters), once more when a second
+/// reporter corroborates a value admitted on one (Upgrade), and again (Rereport) when a report arrives at least
+/// `rereport_ms` after the value's last delivery: the lookup that keeps running still finds the record, which is
+/// the fresh evidence that lets an expired punch re-arm (R632). Reports in between are absorbed, so the burst of
+/// reporters one lookup returns delivers a value at most once.
+class ValueDeliveries {
+public:
+    enum class Kind { None, Admit, Upgrade, Rereport };
+    Kind OnReport(std::uint64_t value, std::size_t reporters, std::size_t min_reporters, std::uint64_t rereport_ms,
+                  std::uint64_t now_ms);
+    /// Forget a value (released by the session, or dropped from bounded storage): its next report admits again.
+    void Forget(std::uint64_t value) {
+        sent.erase(value);
+    }
+
+private:
+    struct Delivery {
+        std::size_t reporters = 0; ///< Reporter count at the last delivery.
+        std::uint64_t ms = 0;      ///< Time of the last delivery.
+    };
+    std::map<std::uint64_t, Delivery> sent;
 };
 
 /// The backend a request resolves to. "" (and any unknown name) means the default: "mainline" whenever it is

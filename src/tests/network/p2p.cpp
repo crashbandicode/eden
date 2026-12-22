@@ -1300,6 +1300,380 @@ TEST_CASE("P2P V2 the room deadline alone ends punching", "[network][p2p]") {
     REQUIRE(m.GetState() == PunchMachine::State::TimedOut);
 }
 
+// ---- R632: a side whose punch window expired re-arms on fresh evidence ----
+
+TEST_CASE("P2P R632 value deliveries: one per lookup burst, re-reports paced", "[network][p2p]") {
+    ValueDeliveries d;
+    using Kind = ValueDeliveries::Kind;
+    const std::uint64_t v = 42;
+    SECTION("re-reports off: the pre-R632 delivery") {
+        REQUIRE(d.OnReport(v, 1, 1, 0, 0) == Kind::Admit);
+        REQUIRE(d.OnReport(v, 2, 1, 0, 10) == Kind::Upgrade);
+        for (std::uint64_t t = 20; t < 60'000; t += 500) {
+            REQUIRE(d.OnReport(v, 8, 1, 0, t) == Kind::None);
+        }
+    }
+    SECTION("a lookup's burst of eight reporters delivers once, plus the corroboration upgrade") {
+        int deliveries = 0;
+        for (std::size_t n = 1; n <= 8; ++n) {
+            deliveries += d.OnReport(v, n, 1, 1000, n * 10) != Kind::None ? 1 : 0;
+        }
+        REQUIRE(deliveries == 2); // admit at one reporter, upgrade at two
+        // The next lookup still finds the record: one re-report per interval, however many nodes answer.
+        int rereports = 0;
+        for (std::uint64_t t = 100; t < 10'100; t += 10) {
+            const auto kind = d.OnReport(v, 8, 1, 1000, t);
+            REQUIRE(kind != Kind::Admit);
+            rereports += kind == Kind::Rereport ? 1 : 0;
+        }
+        REQUIRE(rereports == 10);
+    }
+    SECTION("below the reporter floor nothing is delivered; a forgotten value admits again") {
+        REQUIRE(d.OnReport(v, 1, 2, 1000, 0) == Kind::None);
+        REQUIRE(d.OnReport(v, 2, 2, 1000, 5) == Kind::Admit);
+        d.Forget(v);
+        REQUIRE(d.OnReport(v, 2, 2, 1000, 6) == Kind::Admit);
+    }
+}
+
+TEST_CASE("P2P R632 an expired hint re-arms on a re-report, without bursts or unfair first probes",
+          "[network][p2p]") {
+    const RoomKeys keys{};
+    Handshake hs{keys, Role::Guest, NatClass::Unknown, MakeNonce(7)};
+    const PunchConfig cfg = SessionOptions{}.punch;
+    REQUIRE(cfg.v2);
+    PunchMachine m{hs, cfg};
+    m.SetRoomDeadline(90'000);
+    const Endpoint host = HintEp(1);
+    const auto count_to = [&](const Endpoint& target, std::uint64_t from, std::uint64_t until) {
+        int n = 0;
+        for (std::uint64_t t = from; t <= until; t += 10) {
+            for (const auto& o : m.Tick(t)) {
+                n += o.to == target ? 1 : 0;
+            }
+        }
+        return n;
+    };
+    REQUIRE(m.AddHint(host, 1, 0) == PunchMachine::InsertResult::Inserted);
+    REQUIRE(count_to(host, 0, 6000) == 3); // first probe, +1 s, +3 s
+    REQUIRE(m.GetState() == PunchMachine::State::Waiting);
+    REQUIRE(m.ExpiredHints() == 1);
+
+    // A plain repeat stays retired (the LAN-word path re-offers its endpoint on every pass).
+    REQUIRE(m.AddHint(host, 1, 6000) == PunchMachine::InsertResult::Tried);
+    REQUIRE(count_to(host, 6010, 7000) == 0);
+
+    // The running lookup reports the record again: re-armed for exactly one more hint life. Duplicate re-reports in
+    // that life add nothing.
+    REQUIRE(m.AddHint(host, 2, 7000, true) == PunchMachine::InsertResult::Rearmed);
+    REQUIRE(m.GetState() == PunchMachine::State::Punching);
+    for (int i = 0; i < 50; ++i) {
+        REQUIRE(m.AddHint(host, 8, 7000, true) == PunchMachine::InsertResult::Duplicate);
+    }
+    REQUIRE(FirstProbeTime(m, host, 7000, 7000) == 7000); // opens at once
+    int later = 0;
+    for (std::uint64_t t = 7010; t <= 13'000; t += 10) {
+        if (t % 500 == 0) {
+            REQUIRE(m.AddHint(host, 8, t, true) != PunchMachine::InsertResult::Inserted);
+        }
+        for (const auto& o : m.Tick(t)) {
+            later += o.to == host ? 1 : 0;
+        }
+    }
+    REQUIRE(later >= 2); // the two retries; a re-report after expiry opened at most one more life
+    REQUIRE(later <= 2 + 3);
+    auto s = m.GetV2Stats();
+    REQUIRE(s.first_probes == 1); // re-arms never spend first-probe credit
+    REQUIRE(s.rearms >= 1);
+    REQUIRE(s.rearms <= 2);
+    REQUIRE(s.first_probes + s.retries + s.verified_probes + s.rearms == s.probes_sent);
+
+    SECTION("re-armed hints never delay a fresh hint's first probe") {
+        PunchMachine f{hs, cfg};
+        f.SetRoomDeadline(90'000);
+        for (int i = 0; i < 8; ++i) {
+            (void)f.AddHint(HintEp(100 + i), 1, 0);
+        }
+        for (std::uint64_t t = 0; t <= 6000; t += 10) {
+            (void)f.Tick(t); // eight first probes, retries, all expire
+        }
+        REQUIRE(f.ExpiredHints() == 8);
+        for (int i = 0; i < 8; ++i) {
+            REQUIRE(f.AddHint(HintEp(100 + i), 1, 6000, true) == PunchMachine::InsertResult::Rearmed);
+        }
+        const Endpoint fresh = HintEp(500);
+        REQUIRE(f.AddHint(fresh, 1, 6000) == PunchMachine::InsertResult::Inserted);
+        const auto out = f.Tick(6000);
+        REQUIRE(!out.empty());
+        REQUIRE(out.front().to == fresh); // the fresh first probe goes first
+        REQUIRE(f.GetV2Stats().first_probes == 9);
+        // Re-arm openings are bounded by the retry bucket and the free slots.
+        REQUIRE(f.GetV2Stats().rearms <= cfg.retry_credits);
+        REQUIRE(f.GetV2Stats().rearms + 1 <= cfg.v2_active_slots);
+    }
+}
+
+TEST_CASE("P2P R632 an inbound PROBE after the local window expired is answered and completes",
+          "[network][p2p]") {
+    const RoomKeys keys{};
+    Handshake guest{keys, Role::Guest, NatClass::Unknown, MakeNonce(1)};
+    Handshake host{keys, Role::Host, NatClass::Unknown, MakeNonce(2)};
+    PunchMachine g{guest, SessionOptions{}.punch};
+    g.SetRoomDeadline(90'000);
+    const Endpoint h = HintEp(1);
+    REQUIRE(g.AddHint(h, 1, 0) == PunchMachine::InsertResult::Inserted);
+    for (std::uint64_t t = 0; t <= 6000; t += 10) {
+        (void)g.Tick(t);
+    }
+    REQUIRE(g.GetState() == PunchMachine::State::Waiting);
+    REQUIRE(g.AddHint(h, 1, 6000) == PunchMachine::InsertResult::Tried);
+
+    // The host found our record late and punches now: its PROBE is answered (the event guest answers with its own
+    // PROBE), and the source is probed every interval again.
+    const auto out = g.OnDatagram(h, host.MakeProbe(), 20'000);
+    REQUIRE(out.size() == 1);
+    REQUIRE(out[0].to == h);
+    REQUIRE(g.GetState() == PunchMachine::State::Punching);
+    REQUIRE(FirstProbeTime(g, h, 20'010, 20'200) != 0);
+    const auto ack = host.OnDatagram(out[0].data);
+    REQUIRE(ack.reply.has_value());
+    const auto final_ack = g.OnDatagram(h, *ack.reply, 20'150);
+    REQUIRE(g.GetState() == PunchMachine::State::Connected);
+    REQUIRE(final_ack.size() == 1);
+    REQUIRE(host.OnDatagram(final_ack[0].data).authentic);
+    REQUIRE(host.Complete());
+}
+
+namespace {
+
+/// A seat behind a NAT with endpoint-independent mapping and endpoint-dependent filtering: a datagram from X gets
+/// in only within `filter_ms` of our last datagram to X. With a short filter life only overlapping punch windows
+/// connect, which is what the R627 device rows showed.
+struct Seat {
+    Seat(const RoomKeys& keys, Role role, std::uint8_t seed, Endpoint pub_, Endpoint peer_, std::uint64_t deadline_ms)
+        : hs{keys, role, NatClass::EndpointIndependent, MakeNonce(seed)}, pm{hs, SessionOptions{}.punch}, pub{pub_},
+          peer{peer_} {
+        pm.SetRoomDeadline(deadline_ms);
+    }
+    bool Open(const Endpoint& from, std::uint64_t now, std::uint64_t filter_ms) const {
+        return std::any_of(sent_to.begin(), sent_to.end(),
+                           [&](const auto& s) { return s.first == from && now <= s.second + filter_ms; });
+    }
+    void Sent(const Endpoint& to, std::uint64_t now) {
+        const auto it = std::find_if(sent_to.begin(), sent_to.end(), [&](const auto& s) { return s.first == to; });
+        if (it != sent_to.end()) {
+            it->second = now;
+        } else {
+            sent_to.emplace_back(to, now);
+        }
+    }
+    /// One DHT report of the peer's value through the R632 delivery rules.
+    void Report(const Endpoint& value, std::size_t reporters, std::uint64_t now, std::uint64_t rereport_ms) {
+        const auto kind = deliveries.OnReport((std::uint64_t{value.ip} << 16) | value.port, reporters, 1,
+                                              rereport_ms, now);
+        if (kind != ValueDeliveries::Kind::None) {
+            (void)pm.AddHint(value, static_cast<int>(reporters), now, kind == ValueDeliveries::Kind::Rereport);
+        }
+    }
+    bool Done() const {
+        return pm.GetState() == PunchMachine::State::Connected;
+    }
+
+    Handshake hs;
+    PunchMachine pm;
+    Endpoint pub;
+    Endpoint peer; ///< The other seat's public endpoint (its published record).
+    ValueDeliveries deliveries;
+    std::vector<std::pair<Endpoint, std::uint64_t>> sent_to;
+    int probes_to_peer = 0; ///< Everything sent towards the peer's endpoint, delivered or not.
+};
+
+constexpr std::uint64_t FilterMs = 2000;
+constexpr std::uint64_t LookupEveryMs = 2500; ///< The running lookup reports a served record in a burst this often.
+
+/// Delivers `out` from `src` (zero latency), and every reply it causes, through both NAT filters.
+void Deliver(Seat& src, std::vector<Outgoing> out, Seat* other, std::uint64_t now) {
+    std::vector<std::pair<Seat*, Outgoing>> queue;
+    for (auto& o : out) {
+        queue.emplace_back(&src, std::move(o));
+    }
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+        Seat* from = queue[i].first;
+        const Outgoing o = queue[i].second;
+        from->Sent(o.to, now);
+        if (o.to == from->peer) {
+            ++from->probes_to_peer;
+        }
+        Seat* to = from == &src ? other : &src;
+        if (to == nullptr || o.to != to->pub || to->Done() || !to->Open(from->pub, now, FilterMs)) {
+            continue;
+        }
+        for (auto& r : to->pm.OnDatagram(from->pub, o.data, now)) {
+            queue.emplace_back(to, std::move(r));
+        }
+    }
+}
+
+/// A served record seen by a running lookup from `first_ms` on: eight reporters 10 ms apart every LookupEveryMs.
+std::size_t ReportersAt(std::uint64_t t, std::uint64_t first_ms) {
+    if (t < first_ms) {
+        return 0;
+    }
+    const std::uint64_t burst = (t - first_ms) / LookupEveryMs;
+    const std::uint64_t k = ((t - first_ms) % LookupEveryMs) / 10;
+    if (k >= 8 || (t - first_ms) % 10 != 0) {
+        return 0;
+    }
+    return burst == 0 ? static_cast<std::size_t>(k + 1) : 8;
+}
+
+struct RowTimes {
+    std::uint64_t host_ms = 0; ///< When the host connected (0: never).
+    std::uint64_t guest_ms = 0;
+};
+
+/// The host opens the room at 0; the guest joins at `join_ms`. Each side's lookup first reports the other's record
+/// `*_sees_ms` after the join. Runs until both connect or the guest's 90 s find window ends.
+RowTimes RunRow(std::uint64_t join_ms, std::uint64_t guest_sees_ms, std::uint64_t host_sees_ms,
+                std::uint64_t rereport_ms) {
+    const RoomKeys keys{};
+    const Endpoint host_pub{Ip(81, 1, 1, 1), 4000};
+    const Endpoint guest_pub{Ip(82, 2, 2, 2), 5000};
+    Seat host{keys, Role::Host, 1, host_pub, guest_pub, 15 * 60'000};
+    std::optional<Seat> guest;
+    RowTimes times;
+    for (std::uint64_t t = 0; t <= join_ms + 90'000; t += 10) {
+        if (t == join_ms) {
+            guest.emplace(keys, Role::Guest, 2, guest_pub, host_pub, join_ms + 90'000);
+        }
+        if (guest && !guest->Done()) {
+            if (const auto n = ReportersAt(t, join_ms + guest_sees_ms)) {
+                guest->Report(host_pub, n, t, rereport_ms);
+            }
+        }
+        if (guest && !host.Done()) {
+            if (const auto n = ReportersAt(t, join_ms + host_sees_ms)) {
+                host.Report(guest_pub, n, t, rereport_ms);
+            }
+        }
+        if (!host.Done()) {
+            Deliver(host, host.pm.Tick(t), guest ? &*guest : nullptr, t);
+        }
+        if (guest && !guest->Done()) {
+            Deliver(*guest, guest->pm.Tick(t), &host, t);
+        }
+        if (host.Done() && times.host_ms == 0) {
+            times.host_ms = t;
+        }
+        if (guest && guest->Done() && times.guest_ms == 0) {
+            times.guest_ms = t;
+        }
+        if (times.host_ms != 0 && times.guest_ms != 0) {
+            break;
+        }
+    }
+    return times;
+}
+
+} // namespace
+
+TEST_CASE("P2P R632 late host: reproduction and control without re-reports", "[network][p2p]") {
+    // Pre-R632 delivery: windows that do not overlap never connect, for the whole 90 s find window.
+    const auto missed = RunRow(1000, 1000, 20'000, 0);
+    REQUIRE(missed.host_ms == 0);
+    REQUIRE(missed.guest_ms == 0);
+    // Overlapping windows connected even before R632.
+    const auto overlap = RunRow(1000, 1000, 1500, 0);
+    REQUIRE(overlap.host_ms != 0);
+    REQUIRE(overlap.guest_ms != 0);
+}
+
+TEST_CASE("P2P R632 late host: both sides connect once either finds the other", "[network][p2p]") {
+    // Acceptance row: the guest joins 1 s, 20 s and 60 s after the room opened; either side's lookup may be late.
+    for (const std::uint64_t join : {std::uint64_t{1000}, std::uint64_t{20'000}, std::uint64_t{60'000}}) {
+        for (const std::uint64_t late :
+             {std::uint64_t{1000}, std::uint64_t{6000}, std::uint64_t{9000}, std::uint64_t{30'000}}) {
+            for (const bool host_late : {true, false}) {
+                const auto row = host_late ? RunRow(join, 1000, late, 1000) : RunRow(join, late, 1000, 1000);
+                INFO("join " << join << " late " << late << " host_late " << host_late << " host "
+                             << row.host_ms << " guest " << row.guest_ms);
+                REQUIRE(row.host_ms != 0);
+                REQUIRE(row.guest_ms != 0);
+                REQUIRE(row.host_ms <= join + late + 6000);
+                REQUIRE(row.guest_ms <= join + late + 6000);
+            }
+        }
+    }
+}
+
+TEST_CASE("P2P R632 a guest re-joining the same open room is punched again", "[network][p2p]") {
+    // E1 retry: the first guest gave up; the host had punched its endpoint once and retired it. The same guest
+    // joins again from the same public endpoint (same code, same derived port) with a new nonce.
+    const RoomKeys keys{};
+    const Endpoint host_pub{Ip(81, 1, 1, 1), 4000};
+    const Endpoint guest_pub{Ip(82, 2, 2, 2), 5000};
+    for (const std::uint64_t rereport_ms : {std::uint64_t{0}, std::uint64_t{1000}}) {
+        Seat host{keys, Role::Host, 1, host_pub, guest_pub, 15 * 60'000};
+        std::optional<Seat> guest;
+        std::uint64_t host_done = 0;
+        std::uint64_t guest_done = 0;
+        int idle_probes = 0;
+        // First guest: joins at 1 s, leaves at 4 s; the host first reports its record at 8 s. The record stays
+        // served. Second guest (same endpoint) joins at 60 s and sees the host at +1 s.
+        for (std::uint64_t t = 0; t <= 150'000 && !(host_done && guest_done); t += 10) {
+            if (t == 1000) {
+                guest.emplace(keys, Role::Guest, 3, guest_pub, host_pub, 91'000);
+            }
+            if (t == 4000) {
+                guest.reset();
+            }
+            if (t == 60'000) {
+                guest.emplace(keys, Role::Guest, 4, guest_pub, host_pub, 150'000);
+            }
+            if (guest && !guest->Done()) {
+                const std::uint64_t join = t < 60'000 ? 1000 : 60'000;
+                if (const auto n = ReportersAt(t, join + 1000)) {
+                    guest->Report(host_pub, n, t, rereport_ms);
+                }
+            }
+            if (!host.Done()) {
+                if (const auto n = ReportersAt(t, 8000)) {
+                    host.Report(guest_pub, n, t, rereport_ms);
+                }
+                const int before = host.probes_to_peer;
+                Deliver(host, host.pm.Tick(t), guest ? &*guest : nullptr, t);
+                if (t >= 14'000 && t < 60'000) {
+                    idle_probes += host.probes_to_peer - before;
+                }
+            }
+            if (guest && !guest->Done()) {
+                Deliver(*guest, guest->pm.Tick(t), &host, t);
+            }
+            if (host.Done() && host_done == 0) {
+                host_done = t;
+            }
+            if (guest && guest->Done() && guest_done == 0) {
+                guest_done = t;
+            }
+        }
+        INFO("rereport_ms " << rereport_ms);
+        if (rereport_ms == 0) {
+            REQUIRE(host_done == 0); // reproduction: the host never punches the returning guest
+            REQUIRE(guest_done == 0);
+            REQUIRE(idle_probes == 0);
+        } else {
+            REQUIRE(host_done != 0);
+            REQUIRE(guest_done != 0);
+            REQUIRE(host_done <= 60'000 + 1000 + 6000);
+            REQUIRE(guest_done <= 60'000 + 1000 + 6000);
+            // While nobody answers, the served stale record costs at most one hint life (three probes) per
+            // five seconds.
+            REQUIRE(idle_probes > 0);
+            REQUIRE(idle_probes <= 3 * (46'000 / 5000 + 1));
+        }
+    }
+}
+
 // ---- Interoperability vectors (PROTOCOL.md section 9) ----
 // Expected bytes were computed by an independent implementation (Python hashlib BLAKE2b and an RFC 9106
 // Argon2id checked against the RFC's own vector), not by this code. A second implementation (SSC on Skyline)

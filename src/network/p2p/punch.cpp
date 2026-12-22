@@ -185,8 +185,9 @@ std::vector<Outgoing> PunchMachine::OnDatagram(const Endpoint& from,
 //
 // Send priority on each pass: replies to authentic datagrams (bounded per source and in aggregate), probes on
 // verified sources, first probes of queued hints (FIFO, corroborated first at most corroborated_burst in a row),
-// then retries (+retry1_ms, +retry2_ms, expiry into tried at hint_life_ms). First probes and retries draw on two
-// separate credit buckets. Only the room deadline ends punching; a lone PROBE verifies its source once but only a
+// then retries (+retry1_ms, +retry2_ms, expiry into tried at hint_life_ms), then the opening probes of hints a DHT
+// re-report brought back from tried. First probes and retries (re-arm openings included) draw on two separate
+// credit buckets. Only the room deadline ends punching; a lone PROBE verifies its source once but only a
 // completed handshake (an ACK echoing our current nonce) hands off.
 
 namespace {
@@ -236,7 +237,8 @@ void PunchMachine::RebuildView() {
     }
 }
 
-PunchMachine::InsertResult PunchMachine::AddHint(const Endpoint& endpoint, int reporters, std::uint64_t now_ms) {
+PunchMachine::InsertResult PunchMachine::AddHint(const Endpoint& endpoint, int reporters, std::uint64_t now_ms,
+                                                 bool rereport) {
     if (!config.v2) {
         AddCandidate(endpoint, now_ms, false);
         return InsertResult::Inserted;
@@ -247,25 +249,34 @@ PunchMachine::InsertResult PunchMachine::AddHint(const Endpoint& endpoint, int r
     if (FindEp(sources, endpoint) != sources.end()) {
         return InsertResult::Duplicate;
     }
-    if (std::find(tried.begin(), tried.end(), endpoint) != tried.end()) {
-        return InsertResult::Tried;
-    }
     const bool corroborated = reporters >= 2;
+    bool rearm = false;
+    if (const auto t = std::find(tried.begin(), tried.end(), endpoint); t != tried.end()) {
+        // R632: the peer's record is still being served. The other side may only now have found ours and opened
+        // its own window, so this side must be probing again for the two windows to overlap. A mere repeat (the
+        // same value offered again without a new DHT report) stays retired.
+        if (!rereport) {
+            return InsertResult::Tried;
+        }
+        tried.erase(t);
+        rearm = true;
+    }
     for (auto* list : {&pending, &active}) {
         if (const auto it = FindEp(*list, endpoint); it != list->end()) {
             if (corroborated && !it->corroborated) {
                 it->corroborated = true; // keeps its arrival order among the corroborated
                 return InsertResult::Upgraded;
             }
-            return InsertResult::Duplicate;
+            return InsertResult::Duplicate; // a re-report of a live hint adds nothing: no burst
         }
     }
     if (pending.size() >= config.v2_pending_max && !pending.empty()) {
         // Fresh arrivals always get in: drop the oldest never-probed hint (it may come back on a later report),
-        // or else the most-retried preempted one (it has been tried).
+        // or else the most-retried preempted one (it has been tried). A re-armed hint that never reopened goes
+        // back to tried, so only a later re-report brings it back.
         auto victim = pending.end();
         for (auto it = pending.begin(); it != pending.end(); ++it) {
-            if (!it->probed && (victim == pending.end() || it->seq < victim->seq)) {
+            if (!it->probed && !it->rearm && (victim == pending.end() || it->seq < victim->seq)) {
                 victim = it;
             }
         }
@@ -280,7 +291,7 @@ PunchMachine::InsertResult PunchMachine::AddHint(const Endpoint& endpoint, int r
         pending.erase(victim);
         ++v2_stats.overload_drops;
     }
-    pending.push_back(Hint{.ep = endpoint, .seq = next_seq++, .corroborated = corroborated});
+    pending.push_back(Hint{.ep = endpoint, .seq = next_seq++, .corroborated = corroborated, .rearm = rearm});
     if (state == State::Waiting) {
         state = State::Punching;
         if (started_ms == 0) {
@@ -288,7 +299,7 @@ PunchMachine::InsertResult PunchMachine::AddHint(const Endpoint& endpoint, int r
         }
     }
     RebuildView();
-    return InsertResult::Inserted;
+    return rearm ? InsertResult::Rearmed : InsertResult::Inserted;
 }
 
 std::vector<Endpoint> PunchMachine::TakeEvicted() {
@@ -400,7 +411,7 @@ std::vector<Outgoing> PunchMachine::TickV2(std::uint64_t now_ms) {
         auto oldest = [&](bool want_corroborated) {
             auto best = pending.end();
             for (auto it = pending.begin(); it != pending.end(); ++it) {
-                if (!it->probed && it->corroborated == want_corroborated &&
+                if (!it->probed && !it->rearm && it->corroborated == want_corroborated &&
                     (best == pending.end() || it->seq < best->seq)) {
                     best = it;
                 }
@@ -460,6 +471,27 @@ std::vector<Outgoing> PunchMachine::TickV2(std::uint64_t now_ms) {
             ++h.retries;
             send(h.ep, v2_stats.retries);
         }
+    }
+    // Re-armed hints (R632): an expired hint the DHT reported again gets one more hint life (open, +retry1_ms,
+    // +retry2_ms, expiry into tried). The opening probe is paid from the retry bucket after the retries above and
+    // only into a free slot, oldest first: it never delays a fresh hint's first probe and never preempts one.
+    while (active.size() < config.v2_active_slots && retry_bucket.milli >= 1000) {
+        auto open = pending.end();
+        for (auto it = pending.begin(); it != pending.end(); ++it) {
+            if (it->rearm && !it->probed && (open == pending.end() || it->seq < open->seq)) {
+                open = it;
+            }
+        }
+        if (open == pending.end()) {
+            break;
+        }
+        Hint hint = *open;
+        pending.erase(open);
+        hint.probed = true;
+        hint.first_ms = now_ms;
+        retry_bucket.milli -= 1000;
+        send(hint.ep, v2_stats.rearms);
+        active.push_back(hint);
     }
 
     state = sources.empty() && active.empty() && pending.empty() ? State::Waiting : State::Punching;

@@ -29,7 +29,7 @@ struct PunchConfig {
     std::uint64_t linger_ms = 1'000;     ///< After our side completes, until the peer has been quiet this long.
     std::uint64_t max_linger_ms = 5'000; ///< Linger never lasts longer than this.
     std::size_t max_candidates = 8;      ///< A verified return path replaces the oldest unverified one when full.
-    std::size_t max_tried = 64;          ///< Expired unverified hints remembered so they are not probed again.
+    std::size_t max_tried = 64;          ///< Expired unverified hints remembered so a mere repeat is not probed again.
     bool accept_private = true;   ///< Private/shared-space peers (the same-NAT path); off in hairpin tests.
     bool accept_loopback = false; ///< Offline tests only.
     /// R576: report Connected as soon as the handshake completes (no linger); the caller must then install a
@@ -50,7 +50,7 @@ struct PunchConfig {
     std::uint32_t retry_refill_per_s = 1;
     std::uint64_t retry1_ms = 1'000;      ///< Retries after the first probe ...
     std::uint64_t retry2_ms = 3'000;
-    std::uint64_t hint_life_ms = 5'000;   ///< ... then the hint expires into tried.
+    std::uint64_t hint_life_ms = 5'000;   ///< ... then the hint expires into tried (a DHT re-report re-arms it).
     std::uint64_t verified_window_ms = 10'000; ///< A verified source that does not complete by then is tried.
     std::uint32_t replies_per_source_per_s = 10; ///< Replies to authentic datagrams (ACKs, or an event guest's
     std::uint32_t replies_per_s = 40;            ///< PROBE), per source and in aggregate, rolling one second.
@@ -83,10 +83,13 @@ public:
         Inserted,   ///< Queued for a first probe.
         Upgraded,   ///< Already queued or active; a second independent report raised its priority.
         Duplicate,  ///< Already queued, active or verified.
-        Tried,      ///< Expired before; only the peer itself (an authentic datagram) brings it back.
+        Tried,      ///< Expired before; only a DHT re-report or the peer itself (an authentic datagram) brings it back.
         OutOfScope, ///< Invalid or not an address we send to.
+        Rearmed,    ///< Expired before and reported again by the DHT: queued for one more hint life (R632).
     };
-    InsertResult AddHint(const Endpoint& endpoint, int reporters, std::uint64_t now_ms);
+    /// `rereport`: the DHT layer saw this already delivered value again in a later lookup (fresh evidence that the
+    /// record is still served). Only such a report re-arms an expired hint; any other repeat stays Tried.
+    InsertResult AddHint(const Endpoint& endpoint, int reporters, std::uint64_t now_ms, bool rereport = false);
     /// V2: never-probed hints evicted by fresh arrivals since the last call. They were not tried, so the DHT layer
     /// may deliver them again on a later report.
     std::vector<Endpoint> TakeEvicted();
@@ -102,6 +105,7 @@ public:
         std::uint64_t preempted = 0;
         std::uint64_t overload_drops = 0;
         std::uint64_t expired = 0;
+        std::uint64_t rearms = 0; ///< Opening probes of re-armed hints (drawn from the retry bucket).
         std::uint64_t replies = 0;
         std::uint64_t replies_dropped = 0;
     };
@@ -174,6 +178,7 @@ private:
         std::uint64_t seq = 0; ///< Arrival order (FIFO).
         bool corroborated = false;
         bool probed = false;
+        bool rearm = false; ///< Back from tried on a DHT re-report: opens from the retry bucket, never preempts.
         int retries = 0;
         std::uint64_t first_ms = 0;
     };

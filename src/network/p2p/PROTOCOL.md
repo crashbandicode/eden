@@ -327,6 +327,12 @@ answered nor adopted.
   waiting single report. First sends have eight credits and refill two per second.
   Retries have sixteen credits and refill one per second. A hint may retry at
   one and three seconds and expires five seconds after its first send.
+- An expired hint re-arms only when the running lookup reports the same value
+  again (at most one re-report per value per second reaches the puncher). The
+  re-armed hint gets one more five-second life; its opening probe is paid from
+  the retry credits, after due retries and only into a free active slot, so it
+  never delays or preempts a fresh hint's first send. A repeat of the value
+  without a new report stays retired.
 - A MAC-valid PROBE can earn one ten-second probing window per source and nonce.
   Up to four sources receive probes every 100 ms. At 256 remembered pairs new
   PROBEs still receive budgeted replies without granting fresh priority. An ACK

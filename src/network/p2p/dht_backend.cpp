@@ -11,6 +11,29 @@
 
 namespace Network::P2P {
 
+ValueDeliveries::Kind ValueDeliveries::OnReport(std::uint64_t value, std::size_t reporters,
+                                                std::size_t min_reporters, std::uint64_t rereport_ms,
+                                                std::uint64_t now_ms) {
+    const auto it = sent.find(value);
+    if (it == sent.end()) {
+        if (reporters < min_reporters) {
+            return Kind::None;
+        }
+        sent[value] = Delivery{reporters, now_ms};
+        return Kind::Admit;
+    }
+    Delivery& last = it->second;
+    if (last.reporters < 2 && reporters >= 2) {
+        last = Delivery{reporters, now_ms};
+        return Kind::Upgrade;
+    }
+    if (rereport_ms != 0 && now_ms >= last.ms + rereport_ms) {
+        last = Delivery{reporters, now_ms};
+        return Kind::Rereport;
+    }
+    return Kind::None;
+}
+
 bool MainlineDhtAvailable() {
 #ifdef EDEN_P2P_MAINLINE
     return true;

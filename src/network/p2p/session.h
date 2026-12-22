@@ -71,6 +71,9 @@ struct SessionOptions {
     std::uint64_t host_lifetime_ms = 15 * 60'000; ///< The code expires after this.
     std::uint64_t guest_find_timeout_ms = 90'000;
     std::uint64_t search_interval_ms = 2'000;     ///< Restart a finished lookup this often (never a running one).
+    /// V2 (R632): a peer value the running lookup still reports is offered to the punch machine again at most this
+    /// often, so a side whose punch window expired re-arms while the peer's record is served (0: never).
+    std::uint64_t rereport_ms = 1'000;
     std::uint64_t announce_interval_ms = 30'000;
     std::uint64_t broadcast_interval_ms = 500;    ///< Local discovery PROBE to the LAN broadcast address.
     std::uint64_t symmetric_grace_ms = 10'000;    ///< Both symmetric: wait this long for another path.

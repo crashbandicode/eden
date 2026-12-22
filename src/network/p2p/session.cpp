@@ -302,6 +302,8 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     const auto reporter_floor = options.punch.v2 ? options.min_value_reporters
                                                  : std::max<std::size_t>(2, options.min_value_reporters);
     dht.SetMinReporters(b0 ? 1 : reporter_floor);
+    // R632: re-reports re-arm an expired V2 hint. B0 and the pre-V2 machine keep one delivery per value.
+    dht.SetRereportMs(options.punch.v2 && !b0 ? options.rereport_ms : 0);
 
     // The handshake starts with an unknown NAT class; the class is filled in once it settles.
     Handshake handshake{keys, role, NatClass::Unknown, nonce};
@@ -615,18 +617,23 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                           (scope == AddressScope::Loopback && options.allow_loopback))) {
                         continue;
                     }
-                    const auto result = punch.AddHint(hint.ep, hint.reporters, now);
+                    // A re-report (the running lookup still finds the record) re-arms a hint whose window expired.
+                    const auto result = punch.AddHint(hint.ep, hint.reporters, now, hint.rereport);
                     if (result != PunchMachine::InsertResult::Inserted &&
-                        result != PunchMachine::InsertResult::Upgraded) {
+                        result != PunchMachine::InsertResult::Upgraded &&
+                        result != PunchMachine::InsertResult::Rearmed) {
                         continue;
                     }
                     const bool inserted = result == PunchMachine::InsertResult::Inserted;
                     if (inserted && options.on_candidate) {
                         options.on_candidate(source, hint.ep);
                     }
+                    const char* suffix = inserted                                           ? ""
+                                         : result == PunchMachine::InsertResult::Upgraded ? " upgraded=1"
+                                                                                          : " rearmed=1";
                     strace(std::string{"candidate source="} + source + " node=" + dht.Tag(hint.ep) +
                            " scope=" + std::to_string(static_cast<int>(scope)) +
-                           " reporters=" + std::to_string(hint.reporters) + (inserted ? "" : " upgraded=1"));
+                           " reporters=" + std::to_string(hint.reporters) + suffix);
                 }
             };
             offer("public-punchable", punchable_hints);
@@ -713,6 +720,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                           " verified=" + std::to_string(s.verified_probes) +
                           " preempted=" + std::to_string(s.preempted) +
                           " drops=" + std::to_string(s.overload_drops) + " expired=" + std::to_string(s.expired) +
+                          " rearms=" + std::to_string(s.rearms) +
                           " replies=" + std::to_string(s.replies) +
                           " replies_dropped=" + std::to_string(s.replies_dropped));
         }

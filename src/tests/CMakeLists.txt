@@ -39,6 +39,13 @@ add_test(NAME tests COMMAND tests)
 add_executable(network-p2p-tests network/p2p.cpp)
 target_link_libraries(network-p2p-tests PRIVATE network_p2p Catch2::Catch2WithMain)
 add_test(NAME network-p2p-tests COMMAND network-p2p-tests)
+# Room admission (direct-room nicknames) on 127.0.0.1: the room module and ENet only.
+add_executable(network-room-tests network/room.cpp)
+target_link_libraries(network-room-tests PRIVATE network common enet::enet Catch2::Catch2WithMain)
+if (WIN32)
+    target_link_libraries(network-room-tests PRIVATE winmm) # ENet's timer calls
+endif()
+add_test(NAME network-room-tests COMMAND network-room-tests)
 add_test(NAME bsd_automatic_bind COMMAND tests "[bsd-automatic-bind]")
 set_tests_properties(bsd_automatic_bind PROPERTIES ENVIRONMENT_MODIFICATION "EDEN_NSO_LAN_CONFIG=unset:")
 

@@ -233,9 +233,14 @@ int HandOff(const P2P::Connection& c, const Args& args) {
                 WaitFor([&] { return member.IsConnected(); }, 3000);
             }
         }
-        const bool joined = WaitFor([&] { return Admitted(member); }, 15000);
+        // A refusal from the room ends the wait at once (the state is Idle with a reason).
+        const bool joined = WaitFor([&] { return Admitted(member) || member.GetJoinRefusal(); }, 15000) &&
+                            Admitted(member);
         const auto joined_ms = NowMs() - t0;
         TraceLine("handoff joined=" + std::to_string(joined ? 1 : 0));
+        if (const auto refusal = member.GetJoinRefusal()) {
+            std::printf("ROOM refused=%s\n", Network::GetErrorStr(*refusal));
+        }
         const bool both = joined && WaitFor(
             [&] { return Admitted(member) && member.GetMemberCount() == 2; }, 60000);
         const auto members = static_cast<std::size_t>(member.GetMemberCount());

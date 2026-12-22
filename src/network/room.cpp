@@ -11,10 +11,12 @@ module;
 #include <atomic>
 #include <iomanip>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <regex>
 #include <shared_mutex>
 #include <sstream>
+#include <string>
 #include <thread>
 #include <format>
 
@@ -61,6 +63,13 @@ public:
         }
         return std::any_of(allowed_peers.begin(), allowed_peers.end(), [&](const ENetAddress& p) {
             return p.host == a.host && (p.port == 0 || p.port == a.port);
+        });
+    }
+    /// Direct rooms only: the verified remote peer, i.e. the allowed tuple with an explicit port (the local
+    /// creator's entry has port 0).
+    bool IsVerifiedRemote(const ENetAddress& a) const {
+        return std::any_of(allowed_peers.begin(), allowed_peers.end(), [&](const ENetAddress& p) {
+            return p.port != 0 && p.host == a.host && p.port == a.port;
         });
     }
 
@@ -120,6 +129,17 @@ public:
      * Returns whether the nickname is valid, ie. isn't already taken by someone else in the room.
      */
     bool IsValidNickname(const std::string& nickname) const;
+
+    /**
+     * Direct (P2P) rooms only. Both seats of a direct room were verified by the transport before the
+     * room existed, and both commonly keep the default nickname, so a name already in use is not a
+     * reason to refuse the second seat: it is admitted under a distinct name ("Eden" -> "Eden-2").
+     * The verified remote peer never takes the host's own name, so the local creator keeps it (and the
+     * moderator rights tied to it) whichever join arrives first. Returns nothing when the request must
+     * still be refused: a malformed nickname, or a second request from an already admitted peer.
+     */
+    std::optional<std::string> AssignDirectNickname(const std::string& requested,
+                                                    const ENetPeer* peer) const;
 
     /**
      * Returns whether the fake ip address is valid, ie. isn't already taken by someone else in the
@@ -356,7 +376,15 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         return;
     }
 
-    if (!IsValidNickname(nickname)) {
+    if (!allowed_peers.empty()) {
+        // A direct room: two verified seats, admitted even when both use the same nickname.
+        auto assigned = AssignDirectNickname(nickname, event->peer);
+        if (!assigned) {
+            SendNameCollision(event->peer);
+            return;
+        }
+        nickname = std::move(*assigned);
+    } else if (!IsValidNickname(nickname)) {
         SendNameCollision(event->peer);
         return;
     }
@@ -578,16 +606,57 @@ void Room::RoomImpl::HandleModGetBanListPacket(const ENetEvent* event) {
     SendModBanListResponse(event->peer);
 }
 
+namespace {
+constexpr std::size_t MaxNicknameLength = 20;
+
+bool IsWellFormedNickname(const std::string& nickname) {
+    const std::regex nickname_regex("^[ a-zA-Z0-9._-]{4,20}$");
+    return std::regex_match(nickname, nickname_regex);
+}
+} // namespace
+
 bool Room::RoomImpl::IsValidNickname(const std::string& nickname) const {
     // A nickname is valid if it matches the regex and is not already taken by anybody else in the
     // room.
-    const std::regex nickname_regex("^[ a-zA-Z0-9._-]{4,20}$");
-    if (!std::regex_match(nickname, nickname_regex))
+    if (!IsWellFormedNickname(nickname))
         return false;
 
     std::lock_guard lock(member_mutex);
     return std::all_of(members.begin(), members.end(),
                        [&nickname](const auto& member) { return member.nickname != nickname; });
+}
+
+std::optional<std::string> Room::RoomImpl::AssignDirectNickname(const std::string& requested,
+                                                                const ENetPeer* peer) const {
+    if (!IsWellFormedNickname(requested)) {
+        return std::nullopt;
+    }
+    const bool remote = IsVerifiedRemote(peer->address);
+    std::lock_guard lock(member_mutex);
+    if (std::any_of(members.begin(), members.end(),
+                    [peer](const auto& member) { return member.peer == peer; })) {
+        return std::nullopt;
+    }
+    const auto taken = [&](const std::string& name) {
+        if (remote && name == room_information.host_username) {
+            return true;
+        }
+        return std::any_of(members.begin(), members.end(),
+                           [&name](const auto& member) { return member.nickname == name; });
+    };
+    if (!taken(requested)) {
+        return requested;
+    }
+    // The suffix keeps the name inside the nickname pattern: a well-formed base of 4-20 characters,
+    // cut so that base and suffix fit in 20.
+    for (int n = 2; n < 100; ++n) {
+        const auto suffix = "-" + std::to_string(n);
+        auto candidate = requested.substr(0, MaxNicknameLength - suffix.size()) + suffix;
+        if (!taken(candidate)) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
 }
 
 bool Room::RoomImpl::IsValidFakeIPAddress(const IPv4Address& address) const {

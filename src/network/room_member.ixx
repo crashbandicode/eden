@@ -8,6 +8,7 @@ module;
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -135,6 +136,13 @@ public:
 
     /// Count from the last completely decoded room update, safe outside the network thread.
     u32 GetMemberCount() const;
+
+    /**
+     * Why the room refused the current Join (NameCollision, RoomIsFull, WrongVersion, ...), or nothing.
+     * Set before the state returns to Idle, so a caller polling GetState sees the reason with it; cleared
+     * by the next Join. Safe outside the network thread.
+     */
+    std::optional<Error> GetJoinRefusal() const;
 
     /**
      * Direct (P2P) joins: a raw-datagram hook installed on the punched client socket by the next Join with a
@@ -351,6 +359,26 @@ inline const char* GetErrorStr(const RoomMember::Error& e) {
         return "NoSuchUser";
     default:
         return "Unknown";
+    }
+}
+
+/// A short user-facing reason for a refused join (GetJoinRefusal), for status lines.
+inline const char* DescribeJoinRefusal(const RoomMember::Error& e) {
+    switch (e) {
+    case RoomMember::Error::NameCollision:
+        return "the nickname is invalid or already in use";
+    case RoomMember::Error::RoomIsFull:
+        return "the room is full";
+    case RoomMember::Error::IpCollision:
+        return "the virtual address is already in use";
+    case RoomMember::Error::WrongVersion:
+        return "the other device runs an incompatible Eden version";
+    case RoomMember::Error::WrongPassword:
+        return "the room password did not match";
+    case RoomMember::Error::HostBanned:
+        return "this device is banned from the room";
+    default:
+        return "the room refused the join";
     }
 }
 

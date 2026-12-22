@@ -55,6 +55,16 @@ public:
         Invoke<Error>(new_error);
     }
 
+    /// The room's answer ends this connection: a refusal while joining is kept for GetJoinRefusal, and
+    /// recorded before the state change so that a caller polling the state sees the reason with it.
+    void EndWith(const Error error) noexcept {
+        if (state == State::Joining) {
+            join_refusal = static_cast<int>(error);
+        }
+        SetState(State::Idle);
+        SetError(error);
+    }
+
     [[nodiscard]] bool IsConnected() const noexcept {
         return state == State::Joining || state == State::Joined || state == State::Moderator;
     }
@@ -74,6 +84,8 @@ public:
     GameInfo current_game_info;
 
     std::atomic<State> state{State::Idle}; ///< Current state of the RoomMember.
+    /// The Error the room refused the current Join with, or -1 (reset by every Join).
+    std::atomic<int> join_refusal{-1};
 
     std::string nickname; ///< The nickname of this member.
 
@@ -231,24 +243,19 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         HandleModBanListResponsePacket(&event);
                         break;
                     case IdRoomIsFull:
-                        SetState(State::Idle);
-                        SetError(Error::RoomIsFull);
+                        EndWith(Error::RoomIsFull);
                         break;
                     case IdNameCollision:
-                        SetState(State::Idle);
-                        SetError(Error::NameCollision);
+                        EndWith(Error::NameCollision);
                         break;
                     case IdIpCollision:
-                        SetState(State::Idle);
-                        SetError(Error::IpCollision);
+                        EndWith(Error::IpCollision);
                         break;
                     case IdVersionMismatch:
-                        SetState(State::Idle);
-                        SetError(Error::WrongVersion);
+                        EndWith(Error::WrongVersion);
                         break;
                     case IdWrongPassword:
-                        SetState(State::Idle);
-                        SetError(Error::WrongPassword);
+                        EndWith(Error::WrongPassword);
                         break;
                     case IdCloseRoom:
                         SetState(State::Idle);
@@ -259,8 +266,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         SetError(Error::HostKicked);
                         break;
                     case IdHostBanned:
-                        SetState(State::Idle);
-                        SetError(Error::HostBanned);
+                        EndWith(Error::HostBanned);
                         break;
                     case IdModPermissionDenied:
                         SetError(Error::PermissionDenied);
@@ -380,6 +386,17 @@ void RoomMember::RoomMemberImpl::HandleJoinPacket(const ENetEvent* event) {
 
     // Parse the MAC Address from the packet
     packet.Read(fake_ip);
+
+    // A direct (P2P) room admits a second seat with an already used nickname under a distinct one. The
+    // room information sent just before this reply (same reliable channel) lists us by our fake ip; take
+    // the name we were admitted under. Ordinary rooms refuse a used name instead, so this changes nothing
+    // there. Written before the Joined state is published, like the member list.
+    const auto self = std::find_if(member_information.begin(), member_information.end(),
+                                   [this](const auto& member) { return member.fake_ip == fake_ip; });
+    if (self != member_information.end() && self->nickname != nickname) {
+        LOG_INFO(Network, "The room admitted this member under a distinct nickname");
+        nickname = self->nickname;
+    }
 }
 
 void RoomMember::RoomMemberImpl::HandleProxyPackets(const ENetEvent* event) {
@@ -589,6 +606,14 @@ u32 RoomMember::GetMemberCount() const {
     return room_member_impl->member_count.load();
 }
 
+std::optional<RoomMember::Error> RoomMember::GetJoinRefusal() const {
+    const int refusal = room_member_impl->join_refusal.load();
+    if (refusal < 0) {
+        return std::nullopt;
+    }
+    return static_cast<Error>(refusal);
+}
+
 const RoomMember::MemberList& RoomMember::GetMemberInformation() const {
     return room_member_impl->member_information;
 }
@@ -618,6 +643,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     // bind must also release the pending context rather than leak it to a retry.
     auto next_intercept = std::move(room_member_impl->raw_intercept);
     room_member_impl->raw_intercept = {};
+    room_member_impl->join_refusal = -1;
     // If the member is connected, kill the connection first
     if (room_member_impl->loop_thread && room_member_impl->loop_thread->joinable()) {
         Leave();

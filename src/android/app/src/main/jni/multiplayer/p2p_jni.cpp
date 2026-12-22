@@ -208,6 +208,9 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
             return;
         }
     }
+    // A refusal (NameCollision, WrongVersion, ...) already ended the wait above (the state left Joining);
+    // say which one instead of a generic failure.
+    const auto refusal = member->GetJoinRefusal();
     if (member->IsConnected()) {
         member->Leave();
     }
@@ -215,6 +218,13 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         if (auto room = Network::GetRoom().lock()) {
             room->Destroy();
         }
+    }
+    if (refusal) {
+        LOG_WARNING(Network, "P2P: the room refused the join: {}", Network::GetErrorStr(*refusal));
+        SetStatus(gen, P2PState::Failed,
+                  std::string{"Direct path verified, but the room refused the join: "} +
+                      Network::DescribeJoinRefusal(*refusal) + ".");
+        return;
     }
     SetStatus(gen, P2PState::Failed, "Direct path verified, but room admission failed.");
 }

@@ -34,7 +34,11 @@ struct SessionOptions {
     KdfParams kdf{};
     std::uint16_t local_port = 0;                 ///< 0: the OS picks.
     bool allow_loopback = false;                  ///< Tests only.
-    std::size_t min_value_reporters = 2;          ///< DHT nodes that must report a peer entry (spam filter).
+    /// DHT nodes that must report a peer entry before it becomes a candidate. One (Ruling 566: "acceptance of a
+    /// single reported endpoint as a candidate subject to direct handshake verification"): the authenticated
+    /// handshake gates every hand-off and V2 bounds what a stranger's entry can attract (first-probe and retry
+    /// credits, one fresh slot, reply limits). A second independent reporter only raises the hint's priority.
+    std::size_t min_value_reporters = 1;
     bool same_nat_path = true;                    ///< Publish/use the masked LAN endpoint (tests turn it off).
     /// Test mode B0 (Ruling 566, opt-in only, never the default): ONE lookup target, B0Target(code) =
     /// SHA-1("EDEN-P2P-B0-v1:" + the eight digits), which both sides announce (implied_port) and look up in ONE

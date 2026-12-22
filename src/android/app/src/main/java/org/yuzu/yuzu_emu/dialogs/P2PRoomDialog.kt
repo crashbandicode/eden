@@ -3,11 +3,17 @@
 
 package org.yuzu.yuzu_emu.dialogs
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.text.InputFilter
 import android.text.InputType
+import android.text.Spanned
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -29,6 +35,25 @@ class P2PRoomDialog(private val context: Context) {
     private lateinit var createButton: Button
     private lateinit var joinButton: Button
     private lateinit var codeInput: EditText
+    private lateinit var codeRow: LinearLayout
+    private lateinit var codeView: TextView
+    private lateinit var copyButton: Button
+    private var roomCode = ""
+
+    /** Keeps only the digits of typed or pasted text. */
+    private object DigitsOnly : InputFilter {
+        override fun filter(
+            source: CharSequence,
+            start: Int,
+            end: Int,
+            dest: Spanned,
+            dstart: Int,
+            dend: Int
+        ): CharSequence? {
+            val digits = source.subSequence(start, end).filter { it.isDigit() }
+            return if (digits.length == end - start) null else digits
+        }
+    }
 
     fun show() {
         val pad = (16 * context.resources.displayMetrics.density).toInt()
@@ -39,9 +64,32 @@ class P2PRoomDialog(private val context: Context) {
         layout.addView(TextView(context).apply { setText(R.string.multiplayer_p2p_explain) })
         createButton = Button(context).apply { setText(R.string.multiplayer_p2p_create) }
         layout.addView(createButton)
+        // R577: the room code with a copy button beside it, shown while a created room waits for its guest.
+        codeView = TextView(context).apply {
+            textSize = 28f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextIsSelectable(true)
+        }
+        copyButton = Button(context).apply {
+            setText(R.string.multiplayer_p2p_copy)
+            contentDescription = context.getString(R.string.multiplayer_p2p_copy_description)
+        }
+        codeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            addView(codeView)
+            addView(copyButton, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = pad })
+        }
+        layout.addView(codeRow)
         codeInput = EditText(context).apply {
             setHint(R.string.multiplayer_p2p_code_hint)
             inputType = InputType.TYPE_CLASS_NUMBER
+            // A pasted code in any form ("1234 5678", "1234-5678") keeps its digits only, at most eight.
+            filters = arrayOf(DigitsOnly, InputFilter.LengthFilter(8))
         }
         layout.addView(codeInput)
         joinButton = Button(context).apply { setText(R.string.multiplayer_p2p_join) }
@@ -78,12 +126,22 @@ class P2PRoomDialog(private val context: Context) {
                 status.setText(R.string.multiplayer_p2p_busy)
                 return@setOnClickListener
             }
-            status.text = context.getString(
-                R.string.multiplayer_p2p_code_is,
-                code.substring(0, 4) + " " + code.substring(4)
-            )
+            roomCode = code
+            codeView.text = code.substring(0, 4) + " " + code.substring(4)
+            copyButton.setText(R.string.multiplayer_p2p_copy)
+            codeRow.visibility = View.VISIBLE
+            status.setText(R.string.multiplayer_p2p_tell)
             setBusy(true)
-            poll(dialog, codeLine = status.text.toString())
+            poll(dialog, codeLine = context.getString(R.string.multiplayer_p2p_tell))
+        }
+        copyButton.setOnClickListener {
+            // Digits only; the code is never logged.
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(
+                ClipData.newPlainText(context.getString(R.string.multiplayer_p2p_clip_label), roomCode)
+            )
+            copyButton.setText(R.string.multiplayer_p2p_copied)
+            handler.postDelayed({ copyButton.setText(R.string.multiplayer_p2p_copy) }, 1500)
         }
         joinButton.setOnClickListener {
             if (!checkReady(username)) return@setOnClickListener
@@ -124,7 +182,12 @@ class P2PRoomDialog(private val context: Context) {
             when (state) {
                 1 -> poll(dialog, codeLine)
                 2 -> dialog.dismiss()
-                else -> setBusy(false)
+                else -> {
+                    // The attempt ended: its code is no longer valid.
+                    codeRow.visibility = View.GONE
+                    roomCode = ""
+                    setBusy(false)
+                }
             }
         }, 500)
     }

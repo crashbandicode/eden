@@ -42,11 +42,14 @@ private:
     /// Ends a session without blocking the UI thread: the worker is joined on a helper thread.
     static void Reap(std::unique_ptr<Network::P2P::Session> old);
     bool StillClosing();
+    void CopyCode();
+    void ShowCode(bool visible);
 
     Validation validation;
     QLineEdit* nickname = nullptr;
     QLineEdit* code_input = nullptr;
     QLabel* code_label = nullptr;
+    QPushButton* copy_button = nullptr; ///< Copies the room code (digits only) to the clipboard (R577).
     QLabel* status = nullptr;
     QPushButton* create_button = nullptr;
     QPushButton* join_button = nullptr;

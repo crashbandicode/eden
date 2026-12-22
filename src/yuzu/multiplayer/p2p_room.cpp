@@ -6,9 +6,11 @@
 #include <system_error>
 #include <thread>
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QFont>
 #include <QFormLayout>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -16,7 +18,7 @@
 #include <QMetaObject>
 #include <QPointer>
 #include <QPushButton>
-#include <QRegularExpressionValidator>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 
@@ -76,14 +78,33 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     code_label->setFont(big);
     code_label->setAlignment(Qt::AlignCenter);
     code_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    code_label->setVisible(false);
-    layout->addWidget(code_label);
+    // R577: a copy button next to the code. It copies the digits only and never logs them.
+    copy_button = new QPushButton(tr("Copy"), this);
+    copy_button->setToolTip(tr("Copy the room code to the clipboard"));
+    auto* code_row = new QHBoxLayout;
+    code_row->addStretch(1);
+    code_row->addWidget(code_label);
+    code_row->addWidget(copy_button);
+    code_row->addStretch(1);
+    layout->addLayout(code_row);
+    ShowCode(false);
 
     auto* join_row = new QHBoxLayout;
     code_input = new QLineEdit(this);
     code_input->setPlaceholderText(tr("Room code (8 digits)"));
-    code_input->setValidator(new QRegularExpressionValidator(
-        QRegularExpression(QStringLiteral("^[0-9 -]{0,11}$")), code_input));
+    // Accepts a pasted code in any form ("1234 5678", "1234-5678", "Code: 12345678"): keeps the digits only, at
+    // most eight. Filtering after the edit (not a validator) lets a paste with spaces or dashes through.
+    connect(code_input, &QLineEdit::textEdited, this, [this](const QString& text) {
+        QString digits;
+        for (const QChar ch : text) {
+            if (ch >= QLatin1Char('0') && ch <= QLatin1Char('9') && digits.size() < 8) {
+                digits.append(ch);
+            }
+        }
+        if (digits != text) {
+            code_input->setText(digits);
+        }
+    });
     join_button = new QPushButton(tr("Join"), this);
     join_row->addWidget(code_input, 1);
     join_row->addWidget(join_button);
@@ -110,6 +131,27 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     connect(join_button, &QPushButton::clicked, this, &P2PRoomWindow::StartJoin);
     connect(code_input, &QLineEdit::returnPressed, this, &P2PRoomWindow::StartJoin);
     connect(cancel_button, &QPushButton::clicked, this, &P2PRoomWindow::CancelSession);
+    connect(copy_button, &QPushButton::clicked, this, &P2PRoomWindow::CopyCode);
+}
+
+void P2PRoomWindow::ShowCode(bool visible) {
+    code_label->setVisible(visible);
+    copy_button->setVisible(visible);
+    copy_button->setText(tr("Copy"));
+}
+
+void P2PRoomWindow::CopyCode() {
+    if (!session || session->Code().empty()) {
+        return;
+    }
+    QGuiApplication::clipboard()->setText(QString::fromStdString(session->Code()));
+    copy_button->setText(tr("Copied"));
+    QPointer<QPushButton> button{copy_button};
+    QTimer::singleShot(1500, this, [button] {
+        if (button) {
+            button->setText(QObject::tr("Copy"));
+        }
+    });
 }
 
 namespace {
@@ -169,7 +211,7 @@ void P2PRoomWindow::CancelSession() {
         Reap(std::move(session));
         LOG_INFO(Network, "P2P: cancelled");
     }
-    code_label->setVisible(false);
+    ShowCode(false);
     code_label->clear();
     status->setText(tr("Cancelled."));
     SetBusy(false);
@@ -230,7 +272,7 @@ void P2PRoomWindow::StartHost() {
         return; // OnDone reports the failure
     }
     code_label->setText(FormatCode(session->Code()));
-    code_label->setVisible(true);
+    ShowCode(true);
     status->setText(tr("Tell the other player this code."));
     SetBusy(true);
     LOG_INFO(Network, "P2P: creating a room");
@@ -283,7 +325,7 @@ void P2PRoomWindow::OnProgress(const P2P::Progress& p) {
 
 void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failure failure) {
     session.reset();
-    code_label->setVisible(false);
+    ShowCode(false);
     SetBusy(false);
     if (!connection) {
         status->setText(QString::fromUtf8(P2P::Describe(failure)));

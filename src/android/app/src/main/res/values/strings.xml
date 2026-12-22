@@ -184,9 +184,13 @@
     <string name="multiplayer_p2p_create">Create room</string>
     <string name="multiplayer_p2p_join">Join</string>
     <string name="multiplayer_p2p_code_hint">Room code (8 digits)</string>
-    <string name="multiplayer_p2p_code_is">Your room code: %1$s\nTell the other player this code.</string>
     <string name="multiplayer_p2p_invalid_code">The room code must be eight digits.</string>
     <string name="multiplayer_p2p_busy">Leave the current room before starting a direct connection.</string>
+    <string name="multiplayer_p2p_tell">Tell the other player this code.</string>
+    <string name="multiplayer_p2p_copy">Copy</string>
+    <string name="multiplayer_p2p_copied">Copied</string>
+    <string name="multiplayer_p2p_copy_description">Copy the room code</string>
+    <string name="multiplayer_p2p_clip_label">Room code</string>
     <string name="multiplayer_join_room">Join</string>
     <string name="multiplayer_public_room">Browse Public Rooms</string>
     <string name="multiplayer_username">Username</string>

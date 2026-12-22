@@ -162,13 +162,16 @@ if (_p2p_lib OR _p2p_inc)
     if (EXISTS "${_p2p_inc}/eden_room_v3.h")
         target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_V3)
         message(STATUS "P2P: secure room (eden_room_v3, EDP3 revision 3)")
-        # R636 pin (d2c1a7e6) or later: step marks and the room-password exporter are required.
+        # R641 pin (e00fe520) or later: step marks, the room-password exporter and the connect-timing trace marks
+        # (12-22) are required.
         file(READ "${_p2p_inc}/eden_room_v3.h" _p2p_v3_header)
         string(FIND "${_p2p_v3_header}" "eden_room_v3_room_password" _p2p_v3_password)
         string(FIND "${_p2p_v3_header}" "eden_room_v3_next_mark" _p2p_v3_marks)
-        if (_p2p_v3_password EQUAL -1 OR _p2p_v3_marks EQUAL -1)
-            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R636 (no next_mark or room-password "
-                                "exporter). Stage the r628/room-code-hardening d2c1a7e6 adapter or later.")
+        string(FIND "${_p2p_v3_header}" "EDEN_ROOM_V3_MARK_HELLO_RETRY_ADVANCED" _p2p_v3_timing)
+        if (_p2p_v3_password EQUAL -1 OR _p2p_v3_marks EQUAL -1 OR _p2p_v3_timing EQUAL -1)
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R641 (no next_mark, room-password "
+                                "exporter or connect-timing marks). Stage the r640/connect-timing e00fe520 adapter "
+                                "or later.")
         endif()
     elseif (EDEN_P2P_ALLOW_LEGACY_ROOM)
         message(WARNING "P2P: the adapter has no eden_room_v3.h; built with the legacy EDP2 room protocol "

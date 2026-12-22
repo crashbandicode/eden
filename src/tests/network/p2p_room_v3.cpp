@@ -366,7 +366,12 @@ TEST_CASE("P2P secure room mark names", "[network][p2p][v3]") {
     REQUIRE(RoomV3MarkName(1) == "derive");
     REQUIRE(RoomV3MarkName(7) == "confirmed");
     REQUIRE(RoomV3MarkName(11) == "refreshing");
-    REQUIRE(RoomV3MarkName(12) == "unknown");
+    REQUIRE(RoomV3MarkName(12) == "main_token");
+    REQUIRE(RoomV3MarkName(14) == "main_ack");
+    REQUIRE(RoomV3MarkName(18) == "hello_direct");
+    REQUIRE(RoomV3MarkName(19) == "hello_after_ready");
+    REQUIRE(RoomV3MarkName(22) == "hello_retry_advanced");
+    REQUIRE(RoomV3MarkName(23) == "unknown");
 }
 
 TEST_CASE("P2P first gameplay frame waits for admission and the LDN session", "[network][p2p][v3]") {

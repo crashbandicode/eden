@@ -51,6 +51,29 @@ std::string_view RoomV3MarkName(std::uint32_t step) {
         return "next_ready";
     case 11:
         return "refreshing";
+    // R640/R641 trace fields: first publication steps and which path admitted the Hello.
+    case 12:
+        return "main_token";
+    case 13:
+        return "main_announce";
+    case 14:
+        return "main_ack";
+    case 15:
+        return "ready_sent";
+    case 16:
+        return "ready_received";
+    case 17:
+        return "hello_sent";
+    case 18:
+        return "hello_direct";
+    case 19:
+        return "hello_after_ready";
+    case 20:
+        return "challenge_sent";
+    case 21:
+        return "challenge_received";
+    case 22:
+        return "hello_retry_advanced";
     }
     return "unknown";
 }
@@ -104,6 +127,12 @@ static_assert(EDEN_ROOM_V3_MARK_OVERFLOW == 0 && EDEN_ROOM_V3_MARK_DERIVE == 1 &
               EDEN_ROOM_V3_MARK_PUNCH_RECEIVED == 6 && EDEN_ROOM_V3_MARK_CONFIRMED == 7 &&
               EDEN_ROOM_V3_MARK_NEXT_PREPARED == 8 && EDEN_ROOM_V3_MARK_NEXT_ACK == 9 &&
               EDEN_ROOM_V3_MARK_NEXT_READY == 10 && EDEN_ROOM_V3_MARK_REFRESHING == 11);
+static_assert(EDEN_ROOM_V3_MARK_MAIN_TOKEN == 12 && EDEN_ROOM_V3_MARK_MAIN_ANNOUNCE == 13 &&
+              EDEN_ROOM_V3_MARK_MAIN_ACK == 14 && EDEN_ROOM_V3_MARK_READY_SENT == 15 &&
+              EDEN_ROOM_V3_MARK_READY_RECEIVED == 16 && EDEN_ROOM_V3_MARK_HELLO_SENT == 17 &&
+              EDEN_ROOM_V3_MARK_HELLO_DIRECT == 18 && EDEN_ROOM_V3_MARK_HELLO_AFTER_READY == 19 &&
+              EDEN_ROOM_V3_MARK_CHALLENGE_SENT == 20 && EDEN_ROOM_V3_MARK_CHALLENGE_RECEIVED == 21 &&
+              EDEN_ROOM_V3_MARK_HELLO_RETRY_ADVANCED == 22);
 
 namespace Network::P2P {
 

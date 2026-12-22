@@ -63,7 +63,7 @@ struct LocalDht {
 struct TestClock {
     std::shared_ptr<std::atomic<std::uint64_t>> skew = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::function<std::uint64_t()> Fn() const {
-        return [skew = skew] { return SteadyMs() + skew->load(); };
+        return [offset = skew] { return SteadyMs() + offset->load(); };
     }
     void Advance(std::uint64_t ms) const {
         skew->fetch_add(ms);

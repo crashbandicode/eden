@@ -6,7 +6,8 @@
 //   eden-p2p-tool host [options] --code-out FILE           create a room; the code goes to FILE only
 //   eden-p2p-tool join [options] --code-in FILE            join with the code read from FILE
 //   eden-p2p-tool roomcheck [--port P]                     ordinary room join (two members, client port 0) and a
-//                                                          join to an unreachable endpoint, timed (127.0.0.1 only)
+//                                                          join to an unreachable endpoint, timed, and the R576
+//                                                          hook cleanup checks (127.0.0.1 only)
 // Options: --release-file FILE (pre-staged: start the session only once FILE exists; the code is read then),
 //          --bootstrap HOST:PORT (repeatable; default: the public BitTorrent routers), --loopback,
 //          --test-kdf, --port P, --min-nodes N, --nat-wait MS, --find-timeout MS, --room (hand off to an
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -342,6 +344,71 @@ int RunRoomCheck(const Args& args) {
         c.Unbind(handle);
         if (!could_not || elapsed > 5200 || c.IsConnected()) {
             rc = rc == 0 ? 6 : rc;
+        }
+    }
+    {
+        // R576 hook cleanup. A hook whose join cannot bind (the port is the room's), and one whose room cannot
+        // be created (the port is taken), must be released at once. Ten hooked direct joins in a row (more than
+        // the registry's 8 slots) must each install, join and be released again on Leave.
+        const auto make_hook = [](std::weak_ptr<void>& watch) {
+            Network::RawIntercept hook;
+            hook.on_datagram = [](void*, std::uint32_t, std::uint16_t, const std::uint8_t*, std::size_t,
+                                  const std::uint8_t**, std::size_t*) noexcept { return false; };
+            auto context = std::make_shared<int>(0);
+            watch = context;
+            hook.context = std::move(context);
+            return hook;
+        };
+        Network::Room room;
+        if (!room.Create("Room check", "", "", port, "", 16)) {
+            std::printf("ROOMCHECK hooks create failed\n");
+            rc = rc == 0 ? 7 : rc;
+        } else {
+            std::weak_ptr<void> w_bind;
+            Network::RoomMember d;
+            d.SetRawIntercept(make_hook(w_bind));
+            d.Join("check-d", "127.0.0.1", port, port); // the room holds this port: the bind fails
+            const bool bind_failed = d.GetState() == Network::RoomMember::State::Idle;
+            const bool bind_released = w_bind.expired();
+
+            std::weak_ptr<void> w_room;
+            Network::Room taken;
+            const bool set = taken.SetRawIntercept(make_hook(w_room));
+            const bool create_failed = !taken.Create("Room check 2", "", "", port, "", 4);
+            const bool room_released = w_room.expired();
+
+            int cycles_ok = 0;
+            for (int i = 0; i < 10; ++i) {
+                std::weak_ptr<void> w;
+                Network::RoomMember e;
+                e.SetRawIntercept(make_hook(w));
+                e.Join("check-e" + std::to_string(i), "127.0.0.1", port,
+                       static_cast<std::uint16_t>(port + 2 + i));
+                const bool installed = !w.expired(); // held by the registry while joined
+                const bool in = WaitFor([&] { return e.GetState() == Network::RoomMember::State::Joined ||
+                                                     e.GetState() == Network::RoomMember::State::Moderator; },
+                                        5000);
+                e.Leave();
+                if (installed && in && w.expired()) {
+                    ++cycles_ok;
+                }
+            }
+            // Afterwards an ordinary member (no hook, client port 0) still joins.
+            Network::RoomMember f;
+            f.Join("check-f", "127.0.0.1", port);
+            const bool ordinary = WaitFor([&] { return f.GetState() == Network::RoomMember::State::Joined ||
+                                                       f.GetState() == Network::RoomMember::State::Moderator; },
+                                          5000);
+            f.Leave();
+            std::printf("ROOMCHECK hooks bind_failed=%d bind_released=%d room_set=%d room_create_failed=%d "
+                        "room_released=%d cycles_ok=%d/10 ordinary_after=%d\n",
+                        bind_failed ? 1 : 0, bind_released ? 1 : 0, set ? 1 : 0, create_failed ? 1 : 0,
+                        room_released ? 1 : 0, cycles_ok, ordinary ? 1 : 0);
+            if (!bind_failed || !bind_released || !set || !create_failed || !room_released || cycles_ok != 10 ||
+                !ordinary) {
+                rc = rc == 0 ? 7 : rc;
+            }
+            room.Destroy();
         }
     }
     std::fflush(stdout);

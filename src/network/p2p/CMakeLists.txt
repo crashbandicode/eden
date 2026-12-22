@@ -167,4 +167,7 @@ endif()
 if (EDEN_P2P_TOOL OR YUZU_TESTS)
     add_executable(eden-p2p-tool tool.cpp)
     target_link_libraries(eden-p2p-tool PRIVATE network_p2p network common enet::enet)
+    if (WIN32)
+        target_link_libraries(eden-p2p-tool PRIVATE winmm) # ENet's timer calls
+    endif()
 endif()

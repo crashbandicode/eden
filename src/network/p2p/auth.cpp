@@ -154,6 +154,17 @@ bool FrozenHandshake::IsPeerProbe(std::span<const std::uint8_t> data) const noex
     return MacValid(secret, data);
 }
 
+bool FrozenHandshake::IsPeerAck(std::span<const std::uint8_t> data) const noexcept {
+    // The frozen outbound ACK carries our nonce first. The peer echoes it second.
+    return data.size() == AckSize && IsP2PDatagram(data) && data[4] == Version &&
+           static_cast<MessageType>(data[5]) == MessageType::Ack &&
+           static_cast<Role>(data[6]) == (role == Role::Host ? Role::Guest : Role::Host) &&
+           std::equal(peer_nonce.begin(), peer_nonce.end(), data.begin() + HeaderSize) &&
+           std::equal(ack.begin() + HeaderSize, ack.begin() + HeaderSize + peer_nonce.size(),
+                      data.begin() + HeaderSize + peer_nonce.size()) &&
+           MacValid(secret, data);
+}
+
 void FrozenHandshake::Wipe() noexcept {
     crypto_wipe(secret.data(), secret.size());
     crypto_wipe(ack.data(), ack.size());

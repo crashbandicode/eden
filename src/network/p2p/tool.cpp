@@ -250,7 +250,13 @@ int HandOff(const P2P::Connection& c, const Args& args) {
             TraceLine("handoff responder replies=" + std::to_string(s.replies) +
                       " send_failures=" + std::to_string(s.send_failures) + " consumed=" +
                       std::to_string(s.consumed) + " ignored=" + std::to_string(s.ignored) +
-                      " expired=" + std::to_string(s.expired ? 1 : 0));
+                      " expired=" + std::to_string(s.expired ? 1 : 0) +
+                      " peer_ack=" + std::to_string(s.peer_ack) +
+                      " other_ack=" + std::to_string(s.other_ack) +
+                      " ignored_probe=" + std::to_string(s.ignored_probe) +
+                      " other_type=" + std::to_string(s.other_type) +
+                      " wrong_tuple=" + std::to_string(s.wrong_tuple) +
+                      " inactive=" + std::to_string(s.inactive));
         }
         std::printf("ROOM joined=%d members=%zu handoff_ms=%llu create_ms=%llu joined_ms=%llu "
                     "state_joined_ms=%llu attempts=%d\n",

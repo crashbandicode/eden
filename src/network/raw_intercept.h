@@ -30,6 +30,7 @@ struct RawIntercept {
     DatagramFn on_datagram = nullptr;
     SentFn on_sent = nullptr;
     IdleFn on_idle = nullptr;
+    IdleFn on_admitted = nullptr;
     std::shared_ptr<void> context; ///< Keeps the responder alive while installed.
 
     explicit operator bool() const {
@@ -67,7 +68,7 @@ inline RawIntercept Find(ENetHost* host) {
     return {};
 }
 
-inline int ENET_CALLBACK Trampoline(ENetHost* host, ENetEvent* event) {
+inline int ENET_CALLBACK Trampoline(ENetHost* host, ENetEvent* event) noexcept try {
     const RawIntercept hook = Find(host);
     if (!hook) {
         return 0;
@@ -91,6 +92,8 @@ inline int ENET_CALLBACK Trampoline(ENetHost* host, ENetEvent* event) {
         event->type = ENET_EVENT_TYPE_NONE;
     }
     return consume ? 1 : 0;
+} catch (...) {
+    return -1; // No exception crosses the ENet C callback boundary.
 }
 
 /// Installs the hook on `host` before its first service. Returns false when the table is full (then nothing is
@@ -138,7 +141,18 @@ inline void Remove(ENetHost* host) {
 }
 
 /// Service-loop pass: lets an installed responder expire without traffic.
+// Only the service thread may wipe a live responder's reply buffer.
+inline void Admitted(ENetHost* host) {
+    const RawIntercept hook = Find(host);
+    if (hook && hook.on_admitted) {
+        hook.on_admitted(hook.context.get());
+    }
+}
+
 inline void Idle(ENetHost* host) {
+    if (host == nullptr || host->intercept != &Trampoline) {
+        return;
+    }
     const RawIntercept hook = Find(host);
     if (hook && hook.on_idle) {
         hook.on_idle(hook.context.get());

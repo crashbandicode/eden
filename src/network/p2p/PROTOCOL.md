@@ -265,7 +265,12 @@ Then:
 
 - **PROBE.**
   - If a peer is already verified and this nonce is not theirs, drop it.
-  - Otherwise reply `ACK(own nonce, echoed = sender nonce)` to the source endpoint.
+  - In event mode an unverified guest answers an authenticated PROBE with its own PROBE
+    to that source. This keeps the host punching until the guest chooses a route. A host
+    still answers a PROBE with an ACK. The first valid host ACK selects the guest's route.
+    The guest sends its final ACK only on that route. The host therefore verifies the
+    guest on the corresponding return path, even if LAN and WAN probes cross.
+  - In all other cases reply with an ACK carrying our nonce and echoing the sender nonce.
   - A PROBE never verifies the sender: anyone can replay an old PROBE.
 - **ACK.**
   - If the echoed nonce ≠ our nonce, drop it (a replay from another session).
@@ -279,7 +284,13 @@ Then:
   nonce. That ACK is either the reply to the first verifying ACK, or a reply to a PROBE after
   verification.
 
-**Transcript.** The usual exchange:
+**Event mode.** Both peers can open their NAT mappings immediately. If the host starts,
+its PROBE elicits a guest PROBE. A guest PROBE elicits a host ACK, then a guest ACK on
+that same route. The host's last ACK is ignored by the completed guest. After cutover
+only the authenticated tuple may elicit recovery ACKs for matching PROBEs. This changes
+message ordering only. A legacy guest can still select a different route in a mixed pair.
+
+**Transcript.** The original exchange:
 
 1. H→G PROBE(nH).
 2. G→H ACK(nG, nH). H is verified and complete.

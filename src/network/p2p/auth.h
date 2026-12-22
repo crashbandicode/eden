@@ -35,6 +35,7 @@ bool IsP2PDatagram(std::span<const std::uint8_t> data);
 /// the hand-off to ENet (R576): the secret, both roles' nonces and our final ACK. Nothing in it changes.
 struct FrozenHandshake {
     static constexpr std::size_t AckBytes = 56;
+    ~FrozenHandshake() { Wipe(); }
     Key32 secret{};
     Role role{};
     Nonce16 peer_nonce{};
@@ -43,6 +44,7 @@ struct FrozenHandshake {
     /// A MAC-valid PROBE from the other role carrying the verified peer's nonce. The NAT field may vary (the
     /// peer's class can settle late). No allocation.
     bool IsPeerProbe(std::span<const std::uint8_t> data) const noexcept;
+    bool IsPeerAck(std::span<const std::uint8_t> data) const noexcept;
     /// Clears the secret and the ACK.
     void Wipe() noexcept;
 };

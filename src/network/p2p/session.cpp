@@ -581,13 +581,14 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     connection.punch_ms = punch.TimeToConnectMs();
     connection.send_failures = send_failures;
     if (punch_config.handoff_on_complete) {
-        if (auto frozen = handshake.Freeze()) {
-            try {
-                connection.responder = std::make_shared<DirectPathResponder>(*frozen, *peer);
-            } catch (const std::bad_alloc&) {
-                // No responder: the peer still completes unless our final ACK was lost.
+        try {
+            auto frozen = handshake.Freeze();
+            if (!frozen) {
+                return fail(Failure::PunchTimeout);
             }
-            frozen->Wipe();
+            connection.responder = std::make_shared<DirectPathResponder>(*frozen, *peer);
+        } catch (const std::bad_alloc&) {
+            return fail(Failure::NoMemory);
         }
     }
     if (options.trace) {

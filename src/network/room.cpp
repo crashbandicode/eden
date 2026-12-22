@@ -415,9 +415,14 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     // Notify everyone that the user has joined.
     SendStatusMessage(IdMemberJoin, member.nickname, "", ip);
 
+    bool second_member;
     {
         std::lock_guard lock(member_mutex);
         members.push_back(std::move(member));
+        second_member = members.size() == 2;
+    }
+    if (second_member && server->intercept) {
+        RawInterceptRegistry::Admitted(server);
     }
 
     // Notify everyone that the room information has changed.
@@ -1076,8 +1081,15 @@ bool Room::Create(const std::string& name, const std::string& description,
     }
     if (room_impl->raw_intercept) {
         // Before the first service, so the punched port never drops a late handshake PROBE.
-        RawInterceptRegistry::Install(room_impl->server, std::move(room_impl->raw_intercept));
+        const bool installed =
+            RawInterceptRegistry::Install(room_impl->server, std::move(room_impl->raw_intercept));
         room_impl->raw_intercept = {};
+        if (!installed) {
+            enet_host_destroy(room_impl->server);
+            room_impl->server = nullptr;
+            room_impl->allowed_peers.clear();
+            return false;
+        }
     }
     room_impl->state = State::Open;
 

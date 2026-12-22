@@ -19,7 +19,9 @@ DirectPathResponder::~DirectPathResponder() {
 }
 
 DirectPathResponder::Stats DirectPathResponder::GetStats() const noexcept {
-    return Stats{replies.load(), send_failures.load(), consumed.load(), ignored.load(), expired.load()};
+    return Stats{replies.load(), send_failures.load(), consumed.load(), ignored.load(), expired.load(),
+                 peer_ack.load(), other_ack.load(), ignored_probe.load(), other_type.load(),
+                 wrong_tuple.load(), inactive.load()};
 }
 
 Network::RawIntercept DirectPathResponder::MakeIntercept(std::shared_ptr<DirectPathResponder> self) {
@@ -27,6 +29,10 @@ Network::RawIntercept DirectPathResponder::MakeIntercept(std::shared_ptr<DirectP
     hook.on_datagram = &DirectPathResponder::OnDatagram;
     hook.on_sent = &DirectPathResponder::OnSent;
     hook.on_idle = &DirectPathResponder::OnIdle;
+    hook.on_admitted = [](void* context) noexcept {
+        static_cast<DirectPathResponder*>(context)->Retire();
+        DirectPathResponder::OnIdle(context);
+    };
     hook.context = std::move(self);
     return hook;
 }
@@ -56,14 +62,33 @@ bool DirectPathResponder::OnDatagram(void* context, std::uint32_t ip, std::uint1
         return false; // ordinary traffic: ENet's
     }
     self->consumed.fetch_add(1);
-    if (!self->CheckActive() || ip != self->peer.ip || port != self->peer.port ||
-        !self->frozen.IsPeerProbe(datagram)) {
-        self->ignored.fetch_add(1);
+    const bool active = self->CheckActive();
+    const bool same = ip == self->peer.ip && port == self->peer.port;
+    if (active && same && self->frozen.IsPeerProbe(datagram)) {
+        self->replies.fetch_add(1);
+        *reply = self->frozen.ack.data();
+        *reply_size = self->frozen.ack.size();
         return true;
     }
-    self->replies.fetch_add(1);
-    *reply = self->frozen.ack.data();
-    *reply_size = self->frozen.ack.size();
+    // Four disjoint packet classes plus two independent reason counters.
+    if (static_cast<MessageType>(data[5]) == MessageType::Ack) {
+        if (active && same && self->frozen.IsPeerAck(datagram)) {
+            self->peer_ack.fetch_add(1);
+        } else {
+            self->other_ack.fetch_add(1);
+        }
+    } else if (static_cast<MessageType>(data[5]) == MessageType::Probe) {
+        self->ignored_probe.fetch_add(1);
+    } else {
+        self->other_type.fetch_add(1);
+    }
+    if (!same) {
+        self->wrong_tuple.fetch_add(1);
+    }
+    if (!active) {
+        self->inactive.fetch_add(1);
+    }
+    self->ignored.fetch_add(1);
     return true;
 }
 
@@ -71,6 +96,8 @@ void DirectPathResponder::OnSent(void* context, bool ok) noexcept {
     if (!ok) {
         static_cast<DirectPathResponder*>(context)->send_failures.fetch_add(1);
     }
+    // The socket has finished using the reply, including on a failed last send.
+    OnIdle(context);
 }
 
 void DirectPathResponder::OnIdle(void* context) noexcept {

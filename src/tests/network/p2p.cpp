@@ -840,6 +840,9 @@ TEST_CASE("P2P event hand-off answers a lost final ACK from the ENet socket", "[
     PunchConfig cfg = SessionOptions{}.punch;
     cfg.handoff_on_complete = true;
     PunchMachine ma{ha, cfg};
+    // A legacy guest may allow the host to finish first. Exercise recovery
+    // for that case too. Two event peers always let the guest select.
+    cfg.handoff_on_complete = !host_first;
     PunchMachine mb{hb, cfg};
     const Endpoint ea{Ip(81, 2, 69, 1), 40000}, eb{Ip(89, 160, 20, 2), 50000};
     ma.AddCandidates(std::span{&eb, 1}, 0);
@@ -878,7 +881,10 @@ TEST_CASE("P2P event hand-off answers a lost final ACK from the ENet socket", "[
     REQUIRE(reply.empty());
 
     // B's next PROBE from another tuple: consumed, not answered.
-    const auto pb = mb.Tick(100);
+    // Two recovery PROBEs fall into the rebind gap before ENet can respond.
+    REQUIRE(mb.Tick(100).size() == 1);
+    REQUIRE(mb.Tick(200).size() == 1);
+    const auto pb = mb.Tick(300);
     REQUIRE(pb.size() == 1);
     REQUIRE(offer(Endpoint{eb.ip, static_cast<std::uint16_t>(eb.port + 1)}, pb[0].data, reply));
     REQUIRE(reply.empty());
@@ -898,7 +904,7 @@ TEST_CASE("P2P event hand-off answers a lost final ACK from the ENet socket", "[
     // B's real PROBE from the verified tuple: answered with A's ACK, which completes B.
     REQUIRE(offer(eb, pb[0].data, reply));
     REQUIRE(reply.size() == FrozenHandshake::AckBytes);
-    (void)mb.OnDatagram(ea, std::vector<std::uint8_t>(reply.begin(), reply.end()), 130);
+    (void)mb.OnDatagram(ea, std::vector<std::uint8_t>(reply.begin(), reply.end()), 330);
     REQUIRE(hb.Complete());
     REQUIRE(hb.RoomPassword() == ha.RoomPassword());
 
@@ -912,6 +918,16 @@ TEST_CASE("P2P event hand-off answers a lost final ACK from the ENet socket", "[
     const auto stats = responder->GetStats();
     REQUIRE(stats.replies == 3);
     REQUIRE(stats.ignored == 5);
+    REQUIRE(stats.peer_ack == 1);
+    REQUIRE(stats.ignored_probe == 4);
+    REQUIRE(stats.wrong_tuple == 1);
+    REQUIRE(stats.inactive == 1);
+    REQUIRE(stats.other_ack == 0);
+    REQUIRE(stats.other_type == 0);
+    auto bad_ack = ack_b[0].data;
+    bad_ack.back() ^= 1;
+    REQUIRE(!frozen->IsPeerAck(bad_ack));
+    REQUIRE(!frozen->IsPeerAck(final_ack[0].data));
 
     SECTION("retired: no answer") {
         auto r2 = std::make_shared<DirectPathResponder>(*frozen, eb);
@@ -929,6 +945,37 @@ TEST_CASE("P2P event hand-off answers a lost final ACK from the ENet socket", "[
         REQUIRE(offer(eb, pb[0].data, reply));
         REQUIRE(reply.empty());
     }
+}
+
+TEST_CASE("P2P event hand-off chooses one route when paths cross", "[network][p2p]") {
+    const auto keys = RoomKeys{};
+    Handshake host{keys, Role::Host, NatClass::Unknown, MakeNonce(7)};
+    Handshake guest{keys, Role::Guest, NatClass::Unknown, MakeNonce(8)};
+    PunchConfig cfg{};
+    cfg.handoff_on_complete = true;
+    PunchMachine h{host, cfg}, g{guest, cfg};
+    const Endpoint hosts[] = {{Ip(10, 0, 0, 1), 1}, {Ip(81, 2, 69, 1), 2}};
+    const Endpoint guests[] = {{Ip(10, 0, 0, 2), 3}, {Ip(89, 160, 20, 2), 4}};
+    h.AddCandidates(guests, 0);
+    g.AddCandidates(hosts, 0);
+    const auto hp = h.Tick(0);
+    const auto gp = g.Tick(0);
+    REQUIRE(hp.size() == 2);
+    REQUIRE(gp.size() == 2);
+    const auto guest_probe = g.OnDatagram(hosts[0], hp[0].data, 1);
+    const auto host_ack = h.OnDatagram(guests[1], gp[1].data, 2);
+    REQUIRE(guest_probe.size() == 1);
+    REQUIRE(host_ack.size() == 1);
+    const auto other_ack = h.OnDatagram(guests[0], guest_probe[0].data, 3);
+    REQUIRE(other_ack.size() == 1);
+    REQUIRE(!host.Complete());
+    const auto guest_ack = g.OnDatagram(hosts[1], host_ack[0].data, 4);
+    REQUIRE(guest_ack.size() == 1);
+    REQUIRE(g.OnDatagram(hosts[0], other_ack[0].data, 5).empty());
+    (void)h.OnDatagram(guests[1], guest_ack[0].data, 6);
+    REQUIRE(h.PeerEndpoint() == guests[1]);
+    REQUIRE(g.PeerEndpoint() == hosts[1]);
+    REQUIRE(host.RoomPassword() == guest.RoomPassword());
 }
 
 // ---- Interoperability vectors (PROTOCOL.md section 9) ----

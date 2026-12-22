@@ -49,6 +49,12 @@ public:
         std::uint32_t consumed = 0;      ///< EDP2 datagrams taken from ENet (answered or not)
         std::uint32_t ignored = 0;       ///< EDP2 datagrams not answered (other tuple, nonce, type, or inactive)
         bool expired = false;
+        std::uint32_t peer_ack = 0;
+        std::uint32_t other_ack = 0;
+        std::uint32_t ignored_probe = 0;
+        std::uint32_t other_type = 0;
+        std::uint32_t wrong_tuple = 0;
+        std::uint32_t inactive = 0;
     };
     Stats GetStats() const noexcept;
 
@@ -76,6 +82,12 @@ private:
     std::atomic<std::uint32_t> send_failures{0};
     std::atomic<std::uint32_t> consumed{0};
     std::atomic<std::uint32_t> ignored{0};
+    std::atomic<std::uint32_t> peer_ack{0};
+    std::atomic<std::uint32_t> other_ack{0};
+    std::atomic<std::uint32_t> ignored_probe{0};
+    std::atomic<std::uint32_t> other_type{0};
+    std::atomic<std::uint32_t> wrong_tuple{0};
+    std::atomic<std::uint32_t> inactive{0};
 };
 
 } // namespace Network::P2P

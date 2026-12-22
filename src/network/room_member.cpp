@@ -218,6 +218,9 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         ASSERT_MSG(member_information.size() > 0,
                                 "We have not yet received member information.");
                         HandleJoinPacket(&event); // Get the MAC Address for the client
+                        if (client->intercept && member_count.load() == 2) {
+                            RawInterceptRegistry::Admitted(client);
+                        }
                         if (event.packet->data[0] == IdJoinSuccessAsMod) {
                             SetState(State::Moderator);
                         } else {
@@ -361,6 +364,10 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
         }
     }
     member_count = num_members;
+    if (client->intercept && num_members == 2 &&
+        (state == State::Joined || state == State::Moderator)) {
+        RawInterceptRegistry::Admitted(client);
+    }
     Invoke(room_information);
 }
 
@@ -607,6 +614,10 @@ RoomInformation RoomMember::GetRoomInformation() const {
 void RoomMember::Join(const std::string& nick, const char* server_addr, u16 server_port,
                       u16 client_port, const IPv4Address& preferred_fake_ip,
                       const std::string& password, const std::string& token) {
+    // Take the next hook before Leave clears the previous join. A failed
+    // bind must also release the pending context rather than leak it to a retry.
+    auto next_intercept = std::move(room_member_impl->raw_intercept);
+    room_member_impl->raw_intercept = {};
     // If the member is connected, kill the connection first
     if (room_member_impl->loop_thread && room_member_impl->loop_thread->joinable()) {
         Leave();
@@ -638,10 +649,14 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     }
     // Direct joins: answer the peer's late handshake PROBEs on the punched port from the first service on
     // (also when the client is reused). Ordinary joins never set a hook.
-    if (room_member_impl->raw_intercept && client_port != 0) {
-        RawInterceptRegistry::Install(room_member_impl->client, std::move(room_member_impl->raw_intercept));
+    if (next_intercept && client_port != 0 &&
+        !RawInterceptRegistry::Install(room_member_impl->client, std::move(next_intercept))) {
+        enet_host_destroy(room_member_impl->client);
+        room_member_impl->client = nullptr;
+        room_member_impl->SetState(State::Idle);
+        room_member_impl->SetError(Error::UnknownError);
+        return;
     }
-    room_member_impl->raw_intercept = {};
 
     room_member_impl->member_count = 0;
     room_member_impl->SetState(State::Joining);

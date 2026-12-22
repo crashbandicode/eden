@@ -151,6 +151,14 @@ std::vector<Outgoing> PunchMachine::OnDatagram(const Endpoint& from,
         return out;
     }
     AddCandidate(from, now_ms, true);
+    // Only the guest selects the event path. Returning an ACK to an opening
+    // PROBE could let the host commit to a different route before our choice.
+    // Send an authenticated PROBE instead. The first verified ACK still gets
+    // its final ACK immediately, on exactly the selected route.
+    if (config.handoff_on_complete && handshake.GetRole() == Role::Guest &&
+        !handshake.PeerVerified() && outcome.reply) {
+        outcome.reply = handshake.MakeProbe();
+    }
     if (outcome.reply) {
         out.push_back({from, std::move(*outcome.reply)});
     }

@@ -58,6 +58,8 @@ public:
     struct Outcome {
         bool authentic = false;                        ///< The datagram carried a valid MAC.
         std::optional<std::vector<std::uint8_t>> reply; ///< ACK to send back to the sender.
+        MessageType type{};                             ///< Valid when authentic.
+        Nonce16 sender_nonce{};                         ///< Valid when authentic (a PROBE may be a replay).
     };
 
     /// Processes a datagram from the network.

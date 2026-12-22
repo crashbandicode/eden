@@ -68,6 +68,9 @@ void SessionOptions::ApplyTestEnvironment() {
             punch.handoff_on_complete = false;
         }
     }
+    if (const char* v2 = std::getenv("EDEN_P2P_V2"); v2 && std::string_view{v2} == "0") {
+        punch.v2 = false;
+    }
     if (const char* drop = std::getenv("EDEN_P2P_TEST_DROP_FINAL_ACK"); drop && std::string_view{drop} == "1") {
         test_drop_final_ack = true;
     }
@@ -343,6 +346,8 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         // end the room: when its punch deadline passes without any authentic datagram, wait again.
         punch.SetHintRetryUntil(start + wait_limit);
     }
+    // V2: the room deadline alone ends punching, independent of any candidate.
+    punch.SetRoomDeadline(start + wait_limit);
 
     int bootstrap_pinged = 0;
     std::uint64_t first_node_ms = 0;
@@ -460,6 +465,8 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
 
         std::vector<Endpoint> punchable;
         std::vector<Endpoint> symmetric;
+        std::vector<DhtBackend::PeerHint> punchable_hints;
+        std::vector<DhtBackend::PeerHint> symmetric_hints;
         if (b0) {
             punchable = dht.TakePeers(b0_target);
             // Our own entry comes back under the shared target: drop it by the exact mapped address AND port
@@ -477,12 +484,23 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
                     ++it;
                 }
             }
+        } else if (punch_config.v2) {
+            punchable_hints = dht.TakeHints(peer_punchable);
+            symmetric_hints = dht.TakeHints(peer_symmetric);
         } else {
             punchable = dht.TakePeers(peer_punchable);
             symmetric = dht.TakePeers(peer_symmetric);
         }
         const bool local_hopeless = nat_settled && KindFor(local_nat) == AnnounceKind::Symmetric;
-        if (!symmetric.empty() && local_hopeless) {
+        if (punch_config.v2) {
+            // V2: the symmetric class is telemetry only. Both-symmetric pairs are still probed (a classification
+            // can be wrong); only the room deadline ends the attempt.
+            if (!symmetric_hints.empty() && local_hopeless && !found_symmetric_peer) {
+                found_symmetric_peer = true;
+                symmetric_found_ms = now;
+                strace("symmetric both=1 (telemetry only)");
+            }
+        } else if (!symmetric.empty() && local_hopeless) {
             // Two symmetric NATs cannot be punched. Refuse soon, unless another path (a punchable entry or a
             // local discovery) shows up within the grace time.
             if (!found_symmetric_peer) {
@@ -491,7 +509,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
             }
             symmetric.clear();
         }
-        if (found_symmetric_peer && punch.GetState() == PunchMachine::State::Waiting &&
+        if (!punch_config.v2 && found_symmetric_peer && punch.GetState() == PunchMachine::State::Waiting &&
             now >= symmetric_found_ms + options.symmetric_grace_ms) {
             return fail(Failure::BothSymmetric);
         }
@@ -541,6 +559,37 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         keep_public(symmetric);
         report_candidates(b0 ? "b0" : "public-punchable", punchable);
         report_candidates("public-symmetric", symmetric);
+        if (punch_config.v2) {
+            // Explicit insert results: a value counts as delivered only once the punch machine took it. A hint
+            // evicted before its first probe is released, so a later report delivers it again.
+            const auto offer = [&](const char* source, const std::vector<DhtBackend::PeerHint>& hints) {
+                for (const auto& hint : hints) {
+                    const auto scope = ScopeOf(hint.ep.ip);
+                    if (!(scope == AddressScope::PublicUnicast ||
+                          (scope == AddressScope::Loopback && options.allow_loopback))) {
+                        continue;
+                    }
+                    const auto result = punch.AddHint(hint.ep, hint.reporters, now);
+                    if (result != PunchMachine::InsertResult::Inserted &&
+                        result != PunchMachine::InsertResult::Upgraded) {
+                        continue;
+                    }
+                    const bool inserted = result == PunchMachine::InsertResult::Inserted;
+                    if (inserted && options.on_candidate) {
+                        options.on_candidate(source, hint.ep);
+                    }
+                    strace(std::string{"candidate source="} + source + " node=" + dht.Tag(hint.ep) +
+                           " scope=" + std::to_string(static_cast<int>(scope)) +
+                           " reporters=" + std::to_string(hint.reporters) + (inserted ? "" : " upgraded=1"));
+                }
+            };
+            offer("public-punchable", punchable_hints);
+            offer("public-symmetric", symmetric_hints);
+            for (const auto& ep : punch.TakeEvicted()) {
+                dht.Release(peer_punchable, ep);
+                dht.Release(peer_symmetric, ep);
+            }
+        }
         progress.candidates = static_cast<int>(punch.Candidates().size());
 
         // Give-up rules, only after this pass's alternatives (a late entry, a LAN hint) have been added.
@@ -600,6 +649,16 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         options.trace(std::string{"session handoff mode="} + (punch_config.handoff_on_complete ? "event" : "linger") +
                       " responder=" + (connection.responder ? "1" : "0") +
                       " send_failures=" + std::to_string(send_failures));
+        if (punch_config.v2) {
+            const auto s = punch.GetV2Stats();
+            options.trace("session v2 probes=" + std::to_string(s.probes_sent) +
+                          " first=" + std::to_string(s.first_probes) + " retries=" + std::to_string(s.retries) +
+                          " verified=" + std::to_string(s.verified_probes) +
+                          " preempted=" + std::to_string(s.preempted) +
+                          " drops=" + std::to_string(s.overload_drops) + " expired=" + std::to_string(s.expired) +
+                          " replies=" + std::to_string(s.replies) +
+                          " replies_dropped=" + std::to_string(s.replies_dropped));
+        }
     }
 
     strace("connected peer=" + dht.Tag(*peer) + " punch_ms=" + std::to_string(connection.punch_ms));

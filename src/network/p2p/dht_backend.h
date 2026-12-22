@@ -59,6 +59,22 @@ public:
     /// Peer endpoints found for the id since the last call.
     virtual std::vector<Endpoint> TakePeers(const Id20& id) = 0;
 
+    /// V2 candidate validation: a value with its count of distinct reporter IPs. A value is delivered once when
+    /// admitted and once more when a second independent reporter corroborates it (an upgrade).
+    struct PeerHint {
+        Endpoint ep;
+        int reporters = 1;
+    };
+    virtual std::vector<PeerHint> TakeHints(const Id20& id) {
+        std::vector<PeerHint> out;
+        for (const auto& ep : TakePeers(id)) {
+            out.push_back(PeerHint{ep, 1}); // no reporter counts here: never treated as corroborated
+        }
+        return out;
+    }
+    /// V2: the session did not keep this value (evicted before any probe), so a later report may deliver it again.
+    virtual void Release(const Id20& /*id*/, const Endpoint& /*endpoint*/) {}
+
     virtual std::size_t RunningSearches() const = 0;
     /// Diagnostics (counts only): distinct raw values seen for `id`, and the most reporters any of them had.
     virtual std::pair<std::size_t, std::size_t> RawValueStats(const Id20& id) const = 0;

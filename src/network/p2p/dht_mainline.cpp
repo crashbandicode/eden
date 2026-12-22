@@ -361,7 +361,7 @@ void MainlineDht::OnPeers(const Id20& target, const Endpoint& reporter, std::spa
     auto& by_value = reports[target];
     auto& done = delivered[target];
     for (const auto& ep : values) {
-        if (!ep.IsValid() || done.contains(Key(ep))) {
+        if (!ep.IsValid()) {
             continue;
         }
         // Same rule as the jech node: a value counts once enough distinct reporter IPs returned it (spam
@@ -373,19 +373,24 @@ void MainlineDht::OnPeers(const Id20& target, const Endpoint& reporter, std::spa
         if (reporters.size() < MaxReportersPerValue) {
             reporters.insert(reporter.ip);
         }
-        if (reporters.size() >= min_reporters) {
-            done.insert(Key(ep));
-            found[target].push_back(ep);
+        const std::size_t n = reporters.size();
+        const auto sent = done.find(Key(ep));
+        // Delivered when admitted, and once more when a second independent reporter corroborates a value that
+        // was admitted on one report (V2 priority upgrade). Released values are delivered again on any report.
+        const bool admit = sent == done.end() && n >= min_reporters;
+        const bool upgrade = sent != done.end() && sent->second < 2 && n >= 2;
+        if (admit || upgrade) {
+            done[Key(ep)] = n;
+            found[target].push_back(PeerHint{ep, static_cast<int>(n)});
             if (tracing) {
-                Trace("admit id=" + Label(target) + " value=" + Tag(ep) +
-                      " reporters=" + std::to_string(reporters.size()) +
-                      " ms=" + std::to_string(SteadyMs() - open_ms));
+                Trace(std::string{admit ? "admit" : "upgrade"} + " id=" + Label(target) + " value=" + Tag(ep) +
+                      " reporters=" + std::to_string(n) + " ms=" + std::to_string(SteadyMs() - open_ms));
             }
         }
     }
 }
 
-std::vector<Endpoint> MainlineDht::TakePeers(const Id20& id) {
+std::vector<DhtBackend::PeerHint> MainlineDht::TakeHints(const Id20& id) {
     const auto it = found.find(id);
     if (it == found.end()) {
         return {};
@@ -393,6 +398,22 @@ std::vector<Endpoint> MainlineDht::TakePeers(const Id20& id) {
     auto out = std::move(it->second);
     found.erase(it);
     return out;
+}
+
+std::vector<Endpoint> MainlineDht::TakePeers(const Id20& id) {
+    std::vector<Endpoint> out;
+    for (const auto& hint : TakeHints(id)) {
+        if (std::find(out.begin(), out.end(), hint.ep) == out.end()) {
+            out.push_back(hint.ep);
+        }
+    }
+    return out;
+}
+
+void MainlineDht::Release(const Id20& id, const Endpoint& endpoint) {
+    if (const auto it = delivered.find(id); it != delivered.end()) {
+        it->second.erase(Key(endpoint));
+    }
 }
 
 std::pair<std::size_t, std::size_t> MainlineDht::RawValueStats(const Id20& id) const {

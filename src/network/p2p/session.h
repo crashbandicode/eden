@@ -54,7 +54,8 @@ struct SessionOptions {
 
     /// Test switches from the environment: EDEN_P2P_LOCAL_PORT (fixed UDP port, so router rules can be scoped
     /// to one seat), EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning),
-    /// EDEN_P2P_MODE=b0, EDEN_P2P_DHT=jech|mainline and EDEN_P2P_HANDOFF=event|linger (event is the default).
+    /// EDEN_P2P_MODE=b0, EDEN_P2P_DHT=jech|mainline, EDEN_P2P_HANDOFF=event|linger (event is the default) and
+    /// EDEN_P2P_V2=0 (the pre-V2 candidate machine, for recovery; V2 is the default).
     void ApplyTestEnvironment();
 
     // Nothing waits for anything else: local discovery starts at once, the DHT announces and looks up as soon
@@ -75,7 +76,8 @@ struct SessionOptions {
                       .deadline_ms = 30'000,
                       .max_ms = 120'000,
                       .linger_ms = 300,
-                      .handoff_on_complete = true};
+                      .handoff_on_complete = true,
+                      .v2 = true};
     /// Tests: called when a candidate source yields an endpoint ("public", "lan-words"). Never log the endpoint.
     std::function<void(const char* source, const Endpoint& endpoint)> on_candidate;
     /// Tests: timing trace lines (no addresses; endpoints appear only as tags keyed by the room secret, so both

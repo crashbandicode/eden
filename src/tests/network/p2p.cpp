@@ -980,6 +980,219 @@ TEST_CASE("P2P event hand-off chooses one route when paths cross", "[network][p2
     REQUIRE(host.RoomPassword() == guest.RoomPassword());
 }
 
+// ---- V2 candidate validation (Ruling 570 item 2; reviewer tests of 00:34:08Z) ----
+namespace {
+Endpoint HintEp(int i) {
+    return Endpoint{Ip(81, 3, static_cast<std::uint8_t>(i / 256), static_cast<std::uint8_t>(i % 256)),
+                    static_cast<std::uint16_t>(1000 + i)};
+}
+PunchConfig V2Config() {
+    PunchConfig cfg{};
+    cfg.v2 = true;
+    return cfg;
+}
+/// Ticks every `step` ms in (from, until] and returns the first time a probe went to `target` (0 if never).
+std::uint64_t FirstProbeTime(PunchMachine& m, const Endpoint& target, std::uint64_t from, std::uint64_t until,
+                             std::uint64_t step = 10) {
+    for (std::uint64_t t = from; t <= until; t += step) {
+        for (const auto& o : m.Tick(t)) {
+            if (o.to == target) {
+                return t;
+            }
+        }
+    }
+    return 0;
+}
+} // namespace
+
+TEST_CASE("P2P V2 first probes: fake-clock wait bound with real refill and FIFO ties", "[network][p2p]") {
+    const auto keys = DeriveRoomKeys("11223344", TestKdfParams);
+    Handshake hs{keys, Role::Host, NatClass::Unknown, MakeNonce(1)};
+    const PunchConfig cfg = V2Config();
+    REQUIRE(cfg.first_credits == 8);
+    REQUIRE(cfg.first_refill_per_s == 2);
+
+    SECTION("eight ahead at empty first-send credit: the ninth arrival waits nine credits, 4.5 s") {
+        PunchMachine m{hs, cfg};
+        for (int i = 0; i < 8; ++i) {
+            REQUIRE(m.AddHint(HintEp(i), 1, 0) == PunchMachine::InsertResult::Inserted);
+        }
+        REQUIRE(m.Tick(0).size() == 8); // the full bucket: eight first probes at once
+        for (int i = 8; i < 16; ++i) {
+            REQUIRE(m.AddHint(HintEp(i), 1, 0) == PunchMachine::InsertResult::Inserted);
+        }
+        const Endpoint honest = HintEp(99);
+        REQUIRE(m.AddHint(honest, 1, 0) == PunchMachine::InsertResult::Inserted);
+        // FIFO ties: same-time arrivals go in insertion order, one per 500 ms of refill.
+        REQUIRE(FirstProbeTime(m, HintEp(8), 0, 600) == 500);
+        REQUIRE(FirstProbeTime(m, honest, 600, 6000) == 4500);
+        const auto s = m.GetV2Stats();
+        REQUIRE(s.first_probes == 17);
+    }
+    SECTION("reviewer example: eight at zero, sixteen plus the honest one at +3 s: honest at +8.5 s") {
+        PunchMachine m{hs, cfg};
+        for (int i = 0; i < 8; ++i) {
+            (void)m.AddHint(HintEp(i), 1, 0);
+        }
+        REQUIRE(m.Tick(0).size() == 8);
+        // Retries of the first eight run on their own budget meanwhile.
+        for (std::uint64_t t = 10; t < 3000; t += 10) {
+            (void)m.Tick(t);
+        }
+        for (int i = 8; i < 24; ++i) {
+            (void)m.AddHint(HintEp(i), 1, 3000);
+        }
+        const Endpoint honest = HintEp(99);
+        (void)m.AddHint(honest, 1, 3000);
+        REQUIRE(FirstProbeTime(m, honest, 3000, 12000) == 8500); // six credits at +3 s, then 2/s strict FIFO
+        const auto s = m.GetV2Stats();
+        REQUIRE(s.first_probes == 25);
+        REQUIRE(s.retries > 0);
+    }
+    SECTION("corroborated hints overtake singles at most three in a row") {
+        PunchMachine m{hs, cfg};
+        for (int i = 0; i < 8; ++i) {
+            (void)m.AddHint(HintEp(i), 1, 0);
+        }
+        REQUIRE(m.Tick(0).size() == 8); // empty bucket from here
+        const Endpoint single = HintEp(50);
+        (void)m.AddHint(single, 1, 0);
+        for (int i = 60; i < 66; ++i) {
+            (void)m.AddHint(HintEp(i), 2, 0);
+        }
+        // Three corroborated (500, 1000, 1500), then the single (2000), then the rest.
+        REQUIRE(FirstProbeTime(m, single, 0, 5000) == 2000);
+    }
+}
+
+TEST_CASE("P2P V2 eviction keeps fresh arrivals and lets a corroborated hint return", "[network][p2p]") {
+    const auto keys = DeriveRoomKeys("11223344", TestKdfParams);
+    Handshake hs{keys, Role::Guest, NatClass::Unknown, MakeNonce(2)};
+    const PunchConfig cfg = V2Config();
+    PunchMachine m{hs, cfg};
+    for (int i = 0; i < 8; ++i) {
+        (void)m.AddHint(HintEp(i), 1, 0);
+    }
+    REQUIRE(m.Tick(0).size() == 8); // active slots full, first-probe credit empty
+    for (int i = 100; i < 100 + static_cast<int>(cfg.v2_pending_max); ++i) {
+        REQUIRE(m.AddHint(HintEp(i), 1, 0) == PunchMachine::InsertResult::Inserted);
+    }
+    REQUIRE(m.TakeEvicted().empty());
+
+    // Pending full: a fresh arrival always gets in; the oldest never-probed hint is evicted and reported, so
+    // the DHT layer can deliver it again.
+    const Endpoint fresh = HintEp(500);
+    REQUIRE(m.AddHint(fresh, 1, 0) == PunchMachine::InsertResult::Inserted);
+    const auto evicted = m.TakeEvicted();
+    REQUIRE(evicted.size() == 1);
+    REQUIRE(evicted[0] == HintEp(100));
+    REQUIRE(m.GetV2Stats().overload_drops == 1);
+    REQUIRE(m.AddHint(fresh, 1, 0) == PunchMachine::InsertResult::Duplicate);
+
+    // A queued single upgraded by a second independent report moves ahead of the singles.
+    REQUIRE(m.AddHint(HintEp(150), 2, 0) == PunchMachine::InsertResult::Upgraded);
+    // The evicted endpoint, independently corroborated later, comes back (it was never tried).
+    REQUIRE(m.AddHint(HintEp(100), 2, 0) == PunchMachine::InsertResult::Inserted);
+    (void)m.TakeEvicted(); // its return evicted the next oldest never-probed hint
+    REQUIRE(FirstProbeTime(m, HintEp(150), 0, 600) == 500);
+    REQUIRE(FirstProbeTime(m, HintEp(100), 600, 1100) == 1000);
+
+    // Preempted retries never spend first-probe credit and never block a fresh first probe: every first probe
+    // so far came out of the first-probe budget only, at its refill rate.
+    const auto s = m.GetV2Stats();
+    REQUIRE(s.first_probes == 10);
+    REQUIRE(s.preempted >= 2);
+    REQUIRE(s.first_probes + s.retries + s.verified_probes == s.probes_sent);
+}
+
+TEST_CASE("P2P V2 a replayed PROBE is not proof of a return path", "[network][p2p]") {
+    const auto keys = DeriveRoomKeys("11223344", TestKdfParams);
+    Handshake hs{keys, Role::Host, NatClass::Unknown, MakeNonce(3)};
+    const PunchConfig cfg = V2Config();
+    PunchMachine m{hs, cfg};
+    Handshake g1{keys, Role::Guest, NatClass::Unknown, MakeNonce(41)};
+    const auto probe = g1.MakeProbe();
+    const Endpoint s1 = HintEp(1);
+    const auto probes_to = [&](const Endpoint& target, std::uint64_t from, std::uint64_t until) {
+        int n = 0;
+        for (std::uint64_t t = from; t <= until; t += 100) {
+            for (const auto& o : m.Tick(t)) {
+                n += o.to == target ? 1 : 0;
+            }
+        }
+        return n;
+    };
+
+    // A lone PROBE: answered, its source gets priority probing, but it is not completion.
+    REQUIRE(m.OnDatagram(s1, probe, 0).size() == 1);
+    REQUIRE(m.GetState() == PunchMachine::State::Punching);
+    REQUIRE(probes_to(s1, 100, 1000) >= 9);
+    REQUIRE(!hs.Complete());
+    // The priority window ends after 10 s without completion; the same PROBE replayed later is answered within
+    // the rate but does not bring the source back.
+    REQUIRE(probes_to(s1, 1100, 10'500) > 0);
+    REQUIRE(probes_to(s1, 10'600, 12'000) == 0);
+    REQUIRE(m.OnDatagram(s1, probe, 12'100).size() == 1);
+    REQUIRE(probes_to(s1, 12'200, 14'000) == 0);
+
+    // Slot eviction: more PROBE sources than verified slots; the evicted one replaying its PROBE stays out.
+    std::vector<Handshake> guests;
+    guests.reserve(6);
+    for (int i = 0; i < 5; ++i) {
+        guests.emplace_back(keys, Role::Guest, NatClass::Unknown, MakeNonce(static_cast<std::uint8_t>(50 + i)));
+        (void)m.OnDatagram(HintEp(10 + i), guests.back().MakeProbe(), 20'000 + i);
+    }
+    REQUIRE(probes_to(HintEp(10), 20'100, 21'000) == 0); // the oldest of five lost its slot
+    REQUIRE(probes_to(HintEp(14), 21'100, 22'000) >= 9);
+    (void)m.OnDatagram(HintEp(10), guests[0].MakeProbe(), 22'100);
+    REQUIRE(probes_to(HintEp(10), 22'200, 23'000) == 0);
+
+    // Reply bounds: per source and in aggregate, PROBE replies included.
+    int replies = 0;
+    for (int i = 0; i < 30; ++i) {
+        replies += static_cast<int>(m.OnDatagram(HintEp(200), probe, 30'000 + i).size());
+    }
+    REQUIRE(replies == static_cast<int>(cfg.replies_per_source_per_s));
+    replies = 0;
+    for (int i = 0; i < 200; ++i) {
+        replies += static_cast<int>(m.OnDatagram(HintEp(300 + i), probe, 40'000).size());
+    }
+    REQUIRE(replies == static_cast<int>(cfg.replies_per_s));
+    // An unverified event guest answers a PROBE with its own PROBE: those are bounded the same way.
+    Handshake gh{keys, Role::Guest, NatClass::Unknown, MakeNonce(4)};
+    PunchConfig gcfg = cfg;
+    gcfg.handoff_on_complete = true;
+    PunchMachine gm{gh, gcfg};
+    Handshake hp{keys, Role::Host, NatClass::Unknown, MakeNonce(5)};
+    const auto host_probe = hp.MakeProbe();
+    replies = 0;
+    for (int i = 0; i < 200; ++i) {
+        const auto out = gm.OnDatagram(HintEp(300 + i), host_probe, 50'000);
+        replies += static_cast<int>(out.size());
+    }
+    REQUIRE(replies == static_cast<int>(cfg.replies_per_s));
+    // Nothing above handed off: completion needs an ACK echoing our current nonce.
+    REQUIRE(m.GetState() == PunchMachine::State::Punching);
+    REQUIRE(gm.GetState() == PunchMachine::State::Punching);
+    REQUIRE(m.GetV2Stats().replies_dropped > 0);
+}
+
+TEST_CASE("P2P V2 the room deadline alone ends punching", "[network][p2p]") {
+    const auto keys = DeriveRoomKeys("11223344", TestKdfParams);
+    Handshake hs{keys, Role::Guest, NatClass::Unknown, MakeNonce(6)};
+    PunchMachine m{hs, V2Config()};
+    m.SetRoomDeadline(200'000);
+    (void)m.AddHint(HintEp(1), 1, 0);
+    for (std::uint64_t t = 0; t <= 150'000; t += 1000) {
+        (void)m.Tick(t); // well past the old 30 s deadline and 120 s cap
+    }
+    REQUIRE(m.GetState() != PunchMachine::State::TimedOut);
+    // The hint expired into tried; a later delivery of it is not probed again.
+    REQUIRE(m.AddHint(HintEp(1), 1, 150'000) == PunchMachine::InsertResult::Tried);
+    (void)m.Tick(200'000);
+    REQUIRE(m.GetState() == PunchMachine::State::TimedOut);
+}
+
 // ---- Interoperability vectors (PROTOCOL.md section 9) ----
 // Expected bytes were computed by an independent implementation (Python hashlib BLAKE2b and an RFC 9106
 // Argon2id checked against the RFC's own vector), not by this code. A second implementation (SSC on Skyline)

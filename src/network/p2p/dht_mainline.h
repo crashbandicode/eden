@@ -49,6 +49,8 @@ public:
     void Poll(int timeout_ms, const DatagramHandler& handler) override;
     bool Search(const Id20& id, bool announce, bool implied_port = true, std::uint16_t port = 0) override;
     std::vector<Endpoint> TakePeers(const Id20& id) override;
+    std::vector<PeerHint> TakeHints(const Id20& id) override;
+    void Release(const Id20& id, const Endpoint& endpoint) override;
     std::size_t RunningSearches() const override {
         return generations.size();
     }
@@ -90,8 +92,8 @@ private:
     std::map<Id20, std::uint64_t> generations; ///< One generation per id, shared by its lookup and announce.
     std::size_t min_reporters = 2;
     std::map<Id20, std::map<std::uint64_t, std::set<std::uint32_t>>> reports; ///< value -> reporting node IPs
-    std::map<Id20, std::set<std::uint64_t>> delivered;
-    std::map<Id20, std::vector<Endpoint>> found;
+    std::map<Id20, std::map<std::uint64_t, std::size_t>> delivered; ///< value -> reporter count when delivered
+    std::map<Id20, std::vector<PeerHint>> found;
     NatObserver nat;
     int contacts = 0;
     std::int64_t next_contact_count_ms = 0;

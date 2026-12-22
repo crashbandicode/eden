@@ -4,11 +4,16 @@
 #include "network/p2p/punch.h"
 
 #include <algorithm>
+#include <optional>
+#include <utility>
 
 namespace Network::P2P {
 
 PunchMachine::PunchMachine(Handshake& handshake_, PunchConfig config_)
-    : handshake{handshake_}, config{config_} {}
+    : handshake{handshake_}, config{config_} {
+    first_bucket.milli = std::uint64_t{config.first_credits} * 1000;
+    retry_bucket.milli = std::uint64_t{config.retry_credits} * 1000;
+}
 
 bool PunchMachine::InScope(const Endpoint& endpoint) const {
     switch (ScopeOf(endpoint.ip)) {
@@ -64,11 +69,18 @@ void PunchMachine::AddCandidate(const Endpoint& endpoint, std::uint64_t now_ms, 
 
 void PunchMachine::AddCandidates(std::span<const Endpoint> endpoints, std::uint64_t now_ms) {
     for (const auto& ep : endpoints) {
-        AddCandidate(ep, now_ms, false);
+        if (config.v2) {
+            (void)AddHint(ep, 1, now_ms);
+        } else {
+            AddCandidate(ep, now_ms, false);
+        }
     }
 }
 
 std::vector<Outgoing> PunchMachine::Tick(std::uint64_t now_ms) {
+    if (config.v2) {
+        return TickV2(now_ms);
+    }
     std::vector<Outgoing> out;
     switch (state) {
     case State::Waiting:
@@ -132,6 +144,9 @@ void PunchMachine::CheckComplete(const Endpoint& from, std::uint64_t now_ms) {
 std::vector<Outgoing> PunchMachine::OnDatagram(const Endpoint& from,
                                                std::span<const std::uint8_t> data,
                                                std::uint64_t now_ms) {
+    if (config.v2) {
+        return OnDatagramV2(from, data, now_ms);
+    }
     std::vector<Outgoing> out;
     if (state == State::TimedOut || state == State::Connected || !InScope(from)) {
         return out; // out-of-scope sources are not answered (e.g. a LAN path while it is switched off)
@@ -160,6 +175,332 @@ std::vector<Outgoing> PunchMachine::OnDatagram(const Endpoint& from,
         outcome.reply = handshake.MakeProbe();
     }
     if (outcome.reply) {
+        out.push_back({from, std::move(*outcome.reply)});
+    }
+    CheckComplete(from, now_ms);
+    return out;
+}
+
+// ---- V2 candidate validation (Ruling 570 item 2) ----
+//
+// Send priority on each pass: replies to authentic datagrams (bounded per source and in aggregate), probes on
+// verified sources, first probes of queued hints (FIFO, corroborated first at most corroborated_burst in a row),
+// then retries (+retry1_ms, +retry2_ms, expiry into tried at hint_life_ms). First probes and retries draw on two
+// separate credit buckets. Only the room deadline ends punching; a lone PROBE verifies its source once but only a
+// completed handshake (an ACK echoing our current nonce) hands off.
+
+namespace {
+template <typename List>
+auto FindEp(List& list, const Endpoint& ep) {
+    return std::find_if(list.begin(), list.end(), [&](const auto& item) { return item.ep == ep; });
+}
+} // namespace
+
+void PunchMachine::Refill(Bucket& bucket, std::uint32_t cap, std::uint32_t per_s, std::uint64_t now_ms) {
+    if (now_ms > bucket.last_ms) {
+        bucket.milli = std::min<std::uint64_t>(std::uint64_t{cap} * 1000,
+                                               bucket.milli + (now_ms - bucket.last_ms) * per_s);
+    }
+    bucket.last_ms = std::max(bucket.last_ms, now_ms);
+}
+
+void PunchMachine::RememberTried(const Endpoint& endpoint) {
+    if (std::find(tried.begin(), tried.end(), endpoint) != tried.end()) {
+        return;
+    }
+    if (tried.size() >= config.max_tried) {
+        tried.erase(tried.begin());
+    }
+    tried.push_back(endpoint);
+}
+
+void PunchMachine::RemoveHint(const Endpoint& endpoint) {
+    if (const auto it = FindEp(pending, endpoint); it != pending.end()) {
+        pending.erase(it);
+    }
+    if (const auto it = FindEp(active, endpoint); it != active.end()) {
+        active.erase(it);
+    }
+}
+
+void PunchMachine::RebuildView() {
+    candidates.clear();
+    for (const auto& s : sources) {
+        candidates.push_back(s.ep);
+    }
+    for (const auto& h : active) {
+        candidates.push_back(h.ep);
+    }
+    for (const auto& h : pending) {
+        candidates.push_back(h.ep);
+    }
+}
+
+PunchMachine::InsertResult PunchMachine::AddHint(const Endpoint& endpoint, int reporters, std::uint64_t now_ms) {
+    if (!config.v2) {
+        AddCandidate(endpoint, now_ms, false);
+        return InsertResult::Inserted;
+    }
+    if (!endpoint.IsValid() || !InScope(endpoint)) {
+        return InsertResult::OutOfScope;
+    }
+    if (FindEp(sources, endpoint) != sources.end()) {
+        return InsertResult::Duplicate;
+    }
+    if (std::find(tried.begin(), tried.end(), endpoint) != tried.end()) {
+        return InsertResult::Tried;
+    }
+    const bool corroborated = reporters >= 2;
+    for (auto* list : {&pending, &active}) {
+        if (const auto it = FindEp(*list, endpoint); it != list->end()) {
+            if (corroborated && !it->corroborated) {
+                it->corroborated = true; // keeps its arrival order among the corroborated
+                return InsertResult::Upgraded;
+            }
+            return InsertResult::Duplicate;
+        }
+    }
+    if (pending.size() >= config.v2_pending_max && !pending.empty()) {
+        // Fresh arrivals always get in: drop the oldest never-probed hint (it may come back on a later report),
+        // or else the most-retried preempted one (it has been tried).
+        auto victim = pending.end();
+        for (auto it = pending.begin(); it != pending.end(); ++it) {
+            if (!it->probed && (victim == pending.end() || it->seq < victim->seq)) {
+                victim = it;
+            }
+        }
+        if (victim == pending.end()) {
+            victim = std::max_element(pending.begin(), pending.end(), [](const Hint& a, const Hint& b) {
+                return a.retries != b.retries ? a.retries < b.retries : a.seq > b.seq;
+            });
+            RememberTried(victim->ep);
+        } else {
+            evicted.push_back(victim->ep);
+        }
+        pending.erase(victim);
+        ++v2_stats.overload_drops;
+    }
+    pending.push_back(Hint{.ep = endpoint, .seq = next_seq++, .corroborated = corroborated});
+    if (state == State::Waiting) {
+        state = State::Punching;
+        if (started_ms == 0) {
+            started_ms = now_ms;
+        }
+    }
+    RebuildView();
+    return InsertResult::Inserted;
+}
+
+std::vector<Endpoint> PunchMachine::TakeEvicted() {
+    return std::exchange(evicted, {});
+}
+
+bool PunchMachine::AllowReply(const Endpoint& to, std::uint64_t now_ms) {
+    std::erase_if(reply_log, [&](const auto& entry) { return entry.second + 1000 <= now_ms; });
+    const auto from_source = std::count_if(reply_log.begin(), reply_log.end(),
+                                           [&](const auto& entry) { return entry.first == to; });
+    if (reply_log.size() >= config.replies_per_s ||
+        static_cast<std::size_t>(from_source) >= config.replies_per_source_per_s) {
+        ++v2_stats.replies_dropped;
+        return false;
+    }
+    reply_log.emplace_back(to, now_ms);
+    ++v2_stats.replies;
+    return true;
+}
+
+void PunchMachine::Verify(const Endpoint& from, std::uint64_t now_ms) {
+    RemoveHint(from);
+    if (const auto t = std::find(tried.begin(), tried.end(), from); t != tried.end()) {
+        tried.erase(t); // the peer itself proved this endpoint
+    }
+    if (const auto it = FindEp(sources, from); it != sources.end()) {
+        it->since_ms = now_ms;
+    } else {
+        if (sources.size() >= config.v2_verified_slots && !sources.empty()) {
+            const auto oldest = std::min_element(sources.begin(), sources.end(),
+                                                 [](const auto& a, const auto& b) { return a.since_ms < b.since_ms; });
+            RememberTried(oldest->ep);
+            sources.erase(oldest);
+        }
+        sources.push_back(VerifiedSource{from, now_ms});
+    }
+    if (state == State::Waiting) {
+        state = State::Punching;
+        if (started_ms == 0) {
+            started_ms = now_ms;
+        }
+    }
+    next_probe_ms = std::min(next_probe_ms, now_ms + config.interval_ms);
+    RebuildView();
+}
+
+std::vector<Outgoing> PunchMachine::TickV2(std::uint64_t now_ms) {
+    std::vector<Outgoing> out;
+    if (state == State::Connected || state == State::TimedOut) {
+        return out;
+    }
+    if (now_ms >= room_deadline_ms) {
+        state = State::TimedOut;
+        return out;
+    }
+    if (state == State::Lingering) {
+        if (now_ms >= std::max(complete_ms, last_peer_rx_ms) + config.linger_ms ||
+            now_ms >= complete_ms + config.max_linger_ms) {
+            state = State::Connected;
+        }
+        return out;
+    }
+    Refill(first_bucket, config.first_credits, config.first_refill_per_s, now_ms);
+    Refill(retry_bucket, config.retry_credits, config.retry_refill_per_s, now_ms);
+    std::optional<std::vector<std::uint8_t>> probe;
+    const auto send = [&](const Endpoint& to, std::uint64_t& counter) {
+        if (!probe) {
+            probe = handshake.MakeProbe();
+        }
+        out.push_back({to, *probe});
+        ++counter;
+        ++v2_stats.probes_sent;
+    };
+
+    // Verified sources that did not complete within their window are tried; the rest are probed every interval.
+    for (auto it = sources.begin(); it != sources.end();) {
+        if (now_ms >= it->since_ms + config.verified_window_ms) {
+            RememberTried(it->ep);
+            it = sources.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!sources.empty() && now_ms >= next_probe_ms) {
+        for (const auto& s : sources) {
+            send(s.ep, v2_stats.verified_probes);
+        }
+        next_probe_ms = now_ms + config.interval_ms;
+    }
+
+    // Hints past their life (active or preempted) expire into tried.
+    for (auto* list : {&active, &pending}) {
+        for (auto it = list->begin(); it != list->end();) {
+            if (it->probed && now_ms >= it->first_ms + config.hint_life_ms) {
+                RememberTried(it->ep);
+                ++v2_stats.expired;
+                ++expired_hints;
+                it = list->erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // First probes: never wait for a slot (the most-retried active hint is preempted back to the queue).
+    while (first_bucket.milli >= 1000) {
+        auto oldest = [&](bool want_corroborated) {
+            auto best = pending.end();
+            for (auto it = pending.begin(); it != pending.end(); ++it) {
+                if (!it->probed && it->corroborated == want_corroborated &&
+                    (best == pending.end() || it->seq < best->seq)) {
+                    best = it;
+                }
+            }
+            return best;
+        };
+        auto corroborated = oldest(true);
+        auto single = oldest(false);
+        auto pick = pending.end();
+        if (corroborated != pending.end() &&
+            (single == pending.end() || corroborated_run < config.corroborated_burst)) {
+            pick = corroborated;
+            ++corroborated_run;
+        } else if (single != pending.end()) {
+            pick = single;
+            corroborated_run = 0;
+        }
+        if (pick == pending.end()) {
+            break;
+        }
+        Hint hint = *pick;
+        pending.erase(pick);
+        if (active.size() >= config.v2_active_slots && !active.empty()) {
+            const auto victim = std::max_element(active.begin(), active.end(), [](const Hint& a, const Hint& b) {
+                return a.retries != b.retries ? a.retries < b.retries : a.first_ms > b.first_ms;
+            });
+            pending.push_back(*victim);
+            active.erase(victim);
+            ++v2_stats.preempted;
+        }
+        hint.probed = true;
+        hint.first_ms = now_ms;
+        first_bucket.milli -= 1000;
+        send(hint.ep, v2_stats.first_probes);
+        active.push_back(hint);
+    }
+    // Preempted hints return to free slots, oldest first.
+    while (active.size() < config.v2_active_slots) {
+        auto back = pending.end();
+        for (auto it = pending.begin(); it != pending.end(); ++it) {
+            if (it->probed && (back == pending.end() || it->seq < back->seq)) {
+                back = it;
+            }
+        }
+        if (back == pending.end()) {
+            break;
+        }
+        active.push_back(*back);
+        pending.erase(back);
+    }
+    // Retries, oldest first, from their own bucket.
+    std::sort(active.begin(), active.end(), [](const Hint& a, const Hint& b) { return a.seq < b.seq; });
+    for (auto& h : active) {
+        const std::uint64_t due = h.first_ms + (h.retries == 0 ? config.retry1_ms : config.retry2_ms);
+        if (h.retries < 2 && now_ms >= due && retry_bucket.milli >= 1000) {
+            retry_bucket.milli -= 1000;
+            ++h.retries;
+            send(h.ep, v2_stats.retries);
+        }
+    }
+
+    state = sources.empty() && active.empty() && pending.empty() ? State::Waiting : State::Punching;
+    RebuildView();
+    return out;
+}
+
+std::vector<Outgoing> PunchMachine::OnDatagramV2(const Endpoint& from, std::span<const std::uint8_t> data,
+                                                 std::uint64_t now_ms) {
+    std::vector<Outgoing> out;
+    if (state == State::TimedOut || state == State::Connected || !InScope(from)) {
+        return out;
+    }
+    auto outcome = handshake.OnDatagram(data);
+    if (!outcome.authentic) {
+        return out;
+    }
+    last_peer_rx_ms = now_ms;
+    if (state != State::Lingering) {
+        // An ACK echoing our current nonce proves the return path. A PROBE may be a replay: it verifies its
+        // source only the first time this (source, nonce) pair is seen, and never extends a window.
+        bool grant = outcome.type == MessageType::Ack;
+        if (outcome.type == MessageType::Probe) {
+            const bool known = std::any_of(seen.begin(), seen.end(), [&](const Seen& s) {
+                return s.ep == from && s.nonce == outcome.sender_nonce;
+            });
+            if (!known) {
+                if (seen.size() >= config.v2_seen_max) {
+                    seen.erase(seen.begin());
+                }
+                seen.push_back(Seen{from, outcome.sender_nonce});
+                grant = true;
+            }
+        }
+        if (grant) {
+            Verify(from, now_ms);
+        }
+        if (config.handoff_on_complete && handshake.GetRole() == Role::Guest && !handshake.PeerVerified() &&
+            outcome.reply) {
+            outcome.reply = handshake.MakeProbe(); // event ordering: the guest selects the route
+        }
+    }
+    if (outcome.reply && AllowReply(from, now_ms)) {
         out.push_back({from, std::move(*outcome.reply)});
     }
     CheckComplete(from, now_ms);

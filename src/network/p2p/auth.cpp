@@ -88,6 +88,8 @@ Handshake::Outcome Handshake::OnDatagram(std::span<const std::uint8_t> data) {
 
     Nonce16 sender_nonce;
     std::copy_n(data.begin() + HeaderSize, 16, sender_nonce.begin());
+    outcome.type = type;
+    outcome.sender_nonce = sender_nonce;
 
     if (type == MessageType::Ack) {
         Nonce16 echoed;

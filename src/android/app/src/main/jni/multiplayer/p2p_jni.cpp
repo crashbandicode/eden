@@ -6,6 +6,7 @@
 // punched port and joins it; the joiner joins the peer from the punched port. Logs carry no code or address.
 
 #include <jni.h>
+#include <sys/system_properties.h>
 
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 
@@ -68,6 +70,26 @@ void Reap(std::unique_ptr<P2P::Session> old) {
     } catch (const std::system_error&) {
         --g_closing; // the failed constructor destroyed the lambda, which joined the worker here
     }
+}
+
+/// Opt-in timing trace (`adb shell setprop debug.eden.p2p.trace 1`), the same lines as the desktop tool's
+/// --trace: no codes or addresses, endpoints only as tags keyed by the room secret. t is ms since the tap, wall
+/// is Unix ms (to align with the other seat's trace).
+void EnableTrace(P2P::SessionOptions& options) {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.eden.p2p.trace", value) <= 0 || std::string_view{value} != "1") {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    options.trace = [t0](const std::string& line) {
+        const auto t = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+        const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+        LOG_INFO(Network, "P2P trace t={} wall={} {}", t, wall, line);
+    };
 }
 
 bool IsCurrent(std::uint64_t gen) {
@@ -223,6 +245,7 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
     const auto nickname = Common::Android::GetJString(env, username);
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
+    EnableTrace(options);
     LOG_INFO(Network, "P2P: creating a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
@@ -249,6 +272,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     const auto nickname = Common::Android::GetJString(env, username);
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
+    EnableTrace(options);
     LOG_INFO(Network, "P2P: joining a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);

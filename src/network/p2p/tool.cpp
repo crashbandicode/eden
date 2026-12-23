@@ -104,8 +104,7 @@ struct Args {
     std::string routing_cache;
 };
 
-/// The routing file's size and record count from its header only (no contact is read or printed). -1: no file;
-/// records -1: not a well-formed envelope header.
+/// Bounded file size and declared count only. A cold run never opens the path.
 struct RoutingFileShape {
     long bytes = -1;
     int records = -1;
@@ -113,15 +112,15 @@ struct RoutingFileShape {
 
 RoutingFileShape ReadRoutingFileShape(const std::string& path) {
     RoutingFileShape shape;
-    std::ifstream in{path, std::ios::binary};
-    if (!in) {
+    std::vector<std::uint8_t> buf;
+    auto storage = P2P::MakeFileRoutingStorage(path);
+    if (storage->Read(buf, P2P::RoutingCacheMax + 1) != P2P::RoutingStorage::ReadResult::Ok) {
         return shape;
     }
-    char buf[2048 + 1];
-    in.read(buf, sizeof(buf));
-    shape.bytes = static_cast<long>(in.gcount());
-    if (shape.bytes >= 16 && std::string_view{buf, 4} == "EDRC") {
-        shape.records = static_cast<unsigned char>(buf[8]) | (static_cast<unsigned char>(buf[9]) << 8);
+    shape.bytes = static_cast<long>(buf.size());
+    if (buf.size() >= 16 && buf.size() <= P2P::RoutingCacheMax && buf[0] == 'E' && buf[1] == 'D' &&
+        buf[2] == 'R' && buf[3] == 'C') {
+        shape.records = buf[8] | (buf[9] << 8);
     }
     return shape;
 }
@@ -473,7 +472,7 @@ int RunSession(const Args& args) {
     }
     if (!args.routing_cache.empty()) {
         options.routing_store = P2P::ProcessRoutingStore(args.routing_cache);
-        const auto before = ReadRoutingFileShape(args.routing_cache);
+        const auto before = options.routing_cold ? RoutingFileShape{} : ReadRoutingFileShape(args.routing_cache);
         std::printf("ROUTING before bytes=%ld records=%d cold=%d\n", before.bytes, before.records,
                     options.routing_cold ? 1 : 0);
         std::fflush(stdout);
@@ -568,7 +567,7 @@ int RunSession(const Args& args) {
     session.reset();
     if (options.routing_store) {
         // The session's worker has committed its one snapshot by now (the attempt's destructor).
-        const auto after = ReadRoutingFileShape(args.routing_cache);
+        const auto after = options.routing_cold ? RoutingFileShape{} : ReadRoutingFileShape(args.routing_cache);
         const auto stats = options.routing_store->GetStats();
         std::printf("ROUTING after bytes=%ld records=%d reads=%u writes=%u write_failures=%u\n", after.bytes,
                     after.records, stats.reads, stats.writes, stats.write_failures);

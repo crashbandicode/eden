@@ -240,6 +240,11 @@ TEST_CASE("P2P secure room: connect on loopback, same room password, marks in or
         REQUIRE(*marks->At("open") <= *marks->At("derive"));
         REQUIRE(*marks->At("derive") <= *marks->At("confirmed"));
         REQUIRE(std::count(names.begin(), names.end(), "overflow") == 0);
+        // R648: exactly one port-class mark, carried at the open offset.
+        const auto port_marks = std::count_if(names.begin(), names.end(), [](const std::string& n) {
+            return n == "port_lan" || n == "port_set" || n == "port_os";
+        });
+        REQUIRE(port_marks == 1);
     }
     REQUIRE(host_marks.At("published").has_value());
     REQUIRE(host_marks.At("code_ready").has_value());

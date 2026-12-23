@@ -408,6 +408,9 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     HandleGuard guard{raw};
     eden_room_v3_handle* const handle = raw;
     timeline->MarkAt("open", open_offset, "caller");
+    // R648: the port class as a product mark too (port_lan / port_set / port_os), because the open trace line
+    // below reaches only callers with a trace sink (the game-less tool), not the Qt or Android product log.
+    timeline->MarkAt(std::string{"port_"} + port_class, open_offset, "caller");
 
     // R636 step marks: the adapter's exact transition times (ms from open's now_ms), drained after open, after
     // every tick including the terminal one, and after take. An overflow mark means marks were dropped, so the

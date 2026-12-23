@@ -519,8 +519,14 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             return fail(polled.availability == 2 ? Failure::CodeExpired : Failure::SocketError);
         }
         // R645: no DNS answer is terminal only if no cache contact is still at work (sampled after this tick).
-        if (RoomV3EmptyDnsIsTerminal(resolver.Done(), seeded, config.use_lan != 0, flags)) {
-            return fail(Failure::DhtUnreachable);
+        // R656: nor once the DHT has answered. The pre-check assumes an empty table; only then is the table count
+        // taken, now rather than from the periodic sample above.
+        if (RoomV3EmptyDnsIsTerminal(resolver.Done(), seeded, config.use_lan != 0, flags, 0, marked_peer)) {
+            std::uint32_t live = 0;
+            (void)eden_room_v3_contacts(handle, nullptr, 0, &live); // capacity 0: the count only
+            if (RoomV3EmptyDnsIsTerminal(resolver.Done(), seeded, config.use_lan != 0, flags, live, marked_peer)) {
+                return fail(Failure::DhtUnreachable);
+            }
         }
         report(false);
         std::this_thread::sleep_for(TickPeriod);

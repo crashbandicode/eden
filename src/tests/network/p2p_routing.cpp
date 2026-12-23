@@ -488,18 +488,23 @@ TEST_CASE("Routing cache: a NO_RESULT export or a refused start writes nothing",
 TEST_CASE("Routing cache: empty DNS is terminal only while no cache contact is at work", "[network][p2p][routing]") {
     constexpr auto active = RoomV3CacheBootstrapActive;
     static_assert(active == (1u << 6));
-    // No seed, no LAN, resolver finished, cache clear: the existing terminal case.
-    static_assert(RoomV3EmptyDnsIsTerminal(true, 0, false, 0));
+    // No seed, no LAN, resolver finished, cache clear, empty table, no peer: the existing terminal case.
+    static_assert(RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 0, false));
     // The cache-active bit (usable imported contact queued, matched request outstanding, or a validated reply)
     // keeps the attempt alive until the adapter's own deadline.
-    static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, active));
-    static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, active | 0x4u));
+    static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, active, 0, false));
+    static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, active | 0x4u, 0, false));
     // The other terms are as before.
-    static_assert(!RoomV3EmptyDnsIsTerminal(false, 0, false, 0));
-    static_assert(!RoomV3EmptyDnsIsTerminal(true, 1, false, 0));
-    static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, true, 0));
+    static_assert(!RoomV3EmptyDnsIsTerminal(false, 0, false, 0, 0, false));
+    static_assert(!RoomV3EmptyDnsIsTerminal(true, 1, false, 0, 0, false));
+    static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, true, 0, 0, false));
     // Other flag bits are not cache activity.
-    static_assert(RoomV3EmptyDnsIsTerminal(true, 0, false, 0x3Fu));
+    static_assert(RoomV3EmptyDnsIsTerminal(true, 0, false, 0x3Fu, 0, false));
+    // R656: after the cache bit has cleared, a table with contacts or a peer record already seen means the DHT
+    // answered, so an empty DNS result is not terminal (warm guest and warm host with every seed unresolvable).
+    static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 1, false));
+    static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 57, false));
+    static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 0, true));
     SUCCEED();
 }
 

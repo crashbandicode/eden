@@ -184,10 +184,14 @@ private:
 /// no LAN path exists and the adapter reports no cache activity after this tick. With a usable imported contact
 /// queued, a matching cache request outstanding or a validated cache response, zero DNS answers alone never fail
 /// an attempt; the adapter's own deadline still ends it. `progress_flags` is the poll sampled after this tick.
+/// R656: the DHT is not "unreachable" once it has demonstrably answered. The cache bit clears when the imported
+/// contacts have done their job, so a table that holds contacts (`table_contacts`, counted this tick) or a peer
+/// record already seen (`peer_seen`, sticky for the attempt) also keeps the attempt alive until its own deadline.
 constexpr bool RoomV3EmptyDnsIsTerminal(bool resolver_done, int seeded, bool lan_enabled,
-                                        std::uint32_t progress_flags) {
+                                        std::uint32_t progress_flags, std::uint32_t table_contacts,
+                                        bool peer_seen) {
     return resolver_done && seeded == 0 && !lan_enabled &&
-           (progress_flags & RoomV3CacheBootstrapActive) == 0;
+           (progress_flags & RoomV3CacheBootstrapActive) == 0 && table_contacts == 0 && !peer_seen;
 }
 
 } // namespace Network::P2P

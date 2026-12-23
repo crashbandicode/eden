@@ -417,7 +417,10 @@ TEST_CASE("P2P secure room mark names", "[network][p2p][v3]") {
     REQUIRE(RoomV3MarkName(29) == "hello_retry_sent");
     REQUIRE(RoomV3MarkName(30) == "hello_retry_deferred");
     REQUIRE(RoomV3MarkName(31) == "hello_retry_refused");
-    REQUIRE(RoomV3MarkName(32) == "unknown");
+    REQUIRE(RoomV3MarkName(32) == "lan_solicit_sent");
+    REQUIRE(RoomV3MarkName(33) == "lan_solicit_refused");
+    REQUIRE(RoomV3MarkName(34) == "lan_solicit_challenge");
+    REQUIRE(RoomV3MarkName(35) == "unknown");
 }
 
 TEST_CASE("P2P first gameplay frame waits for admission and the LDN session", "[network][p2p][v3]") {

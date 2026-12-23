@@ -82,6 +82,12 @@ std::string_view RoomV3MarkName(std::uint32_t step) {
         return "hello_retry_deferred";
     case 31:
         return "hello_retry_refused";
+    case 32:
+        return "lan_solicit_sent";
+    case 33:
+        return "lan_solicit_refused";
+    case 34:
+        return "lan_solicit_challenge";
     }
     return "unknown";
 }

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Eight-digit room codes and the keys derived from them.
+// Room codes (eight Crockford Base32 symbols, R675) and the keys derived from them.
 //
-// An eight-digit code has only about 27 bits, so anyone can enumerate the DHT keys. The keys are therefore
-// derived through Argon2id (slow, memory-hard), and the two peers must prove knowledge of the derived secret
+// A code has only 40 bits (32^8; the earlier eight digits had about 27), so anyone can enumerate the DHT keys.
+// The keys are therefore derived through Argon2id (slow, memory-hard), and the two peers must prove knowledge of the derived secret
 // to each other (auth.h) before any game traffic is accepted.
 
 #pragma once
@@ -19,13 +19,28 @@
 
 namespace Network::P2P {
 
-constexpr std::size_t RoomCodeDigits = 8;
+/// R675: a room code is eight Crockford Base32 symbols (40 bits). The grammar is the adapter's
+/// (eden_room_code_canonicalize / _display / _generate); Eden keeps no copy of it. Without the secure room (a build
+/// with no adapter) there is no grammar and every function below returns nullopt.
+constexpr std::size_t RoomCodeLength = 8;
 
-/// A new uniformly random eight-digit code from the OS CSPRNG; nullopt if no randomness is available.
+/// A new uniformly random code from the OS CSPRNG, canonical form; nullopt without randomness or adapter. (The
+/// secure host draws its own code inside the adapter; this serves the EDP2 test path.)
 std::optional<std::string> GenerateRoomCode();
 
-/// Accepts eight digits with optional spaces or dashes ("1234 5678", "1234-5678"); returns the bare digits.
+/// Any accepted entry form ("abcd-efgh", "ABCD EFGH", O/I/L for 0/1, ...) to the canonical eight symbols that
+/// every key derivation takes; nullopt for anything the adapter refuses. Never logged.
 std::optional<std::string> NormalizeRoomCode(std::string_view input);
+
+/// The eight symbols as shown and copied: "XXXX-XXXX". The adapter re-validates them (and maps any accepted entry
+/// form, e.g. lower case); nullopt for anything else. Callers pass the canonical form (NormalizeRoomCode).
+std::optional<std::string> DisplayRoomCode(std::string_view canonical);
+
+/// R675 entry field: the text to show after an edit. ASCII a-z become upper case and every other character stays
+/// exactly as typed (invalid text is kept for the error on submit, never stripped or truncated). When the edit added
+/// text (`grew`) and the whole field is an accepted code, the adapter's display form "XXXX-XXXX" replaces it; a
+/// deletion never reformats, so backspace over the hyphen is not undone. Never logged.
+std::string RoomCodeEntryText(std::string_view typed, bool grew);
 
 /// Argon2id cost (PROTOCOL.md 3.1). Production: 4 MiB x 8 passes, chosen so a Switch (Skyline plugin) heap can
 /// afford it; the code's real protection is the short code lifetime and the mutual proof, not this cost.
@@ -70,7 +85,7 @@ struct RoomKeys {
     }
 };
 
-/// Derives the keys for a normalized eight-digit code. Deterministic for a code and parameter set.
+/// Derives the keys for a canonical code (NormalizeRoomCode). Deterministic for a code and parameter set.
 /// LAN endpoint <-> the three masked announce ports. Encode fails (nullopt) when a word would be port 0, which
 /// DHT nodes refuse; the same-NAT path is then skipped.
 std::optional<std::array<std::uint16_t, 3>> EncodeLanEndpoint(const RoomKeys& keys, Role role,

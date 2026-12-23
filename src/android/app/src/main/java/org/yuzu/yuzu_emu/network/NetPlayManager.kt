@@ -53,7 +53,15 @@ object NetPlayManager {
     // Decentralized two-player rooms (DHT rendezvous + UDP hole punching).
     /** Starts a room; false when one cannot be started now. The code comes from netPlayP2PCodeDisplay. */
     external fun netPlayP2PCreate(username: String): Boolean
-    external fun netPlayP2PJoin(code: String, username: String): Boolean
+    /** R675: [code] is the intact UTF-8 bytes of the entry (explicit length, embedded NUL preserved). */
+    external fun netPlayP2PJoin(code: ByteArray, username: String): Boolean
+    /** R675: true when [code] (intact UTF-8 entry bytes) is a room code in any accepted form; no network work. */
+    external fun netPlayP2PCodeValid(code: ByteArray): Boolean
+    /**
+     * R675: "XXXX-XXXX" (the adapter's display form) when [code] (intact UTF-8 entry bytes) is a complete valid
+     * code, else "". Named apart from the host snapshot netPlayP2PCodeDisplay() to keep JNI symbols unambiguous.
+     */
+    external fun netPlayP2PCodeDisplayOf(code: ByteArray): String
     /** R645: the app's private files directory for the routing cache (not external storage, not backed up). */
     external fun netPlayP2PSetPrivateDir(directory: String)
     external fun netPlayP2PStatus(): String
@@ -62,7 +70,7 @@ object NetPlayManager {
     external fun netPlayP2PCancel()
     /**
      * The host's room code as the screen should show it now, one snapshot: "state,seconds,code". state 0 none,
-     * 1 refreshing (no code, copy disabled), 2 current (eight digits); seconds 0 means no countdown.
+     * 1 refreshing (no code, copy disabled), 2 current ("XXXX-XXXX"); seconds 0 means no countdown.
      */
     external fun netPlayP2PCodeDisplay(): String
     /** R636 timing: the dialog has just put a new code on screen (no code is passed). */

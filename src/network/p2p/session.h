@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// A decentralized two-peer room: the creator gets an eight-digit code; the joiner enters it. Discovery, public
+// A decentralized two-peer room: the creator gets an 8-character code; the joiner enters it. Discovery, public
 // endpoint detection and rendezvous use the BitTorrent mainline DHT only (no servers of ours, no relay, no
 // public listing). On success the caller hands the result to Eden's ordinary room transport:
 //   host:  Room::Create on connection.local_port with connection.room_password, max 2 members, adopting
@@ -54,7 +54,7 @@ struct SessionOptions {
     std::size_t min_value_reporters = 1;
     bool same_nat_path = true;                    ///< Publish/use the masked LAN endpoint (tests turn it off).
     /// Test mode B0 (Ruling 566, opt-in only, never the default): ONE lookup target, B0Target(code) =
-    /// SHA-1("EDEN-P2P-B0-v1:" + the eight digits), which both sides announce (implied_port) and look up in ONE
+    /// SHA-1("EDEN-P2P-B0-v1:" + the canonical code), which both sides announce (implied_port) and look up in ONE
     /// traversal on the one socket; the first valid non-self public value becomes a punch candidate (one
     /// report). No role/class ids, no class switching or symmetric refusal, no LAN path. The handshake, its
     /// keys (Argon2id), the scope filter, probing and the room hand-off are unchanged: a DHT value is only ever
@@ -188,17 +188,18 @@ struct Progress {
 struct CodeDisplay {
     enum class State : std::uint32_t {
         Inactive = 0,   ///< No code: a guest, or the room ended (connected, failed, cancelled).
-        Refreshing = 1, ///< The next code is not acknowledged yet: no digits, copy disabled.
-        Current = 2,    ///< `code` holds the eight digits to show and copy.
+        Refreshing = 1, ///< The next code is not acknowledged yet: no code, copy disabled.
+        Current = 2,    ///< `code` holds the canonical code; `shown` is what the screen shows and copies.
     };
     State state = State::Inactive;
     /// Current only: whole seconds left in the code's window, rounded up (at least 1). nullopt when the code does
     /// not rotate (the current scheme), which shows no countdown.
     std::optional<std::uint32_t> remaining_seconds;
-    std::string code; ///< Current only: eight ASCII digits. Empty otherwise.
+    std::string code;  ///< Current only: the eight canonical symbols. Empty otherwise.
+    std::string shown; ///< Current only: the adapter's display form "XXXX-XXXX" (shown and copied). Empty otherwise.
 
     bool HasCode() const {
-        return state == State::Current && code.size() == 8;
+        return state == State::Current && code.size() == RoomCodeLength && !shown.empty();
     }
 };
 
@@ -210,8 +211,9 @@ std::uint32_t CeilSeconds(std::uint64_t remaining_ms);
 std::string CountdownText(std::uint32_t seconds);
 
 /// Maps a worker snapshot laid out as the adapter's eden_room_v3_display (state, ceiling seconds, eight bytes) to
-/// a CodeDisplay. Fails closed: an unknown state is Inactive, a Current snapshot whose bytes are not eight ASCII
-/// digits is Refreshing (never show or copy garbage), and only Current keeps digits and seconds (0 becomes 1).
+/// a CodeDisplay. Fails closed: an unknown state is Inactive, a Current snapshot whose bytes are not a canonical code
+/// (adapter grammar) is Refreshing (never show or copy garbage), and only Current keeps the code and seconds (0
+/// becomes 1).
 CodeDisplay CodeDisplayFromWorker(std::uint32_t state, std::uint32_t remaining_seconds,
                                   std::span<const std::uint8_t, 8> code);
 

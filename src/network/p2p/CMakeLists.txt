@@ -177,6 +177,17 @@ if (_p2p_lib OR _p2p_inc)
             message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R641 (no next_mark, room-password "
                                 "exporter or connect-timing marks). Stage the R644 socket hand-off adapter.")
         endif()
+        # R675/R678: the room-code grammar (Crockford Base32) is the adapter's only (pin d4d1fc4 or later); Eden has no
+        # copy and no digit fallback (R650).
+        string(FIND "${_p2p_v3_header}" "eden_room_code_canonicalize" _p2p_v3_code_canon)
+        string(FIND "${_p2p_v3_header}" "eden_room_code_display" _p2p_v3_code_display)
+        string(FIND "${_p2p_v3_header}" "eden_room_code_generate" _p2p_v3_code_generate)
+        if (_p2p_v3_code_canon EQUAL -1 OR _p2p_v3_code_display EQUAL -1 OR _p2p_v3_code_generate EQUAL -1)
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R675 (no eden_room_code_canonicalize, "
+                                "_display or _generate). Stage the R678 Base32 adapter (d4d1fc4) or later.")
+        endif()
+        # The P2P tests register the room-code cases only for a build with the secure room.
+        set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_V3 ON)
         # R645 (D) persistent routing state: eden_room_v3_routing_start/_export and the cache-active progress bit.
         # An adapter without them builds as before (persistence unavailable; the options are ignored).
         string(FIND "${_p2p_v3_header}" "eden_room_v3_routing_start" _p2p_v3_routing_start)

@@ -38,10 +38,6 @@ namespace P2P = Network::P2P;
 
 namespace {
 
-QString FormatCode(const std::string& code) {
-    return QString::fromStdString(code.substr(0, 4) + " " + code.substr(4));
-}
-
 /// The DHT backend a session with these options uses, for the log ("unavailable" when it is not built in).
 std::string_view BackendLabel(const P2P::SessionOptions& options) {
     const auto name = P2P::ResolveDhtBackend(options.dht_backend);
@@ -64,7 +60,7 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
 
     auto* explain = new QLabel(
         tr("Play with one other person without a room server. One player creates a room and "
-           "tells the other the eight-digit code; the other joins with it. The connection is "
+           "tells the other the 8-character code (like ABCD-1234); the other joins with it. The connection is "
            "made directly between the two computers."),
         this);
     explain->setWordWrap(true);
@@ -87,7 +83,7 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     code_label->setFont(big);
     code_label->setAlignment(Qt::AlignCenter);
     code_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    // R577: a copy button next to the code. It copies the digits only and never logs them.
+    // R577/R675: a copy button next to the code. It copies the shown "XXXX-XXXX" and never logs it.
     copy_button = new QPushButton(tr("Copy"), this);
     copy_button->setToolTip(tr("Copy the room code to the clipboard"));
     // R635: the seconds left of a rotating code, under the code like an authenticator app.
@@ -109,21 +105,30 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
 
     auto* join_row = new QHBoxLayout;
     code_input = new QLineEdit(this);
-    code_input->setPlaceholderText(tr("Room code (8 digits)"));
-    // Accepts a pasted code in any form ("1234 5678", "1234-5678", "Code: 12345678"): keeps the digits only, at
-    // most eight. Filtering after the change (not a validator) lets a paste with spaces or dashes through, and
-    // textChanged covers every path (typing, paste, accessibility tools); the re-set text is already clean.
-    connect(code_input, &QLineEdit::textChanged, this, [this](const QString& text) {
-        QString digits;
-        for (const QChar ch : text) {
-            if (ch >= QLatin1Char('0') && ch <= QLatin1Char('9') && digits.size() < 8) {
-                digits.append(ch);
-            }
-        }
-        if (digits != text) {
-            code_input->setText(digits);
-        }
-    });
+    code_input->setPlaceholderText(tr("Room code (XXXX-XXXX)"));
+    // R675: the field keeps the whole edit as typed, with ASCII a-z upper-cased; nothing is stripped or truncated, so
+    // invalid text stays for the error on Join. When an edit that added text (typing, paste) makes the field an
+    // accepted code, the adapter's display form "XXXX-XXXX" replaces it. A deletion never reformats, so backspace over
+    // the hyphen works. The rule is P2P::RoomCodeEntryText (unit-tested); Qt holds no alphabet. textChanged covers
+    // typing, paste and accessibility tools; the guard stops the re-set text from re-entering.
+    connect(code_input, &QLineEdit::textChanged, this,
+            [this, reformatting = false, previous_size = qsizetype{0}](const QString& text) mutable {
+                if (reformatting) {
+                    return;
+                }
+                const bool grew = text.size() > previous_size;
+                const QString entry = QString::fromStdString(P2P::RoomCodeEntryText(text.toStdString(), grew));
+                if (entry != text) {
+                    // Same length (upper case only): keep the cursor where it was; a reformatted code ends there.
+                    const int cursor = entry.size() == text.size() ? code_input->cursorPosition()
+                                                                   : static_cast<int>(entry.size());
+                    reformatting = true;
+                    code_input->setText(entry);
+                    code_input->setCursorPosition(cursor);
+                    reformatting = false;
+                }
+                previous_size = entry.size();
+            });
     join_button = new QPushButton(tr("Join"), this);
     join_row->addWidget(code_input, 1);
     join_row->addWidget(join_button);
@@ -184,9 +189,10 @@ void P2PRoomWindow::UpdateCodeDisplay() {
     // One snapshot: what is drawn and what the copy button copies come from it together.
     const auto shown = session ? session->CodeDisplaySnapshot() : P2P::CodeDisplay{};
     if (shown.HasCode()) {
-        const auto code = QString::fromStdString(shown.code);
+        // R675: the adapter's display form "XXXX-XXXX" is drawn and copied as is.
+        const auto code = QString::fromStdString(shown.shown);
         const bool fresh = code != shown_code;
-        code_label->setText(FormatCode(shown.code));
+        code_label->setText(code);
         shown_code = code;
         copy_button->setEnabled(true);
         if (fresh && session) {
@@ -208,7 +214,7 @@ void P2PRoomWindow::UpdateCodeDisplay() {
 }
 
 void P2PRoomWindow::CopyCode() {
-    if (shown_code.size() != 8) {
+    if (shown_code.isEmpty()) {
         return;
     }
     QGuiApplication::clipboard()->setText(shown_code);

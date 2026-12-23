@@ -112,7 +112,7 @@ const char* Describe(Failure failure) {
     case Failure::NoMemory:
         return "Not enough memory to set up the connection.";
     case Failure::InvalidCode:
-        return "The room code must be eight digits.";
+        return "Enter the 8-character room code shown by the host (for example ABCD-1234).";
     case Failure::SocketError:
         return "Could not open a UDP socket.";
     case Failure::DhtUnreachable:
@@ -262,14 +262,17 @@ CodeDisplay CodeDisplayFromWorker(std::uint32_t state, std::uint32_t remaining_s
     if (state != static_cast<std::uint32_t>(CodeDisplay::State::Current)) {
         return out; // Inactive, or a state this build does not know
     }
-    const bool digits = std::all_of(code.begin(), code.end(),
-                                    [](std::uint8_t ch) { return ch >= '0' && ch <= '9'; });
-    if (!digits) {
+    // R675: show only a code the adapter's own grammar holds canonical; anything else stays Refreshing.
+    const std::string_view raw{reinterpret_cast<const char*>(code.data()), code.size()};
+    auto canonical = NormalizeRoomCode(raw);
+    auto shown = canonical && *canonical == raw ? DisplayRoomCode(*canonical) : std::nullopt;
+    if (!shown) {
         out.state = CodeDisplay::State::Refreshing;
         return out;
     }
     out.state = CodeDisplay::State::Current;
-    out.code.assign(code.begin(), code.end());
+    out.code = std::move(*canonical);
+    out.shown = std::move(*shown);
     out.remaining_seconds = std::max<std::uint32_t>(remaining_seconds, 1);
     return out;
 }
@@ -349,10 +352,13 @@ Session::Session(Role role_, std::string code_, SessionOptions options_, Progres
     if (role == Role::Host && secure) {
         // No code until the adapter's first one is acknowledged by a close DHT node.
         display.state = CodeDisplay::State::Refreshing;
-    } else if (role == Role::Host && code.size() == 8) {
+    } else if (role == Role::Host && code.size() == RoomCodeLength) {
         // Legacy path: the host's one code, shown at once and without a countdown until the session ends.
-        display.state = CodeDisplay::State::Current;
-        display.code = code;
+        if (auto shown = DisplayRoomCode(code)) {
+            display.state = CodeDisplay::State::Current;
+            display.code = code;
+            display.shown = std::move(*shown);
+        }
     }
 }
 
@@ -394,9 +400,14 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         return std::nullopt;
     };
 
+#ifndef EDEN_P2P_ROOM_V3
+    // R675: the code grammar is the adapter's only; a build without it can neither make nor read a code.
+    return fail(Failure::BackendUnavailable);
+#else
     if (code.empty()) {
         return fail(role == Role::Host ? Failure::NoRandomness : Failure::InvalidCode);
     }
+#endif
 
     // Bootstrap DNS runs alongside the key derivation, never on the packet loop.
     BootstrapResolver resolver;

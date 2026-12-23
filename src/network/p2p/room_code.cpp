@@ -3,55 +3,106 @@
 
 #include "network/p2p/room_code.h"
 
+#include <algorithm>
+#include <array>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "monocypher.h"
 #include "network/p2p/os_random.h"
+
+#ifdef EDEN_P2P_ROOM_V3
+#include "eden_room_v3.h"
+#endif
 
 namespace Network::P2P {
 
 namespace {
 constexpr std::string_view KdfSalt = "eden-p2p-room-v1"; // 16 bytes, fixed so both peers derive the same key
 static_assert(KdfSalt.size() == 16);
+
+#ifdef EDEN_P2P_ROOM_V3
+std::uint32_t CodeEntropy(void* /*context*/, std::uint8_t* out, std::size_t size) {
+    return OsRandomBytes(out, size) ? 0 : 1;
+}
+#endif
 } // namespace
 
+// R675: the code grammar (alphabet, separators, O/I/L mapping, length) lives in the adapter only; these wrappers
+// hold no copy of it. A build without the secure room has no grammar, so every code is refused there.
+
 std::optional<std::string> GenerateRoomCode() {
-    // Rejection sampling keeps the code uniform over 00000000..99999999.
-    constexpr std::uint32_t Range = 100'000'000;
-    constexpr std::uint32_t Limit = (0xFFFFFFFFu / Range) * Range;
-    for (int attempt = 0; attempt < 64; ++attempt) {
-        std::uint32_t value = 0;
-        if (!OsRandomBytes(&value, sizeof(value))) {
-            return std::nullopt;
-        }
-        if (value >= Limit) {
-            continue;
-        }
-        value %= Range;
-        std::string code(RoomCodeDigits, '0');
-        for (std::size_t i = RoomCodeDigits; i-- > 0;) {
-            code[i] = static_cast<char>('0' + value % 10);
-            value /= 10;
-        }
-        return code;
+#ifdef EDEN_P2P_ROOM_V3
+    std::array<std::uint8_t, RoomCodeLength> out{};
+    if (eden_room_code_generate(&CodeEntropy, nullptr, out.data()) != EDEN_DHT_OK) {
+        return std::nullopt;
     }
+    std::string code(out.begin(), out.end());
+    crypto_wipe(out.data(), out.size());
+    return code;
+#else
     return std::nullopt;
+#endif
 }
 
 std::optional<std::string> NormalizeRoomCode(std::string_view input) {
-    std::string digits;
-    for (const char c : input) {
-        if (c >= '0' && c <= '9') {
-            digits.push_back(c);
-        } else if (c != ' ' && c != '-') {
-            return std::nullopt;
-        }
+#ifdef EDEN_P2P_ROOM_V3
+    std::array<std::uint8_t, RoomCodeLength> out{};
+    const auto rc = eden_room_code_canonicalize(reinterpret_cast<const std::uint8_t*>(input.data()),
+                                                input.size(), out.data());
+    if (rc != EDEN_DHT_OK) {
+        return std::nullopt; // the adapter zeroes the buffer on error
     }
-    if (digits.size() != RoomCodeDigits) {
+    std::string code(out.begin(), out.end());
+    crypto_wipe(out.data(), out.size());
+    return code;
+#else
+    (void)input;
+    return std::nullopt;
+#endif
+}
+
+std::optional<std::string> DisplayRoomCode(std::string_view canonical) {
+#ifdef EDEN_P2P_ROOM_V3
+    if (canonical.size() != RoomCodeLength) {
         return std::nullopt;
     }
-    return digits;
+    std::array<std::uint8_t, RoomCodeLength> in{};
+    std::copy(canonical.begin(), canonical.end(), in.begin());
+    std::array<std::uint8_t, RoomCodeLength + 1> out{};
+    const auto rc = eden_room_code_display(in.data(), out.data());
+    crypto_wipe(in.data(), in.size());
+    if (rc != EDEN_DHT_OK) {
+        return std::nullopt;
+    }
+    std::string shown(out.begin(), out.end());
+    crypto_wipe(out.data(), out.size());
+    return shown;
+#else
+    (void)canonical;
+    return std::nullopt;
+#endif
+}
+
+std::string RoomCodeEntryText(std::string_view typed, bool grew) {
+    std::string text(typed);
+    for (char& ch : text) {
+        if (ch >= 'a' && ch <= 'z') {
+            ch = static_cast<char>(ch - 'a' + 'A'); // ASCII only: no locale, no multi-byte case expansion
+        }
+    }
+    if (grew) {
+        if (auto canonical = NormalizeRoomCode(text)) {
+            if (auto shown = DisplayRoomCode(*canonical)) {
+                crypto_wipe(canonical->data(), canonical->size());
+                crypto_wipe(text.data(), text.size());
+                return std::move(*shown);
+            }
+            crypto_wipe(canonical->data(), canonical->size());
+        }
+    }
+    return text;
 }
 
 void KeyedHash(const Key32& key, std::string_view label, const void* data, std::size_t size,

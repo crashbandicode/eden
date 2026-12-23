@@ -179,13 +179,13 @@
     <string name="multiplayer_description">Host your own game room or join an existing one to play with people</string>
     <string name="multiplayer_create_room">Create</string>
     <string name="multiplayer_p2p">Direct connection (P2P)</string>
-    <string name="multiplayer_p2p_explain">Play with one other person without a room server. One player creates a room and tells the other the eight-digit code; the other joins with it.</string>
+    <string name="multiplayer_p2p_explain">Play with one other person without a room server. One player creates a room and tells the other the 8-character code (like ABCD-1234); the other joins with it.</string>
     <string name="multiplayer_p2p_privacy">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The room code changes regularly; the previous code keeps working for a short time after it changes, and the room admits one player. There is no relay: if both networks use symmetric NAT, a direct connection is not possible.</string>
     <string name="multiplayer_p2p_slow_backend">This build lacks the mainline DHT backend. Rooms use the older, slower DHT node and can take much longer to connect.</string>
     <string name="multiplayer_p2p_create">Create room</string>
     <string name="multiplayer_p2p_join">Join</string>
-    <string name="multiplayer_p2p_code_hint">Room code (8 digits)</string>
-    <string name="multiplayer_p2p_invalid_code">The room code must be eight digits.</string>
+    <string name="multiplayer_p2p_code_hint">Room code (XXXX-XXXX)</string>
+    <string name="multiplayer_p2p_invalid_code">Enter the 8-character room code shown by the host (for example ABCD-1234).</string>
     <string name="multiplayer_p2p_busy">Leave the current room before starting a direct connection.</string>
     <string name="multiplayer_p2p_tell">Tell the other player this code.</string>
     <string name="multiplayer_p2p_copy">Copy</string>

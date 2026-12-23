@@ -8,6 +8,7 @@
 #include <jni.h>
 #include <sys/system_properties.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -293,6 +294,31 @@ bool CanStart() {
            !member->IsConnected();
 }
 
+void Wipe(std::string& text) {
+    std::fill(text.begin(), text.end(), '\0');
+}
+
+/// R675: the canonical code of the intact entry bytes (explicit length, so an embedded NUL reaches the adapter),
+/// or nullopt. The temporary copy of the entry is wiped. Never logged.
+std::optional<std::string> CanonicalFromBytes(JNIEnv* env, jbyteArray code) {
+    if (code == nullptr) {
+        return std::nullopt;
+    }
+    const jsize length = env->GetArrayLength(code);
+    std::string raw(static_cast<std::size_t>(length), '\0');
+    if (length > 0) {
+        env->GetByteArrayRegion(code, 0, length, reinterpret_cast<jbyte*>(raw.data()));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            Wipe(raw);
+            return std::nullopt;
+        }
+    }
+    auto canonical = P2P::NormalizeRoomCode(std::string_view{raw.data(), raw.size()});
+    Wipe(raw);
+    return canonical;
+}
+
 } // namespace
 
 extern "C" {
@@ -334,13 +360,46 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     return JNI_TRUE;
 }
 
+/// R675: whether the bytes are a room code in any accepted entry form, by the adapter's grammar. No network work;
+/// the code is neither kept nor logged.
+JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCodeValid(
+    JNIEnv* env, [[maybe_unused]] jobject obj, jbyteArray code) {
+    auto canonical = CanonicalFromBytes(env, code);
+    if (!canonical) {
+        return JNI_FALSE;
+    }
+    Wipe(*canonical);
+    return JNI_TRUE;
+}
+
+/// R675: the display form "XXXX-XXXX" of the entry bytes when they are a complete valid code, else "".
+JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCodeDisplayOf(
+    JNIEnv* env, [[maybe_unused]] jobject obj, jbyteArray code) {
+    auto canonical = CanonicalFromBytes(env, code);
+    if (!canonical) {
+        return Common::Android::ToJString(env, std::string{});
+    }
+    auto shown = P2P::DisplayRoomCode(*canonical);
+    Wipe(*canonical);
+    if (!shown) {
+        return Common::Android::ToJString(env, std::string{});
+    }
+    jstring result = Common::Android::ToJString(env, *shown);
+    Wipe(*shown);
+    return result;
+}
+
 JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PJoin(
-    JNIEnv* env, [[maybe_unused]] jobject obj, jstring code, jstring username) {
+    JNIEnv* env, [[maybe_unused]] jobject obj, jbyteArray code, jstring username) {
     auto& c = Context();
     std::scoped_lock lock{c.mutex};
     ClearFinished(c);
-    const auto code_text = Common::Android::GetJString(env, code);
-    if (c.session || !CanStart() || !P2P::NormalizeRoomCode(code_text)) {
+    auto code_text = CanonicalFromBytes(env, code);
+    if (!code_text) {
+        return JNI_FALSE;
+    }
+    if (c.session || !CanStart()) {
+        Wipe(*code_text);
         return JNI_FALSE;
     }
     const auto nickname = Common::Android::GetJString(env, username);
@@ -354,10 +413,11 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
     const auto gen = ++c.generation;
     c.session = P2P::Session::Join(
-        code_text, options, [gen](const P2P::Progress& p) { OnProgress(gen, p); },
+        *code_text, options, [gen](const P2P::Progress& p) { OnProgress(gen, p); },
         [gen, nickname](std::optional<P2P::Connection> conn, P2P::Failure f) {
             OnDone(gen, std::move(conn), f, nickname);
         });
+    Wipe(*code_text);
     return JNI_TRUE;
 }
 
@@ -375,7 +435,7 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
 
 /// R635: the host's code snapshot in one string, so what is shown and what is copied cannot differ:
 /// "state,seconds,code". state 0 inactive, 1 refreshing, 2 current; seconds 0 means no countdown (the code does
-/// not rotate); code is eight digits for state 2 and empty otherwise. Never logged.
+/// not rotate); code is the display form "XXXX-XXXX" for state 2 and empty otherwise. Never logged.
 JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCodeDisplay(
     JNIEnv* env, [[maybe_unused]] jobject obj) {
     P2P::CodeDisplay shown;
@@ -388,7 +448,8 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
     }
     std::string text = "0,0,";
     if (shown.HasCode()) {
-        text = "2," + std::to_string(shown.remaining_seconds.value_or(0)) + "," + shown.code;
+        // R675: the display form "XXXX-XXXX" (adapter formatting); the dialog shows and copies exactly this.
+        text = "2," + std::to_string(shown.remaining_seconds.value_or(0)) + "," + shown.shown;
     } else if (shown.state == P2P::CodeDisplay::State::Refreshing) {
         text = "1,0,";
     }

@@ -13,8 +13,8 @@ byte order. Strings are ASCII bytes without a terminator. IPv4 only.
 
 ## 1. Overview
 
-1. One side (the **host**) creates a room and shows an eight-digit code. The other side (the
-   **guest**) types it.
+1. One side (the **host**) creates a room and shows an 8-character code (`XXXX-XXXX`). The other
+   side (the **guest**) types it.
 2. Both derive the same secret from the code (Argon2id) and, from it, the DHT infohashes they meet
    on (keyed BLAKE2b).
 3. Both join the BitTorrent mainline DHT (BEP 5) from **one UDP socket**. That socket is used for
@@ -32,12 +32,19 @@ There is no relay, no server of ours, and no public listing. At most two peers.
 
 ## 2. Room code
 
-- **Generation** (host). A uniformly random integer 0 ≤ v < 10^8 from the OS CSPRNG, by rejection
-  sampling of `u32` values: reject v ≥ 4 200 000 000, which is ⌊(2^32−1)/10^8⌋·10^8; otherwise take
-  v mod 10^8. The code is v as exactly eight ASCII decimal digits with leading zeros.
-- **Normalisation** (guest input). Remove every space (0x20) and hyphen (0x2D). Any other non-digit
-  character makes the input invalid. The result MUST be exactly eight digits `0`–`9`. It is used as
-  ASCII bytes. Example: `" 1234-5678 "` → `12345678`.
+R675: a code is eight Crockford Base32 symbols from the alphabet
+`0123456789ABCDEFGHJKMNPQRSTVWXYZ` (40 bits). The grammar is implemented once, in the adapter
+(`eden_room_code_canonicalize`, `eden_room_code_display`, `eden_room_code_generate`); Eden calls it
+and keeps no copy.
+
+- **Generation** (host). Five bytes from the OS CSPRNG, read as a 40-bit big-endian integer and split
+  into eight 5-bit symbols, most significant first. No rejection sampling is needed.
+- **Normalisation** (guest input). Case-insensitive. Remove every ASCII space (0x20) and hyphen (0x2D).
+  Map `O` to `0` and `I`/`L` to `1`. Any other character outside the alphabet (including `U`, other
+  punctuation, control bytes and non-ASCII spaces or dashes) makes the input invalid. The result MUST
+  be exactly eight symbols. Those canonical eight ASCII bytes are the only KDF input. Example:
+  `" abcd-efgh "` → `ABCDEFGH`.
+- **Display.** Four symbols, a hyphen, four symbols (`ABCD-EFGH`). The copy button copies this form.
 
 ## 3. Key derivation
 
@@ -45,7 +52,7 @@ There is no relay, no server of ours, and no public listing. At most two peers.
 
 ```
 secret (32 bytes) = Argon2id(
-    password = the 8 ASCII digits,
+    password = the 8 canonical ASCII symbols (section 2),
     salt     = "eden-p2p-room-v1"        (16 bytes),
     t (passes)       = 8,
     m (memory, KiB)  = 4096              (4 MiB; 1 KiB blocks),
@@ -66,8 +73,10 @@ t = 0 to 1; production never hits either clamp.
   keep the work at one third of the old 32 MiB × 3 (32 vs 96 MiB of block passes). Expected derive
   time (inferred, not measured): ~0.05 s on a desktop core, ~0.3–0.6 s on the Switch's A57 cores.
 - **What it costs an attacker (inferred from public GPU Argon2id rates, order of magnitude only).**
-  A current high-end GPU manages roughly 10³–10⁴ evaluations per second at this cost. The whole
-  eight-digit space (10⁸ codes) therefore takes about 3–30 GPU-hours. Because the salt is fixed, that
+  A current high-end GPU manages roughly 10³–10⁴ evaluations per second at this cost. The old
+  eight-digit space (10⁸ codes) therefore took about 3–30 GPU-hours; the R675 Base32 space
+  (32⁸ ≈ 1.1×10¹² codes) is about 10⁴ times larger. The rest of this section was written for
+  digits. Because the salt is fixed, that
   is a **one-time** cost: the resulting table (10⁸ × 4 ids) maps every room id back to its code for
   as long as these parameters are in use. The old 32 MiB × 3 setting raised this only about threefold.
   **No setting a Switch plugin can afford makes offline enumeration of eight digits expensive.** The

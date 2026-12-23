@@ -11,11 +11,13 @@ import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
-import android.text.InputFilter
+import android.text.Editable
 import android.text.InputType
-import android.text.Spanned
+import android.text.Selection
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -27,8 +29,29 @@ import org.yuzu.yuzu_emu.features.settings.model.StringSetting
 import org.yuzu.yuzu_emu.network.NetDataValidators
 import org.yuzu.yuzu_emu.network.NetPlayManager
 
+/** R675: upper-cases ASCII a-z only; every other character (including non-ASCII, which Char.uppercase would expand) stays. */
+internal fun asciiUpperCase(text: String): String {
+    val out = StringBuilder(text.length)
+    for (ch in text) out.append(if (ch in 'a'..'z') (ch.code - 32).toChar() else ch)
+    return out.toString()
+}
+
+/** R675: how many characters of [text] before [cursor] are not a separator (space or hyphen). */
+internal fun symbolsBefore(text: String, cursor: Int): Int =
+    text.take(cursor.coerceIn(0, text.length)).count { it != ' ' && it != '-' }
+
+/** R675: the cursor offset in [shown] ("XXXX-XXXX") after [symbols] symbols, past the hyphen once beyond the fourth. */
+internal fun cursorAfterSymbols(shown: String, symbols: Int): Int {
+    var seen = 0
+    for ((i, ch) in shown.withIndex()) {
+        if (seen == symbols) return i
+        if (ch != ' ' && ch != '-') seen++
+    }
+    return shown.length
+}
+
 /**
- * Create or join a decentralized two-player room by eight-digit code. The native side finds the peer over
+ * Create or join a decentralized two-player room by an 8-character code (XXXX-XXXX). The native side finds the peer over
  * the BitTorrent DHT, punches through both NATs and then joins the ordinary room, so the usual multiplayer
  * screens work once the state reaches "connected".
  */
@@ -44,21 +67,43 @@ class P2PRoomDialog(private val context: Context) {
     private lateinit var countdownView: TextView
     private lateinit var scroll: ScrollView
 
-    /** The digits on screen, from the last code snapshot; the copy button copies exactly these. */
+    /** The code on screen ("XXXX-XXXX"), from the last code snapshot; the copy button copies exactly this. */
     private var roomCode = ""
 
-    /** Keeps only the digits of typed or pasted text. */
-    private object DigitsOnly : InputFilter {
-        override fun filter(
-            source: CharSequence,
-            start: Int,
-            end: Int,
-            dest: Spanned,
-            dstart: Int,
-            dend: Int
-        ): CharSequence? {
-            val digits = source.subSequence(start, end).filter { it in '0'..'9' }
-            return if (digits.length == end - start) null else digits
+    /** Set while the watcher edits the field itself, so its own edit does not re-enter it. */
+    private var editingCode = false
+
+    /**
+     * R675: the entry field keeps whatever was typed or pasted (nothing is stripped, truncated or whitelisted);
+     * only ASCII a-z become upper case. When the whole text is a complete valid code (the adapter decides) it is
+     * rewritten as "XXXX-XXXX" with the cursor kept after the same number of symbols. Otherwise the text is left
+     * exactly as typed; Join rejects it with the format error.
+     */
+    private inner class CodeWatcher : TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(s: Editable) {
+            if (editingCode) return
+            editingCode = true
+            try {
+                val typed = s.toString()
+                val cursor = Selection.getSelectionEnd(s).coerceIn(0, typed.length)
+                var target = asciiUpperCase(typed)
+                val bytes = target.toByteArray(Charsets.UTF_8)
+                val shown = NetPlayManager.netPlayP2PCodeDisplayOf(bytes)
+                bytes.fill(0)
+                var newCursor = cursor
+                if (shown.isNotEmpty()) {
+                    newCursor = cursorAfterSymbols(shown, symbolsBefore(typed, cursor))
+                    target = shown
+                }
+                if (target != typed) {
+                    s.replace(0, s.length, target)
+                    Selection.setSelection(s, newCursor.coerceIn(0, s.length))
+                }
+            } finally {
+                editingCode = false
+            }
         }
     }
 
@@ -108,9 +153,16 @@ class P2PRoomDialog(private val context: Context) {
         layout.addView(codeRow)
         codeInput = EditText(context).apply {
             setHint(R.string.multiplayer_p2p_code_hint)
-            inputType = InputType.TYPE_CLASS_NUMBER
-            // A pasted code in any form ("1234 5678", "1234-5678") keeps its digits only, at most eight.
-            filters = arrayOf(DigitsOnly, InputFilter.LengthFilter(8))
+            // R675: a text keyboard in capitals with no suggestions. These flags only request IME behaviour (no
+            // personalized learning, no autofill); a keyboard may ignore them. No input filter and no length cap:
+            // the full edit stays in the field and the adapter judges it.
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            addTextChangedListener(CodeWatcher())
         }
         layout.addView(codeInput)
         joinButton = Button(context).apply { setText(R.string.multiplayer_p2p_join) }
@@ -176,9 +228,9 @@ class P2PRoomDialog(private val context: Context) {
             poll(dialog, codeLine = context.getString(R.string.multiplayer_p2p_tell), delayMs = 250)
         }
         copyButton.setOnClickListener {
-            // Digits only; the code is never logged.
+            // The shown "XXXX-XXXX"; the code is never logged.
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            if (roomCode.length != 8) return@setOnClickListener
+            if (roomCode.isEmpty()) return@setOnClickListener
             val clip = ClipData.newPlainText(
                 context.getString(R.string.multiplayer_p2p_clip_label),
                 roomCode
@@ -192,15 +244,21 @@ class P2PRoomDialog(private val context: Context) {
         }
         joinButton.setOnClickListener {
             if (!checkReady(username)) return@setOnClickListener
-            val code = codeInput.text.toString()
-            if (code.length != 8 || code.any { it !in '0'..'9' }) {
-                showStatus(context.getString(R.string.multiplayer_p2p_invalid_code))
-                return@setOnClickListener
-            }
-            NetPlayManager.netPlayP2PSetPrivateDir(context.filesDir?.absolutePath.orEmpty())
-            if (!NetPlayManager.netPlayP2PJoin(code, username)) {
-                showStatus(context.getString(R.string.multiplayer_p2p_busy))
-                return@setOnClickListener
+            // R675: the intact text goes to the adapter as bytes; invalid or incomplete text gets the format
+            // error before any network work or key derivation.
+            val code = codeInput.text.toString().toByteArray(Charsets.UTF_8)
+            try {
+                if (!NetPlayManager.netPlayP2PCodeValid(code)) {
+                    showStatus(context.getString(R.string.multiplayer_p2p_invalid_code))
+                    return@setOnClickListener
+                }
+                NetPlayManager.netPlayP2PSetPrivateDir(context.filesDir?.absolutePath.orEmpty())
+                if (!NetPlayManager.netPlayP2PJoin(code, username)) {
+                    showStatus(context.getString(R.string.multiplayer_p2p_busy))
+                    return@setOnClickListener
+                }
+            } finally {
+                code.fill(0)
             }
             setBusy(true)
             poll(dialog, codeLine = "", delayMs = 500)
@@ -237,19 +295,20 @@ class P2PRoomDialog(private val context: Context) {
     }
 
     /**
-     * R635: renders one code snapshot ("state,seconds,code"). The digits shown and the digits the copy button
-     * copies come from the same snapshot; refreshing or no code shows no digits and disables copying.
+     * R635: renders one code snapshot ("state,seconds,XXXX-XXXX"). The code shown and the code the copy button
+     * copies come from the same snapshot; refreshing or no code shows no code and disables copying.
      */
     private fun showCode() {
         val parts = NetPlayManager.netPlayP2PCodeDisplay().split(',')
         val state = parts.getOrNull(0)?.toIntOrNull() ?: 0
         val seconds = parts.getOrNull(1)?.toIntOrNull() ?: 0
         val code = parts.getOrNull(2).orEmpty()
-        if (state == 2 && code.length == 8 && code.all { it in '0'..'9' }) {
+        // R675: the native side sends the adapter's display form "XXXX-XXXX"; it is shown and copied as is.
+        if (state == 2 && code.isNotEmpty()) {
             val fresh = code != roomCode
             roomCode = code
             codeView.textSize = 28f
-            codeView.text = code.substring(0, 4) + " " + code.substring(4)
+            codeView.text = code
             copyButton.isEnabled = true
             if (seconds > 0) {
                 countdownView.text = context.getString(R.string.multiplayer_p2p_countdown, seconds / 60, seconds % 60)

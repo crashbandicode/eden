@@ -65,27 +65,95 @@ std::vector<std::uint8_t> Bep42Reply(std::uint32_t ip, std::uint16_t port) {
 
 } // namespace
 
-TEST_CASE("P2P room codes are eight random digits", "[network][p2p]") {
+#ifndef EDEN_P2P_ROOM_V3
+// R675: without the secure room there is no code grammar; every helper refuses, so Host and Join end with
+// BackendUnavailable before any network work.
+TEST_CASE("P2P room codes are refused without the adapter (R675)", "[network][p2p]") {
+    REQUIRE_FALSE(GenerateRoomCode().has_value());
+    REQUIRE_FALSE(NormalizeRoomCode("ABCDEFGH").has_value());
+    REQUIRE_FALSE(DisplayRoomCode("ABCDEFGH").has_value());
+    REQUIRE(RoomCodeEntryText("abcdefgh", true) == "ABCDEFGH"); // upper case only; never formatted
+}
+#else
+namespace {
+// Test data only: the expected output alphabet. Eden's sources hold no copy (the adapter's grammar is the one).
+constexpr std::string_view CrockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+}
+
+TEST_CASE("P2P room codes are eight random Crockford Base32 symbols (R675)", "[network][p2p]") {
     std::set<std::string> seen;
     for (int i = 0; i < 200; ++i) {
         const auto code = GenerateRoomCode();
         REQUIRE(code.has_value());
-        REQUIRE(code->size() == RoomCodeDigits);
-        REQUIRE(std::all_of(code->begin(), code->end(), [](char c) { return c >= '0' && c <= '9'; }));
+        REQUIRE(code->size() == RoomCodeLength);
+        REQUIRE(std::all_of(code->begin(), code->end(),
+                            [](char c) { return CrockfordAlphabet.find(c) != std::string_view::npos; }));
+        // A generated code is already canonical and displays as XXXX-XXXX.
+        REQUIRE(NormalizeRoomCode(*code) == *code);
+        REQUIRE(DisplayRoomCode(*code) == code->substr(0, 4) + "-" + code->substr(4));
         seen.insert(*code);
     }
     REQUIRE(seen.size() >= 199);
 }
 
-TEST_CASE("P2P room code normalization", "[network][p2p]") {
-    REQUIRE(NormalizeRoomCode("12345678") == "12345678");
-    REQUIRE(NormalizeRoomCode(" 1234-5678 ") == "12345678");
-    REQUIRE(NormalizeRoomCode("1234 5678") == "12345678");
-    REQUIRE_FALSE(NormalizeRoomCode("1234567").has_value());
-    REQUIRE_FALSE(NormalizeRoomCode("123456789").has_value());
-    REQUIRE_FALSE(NormalizeRoomCode("1234567a").has_value());
-    REQUIRE_FALSE(NormalizeRoomCode("").has_value());
+TEST_CASE("P2P room code normalization (R675)", "[network][p2p]") {
+    // Case, hyphens and ASCII spaces in any place; one canonical form.
+    for (const std::string_view input : {"ABCDEFGH", "abcd-efgh", "ABCD-EFGH", " A-bC --DE FgH ", "abcd efgh"}) {
+        REQUIRE(NormalizeRoomCode(input) == "ABCDEFGH");
+    }
+    // O reads as 0, I and L as 1; leading zeroes stay.
+    REQUIRE(NormalizeRoomCode("0OI1lLzZ") == "001111ZZ");
+    REQUIRE(NormalizeRoomCode("0oI1-LlZZ") == "001111ZZ");
+    REQUIRE(NormalizeRoomCode("oooo1111") == "00001111");
+    REQUIRE(NormalizeRoomCode("1234-5678") == "12345678");
+    // Wrong length, U, punctuation, control and non-ASCII separators are refused.
+    for (const std::string_view input :
+         {"", " ---- ", "ABCDEFG", "ABCDEFGHI", "ABCDEF-GJK", "ABCDEFGU", "ABCDEFGu", "ABCDEF_G", "ABCDEF/G",
+          "ABCD\tEFGH", "ABCD\nEFGH", "ABCD\xff" "EFGH", "ABCD\xc2\xa0" "EFGH", "ABCD\xe2\x80\x93" "EFGH"}) {
+        REQUIRE_FALSE(NormalizeRoomCode(input).has_value());
+    }
+    REQUIRE_FALSE(NormalizeRoomCode(std::string_view{"ABCD\0EFGH", 9}).has_value());
 }
+
+TEST_CASE("P2P room code display (R675)", "[network][p2p]") {
+    REQUIRE(DisplayRoomCode("ABCDEFGH") == "ABCD-EFGH");
+    REQUIRE(DisplayRoomCode("00001111") == "0000-1111");
+    // Display takes eight symbols the adapter accepts (it re-validates them); anything else gives no text.
+    for (const std::string_view input : {"ABCD-EFGH", "ABCDEFGU", "ABCDEF_G", "ABCDEFG", ""}) {
+        REQUIRE_FALSE(DisplayRoomCode(input).has_value());
+    }
+    // Round trip: the shown form normalizes back to the canonical code.
+    REQUIRE(NormalizeRoomCode(*DisplayRoomCode("Z9Y8X7W6")) == "Z9Y8X7W6");
+}
+
+TEST_CASE("P2P room code entry field keeps the edit and formats a complete code (R675)", "[network][p2p]") {
+    // Partial edits: ASCII upper case only, everything else as typed.
+    REQUIRE(RoomCodeEntryText("ab", true) == "AB");
+    REQUIRE(RoomCodeEntryText("abcd-", true) == "ABCD-");
+    REQUIRE(RoomCodeEntryText("abcd efg", true) == "ABCD EFG");
+    // A complete accepted code (typed or pasted, more than nine raw characters with spaces, aliases) is shown in the
+    // adapter's display form.
+    REQUIRE(RoomCodeEntryText("abcdefgh", true) == "ABCD-EFGH");
+    REQUIRE(RoomCodeEntryText(" ab cd - ef gh ", true) == "ABCD-EFGH");
+    REQUIRE(RoomCodeEntryText("abcd-efgo", true) == "ABCD-EFG0");
+    REQUIRE(RoomCodeEntryText("iiii llll", true) == "1111-1111");
+    // Invalid text is kept intact for the error on Join, never stripped or truncated into a different code.
+    REQUIRE(RoomCodeEntryText("ABCD-EFGHJ", true) == "ABCD-EFGHJ"); // a ninth symbol
+    REQUIRE(RoomCodeEntryText("abcd_efgh", true) == "ABCD_EFGH");
+    REQUIRE(RoomCodeEntryText("abcd.efgh", true) == "ABCD.EFGH");
+    REQUIRE(RoomCodeEntryText("abcdefgu", true) == "ABCDEFGU");
+    REQUIRE(RoomCodeEntryText("Code: abcd-efgh", true) == "CODE: ABCD-EFGH");
+    // Non-ASCII is never case-expanded ("ß" stays one character; "é" stays lower case) and stays invalid.
+    REQUIRE(RoomCodeEntryText("abcd-efg\xc3\x9f", true) == "ABCD-EFG\xc3\x9f");
+    REQUIRE(RoomCodeEntryText("abcd-ef\xc3\xa9h", true) == "ABCD-EF\xc3\xa9H");
+    REQUIRE_FALSE(NormalizeRoomCode("ABCD-EFG\xc3\x9f").has_value());
+    // A deletion never reformats: backspace over the hyphen of "ABCD-EFGH" leaves "ABCDEFGH" (still a valid entry).
+    REQUIRE(RoomCodeEntryText("ABCDEFGH", false) == "ABCDEFGH");
+    REQUIRE(NormalizeRoomCode("ABCDEFGH") == "ABCDEFGH");
+    // Embedded NUL is passed through with its length and refused.
+    REQUIRE(RoomCodeEntryText(std::string_view{"ABCD\0EFGH", 9}, true) == std::string("ABCD\0EFGH", 9));
+}
+#endif // EDEN_P2P_ROOM_V3
 
 TEST_CASE("P2P code to key derivation", "[network][p2p]") {
     const auto a1 = DeriveRoomKeys("12345678", TestKdfParams);
@@ -329,14 +397,15 @@ TEST_CASE("P2P countdown shows minutes and seconds", "[network][p2p]") {
 
 TEST_CASE("P2P code display maps worker snapshots and fails closed", "[network][p2p]") {
     using State = CodeDisplay::State;
-    const std::array<std::uint8_t, 8> digits{'1', '2', '3', '4', '5', '6', '7', '8'};
+    const std::array<std::uint8_t, 8> digits{'A', 'B', '3', '4', 'X', 'Y', '7', 'Z'};
     const std::array<std::uint8_t, 8> zeros{};
 
-    // Current: the digits and the ceiling seconds, both from the one snapshot.
+    // Current: the code, its shown form and the ceiling seconds, all from the one snapshot.
     const auto current = CodeDisplayFromWorker(2, 27, digits);
     REQUIRE(current.state == State::Current);
     REQUIRE(current.HasCode());
-    REQUIRE(current.code == "12345678");
+    REQUIRE(current.code == "AB34XY7Z");
+    REQUIRE(current.shown == "AB34-XY7Z");
     REQUIRE(current.remaining_seconds == std::optional<std::uint32_t>{27});
     // A current code always shows at least one second.
     REQUIRE(CodeDisplayFromWorker(2, 0, digits).remaining_seconds == std::optional<std::uint32_t>{1});
@@ -348,15 +417,23 @@ TEST_CASE("P2P code display maps worker snapshots and fails closed", "[network][
         REQUIRE(shown.state == (state == 1 ? State::Refreshing : State::Inactive));
         REQUIRE_FALSE(shown.HasCode());
         REQUIRE(shown.code.empty());
+        REQUIRE(shown.shown.empty());
         REQUIRE_FALSE(shown.remaining_seconds.has_value());
     }
-    // A "current" snapshot without eight ASCII digits is never shown or copied.
-    auto bad = digits;
-    bad[7] = 'x';
-    for (const auto& bytes : {bad, zeros}) {
+    // A "current" snapshot that is not already a canonical code (outside the alphabet, lower case, an O that
+    // would need mapping, zero bytes) is never shown or copied.
+    auto outside = digits;
+    outside[7] = 'U';
+    auto lower = digits;
+    lower[0] = 'a';
+    auto mapped = digits;
+    mapped[1] = 'O';
+    for (const auto& bytes : {outside, lower, mapped, zeros}) {
         const auto shown = CodeDisplayFromWorker(2, 12, bytes);
         REQUIRE(shown.state == State::Refreshing);
+        REQUIRE_FALSE(shown.HasCode());
         REQUIRE(shown.code.empty());
+        REQUIRE(shown.shown.empty());
         REQUIRE_FALSE(shown.remaining_seconds.has_value());
     }
 
@@ -401,6 +478,7 @@ TEST_CASE("P2P session code display follows the session (legacy scheme)", "[netw
     REQUIRE(shown.state == State::Current);
     REQUIRE(shown.HasCode());
     REQUIRE(shown.code == host->Code());
+    REQUIRE(shown.shown == shown.code.substr(0, 4) + "-" + shown.code.substr(4));
     REQUIRE_FALSE(shown.remaining_seconds.has_value());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the worker is running, the code still shown

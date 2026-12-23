@@ -163,6 +163,7 @@ class P2PRoomDialog(private val context: Context) {
         val username = StringSetting.WEB_USERNAME.getString()
         createButton.setOnClickListener {
             if (!checkReady(username)) return@setOnClickListener
+            NetPlayManager.netPlayP2PSetPrivateDir(context.filesDir.canonicalPath)
             if (!NetPlayManager.netPlayP2PCreate(username)) {
                 showStatus(context.getString(R.string.multiplayer_p2p_busy))
                 return@setOnClickListener
@@ -196,6 +197,7 @@ class P2PRoomDialog(private val context: Context) {
                 showStatus(context.getString(R.string.multiplayer_p2p_invalid_code))
                 return@setOnClickListener
             }
+            NetPlayManager.netPlayP2PSetPrivateDir(context.filesDir.canonicalPath)
             if (!NetPlayManager.netPlayP2PJoin(code, username)) {
                 showStatus(context.getString(R.string.multiplayer_p2p_busy))
                 return@setOnClickListener

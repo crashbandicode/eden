@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -254,6 +255,33 @@ void EnableMarks(P2P::SessionOptions& options) {
     };
 }
 
+/// R645 (D): the app's private files directory (Context.filesDir: no external storage, outside the backup rules),
+/// set by the Kotlin side before a room starts. Empty: persistence is unavailable.
+std::mutex g_routing_mutex;
+std::string g_routing_dir;
+
+/// Persistent routing state is off unless `setprop debug.eden.p2p.routing_cache 1` (the Android form of the desktop
+/// setting) and a private directory is known. `debug.eden.p2p.cold` 1 is the permanent cold switch and always wins
+/// (EDEN_P2P_COLD=1 on desktop). Property names carry no data.
+void EnableRoutingCache(P2P::SessionOptions& options) {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.eden.p2p.cold", value) > 0 && std::string_view{value} == "1") {
+        options.routing_cold = true;
+    }
+    value[0] = '\0';
+    if (__system_property_get("debug.eden.p2p.routing_cache", value) <= 0 || std::string_view{value} != "1") {
+        return;
+    }
+    std::string dir;
+    {
+        std::scoped_lock lock{g_routing_mutex};
+        dir = g_routing_dir;
+    }
+    if (!dir.empty()) {
+        options.routing_store = P2P::ProcessRoutingStore(std::filesystem::path{dir} / std::string{P2P::RoutingFileName});
+    }
+}
+
 bool CanStart() {
     if (g_closing.load() != 0) {
         return false; // the previous attempt is still releasing its socket; the UI may retry
@@ -266,6 +294,14 @@ bool CanStart() {
 } // namespace
 
 extern "C" {
+
+/// Records the app's private files directory (Context.filesDir) for the routing cache file (R645).
+JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PSetPrivateDir(
+    JNIEnv* env, [[maybe_unused]] jobject obj, jstring directory) {
+    const auto path = Common::Android::GetJString(env, directory);
+    std::scoped_lock lock{g_routing_mutex};
+    g_routing_dir = path;
+}
 
 /// Starts a room. The code (rotating, in the secure room) is read with netPlayP2PCodeDisplay; never returned here.
 JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCreate(
@@ -281,6 +317,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     options.ApplyTestEnvironment();
     EnableTrace(options);
     EnableMarks(options);
+    EnableRoutingCache(options);
     LOG_INFO(Network, "P2P: creating a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
@@ -309,6 +346,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     options.ApplyTestEnvironment();
     EnableTrace(options);
     EnableMarks(options);
+    EnableRoutingCache(options);
     LOG_INFO(Network, "P2P: joining a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);

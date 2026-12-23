@@ -311,16 +311,21 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             report(true);
         }
     };
-    const auto fail = [&](Failure why) -> std::optional<Connection> {
-        failure = why;
-        progress.phase = Phase::Failed;
-        report(true);
-        return std::nullopt;
-    };
     const auto strace = [&](const std::string& line) {
         if (options.trace) {
             options.trace("secure " + line);
         }
+    };
+    // R645 (D): persistent routing state. Declared before the handle's guard, so its commit (the one file write)
+    // runs after the handle is stopped. Default off; the cold switch always wins (routing_cache.h).
+    RoutingAttempt routing{options.routing_store, options.routing_adapter, options.routing_cold,
+                           [&](const std::string& note) { strace(note); }};
+    const auto fail = [&](Failure why) -> std::optional<Connection> {
+        routing.Export(UtcSeconds()); // before the adapter lets go of the room (once; a no-op after take)
+        failure = why;
+        progress.phase = Phase::Failed;
+        report(true);
+        return std::nullopt;
     };
 
     std::array<std::uint8_t, 8> digits{};
@@ -415,6 +420,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         }
     };
     drain();
+    routing.Begin(handle, UtcSeconds()); // once, on this worker, before the first tick
     strace(std::string{"open role="} + (host ? "host" : "guest") + " lan=" + std::to_string(config.use_lan));
     set_phase(Phase::JoiningDht);
 
@@ -466,7 +472,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
                 PublishCodeDisplay(std::move(snapshot));
             }
         }
-        const std::uint32_t flags = polled.progress_flags;
+        const std::uint32_t flags = routing.ObserveProgressFlags(polled.progress_flags);
         if ((flags & (EDEN_ROOM_V3_PEER_RECORD_SEEN | EDEN_ROOM_V3_SYMMETRIC_PEER_SEEN)) != 0 && !marked_peer) {
             marked_peer = true;
             set_phase(Phase::Punching);
@@ -498,7 +504,8 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             }
             return fail(polled.availability == 2 ? Failure::CodeExpired : Failure::SocketError);
         }
-        if (resolver.Done() && seeded == 0 && config.use_lan == 0) {
+        // R645: no DNS answer is terminal only if no cache contact is still at work (sampled after this tick).
+        if (RoomV3EmptyDnsIsTerminal(resolver.Done(), seeded, config.use_lan != 0, flags)) {
             return fail(Failure::DhtUnreachable);
         }
         report(false);
@@ -510,6 +517,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     // it once on any failure. The handle keeps its marks and the replay state; stop never closes the socket.
     eden_room_v3_handoff handoff{};
     Connection connection;
+    routing.Export(UtcSeconds()); // the single snapshot, while the room still owns its table
     rc = TakeSocket(handle, handoff, connection.socket);
     drain();
     if (rc != EDEN_DHT_OK) {

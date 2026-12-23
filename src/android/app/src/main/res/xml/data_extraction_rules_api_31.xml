@@ -2,6 +2,13 @@
 <data-extraction-rules>
     <cloud-backup disableIfNoEncryptionCapabilities="false">
 
+        <!-- R645: the P2P routing cache holds DHT node addresses: never backed up or transferred. -->
+
+        <exclude domain="file" path="p2p_routing.bin" />
+
+        <exclude domain="file" path="p2p_routing.bin.tmp" />
+
+
         <exclude
             domain="external"
             path="./load/" />
@@ -21,6 +28,13 @@
     </cloud-backup>
 
     <device-transfer>
+
+        <!-- R645: the P2P routing cache holds DHT node addresses: never backed up or transferred. -->
+
+        <exclude domain="file" path="p2p_routing.bin" />
+
+        <exclude domain="file" path="p2p_routing.bin.tmp" />
+
 
         <exclude
             domain="external"

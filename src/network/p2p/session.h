@@ -37,6 +37,7 @@
 #include "network/p2p/direct_path.h"
 #include "network/p2p/punch.h"
 #include "network/p2p/room_code.h"
+#include "network/p2p/routing_cache.h"
 #include "network/p2p/types.h"
 
 namespace Network::P2P {
@@ -76,10 +77,20 @@ struct SessionOptions {
     /// Empty: the steady clock.
     std::function<std::uint64_t()> clock_ms;
 
+    /// R645 (D) persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
+    /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.
+    std::shared_ptr<RoutingStore> routing_store;
+    /// The permanent cold switch (EDEN_P2P_COLD=1 also sets it): always wins over `routing_store`. No storage call
+    /// at all, the adapter starts with the COLD flag and an empty payload, nothing is exported or written.
+    bool routing_cold = false;
+    /// Tests only: replaces the adapter's routing calls (null: the shipped ones).
+    std::shared_ptr<RoutingAdapter> routing_adapter;
+
     /// Test switches from the environment: EDEN_P2P_LOCAL_PORT (fixed UDP port, so router rules can be scoped
     /// to one seat), EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning),
     /// EDEN_P2P_MODE=b0, EDEN_P2P_DHT=jech|mainline, EDEN_P2P_HANDOFF=event|linger (event is the default) and
-    /// EDEN_P2P_V2=0 (the pre-V2 candidate machine, for recovery; V2 is the default).
+    /// EDEN_P2P_V2=0 (the pre-V2 candidate machine, for recovery; V2 is the default) and EDEN_P2P_COLD=1 (the
+    /// permanent routing-cache cold switch, R645).
     void ApplyTestEnvironment();
 
     // Nothing waits for anything else: local discovery starts at once, the DHT announces and looks up as soon

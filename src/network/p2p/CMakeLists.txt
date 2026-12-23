@@ -29,6 +29,8 @@ add_library(network_p2p STATIC
     room_code.h
     room_v3.cpp
     room_v3.h
+    routing_cache.cpp
+    routing_cache.h
     session.cpp
     session.h
     sha1.cpp
@@ -174,6 +176,18 @@ if (_p2p_lib OR _p2p_inc)
         if (_p2p_v3_password EQUAL -1 OR _p2p_v3_marks EQUAL -1 OR _p2p_v3_timing EQUAL -1)
             message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R641 (no next_mark, room-password "
                                 "exporter or connect-timing marks). Stage the R644 socket hand-off adapter.")
+        endif()
+        # R645 (D) persistent routing state: eden_room_v3_routing_start/_export and the cache-active progress bit.
+        # An adapter without them builds as before (persistence unavailable; the options are ignored).
+        string(FIND "${_p2p_v3_header}" "eden_room_v3_routing_start" _p2p_v3_routing_start)
+        string(FIND "${_p2p_v3_header}" "eden_room_v3_routing_export" _p2p_v3_routing_export)
+        string(FIND "${_p2p_v3_header}" "EDEN_ROOM_V3_CACHE_BOOTSTRAP_ACTIVE" _p2p_v3_routing_bit)
+        if (NOT _p2p_v3_routing_start EQUAL -1 AND NOT _p2p_v3_routing_export EQUAL -1 AND
+            NOT _p2p_v3_routing_bit EQUAL -1)
+            target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROUTING)
+            message(STATUS "P2P: routing persistence calls available (R645, default off at run time)")
+        else()
+            message(STATUS "P2P: adapter has no routing persistence calls (R645); persistence unavailable")
         endif()
         if (_p2p_v3_take_socket EQUAL -1)
             message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates the R644 pin (no "

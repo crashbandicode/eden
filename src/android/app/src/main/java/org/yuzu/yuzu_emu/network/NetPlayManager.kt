@@ -54,6 +54,8 @@ object NetPlayManager {
     /** Starts a room; false when one cannot be started now. The code comes from netPlayP2PCodeDisplay. */
     external fun netPlayP2PCreate(username: String): Boolean
     external fun netPlayP2PJoin(code: String, username: String): Boolean
+    /** R645: the app's private files directory for the routing cache (not external storage, not backed up). */
+    external fun netPlayP2PSetPrivateDir(directory: String)
     external fun netPlayP2PStatus(): String
     /** 0 idle, 1 running, 2 connected (in the room), 3 failed. */
     external fun netPlayP2PState(): Int

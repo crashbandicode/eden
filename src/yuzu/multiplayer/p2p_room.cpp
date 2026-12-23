@@ -31,6 +31,7 @@
 #include "yuzu/multiplayer/p2p_room.h"
 #include "yuzu/multiplayer/state.h"
 
+import common.fs;
 import network;
 
 namespace P2P = Network::P2P;
@@ -311,6 +312,12 @@ P2P::SessionOptions P2PRoomWindow::Options() {
     // Defaults: the public BitTorrent bootstrap routers, a local port chosen by the OS.
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
+    // R645 (D) persistent routing state: its own setting, default off. The path is only computed here; the file is
+    // read and replaced on the P2P worker. EDEN_P2P_COLD=1 (ApplyTestEnvironment) always wins over the setting.
+    if (UISettings::values.multiplayer_p2p_routing_cache.GetValue()) {
+        options.routing_store = P2P::ProcessRoutingStore(
+            Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / std::string{P2P::RoutingFileName});
+    }
     // R636 product-clock step marks: a step name and elapsed ms only.
     options.on_mark = [](std::string_view step, std::uint64_t ms, std::string_view source) {
         LOG_INFO(Network, "P2P mark step={} ms={} src={}", step, ms, source);

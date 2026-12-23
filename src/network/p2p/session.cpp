@@ -76,6 +76,9 @@ void SessionOptions::ApplyTestEnvironment() {
     if (const char* v2 = std::getenv("EDEN_P2P_V2"); v2 && std::string_view{v2} == "0") {
         punch.v2 = false;
     }
+    if (RoutingColdFromEnvironment()) {
+        routing_cold = true;
+    }
     if (const char* drop = std::getenv("EDEN_P2P_TEST_DROP_FINAL_ACK"); drop && std::string_view{drop} == "1") {
         test_drop_final_ack = true;
     }

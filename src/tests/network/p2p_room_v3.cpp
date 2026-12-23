@@ -3,7 +3,10 @@
 
 // R635 secure room through the adapter's eden_room_v3 API, offline: host and guest sessions in this process on
 // loopback, with one local DHT node (Eden's jech node) as their only bootstrap. Rotation and grace use an injected
-// monotonic clock (SessionOptions::clock_ms), so no test waits 30 s.
+// monotonic clock (SessionOptions::clock_ms), so no test waits for a code window.
+//
+// The adapter owns the code timing (R663/R669: 300 s display, next code prepared 8 s before the deadline, 60 s
+// grace for the previous code). These tests check that behaviour through the API; the product never copies it.
 
 #include <algorithm>
 #include <atomic>
@@ -34,6 +37,11 @@
 using namespace Network::P2P;
 
 namespace {
+
+// The adapter's code timing under test (see the header comment), on the host's injected clock.
+constexpr std::uint32_t kDisplaySeconds = 300;
+constexpr std::uint64_t kBeforeDeadlineMs = (kDisplaySeconds - 7) * 1'000ULL; // inside the 8 s preview
+constexpr std::uint64_t kGraceMs = 60'000;
 
 std::uint64_t SteadyMs() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -182,8 +190,8 @@ TEST_CASE("P2P secure room: connect on loopback, same room password, marks in or
     REQUIRE(shown.has_value());
     REQUIRE(shown->code.size() == 8);
     REQUIRE(shown->remaining_seconds.has_value());
-    REQUIRE(*shown->remaining_seconds >= 29);
-    REQUIRE(*shown->remaining_seconds <= 30);
+    REQUIRE(*shown->remaining_seconds >= kDisplaySeconds - 1);
+    REQUIRE(*shown->remaining_seconds <= kDisplaySeconds);
     host->Timeline()->Mark("code_shown", "ui");
 
     auto guest = Session::Join(shown->code, Offline(dht, guest_clock, &guest_marks), nullptr, guest_done.Fn());
@@ -291,7 +299,7 @@ TEST_CASE("P2P secure room: a wrong code is refused as invalid or expired", "[ne
     REQUIRE(host_done.future.get().second == Failure::Cancelled);
 }
 
-TEST_CASE("P2P secure room: the code rotates after 30 s and the old one ends after its grace",
+TEST_CASE("P2P secure room: the code rotates after its window and the old one ends after its grace",
           "[network][p2p][v3]") {
     if (!RoomV3Available()) {
         SUCCEED("built without the secure room");
@@ -306,8 +314,8 @@ TEST_CASE("P2P secure room: the code rotates after 30 s and the old one ends aft
     const auto first = WaitForCode(*host);
     REQUIRE(first.has_value());
 
-    // 23 s on: the next code is prepared (8 s before the deadline) and published; the old one is still shown.
-    host_clock.Advance(23'000);
+    // 7 s before the deadline: the next code is prepared (8 s preview) and published; the old one is still shown.
+    host_clock.Advance(kBeforeDeadlineMs);
     std::this_thread::sleep_for(std::chrono::milliseconds(1'000));
     {
         const auto shown = host->CodeDisplaySnapshot();
@@ -317,16 +325,16 @@ TEST_CASE("P2P secure room: the code rotates after 30 s and the old one ends aft
         REQUIRE(*shown.remaining_seconds <= 7);
         REQUIRE(*shown.remaining_seconds >= 1);
     }
-    // Past the deadline: the acknowledged next code is promoted with a fresh 30 s.
+    // Past the deadline: the acknowledged next code is promoted with a fresh window.
     host_clock.Advance(7'500);
     const auto second = WaitForCode(*host, first->code, std::chrono::seconds(10));
     REQUIRE(second.has_value());
     REQUIRE(second->code != first->code);
     REQUIRE(second->remaining_seconds.has_value());
-    REQUIRE(*second->remaining_seconds >= 29);
+    REQUIRE(*second->remaining_seconds >= kDisplaySeconds - 1);
 
-    // A guest with the old code after the 15 s grace: refused (its record may still be cached).
-    host_clock.Advance(16'000);
+    // A guest with the old code after its grace: refused (its record may still be cached).
+    host_clock.Advance(kGraceMs + 1'000);
     TestClock guest_clock;
     Outcome guest_done;
     auto guest = Session::Join(first->code, Offline(dht, guest_clock, nullptr), nullptr, guest_done.Fn());
@@ -359,12 +367,12 @@ TEST_CASE("P2P secure room: a guest with the previous code inside the grace stil
     auto host = Session::Host(Offline(dht, host_clock, nullptr), nullptr, host_done.Fn());
     const auto first = WaitForCode(*host);
     REQUIRE(first.has_value());
-    host_clock.Advance(23'000);
+    host_clock.Advance(kBeforeDeadlineMs);
     std::this_thread::sleep_for(std::chrono::milliseconds(1'000));
     host_clock.Advance(7'500);
     REQUIRE(WaitForCode(*host, first->code, std::chrono::seconds(10)).has_value());
 
-    // 0.5 s past the old code's deadline: well inside its 15 s grace. Either path may admit the guest: an
+    // 0.5 s past the old code's deadline: well inside its grace. Either path may admit the guest: an
     // adapter with route labels (EDP3 rev 4) answers the first attempt from the host's retained grace label; an
     // older one leaves it unanswered and the previous-slot attempt follows at the guest's local deadline (the
     // guest clock moves it on). The test pins the outcome, not which attempt won.

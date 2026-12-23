@@ -930,8 +930,15 @@ TEST_CASE("Routing cache: the real adapter accepts the startup call, a garbage f
             guest_connection->socket.Close();
             REQUIRE(host_trace.IndexOf(cold ? "routing cache: cold" : "routing cache: read") >= 0);
             REQUIRE(host_trace.IndexOf("routing cache: refused") < 0); // the real start call returned OK
-            // Loopback contacts are not eligible, so nothing replaces the old bytes (cold never writes at all).
-            REQUIRE(ReadAll(file) == garbage);
+            if (cold) {
+                REQUIRE(ReadAll(file) == garbage); // a cold run never writes
+            } else {
+                // R664/R669: the adapter rejected the file, so its export is the canonical empty v2 envelope
+                // (loopback contacts are not eligible), and that replaces the garbage after a successful room.
+                const std::vector<std::uint8_t> empty{0x45, 0x44, 0x52, 0x43, 0x02, 0x00, 0x23, 0x00,
+                                                      0x00, 0x00, 0x00, 0x00, 0xb0, 0x75, 0x67, 0x2c};
+                REQUIRE(ReadAll(file) == empty);
+            }
         }
     }
 }

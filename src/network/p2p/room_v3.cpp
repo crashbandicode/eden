@@ -389,9 +389,13 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             host ? nullptr : reinterpret_cast<const std::uint8_t(*)[8]>(digits.data());
         return eden_room_v3_open(&config, nullptr, 0, code_in, nullptr, UtcSeconds(), now, &raw);
     };
+    // R648: which port the room socket got, for the open trace line (the same classes SSC logs): "lan" = the
+    // preferred LAN port, "set" = an explicitly configured port, "os" = an OS-chosen port.
+    const char* port_class = port == 0 ? "os" : (options.local_port != 0 ? "set" : "lan");
     std::uint32_t rc = open_room(port);
     if (rc == EDEN_DHT_IO_ERROR && port != 0 && options.local_port == 0) {
         rc = open_room(0); // the LAN port is taken: any port (a same-LAN guest then relies on the DHT)
+        port_class = "os";
     }
     crypto_wipe(digits.data(), digits.size());
     if (rc != EDEN_DHT_OK || raw == nullptr) {
@@ -421,7 +425,8 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     };
     drain();
     routing.Begin(handle, UtcSeconds()); // once, on this worker, before the first tick
-    strace(std::string{"open role="} + (host ? "host" : "guest") + " lan=" + std::to_string(config.use_lan));
+    strace(std::string{"open role="} + (host ? "host" : "guest") + " lan=" + std::to_string(config.use_lan) +
+           " port=" + port_class);
     set_phase(Phase::JoiningDht);
 
     int seeded = 0;

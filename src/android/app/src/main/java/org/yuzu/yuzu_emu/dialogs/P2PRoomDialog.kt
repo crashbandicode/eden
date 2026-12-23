@@ -252,7 +252,7 @@ class P2PRoomDialog(private val context: Context) {
             codeView.text = code.substring(0, 4) + " " + code.substring(4)
             copyButton.isEnabled = true
             if (seconds > 0) {
-                countdownView.text = context.getString(R.string.multiplayer_p2p_countdown, seconds)
+                countdownView.text = context.getString(R.string.multiplayer_p2p_countdown, seconds / 60, seconds % 60)
                 countdownView.visibility = View.VISIBLE
             } else {
                 countdownView.visibility = View.GONE

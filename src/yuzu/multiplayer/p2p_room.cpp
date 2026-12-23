@@ -136,7 +136,7 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     auto* privacy = new QLabel(
         tr("<small>Privacy: creating or joining a room publishes your public IP address and "
            "port on the BitTorrent DHT, where anyone who looks up the code can see them. The "
-           "room code changes every 30 seconds; the previous code still works for 15 seconds "
+           "room code changes regularly; the previous code keeps working for a short time "
            "after it changes, and the room admits one player. There is no relay: if both "
            "networks use symmetric NAT, a direct connection is not possible.</small>"),
         this);
@@ -193,7 +193,8 @@ void P2PRoomWindow::UpdateCodeDisplay() {
             session->Timeline()->Mark("code_shown", "ui"); // R636: a new code is on screen
         }
         if (shown.remaining_seconds) {
-            countdown_label->setText(tr("New code in %1 s").arg(*shown.remaining_seconds));
+            countdown_label->setText(tr("New code in %1").arg(QString::fromStdString(
+                P2P::CountdownText(*shown.remaining_seconds))));
         }
         countdown_label->setVisible(shown.remaining_seconds.has_value());
         return;

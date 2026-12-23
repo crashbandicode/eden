@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // R635 secure room (EDP3) through the mainline adapter's eden_room_v3 API: the adapter owns discovery,
-// punching, the SPAKE2 handshake with mutual confirmation and the rotating 30 s host code. Eden supplies clocks,
+// punching, the SPAKE2 handshake with mutual confirmation and the rotating host code and its timing. Eden supplies clocks,
 // OS entropy, bootstrap contacts and the room hand-off. This header does not include the adapter's C header.
 
 #pragma once

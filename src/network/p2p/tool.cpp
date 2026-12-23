@@ -551,7 +551,7 @@ int RunSession(const Args& args) {
             if (args.mode != "host") {
                 continue;
             }
-            // The host's code goes to --code-out only, whenever a new one is shown (it rotates every 30 s).
+            // The host's code goes to --code-out only, whenever a new one is shown (it rotates on the adapter's schedule).
             const auto shown = session->CodeDisplaySnapshot();
             if (shown.HasCode() && shown.code != written) {
                 written = shown.code;

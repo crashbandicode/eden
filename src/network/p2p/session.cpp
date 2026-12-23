@@ -124,7 +124,7 @@ const char* Describe(Failure failure) {
         return "A room record was found, but no direct route was available. "
                "One player's network may use strict NAT.";
     case Failure::CodeExpired:
-        return "Nobody joined before the room code expired.";
+        return "The room expired.";
     case Failure::BothSymmetric:
         return "Both networks use symmetric NAT, so a direct connection is not possible.";
     case Failure::PunchTimeout:
@@ -245,6 +245,11 @@ bool UsesSecureRoom(const SessionOptions& options) {
 std::uint32_t CeilSeconds(std::uint64_t remaining_ms) {
     const std::uint64_t seconds = remaining_ms / 1000 + (remaining_ms % 1000 != 0 ? 1 : 0);
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(seconds, UINT32_MAX));
+}
+
+std::string CountdownText(std::uint32_t seconds) {
+    const std::uint32_t ss = seconds % 60;
+    return std::to_string(seconds / 60) + (ss < 10 ? ":0" : ":") + std::to_string(ss);
 }
 
 CodeDisplay CodeDisplayFromWorker(std::uint32_t state, std::uint32_t remaining_seconds,

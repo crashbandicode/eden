@@ -14,7 +14,7 @@
 //
 // Protocols (R635): with the mainline backend (every product build) the session runs the secure room, EDP3
 // through the adapter's eden_room_v3 API: SPAKE2 with mutual confirmation and a host code that rotates
-// every 30 s (15 s grace for the previous code). There is no fallback to the old protocol. The EDP2 path below
+// (the adapter owns the display window and the previous code's grace). There is no fallback to the old protocol. The EDP2 path below
 // (Eden's own punch machine and MAC handshake) remains only for the explicit test switches EDEN_P2P_DHT=jech and
 // EDEN_P2P_MODE=b0 and for builds configured without the adapter; it cannot talk to a secure room.
 
@@ -148,7 +148,7 @@ enum class Failure : std::uint8_t {
     NoMemory, ///< The key derivation's work area (4 MiB) could not be allocated.
     BackendUnavailable, ///< The requested DHT backend is not in this build.
     NoDirectRoute,
-    /// R635: no room answers to this code: a wrong code, or one whose 30 s window and 15 s grace have passed.
+    /// R635: no room answers to this code: a wrong code, or one whose display window and grace (both owned by the adapter) have passed.
     CodeInvalidOrExpired,
     /// R635: a room record for this code was found, but no secure handshake completed with it (an expired code
     /// still cached by the DHT, or no direct route). The adapter does not say which.
@@ -204,6 +204,10 @@ struct CodeDisplay {
 
 /// Seconds left as an authenticator shows them: rounded up, so the last partial second shows 1, not 0.
 std::uint32_t CeilSeconds(std::uint64_t remaining_ms);
+
+/// R663/R669: the host countdown as minutes and seconds, "m:ss" (299 -> "4:59", 60 -> "1:00", 7 -> "0:07"). The
+/// value always comes from the adapter's display snapshot; no caller holds the code's lifetime.
+std::string CountdownText(std::uint32_t seconds);
 
 /// Maps a worker snapshot laid out as the adapter's eden_room_v3_display (state, ceiling seconds, eight bytes) to
 /// a CodeDisplay. Fails closed: an unknown state is Inactive, a Current snapshot whose bytes are not eight ASCII

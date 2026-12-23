@@ -306,6 +306,18 @@ TEST_CASE("P2P discovery timeout distinguishes a missing record from an unusable
     REQUIRE(std::string{Describe(Failure::NoDirectRoute)} ==
             "A room record was found, but no direct route was available. "
             "One player's network may use strict NAT.");
+    // R663/R669: the host's room lifetime ending is not a display rotation.
+    REQUIRE(std::string{Describe(Failure::CodeExpired)} == "The room expired.");
+}
+
+TEST_CASE("P2P countdown shows minutes and seconds", "[network][p2p]") {
+    REQUIRE(CountdownText(300) == "5:00");
+    REQUIRE(CountdownText(299) == "4:59");
+    REQUIRE(CountdownText(60) == "1:00");
+    REQUIRE(CountdownText(59) == "0:59");
+    REQUIRE(CountdownText(7) == "0:07");
+    REQUIRE(CountdownText(1) == "0:01");
+    REQUIRE(CountdownText(3600) == "60:00");
 }
 
 TEST_CASE("P2P code display maps worker snapshots and fails closed", "[network][p2p]") {

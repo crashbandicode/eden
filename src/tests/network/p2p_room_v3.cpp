@@ -364,8 +364,10 @@ TEST_CASE("P2P secure room: a guest with the previous code inside the grace stil
     host_clock.Advance(7'500);
     REQUIRE(WaitForCode(*host, first->code, std::chrono::seconds(10)).has_value());
 
-    // 0.5 s past the old code's deadline: well inside its 15 s grace. The guest's first (current-slot) attempt
-    // goes unanswered; its previous-slot attempt follows at its local deadline (the guest clock moves it on).
+    // 0.5 s past the old code's deadline: well inside its 15 s grace. Either path may admit the guest: an
+    // adapter with route labels (EDP3 rev 4) answers the first attempt from the host's retained grace label; an
+    // older one leaves it unanswered and the previous-slot attempt follows at the guest's local deadline (the
+    // guest clock moves it on). The test pins the outcome, not which attempt won.
     auto guest = Session::Join(first->code, Offline(dht, guest_clock, nullptr), nullptr, guest_done.Fn());
     bool advanced = false;
     for (int i = 0; i < 40 && guest_done.future.wait_for(std::chrono::milliseconds(250)) !=
@@ -376,7 +378,7 @@ TEST_CASE("P2P secure room: a guest with the previous code inside the grace stil
             advanced = true;
         }
     }
-    REQUIRE(advanced); // the current-slot attempt alone did not get in
+    INFO("previous-slot deadline reached: " << advanced);
     REQUIRE(guest_done.future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     auto [connection, failure] = guest_done.future.get();
     REQUIRE(failure == Failure::None);

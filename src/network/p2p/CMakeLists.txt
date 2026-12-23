@@ -164,7 +164,7 @@ if (_p2p_lib OR _p2p_inc)
     # EDEN_P2P_ALLOW_LEGACY_ROOM=ON, for comparison baselines.
     if (EXISTS "${_p2p_inc}/eden_room_v3.h")
         target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_V3)
-        message(STATUS "P2P: secure room (eden_room_v3, EDP3 revision 3)")
+        message(STATUS "P2P: secure room (eden_room_v3, EDP3, revision set by the adapter)")
         # R641 pin (e00fe520) or later: step marks, the room-password exporter and the connect-timing trace marks
         # (12-22) are required. R644 pin or later: the socket hand-off (eden_room_v3_take_socket), which gives Eden's
         # room the adapter's bound socket instead of closing it for a rebind.

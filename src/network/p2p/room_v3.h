@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// R635 secure room (EDP3 revision 3) through the mainline adapter's eden_room_v3 API: the adapter owns discovery,
+// R635 secure room (EDP3) through the mainline adapter's eden_room_v3 API: the adapter owns discovery,
 // punching, the SPAKE2 handshake with mutual confirmation and the rotating 30 s host code. Eden supplies clocks,
 // OS entropy, bootstrap contacts and the room hand-off. This header does not include the adapter's C header.
 
@@ -21,7 +21,7 @@ namespace Network::P2P {
 /// True when this build links the R635 secure room (the adapter ships eden_room_v3.h).
 bool RoomV3Available();
 
-/// Bytes of one EDP3 revision-3 datagram (EDEN_ROOM_V3_PACKET_LEN).
+/// Bytes of one EDP3 datagram, any revision the adapter speaks (EDEN_ROOM_V3_PACKET_LEN).
 inline constexpr std::size_t RoomV3PacketLen = 136;
 
 /// Product name of an adapter step mark (eden_room_v3_next_mark), "unknown" for a step this build does not know.

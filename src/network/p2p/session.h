@@ -13,7 +13,7 @@
 // who looks up the code.
 //
 // Protocols (R635): with the mainline backend (every product build) the session runs the secure room, EDP3
-// revision 3 through the adapter's eden_room_v3 API: SPAKE2 with mutual confirmation and a host code that rotates
+// through the adapter's eden_room_v3 API: SPAKE2 with mutual confirmation and a host code that rotates
 // every 30 s (15 s grace for the previous code). There is no fallback to the old protocol. The EDP2 path below
 // (Eden's own punch machine and MAC handshake) remains only for the explicit test switches EDEN_P2P_DHT=jech and
 // EDEN_P2P_MODE=b0 and for builds configured without the adapter; it cannot talk to a secure room.
@@ -301,7 +301,7 @@ public:
     const std::shared_ptr<StepTimeline>& Timeline() const {
         return timeline;
     }
-    /// True when this session runs the R635 secure room (EDP3 revision 3 through the adapter).
+    /// True when this session runs the R635 secure room (EDP3 through the adapter).
     bool SecureRoom() const {
         return secure;
     }

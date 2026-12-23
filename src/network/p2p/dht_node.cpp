@@ -328,6 +328,26 @@ int DhtNode::PingNodes(std::span<const Endpoint> nodes) {
 }
 
 std::uint32_t LocalAddressTowards(const Endpoint& remote) {
+#ifdef _WIN32
+    // R648: callable before any other Winsock user in the process (the game-less tool reaches the secure room's
+    // LAN qualification before the adapter's or ENet's start-up). Without its own reference, socket() fails with
+    // WSANOTINITIALISED whenever the DNS helper threads have not started yet, and the LAN path is silently off.
+    struct WinsockRef {
+        bool ok = false;
+        WinsockRef() {
+            WSADATA data{};
+            ok = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+        }
+        ~WinsockRef() {
+            if (ok) {
+                WSACleanup();
+            }
+        }
+    } const winsock;
+    if (!winsock.ok) {
+        return 0;
+    }
+#endif
     const Native s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == InvalidNative) {
         return 0;

@@ -48,6 +48,9 @@ public:
     ReadResult Read(Bytes& out, std::size_t limit) override {
         ++reads;
         last_limit = limit;
+        if (fail_reads) {
+            return ReadResult::Error;
+        }
         out = content.value_or(Bytes{});
         if (out.size() > limit) {
             out.resize(limit);
@@ -66,6 +69,7 @@ public:
         return reads + writes;
     }
     std::optional<Bytes> content;
+    bool fail_reads = false;
     bool fail_writes = false;
     int reads = 0;
     int writes = 0;
@@ -420,6 +424,43 @@ TEST_CASE("Routing cache: default off behaves like cold for I/O", "[network][p2p
     // No startup call (storage stays disabled in the adapter), no export, no storage object even exists.
     REQUIRE(adapter->starts == 0);
     REQUIRE(adapter->exports == 0);
+}
+
+TEST_CASE("Routing cache: distinguish bad size, absence and transient read failure", "[network][p2p][routing]") {
+    for (const auto size : {std::size_t{0}, std::size_t{RoutingCacheMax + 1}}) {
+        auto storage = std::make_shared<CountingStorage>();
+        storage->content = Bytes(size, 7);
+        auto store = std::make_shared<RoutingStore>(storage);
+        auto adapter = std::make_shared<FakeAdapter>();
+        // The caller treats an adapter-produced zero-record envelope as 16 opaque bytes.
+        adapter->blob = Pattern(16, 5);
+        {
+            RoutingAttempt attempt{store, adapter, false, {}};
+            attempt.Begin(&attempt, 100);
+            REQUIRE(adapter->start_bytes == Bytes(1, 0));
+            attempt.Export(101);
+        }
+        REQUIRE(storage->writes == 1);
+        REQUIRE(*storage->content == adapter->blob);
+    }
+    for (const bool failed : {false, true}) {
+        auto storage = std::make_shared<CountingStorage>();
+        storage->fail_reads = failed;
+        if (failed) {
+            storage->content = Pattern(128, 1);
+        }
+        auto store = std::make_shared<RoutingStore>(storage);
+        auto adapter = std::make_shared<FakeAdapter>();
+        adapter->blob = Pattern(16, 5);
+        {
+            RoutingAttempt attempt{store, adapter, false, {}};
+            attempt.Begin(&attempt, 100);
+            REQUIRE(adapter->start_bytes.empty());
+            attempt.Export(101);
+        }
+        REQUIRE(storage->writes == (failed ? 0 : 1));
+        REQUIRE(*storage->content == (failed ? Pattern(128, 1) : adapter->blob));
+    }
 }
 
 TEST_CASE("Routing cache: an enabled attempt reads once, starts once, exports once and writes the snapshot",

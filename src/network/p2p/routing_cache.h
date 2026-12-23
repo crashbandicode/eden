@@ -78,7 +78,8 @@ public:
 
     /// The one capped read of an attempt. Empty for a missing, empty, oversized or unreadable file (a cold start).
     /// Remembers the bytes so an unchanged snapshot is not written back.
-    std::vector<std::uint8_t> Load();
+    /// Ok with no bytes means the file was empty or oversized. Error forbids replacement this attempt.
+    std::vector<std::uint8_t> Load(RoutingStorage::ReadResult* result = nullptr);
     /// Hands over the attempt's snapshot (empty: none) and writes the newest pending one if a write is permitted:
     /// the bytes differ from the file's and the last write was at least 60 s ago. Otherwise the snapshot stays
     /// pending for the next permitted write. A failed write drops that snapshot and leaves the old file.
@@ -177,6 +178,7 @@ private:
     Mode mode = Mode::Off;
     bool begun = false;
     bool exported = false;
+    bool read_failed = false;
     std::vector<std::uint8_t> snapshot;
 };
 

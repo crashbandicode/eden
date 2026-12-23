@@ -291,17 +291,17 @@ std::shared_ptr<RoutingStorage> MakeFileRoutingStorage(std::filesystem::path pat
 RoutingStore::RoutingStore(std::shared_ptr<RoutingStorage> storage_, Clock clock_)
     : storage{std::move(storage_)}, clock{clock_ ? std::move(clock_) : Clock{SteadyMs}} {}
 
-std::vector<std::uint8_t> RoutingStore::Load() {
+std::vector<std::uint8_t> RoutingStore::Load(RoutingStorage::ReadResult* result) {
     std::scoped_lock lock{mutex};
     ++stats.reads;
     known.clear();
-    if (!storage) {
-        return {};
-    }
     std::vector<std::uint8_t> bytes;
-    // One byte past the cap tells "oversized" from "exactly at the cap" without trusting a reported length.
-    if (storage->Read(bytes, RoutingCacheMax + 1) != RoutingStorage::ReadResult::Ok || bytes.empty() ||
-        bytes.size() > RoutingCacheMax) {
+    // The extra byte distinguishes oversized input locally. Never forward it to the adapter.
+    const auto status = storage ? storage->Read(bytes, RoutingCacheMax + 1) : RoutingStorage::ReadResult::Error;
+    if (result != nullptr) {
+        *result = status;
+    }
+    if (status != RoutingStorage::ReadResult::Ok || bytes.empty() || bytes.size() > RoutingCacheMax) {
         return {};
     }
     known = bytes;
@@ -408,8 +408,18 @@ void RoutingAttempt::Begin(void* handle_, std::uint64_t utc_seconds) {
     if (!store) {
         return; // default OFF: no startup call, no storage
     }
-    auto bytes = store->Load();
-    say(bytes.empty() ? "routing cache: none" : "routing cache: read");
+    RoutingStorage::ReadResult status{};
+    auto bytes = store->Load(&status);
+    read_failed = status == RoutingStorage::ReadResult::Error;
+    if (status == RoutingStorage::ReadResult::Ok && bytes.empty()) {
+        // R664: distinguish rejected local input from absence without passing an oversized file.
+        bytes.push_back(0);
+        say("routing cache: rejected size");
+    } else if (read_failed) {
+        say("routing cache: read failed");
+    } else {
+        say(bytes.empty() ? "routing cache: none" : "routing cache: read");
+    }
     if (adapter->Start(handle, 0, bytes, utc_seconds) != RoutingResultOk) {
         say("routing cache: refused");
         return;
@@ -444,7 +454,7 @@ std::uint32_t RoutingAttempt::ObserveProgressFlags(std::uint32_t flags) {
 
 void RoutingAttempt::Commit() noexcept {
     try {
-        if (mode != Mode::Active || !store || RoutingColdFromEnvironment()) {
+        if (mode != Mode::Active || !store || read_failed || RoutingColdFromEnvironment()) {
             return; // a cold run never writes, and never commits another room's pending snapshot
         }
         const bool wrote = store->Submit(std::move(snapshot));

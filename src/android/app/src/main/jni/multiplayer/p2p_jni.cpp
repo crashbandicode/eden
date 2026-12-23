@@ -260,16 +260,18 @@ void EnableMarks(P2P::SessionOptions& options) {
 std::mutex g_routing_mutex;
 std::string g_routing_dir;
 
-/// Persistent routing state is off unless `setprop debug.eden.p2p.routing_cache 1` (the Android form of the desktop
-/// setting) and a private directory is known. `debug.eden.p2p.cold` 1 is the permanent cold switch and always wins
-/// (EDEN_P2P_COLD=1 on desktop). Property names carry no data.
+/// Persistent routing state is on whenever a private directory is known, unless `setprop debug.eden.p2p.routing_off 1`
+/// (the Android form of the desktop setting set to false). `debug.eden.p2p.cold` 1 is the permanent cold switch and
+/// always wins (EDEN_P2P_COLD=1 on desktop). Property names carry no data.
 void EnableRoutingCache(P2P::SessionOptions& options) {
     char value[PROP_VALUE_MAX] = {};
     if (__system_property_get("debug.eden.p2p.cold", value) > 0 && std::string_view{value} == "1") {
         options.routing_cold = true;
     }
     value[0] = '\0';
-    if (__system_property_get("debug.eden.p2p.routing_cache", value) <= 0 || std::string_view{value} != "1") {
+    // On by default (Ruling 655); `setprop debug.eden.p2p.routing_off 1` turns it off. The cold switch above
+    // still wins over both: the session makes no storage call when it is set.
+    if (__system_property_get("debug.eden.p2p.routing_off", value) > 0 && std::string_view{value} == "1") {
         return;
     }
     std::string dir;

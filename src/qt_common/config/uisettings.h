@@ -185,9 +185,9 @@ struct Values {
                                                 Category::Multiplayer};
     Setting<bool> multiplayer_filter_hide_full{linkage, false, "filter_games_hide_full",
                                                Category::Multiplayer};
-    // R645: keep the P2P room's DHT routing contacts in p2p_routing.bin (config directory) between rooms. Off by
-    // default; EDEN_P2P_COLD=1 overrides it.
-    Setting<bool> multiplayer_p2p_routing_cache{linkage, false, "p2p_routing_cache", Category::Multiplayer};
+    // R645: keep the P2P room's DHT routing contacts in p2p_routing.bin (config directory) between rooms. On by
+    // default (Ruling 655); p2p_routing_cache=false turns it off, and EDEN_P2P_COLD=1 overrides both.
+    Setting<bool> multiplayer_p2p_routing_cache{linkage, true, "p2p_routing_cache", Category::Multiplayer};
     Setting<std::string> multiplayer_ip{linkage, {}, "ip", Category::Multiplayer};
     Setting<u16, true> multiplayer_port{linkage,    24872,  0,
                                         UINT16_MAX, "port", Category::Multiplayer};

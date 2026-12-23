@@ -485,5 +485,9 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
             }
         }
     });
-    close();
+    // The room now owns the join. Closing via reject() would display a cancellation
+    // on the next open even after successful admission. Ignore late progress too.
+    ++generation;
+    status->clear();
+    QDialog::accept();
 }

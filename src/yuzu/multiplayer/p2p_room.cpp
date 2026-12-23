@@ -366,6 +366,11 @@ void P2PRoomWindow::StartJoin() {
     if (session) {
         return;
     }
+    // R682: SSC's texts; an empty field asks for the code, anything else invalid asks for the 8-character code.
+    if (code_input->text().trimmed().isEmpty()) {
+        status->setText(tr("Enter the room code"));
+        return;
+    }
     if (!P2P::NormalizeRoomCode(code_input->text().toStdString())) {
         status->setText(QString::fromUtf8(P2P::Describe(P2P::Failure::InvalidCode)));
         return;

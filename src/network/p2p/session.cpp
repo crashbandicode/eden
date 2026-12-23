@@ -111,34 +111,32 @@ const char* Describe(Failure failure) {
         return "The system random number generator is unavailable.";
     case Failure::NoMemory:
         return "Not enough memory to set up the connection.";
+    // R682: the guest endings below are SSC's texts, word for word (SSC's wording is canonical; it must fit the game
+    // panel). Outcomes SSC has no counterpart for keep Eden's own text.
     case Failure::InvalidCode:
-        return "Enter the 8-character room code shown by the host (for example ABCD-1234).";
+        return "Enter the 8-character room code";
     case Failure::SocketError:
         return "Could not open a UDP socket.";
     case Failure::DhtUnreachable:
-        return "Could not reach the peer-to-peer network (DHT). Check the internet connection.";
+        return "Could not reach the DHT";
     case Failure::CodeNotFound:
-        return "No room with this code was found. Check the code and that the other player is "
-               "still waiting.";
+        return "Room not found. Check code and version.";
     case Failure::NoDirectRoute:
-        return "A room record was found, but no direct route was available. "
-               "One player's network may use strict NAT.";
+        return "No direct path to the other player";
     case Failure::CodeExpired:
         return "The room expired.";
     case Failure::BothSymmetric:
         return "Both networks use symmetric NAT, so a direct connection is not possible.";
     case Failure::PunchTimeout:
-        return "The other player was found, but a direct connection could not be made through "
-               "the networks' firewalls.";
+        return "No direct path to the other player";
     case Failure::Cancelled:
         return "Cancelled.";
     case Failure::BackendUnavailable:
         return "This build does not include the mainline DHT backend that was requested.";
     case Failure::CodeInvalidOrExpired:
-        return "Room not found. Check the code; both players need the latest version.";
+        return "Room not found. Check code and version.";
     case Failure::NoSecureAnswer:
-        return "Could not verify a room with this code. Check the current code with the host. "
-               "If it matches, a direct connection may be unavailable.";
+        return "Could not connect. Check code, version and network.";
     case Failure::IncompatibleVersion:
         return "The other player's Eden uses an incompatible direct-connection version. Both players need a "
                "current version.";

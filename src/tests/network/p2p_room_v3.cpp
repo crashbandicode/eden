@@ -289,8 +289,7 @@ TEST_CASE("P2P secure room: a wrong code is refused as invalid or expired", "[ne
     auto [connection, failure] = guest_done.future.get();
     REQUIRE_FALSE(connection.has_value());
     REQUIRE(failure == Failure::CodeInvalidOrExpired);
-    REQUIRE(std::string{Describe(failure)} ==
-            "Room not found. Check the code; both players need the latest version.");
+    REQUIRE(std::string{Describe(failure)} == "Room not found. Check code and version.");
     // The room is untouched: still waiting, still showing its code.
     REQUIRE(host->CodeDisplaySnapshot().HasCode());
     REQUIRE(host_done.future.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);

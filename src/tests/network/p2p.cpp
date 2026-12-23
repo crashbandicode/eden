@@ -371,18 +371,24 @@ TEST_CASE("P2P discovery timeout distinguishes a missing record from an unusable
     REQUIRE(DiscoveryTimeout(Role::Guest, 1, 0) == Failure::NoDirectRoute);
     REQUIRE(DiscoveryTimeout(Role::Guest, 0, 1) == Failure::NoDirectRoute);
     REQUIRE(DiscoveryTimeout(Role::Guest, 1, 1) == Failure::NoDirectRoute);
-    REQUIRE(std::string{Describe(Failure::NoDirectRoute)} ==
-            "A room record was found, but no direct route was available. "
-            "One player's network may use strict NAT.");
+    REQUIRE(std::string{Describe(Failure::NoDirectRoute)} == "No direct path to the other player");
     // R663/R669: the host's room lifetime ending is not a display rotation.
     REQUIRE(std::string{Describe(Failure::CodeExpired)} == "The room expired.");
 }
 
 TEST_CASE("P2P unverified discovery does not claim a live room", "[network][p2p]") {
-    REQUIRE(std::string{Describe(Failure::NoSecureAnswer)} ==
-            "Could not verify a room with this code. Check the current code with the host. "
-            "If it matches, a direct connection may be unavailable.");
+    REQUIRE(std::string{Describe(Failure::NoSecureAnswer)} == "Could not connect. Check code, version and network.");
     REQUIRE(std::string{Describe(Failure::NoSecureAnswer)} != Describe(Failure::CodeInvalidOrExpired));
+}
+
+TEST_CASE("P2P guest endings use SSC's texts word for word (R682)", "[network][p2p]") {
+    REQUIRE(std::string{Describe(Failure::InvalidCode)} == "Enter the 8-character room code");
+    REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} == "Room not found. Check code and version.");
+    REQUIRE(std::string{Describe(Failure::CodeNotFound)} == "Room not found. Check code and version.");
+    REQUIRE(std::string{Describe(Failure::NoSecureAnswer)} == "Could not connect. Check code, version and network.");
+    REQUIRE(std::string{Describe(Failure::NoDirectRoute)} == "No direct path to the other player");
+    REQUIRE(std::string{Describe(Failure::PunchTimeout)} == "No direct path to the other player");
+    REQUIRE(std::string{Describe(Failure::DhtUnreachable)} == "Could not reach the DHT");
 }
 
 TEST_CASE("P2P countdown shows minutes and seconds", "[network][p2p]") {
@@ -447,8 +453,7 @@ TEST_CASE("P2P code display maps worker snapshots and fails closed", "[network][
     REQUIRE(CeilSeconds(30'000) == 30);
     REQUIRE(CeilSeconds(~std::uint64_t{0}) == UINT32_MAX);
 
-    REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} ==
-            "Room not found. Check the code; both players need the latest version.");
+    REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} == "Room not found. Check code and version.");
 }
 
 TEST_CASE("P2P session code display follows the session (legacy scheme)", "[network][p2p]") {

@@ -244,6 +244,11 @@ class P2PRoomDialog(private val context: Context) {
         }
         joinButton.setOnClickListener {
             if (!checkReady(username)) return@setOnClickListener
+            // R682: SSC's texts; an empty field asks for the code.
+            if (codeInput.text.isBlank()) {
+                showStatus(context.getString(R.string.multiplayer_p2p_empty_code))
+                return@setOnClickListener
+            }
             // R675: the intact text goes to the adapter as bytes; invalid or incomplete text gets the format
             // error before any network work or key derivation.
             val code = codeInput.text.toString().toByteArray(Charsets.UTF_8)

@@ -185,7 +185,8 @@
     <string name="multiplayer_p2p_create">Create room</string>
     <string name="multiplayer_p2p_join">Join</string>
     <string name="multiplayer_p2p_code_hint">Room code (XXXX-XXXX)</string>
-    <string name="multiplayer_p2p_invalid_code">Enter the 8-character room code shown by the host (for example ABCD-1234).</string>
+    <string name="multiplayer_p2p_invalid_code">Enter the 8-character room code</string>
+    <string name="multiplayer_p2p_empty_code">Enter the room code</string>
     <string name="multiplayer_p2p_busy">Leave the current room before starting a direct connection.</string>
     <string name="multiplayer_p2p_tell">Tell the other player this code.</string>
     <string name="multiplayer_p2p_copy">Copy</string>

@@ -343,6 +343,20 @@ TEST_CASE("Routing cache: writes coalesce to one per 60 s and only when the byte
         REQUIRE(store.Submit(b));
         REQUIRE(*storage->content == b);
     }
+    SECTION("no existing file remains a stable baseline after a failed first write") {
+        REQUIRE(store.Load().empty());
+        storage->fail_writes = true;
+        REQUIRE_FALSE(store.Submit(a));
+        storage->fail_writes = false;
+        clock.Advance(20'000);
+        REQUIRE(store.Load().empty());
+        REQUIRE_FALSE(store.Submit(b));
+        REQUIRE(store.Load() == b);
+        REQUIRE_FALSE(storage->content.has_value());
+        clock.Advance(40'000);
+        REQUIRE(store.Submit(c));
+        REQUIRE(*storage->content == c);
+    }
     SECTION("external replacement or removal invalidates the pending snapshot") {
         REQUIRE(store.Submit(a));
         REQUIRE_FALSE(store.Submit(b));

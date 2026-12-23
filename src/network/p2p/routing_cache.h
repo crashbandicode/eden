@@ -102,6 +102,7 @@ private:
     mutable std::mutex mutex;
     std::shared_ptr<RoutingStorage> storage;
     Clock clock;
+    bool known_missing = false; ///< An absent file is distinct from an unknown or invalid baseline.
     std::vector<std::uint8_t> known;   ///< What the file holds as far as we know (empty: unknown or none).
     std::vector<std::uint8_t> pending; ///< The newest snapshot not yet written.
     std::optional<std::uint64_t> last_write_ms;

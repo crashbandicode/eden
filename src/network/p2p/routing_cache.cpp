@@ -303,6 +303,11 @@ std::vector<std::uint8_t> RoutingStore::Load(RoutingStorage::ReadResult* result)
     if (status == RoutingStorage::ReadResult::Error) {
         return {}; // no evidence of a change, and this attempt cannot commit
     }
+    const bool missing = status == RoutingStorage::ReadResult::Missing;
+    if (missing && known_missing && !pending.empty()) {
+        return pending; // still no file after a prior throttled export
+    }
+    known_missing = missing;
     if (status != RoutingStorage::ReadResult::Ok || bytes.empty() || bytes.size() > RoutingCacheMax) {
         known.clear();
         pending.clear();
@@ -337,6 +342,7 @@ bool RoutingStore::Submit(std::vector<std::uint8_t> snapshot) {
     last_write_ms = now; // a failed write also counts: no hammering of a broken disk
     const bool ok = storage && storage->Replace(pending);
     if (ok) {
+        known_missing = false;
         known = pending;
         ++stats.writes;
     } else {
@@ -354,6 +360,7 @@ RoutingStore::Stats RoutingStore::GetStats() const {
 void RoutingStore::SetStorage(std::shared_ptr<RoutingStorage> next) {
     std::scoped_lock lock{mutex};
     storage = std::move(next);
+    known_missing = false;
     known.clear();
     pending.clear();
 }

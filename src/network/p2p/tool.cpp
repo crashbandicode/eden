@@ -13,7 +13,9 @@
 //          --bootstrap HOST:PORT (repeatable; default: the public BitTorrent routers), --loopback,
 //          --test-kdf, --port P, --min-nodes N, --nat-wait MS, --find-timeout MS, --room (hand off to an
 //          Eden room and wait until both members are in it), --hold MS (keep the room up after that),
-//          --trace (timing lines; endpoints only as tags keyed by the room secret, never addresses).
+//          --trace (timing lines; endpoints only as tags keyed by the room secret, never addresses),
+//          --routing-cache FILE (R656: the persistent routing store over FILE, as the desktop setting enables it;
+//          prints the record count before the session and after its single write; EDEN_P2P_COLD=1 still wins).
 // Output never contains the code, addresses or ports: only phases, NAT classes, counts, timings and the R636
 // step marks (MARK step=... ms=... src=...).
 
@@ -28,10 +30,12 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "network/p2p/dht_node.h"
+#include "network/p2p/routing_cache.h"
 #include "network/p2p/session.h"
 
 import network;
@@ -97,7 +101,30 @@ struct Args {
     std::string code_out;
     std::string code_in;
     std::string release_file;
+    std::string routing_cache;
 };
+
+/// The routing file's size and record count from its header only (no contact is read or printed). -1: no file;
+/// records -1: not a well-formed envelope header.
+struct RoutingFileShape {
+    long bytes = -1;
+    int records = -1;
+};
+
+RoutingFileShape ReadRoutingFileShape(const std::string& path) {
+    RoutingFileShape shape;
+    std::ifstream in{path, std::ios::binary};
+    if (!in) {
+        return shape;
+    }
+    char buf[2048 + 1];
+    in.read(buf, sizeof(buf));
+    shape.bytes = static_cast<long>(in.gcount());
+    if (shape.bytes >= 16 && std::string_view{buf, 4} == "EDRC") {
+        shape.records = static_cast<unsigned char>(buf[8]) | (static_cast<unsigned char>(buf[9]) << 8);
+    }
+    return shape;
+}
 
 bool Parse(int argc, char** argv, Args& args) {
     if (argc < 2) {
@@ -134,6 +161,8 @@ bool Parse(int argc, char** argv, Args& args) {
             args.code_in = v;
         } else if (a == "--release-file" && (v = next())) {
             args.release_file = v;
+        } else if (a == "--routing-cache" && (v = next())) {
+            args.routing_cache = v;
         } else {
             std::fprintf(stderr, "bad argument: %s\n", a.c_str());
             return false;
@@ -442,6 +471,13 @@ int RunSession(const Args& args) {
     if (args.test_kdf) {
         options.kdf = P2P::TestKdfParams;
     }
+    if (!args.routing_cache.empty()) {
+        options.routing_store = P2P::ProcessRoutingStore(args.routing_cache);
+        const auto before = ReadRoutingFileShape(args.routing_cache);
+        std::printf("ROUTING before bytes=%ld records=%d cold=%d\n", before.bytes, before.records,
+                    options.routing_cold ? 1 : 0);
+        std::fflush(stdout);
+    }
     // --min-nodes is accepted for old scripts and ignored: the session no longer waits for a node count.
     if (args.nat_wait >= 0) {
         options.nat_wait_ms = static_cast<std::uint64_t>(args.nat_wait);
@@ -530,6 +566,14 @@ int RunSession(const Args& args) {
         }
     }
     session.reset();
+    if (options.routing_store) {
+        // The session's worker has committed its one snapshot by now (the attempt's destructor).
+        const auto after = ReadRoutingFileShape(args.routing_cache);
+        const auto stats = options.routing_store->GetStats();
+        std::printf("ROUTING after bytes=%ld records=%d reads=%u writes=%u write_failures=%u\n", after.bytes,
+                    after.records, stats.reads, stats.writes, stats.write_failures);
+        std::fflush(stdout);
+    }
 
     if (!result) {
         std::printf("RESULT failed: %s\n", P2P::Describe(failure));

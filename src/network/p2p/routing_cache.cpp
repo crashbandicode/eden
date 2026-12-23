@@ -294,16 +294,26 @@ RoutingStore::RoutingStore(std::shared_ptr<RoutingStorage> storage_, Clock clock
 std::vector<std::uint8_t> RoutingStore::Load(RoutingStorage::ReadResult* result) {
     std::scoped_lock lock{mutex};
     ++stats.reads;
-    known.clear();
     std::vector<std::uint8_t> bytes;
     // The extra byte distinguishes oversized input locally. Never forward it to the adapter.
     const auto status = storage ? storage->Read(bytes, RoutingCacheMax + 1) : RoutingStorage::ReadResult::Error;
     if (result != nullptr) {
         *result = status;
     }
+    if (status == RoutingStorage::ReadResult::Error) {
+        return {}; // no evidence of a change, and this attempt cannot commit
+    }
     if (status != RoutingStorage::ReadResult::Ok || bytes.empty() || bytes.size() > RoutingCacheMax) {
+        known.clear();
+        pending.clear();
         return {};
     }
+    // The next attempt must see the newest accepted export even when the write throttle
+    // kept it in memory. A replacement on disk invalidates that pending lineage.
+    if (!pending.empty() && bytes == known) {
+        return pending;
+    }
+    pending.clear();
     known = bytes;
     return bytes;
 }

@@ -314,6 +314,51 @@ TEST_CASE("Routing cache: writes coalesce to one per 60 s and only when the byte
         REQUIRE_FALSE(store.Submit({})); // nothing pending
         REQUIRE(storage->writes == 2);
     }
+    SECTION("sequential rooms import the most recent export across throttled writes") {
+        REQUIRE(store.Submit(a));
+        auto expected = a;
+        for (int cycle = 1; cycle <= 200; ++cycle) {
+            clock.Advance(40'000);
+            REQUIRE(store.Load() == expected);
+            const auto next = cycle % 3 == 0 ? a : (cycle % 3 == 1 ? b : c);
+            REQUIRE(store.Submit(next) == (cycle % 2 == 0));
+            if (cycle % 2 == 0) {
+                REQUIRE(*storage->content == next);
+            } else {
+                REQUIRE(*storage->content == expected);
+            }
+            expected = next;
+        }
+        REQUIRE(storage->writes == 101);
+    }
+    SECTION("a transient read failure preserves the pending snapshot for the next successful read") {
+        REQUIRE(store.Submit(a));
+        clock.Advance(40'000);
+        REQUIRE_FALSE(store.Submit(b));
+        storage->fail_reads = true;
+        REQUIRE(store.Load().empty());
+        storage->fail_reads = false;
+        REQUIRE(store.Load() == b);
+        clock.Advance(20'000);
+        REQUIRE(store.Submit(b));
+        REQUIRE(*storage->content == b);
+    }
+    SECTION("external replacement or removal invalidates the pending snapshot") {
+        REQUIRE(store.Submit(a));
+        REQUIRE_FALSE(store.Submit(b));
+        storage->content = c;
+        REQUIRE(store.Load() == c);
+        clock.Advance(60'000);
+        REQUIRE_FALSE(store.Submit({}));
+        REQUIRE(*storage->content == c);
+        REQUIRE(store.Submit(a));
+        REQUIRE_FALSE(store.Submit(b));
+        storage->content.reset();
+        REQUIRE(store.Load().empty());
+        clock.Advance(60'000);
+        REQUIRE_FALSE(store.Submit({}));
+        REQUIRE_FALSE(storage->content.has_value());
+    }
     SECTION("unchanged bytes write nothing, even long after") {
         REQUIRE(store.Submit(a));
         clock.Advance(600'000);

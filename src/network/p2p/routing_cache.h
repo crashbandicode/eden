@@ -77,7 +77,8 @@ public:
     explicit RoutingStore(std::shared_ptr<RoutingStorage> storage, Clock clock = {});
 
     /// The one capped read of an attempt. Empty for a missing, empty, oversized or unreadable file (a cold start).
-    /// Remembers the bytes so an unchanged snapshot is not written back.
+    /// A throttled snapshot is the newest input only while its disk baseline is unchanged.
+    /// Remembers the actual file bytes so an unchanged snapshot is not written back.
     /// Ok with no bytes means the file was empty or oversized. Error forbids replacement this attempt.
     std::vector<std::uint8_t> Load(RoutingStorage::ReadResult* result = nullptr);
     /// Hands over the attempt's snapshot (empty: none) and writes the newest pending one if a write is permitted:

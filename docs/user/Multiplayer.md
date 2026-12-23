@@ -54,6 +54,12 @@ Two players can connect directly, without a room server: one creates a room and 
 
 [Watch the clip: Create Room, then Join by code](assets/p2p-room/create-and-join.mp4) (21 s, silent, codes and names masked).
 
+On Android:
+
+<video src="assets/p2p-room/android-create-and-join.mp4" controls width="640"></video>
+
+[Watch the Android clip: Create Room, then Join by code](assets/p2p-room/android-create-and-join.mp4) (29 s, silent; the codes shown belong to closed rooms).
+
 ### Host a room
 
 1. Open **Multiplayer → Direct Connection (P2P)...**, enter a nickname and press **Create Room**.

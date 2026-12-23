@@ -46,6 +46,44 @@ While it would be nice if everything always worked perfectly - that is not reali
 
 ---
 
+## Direct Connection (P2P) with a Room Code
+
+Two players can connect directly, without a room server: one creates a room and gets a short code, the other types that code. Eden tries a direct connection without manual port forwarding. Some network combinations block it.
+
+<video src="assets/p2p-room/create-and-join.mp4" controls width="640"></video>
+
+[Watch the clip: Create Room, then Join by code](assets/p2p-room/create-and-join.mp4) (21 s, silent, codes and names masked).
+
+### Host a room
+
+1. Open **Multiplayer → Direct Connection (P2P)...**, enter a nickname and press **Create Room**.
+2. Eden shows the room code as `XXXX-XXXX`, with **New code in m:ss** below it. Press **Copy** or read the code out to the other player.
+3. The code changes every 5 minutes. The previous code has a 60-second grace period from its original deadline. The room admits one player.
+
+### Join a room
+
+1. Open **Multiplayer → Direct Connection (P2P)...** and enter a nickname.
+2. Type the code in the **Room code** field and press **Join**. Capital or small letters both work, the hyphen is optional, and O, I and L are read as 0, 1 and 1.
+
+### Messages
+
+| Message | What it means |
+| --- | --- |
+| Enter the room code | The code field is empty. |
+| Enter the 8-character room code | What was typed is not a room code. |
+| Room not found. Check code and version. | Eden found no matching room. Check the current code and make sure both players use compatible builds. |
+| Could not connect. Check code, version and network. | Eden saw a possible match but could not verify the connection. The record may be stale. |
+| No direct path to the other player | The two networks could not reach each other directly. There is no relay, so this happens, for example, when both sides are behind strict (symmetric) NAT. |
+| Could not reach the DHT | Eden could not reach the public DHT that carries room records. Check the internet connection. |
+| The room expired. | Shown to the host when the room ends without a guest. |
+
+### Compatibility
+
+Both players need a build with 8-character codes (2026-12-23 or later); builds that used digit codes cannot join these rooms. The Smash Switch Connect (SSC) plugin v0.2.6 uses the same codes, so Eden and SSC players can join each other.
+
+### Remembered contacts
+
+Eden remembers DHT contacts that answered in earlier rooms, so it can try them when you open another room. To turn this off on desktop, close Eden and put these two lines in the `[UI]` section of `qt-config.ini`: `Multiplayer\p2p_routing_cache\default=false` and `Multiplayer\p2p_routing_cache=false`. On Android, run `adb shell setprop debug.eden.p2p.routing_off 1` (resets on reboot).
 ## Joining a Multiplayer Room
 Use this when you need to connect to a multiplayer room for LDN functionality inside of Eden.  This does not cover how to host a room, only joining existing ones.
 

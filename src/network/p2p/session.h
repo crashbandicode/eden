@@ -150,8 +150,8 @@ enum class Failure : std::uint8_t {
     NoDirectRoute,
     /// R635: no room answers to this code: a wrong code, or one whose display window and grace (both owned by the adapter) have passed.
     CodeInvalidOrExpired,
-    /// R635: a room record for this code was found, but no secure handshake completed with it (an expired code
-    /// still cached by the DHT, or no direct route). The adapter does not say which.
+    /// Discovery returned an unverified hint. A self echo, stale record or unreachable peer
+    /// cannot establish that a live room exists.
     NoSecureAnswer,
     /// R635: the other side speaks an incompatible direct-connection protocol revision.
     IncompatibleVersion,

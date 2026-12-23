@@ -137,8 +137,8 @@ const char* Describe(Failure failure) {
     case Failure::CodeInvalidOrExpired:
         return "Room not found. Check the code; both players need the latest version.";
     case Failure::NoSecureAnswer:
-        return "A room with this code was found, but it did not complete the secure connection. The code may "
-               "have expired (ask for the current one), or no direct route was available.";
+        return "Could not verify a room with this code. Check the current code with the host. "
+               "If it matches, a direct connection may be unavailable.";
     case Failure::IncompatibleVersion:
         return "The other player's Eden uses an incompatible direct-connection version. Both players need a "
                "current version.";

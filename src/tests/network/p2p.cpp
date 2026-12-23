@@ -310,6 +310,13 @@ TEST_CASE("P2P discovery timeout distinguishes a missing record from an unusable
     REQUIRE(std::string{Describe(Failure::CodeExpired)} == "The room expired.");
 }
 
+TEST_CASE("P2P unverified discovery does not claim a live room", "[network][p2p]") {
+    REQUIRE(std::string{Describe(Failure::NoSecureAnswer)} ==
+            "Could not verify a room with this code. Check the current code with the host. "
+            "If it matches, a direct connection may be unavailable.");
+    REQUIRE(std::string{Describe(Failure::NoSecureAnswer)} != Describe(Failure::CodeInvalidOrExpired));
+}
+
 TEST_CASE("P2P countdown shows minutes and seconds", "[network][p2p]") {
     REQUIRE(CountdownText(300) == "5:00");
     REQUIRE(CountdownText(299) == "4:59");

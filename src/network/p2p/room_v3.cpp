@@ -421,10 +421,16 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     // R636 step marks: the adapter's exact transition times (ms from open's now_ms), drained after open, after
     // every tick including the terminal one, and after take. An overflow mark means marks were dropped, so the
     // timing row is invalid; it is traced and passed on as the "overflow" step.
+    RoomV3DhtEvidence evidence;
     bool overflowed = false;
     const auto drain = [&] {
         eden_room_v3_mark mark{};
         while (eden_room_v3_next_mark(handle, &mark) == EDEN_DHT_OK) {
+            evidence.Observe(mark.step == EDEN_ROOM_V3_MARK_MAIN_TOKEN ||
+                                 mark.step == EDEN_ROOM_V3_MARK_MAIN_ACK ||
+                                 mark.step == EDEN_ROOM_V3_MARK_PUBLISHED ||
+                                 mark.step == EDEN_ROOM_V3_MARK_NEXT_ACK,
+                             false, mark.step == EDEN_ROOM_V3_MARK_PEER_SEEN, 0);
             if (mark.step == EDEN_ROOM_V3_MARK_OVERFLOW && !overflowed) {
                 overflowed = true;
                 strace("marks overflowed: this attempt's timing row is invalid");
@@ -450,7 +456,9 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             drain();
             return fail(Failure::Cancelled);
         }
-        if (!resolver.Done() || seeded == 0) {
+        // A worker can finish between Take and the terminal check. Only rely on Done observed before Take.
+        const bool dns_done = resolver.Done();
+        if (!dns_done || seeded == 0) {
             for (const auto& answer : resolver.Take()) {
                 if (!answer.ok || answer.addresses.empty()) {
                     continue;
@@ -481,6 +489,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
                                                       std::span<const std::uint8_t, 8>{shown.code});
                 crypto_wipe(shown.code, sizeof(shown.code));
                 if (snapshot.HasCode()) {
+                    evidence.Observe(false, true, false, 0);
                     set_phase(progress.phase == Phase::Punching ? Phase::Punching : Phase::WaitingForPeer);
                 }
                 PublishCodeDisplay(std::move(snapshot));
@@ -489,6 +498,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         const std::uint32_t flags = routing.ObserveProgressFlags(polled.progress_flags);
         if ((flags & (EDEN_ROOM_V3_PEER_RECORD_SEEN | EDEN_ROOM_V3_SYMMETRIC_PEER_SEEN)) != 0 && !marked_peer) {
             marked_peer = true;
+            evidence.Observe(false, false, true, 0);
             set_phase(Phase::Punching);
         }
         if ((flags & EDEN_ROOM_V3_HANDOFF_READY) != 0) {
@@ -501,6 +511,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             std::uint32_t count = 0;
             (void)eden_room_v3_contacts(handle, nullptr, 0, &count); // capacity 0: the count only
             contacts = count;
+            evidence.Observe(false, false, false, count);
             progress.dht_nodes = static_cast<int>(count);
             if (count > 0 && progress.phase == Phase::JoiningDht && !host) {
                 set_phase(Phase::WaitingForPeer);
@@ -518,13 +529,13 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             }
             return fail(polled.availability == 2 ? Failure::CodeExpired : Failure::SocketError);
         }
-        // R645: no DNS answer is terminal only if no cache contact is still at work (sampled after this tick).
-        // R656: nor once the DHT has answered. The pre-check assumes an empty table; only then is the table count
-        // taken, now rather than from the periodic sample above.
-        if (RoomV3EmptyDnsIsTerminal(resolver.Done(), seeded, config.use_lan != 0, flags, 0, marked_peer)) {
+        // During cache bootstrap sample even between periodic UI updates. A live contact can disappear
+        // before DNS finishes. Stop sampling once we have evidence or DNS supplied a usable seed.
+        if (!evidence.answered && seeded == 0 && !config.use_lan) {
             std::uint32_t live = 0;
-            (void)eden_room_v3_contacts(handle, nullptr, 0, &live); // capacity 0: the count only
-            if (RoomV3EmptyDnsIsTerminal(resolver.Done(), seeded, config.use_lan != 0, flags, live, marked_peer)) {
+            (void)eden_room_v3_contacts(handle, nullptr, 0, &live);
+            evidence.Observe(false, false, false, live);
+            if (RoomV3EmptyDnsIsTerminal(dns_done, seeded, false, flags, live, evidence.answered)) {
                 return fail(Failure::DhtUnreachable);
             }
         }

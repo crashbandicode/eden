@@ -504,6 +504,17 @@ TEST_CASE("Routing cache: empty DNS is terminal only while no cache contact is a
     // answered, so an empty DNS result is not terminal (warm guest and warm host with every seed unresolvable).
     static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 1, false));
     static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 57, false));
+    static_assert([] {
+        for (int source = 0; source < 4; ++source) {
+            RoomV3DhtEvidence evidence;
+            evidence.Observe(source == 0, source == 1, source == 2, source == 3 ? 1u : 0u);
+            evidence.Observe(false, false, false, 0);
+            if (RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 0, evidence.answered)) {
+                return false;
+            }
+        }
+        return true;
+    }());
     static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 0, true));
     SUCCEED();
 }

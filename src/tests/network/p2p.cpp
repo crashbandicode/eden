@@ -351,7 +351,8 @@ TEST_CASE("P2P code display maps worker snapshots and fails closed", "[network][
     REQUIRE(CeilSeconds(30'000) == 30);
     REQUIRE(CeilSeconds(~std::uint64_t{0}) == UINT32_MAX);
 
-    REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} == "Room code invalid or expired.");
+    REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} ==
+            "Room not found. Check the code; both players need the latest version.");
 }
 
 TEST_CASE("P2P session code display follows the session (legacy scheme)", "[network][p2p]") {

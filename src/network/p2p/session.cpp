@@ -135,7 +135,7 @@ const char* Describe(Failure failure) {
     case Failure::BackendUnavailable:
         return "This build does not include the mainline DHT backend that was requested.";
     case Failure::CodeInvalidOrExpired:
-        return "Room code invalid or expired.";
+        return "Room not found. Check the code; both players need the latest version.";
     case Failure::NoSecureAnswer:
         return "A room with this code was found, but it did not complete the secure connection. The code may "
                "have expired (ask for the current one), or no direct route was available.";

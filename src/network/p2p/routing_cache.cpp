@@ -22,6 +22,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -61,14 +62,16 @@ public:
         out.clear();
         const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ,
                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                          OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
             const DWORD error = ::GetLastError();
             return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ReadResult::Missing
                                                                                   : ReadResult::Error;
         }
         auto result = ReadResult::Ok;
-        if (::GetFileType(file) != FILE_TYPE_DISK) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (::GetFileType(file) != FILE_TYPE_DISK || !::GetFileInformationByHandle(file, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
             result = ReadResult::Error;
         } else {
             out.resize(limit);
@@ -95,7 +98,24 @@ public:
     }
 
     bool Replace(std::span<const std::uint8_t> bytes) override {
-        const HANDLE file = ::CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        // Serialize across processes through the close-to-rename gap. A busy writer wins immediately.
+        auto lock_path = temp;
+        lock_path += L".lock";
+        struct WriterGuard {
+            HANDLE handle;
+            ~WriterGuard() {
+                if (handle != INVALID_HANDLE_VALUE) {
+                    ::CloseHandle(handle);
+                }
+            }
+        } guard{::CreateFileW(lock_path.c_str(), DELETE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
+        if (guard.handle == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        // Never truncate a previous writer's temporary file or follow a planted link.
+        ::DeleteFileW(temp.c_str());
+        const HANDLE file = ::CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                           FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
             return false;
@@ -178,6 +198,21 @@ public:
     }
 
     bool Replace(std::span<const std::uint8_t> bytes) override {
+        // A second process must never unlink this writer's open file and substitute its own.
+        // Lock the containing directory through rename without leaving a lock file on disk.
+        const auto slash = path.find_last_of('/');
+        const auto directory = slash == std::string::npos ? "." : path.substr(0, slash == 0 ? 1 : slash);
+        struct DirectoryGuard {
+            int fd;
+            ~DirectoryGuard() {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+            }
+        } guard{::open(directory.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY)};
+        if (guard.fd < 0 || ::flock(guard.fd, LOCK_EX | LOCK_NB) != 0) {
+            return false;
+        }
         ::unlink(temp.c_str()); // a leftover of an interrupted replacement
         const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) {
@@ -190,6 +225,10 @@ public:
             if (wrote < 0) {
                 ok = errno == EINTR;
                 continue;
+            }
+            if (wrote == 0) {
+                ok = false;
+                break;
             }
             done += static_cast<std::size_t>(wrote);
         }
@@ -208,22 +247,11 @@ public:
             ::unlink(temp.c_str());
             return false;
         }
-        SyncDirectory();
+        (void)::fsync(guard.fd); // best effort after a successful rename
         return true;
     }
 
 private:
-    /// Best effort: persist the rename itself. The target is already replaced whatever this returns.
-    void SyncDirectory() {
-        const auto slash = path.find_last_of('/');
-        const std::string directory = slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
-        const int fd = ::open(directory.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
-        if (fd >= 0) {
-            ::fsync(fd);
-            ::close(fd);
-        }
-    }
-
     std::string path;
     std::string temp;
     RoutingFileFault fault;

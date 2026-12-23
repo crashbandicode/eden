@@ -219,6 +219,34 @@ TEST_CASE("Routing cache: replacement is atomic, an interrupted write keeps the 
     REQUIRE(ReadAll(file) == old_bytes);
     REQUIRE_FALSE(std::filesystem::exists(temp));
 
+    SECTION("another process cannot substitute its temporary file before rename") {
+        bool contended = false;
+        bool nested = false;
+        auto first = MakeFileRoutingStorage(file, [&](std::string_view stage) {
+            if (stage == "temp_written") {
+                contended = true;
+                nested = MakeFileRoutingStorage(file)->Replace(Pattern(20, 3));
+            }
+            return false;
+        });
+        REQUIRE(first->Replace(new_bytes));
+        REQUIRE(contended);
+        REQUIRE_FALSE(nested);
+        REQUIRE(ReadAll(file) == new_bytes);
+        REQUIRE_FALSE(std::filesystem::exists(temp));
+    }
+    SECTION("a stale temporary hard link cannot truncate an unrelated file") {
+        const auto sentinel = dir.path / "untouched";
+        WriteAll(sentinel, old_bytes);
+        std::error_code error;
+        std::filesystem::create_hard_link(sentinel, temp, error);
+        if (!error) {
+            REQUIRE(MakeFileRoutingStorage(file)->Replace(new_bytes));
+            REQUIRE(ReadAll(sentinel) == old_bytes);
+            REQUIRE(ReadAll(file) == new_bytes);
+        }
+    }
+
     for (const char* stage : {"temp_written", "temp_synced"}) {
         DYNAMIC_SECTION("a crash after " << stage) {
             auto crashing = MakeFileRoutingStorage(file, [&](std::string_view at) { return at == stage; });

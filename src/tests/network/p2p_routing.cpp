@@ -744,3 +744,50 @@ TEST_CASE("Routing cache: empty bootstrap DNS ends an attempt only when the cach
         REQUIRE(done.future.get().second == Failure::DhtUnreachable);
     }
 }
+
+TEST_CASE("Routing cache: the real adapter accepts the startup call, a garbage file is a cold start",
+          "[network][p2p][routing][v3]") {
+    if (!RoomV3Available() || ProductionRoutingAdapter() == nullptr) {
+        SUCCEED("built without the adapter's routing calls");
+        return;
+    }
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+    const auto steady = [] {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+    };
+    for (const bool cold : {false, true}) {
+        DYNAMIC_SECTION((cold ? "cold" : "enabled")) {
+            ScratchDir dir;
+            const auto file = dir.path / std::string{RoutingFileName};
+            const auto garbage = Pattern(300, 77); // not a valid blob: the adapter must fall back to cold
+            WriteAll(file, garbage);
+            Trace host_trace;
+            auto host_options = Offline(dht.address, steady);
+            host_options.routing_store = std::make_shared<RoutingStore>(MakeFileRoutingStorage(file));
+            host_options.routing_cold = cold;
+            host_options.trace = host_trace.Sink();
+            auto guest_options = Offline(dht.address, steady);
+            Outcome host_done;
+            Outcome guest_done;
+            auto host = Session::Host(host_options, nullptr, host_done.Fn());
+            const auto shown = WaitForCode(*host);
+            REQUIRE(shown.has_value());
+            auto guest = Session::Join(shown->code, guest_options, nullptr, guest_done.Fn());
+            REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+            REQUIRE(guest_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+            auto [host_connection, host_failure] = host_done.future.get();
+            auto [guest_connection, guest_failure] = guest_done.future.get();
+            REQUIRE(host_failure == Failure::None);
+            REQUIRE(guest_failure == Failure::None);
+            host_connection->socket.Close();
+            guest_connection->socket.Close();
+            REQUIRE(host_trace.IndexOf(cold ? "routing cache: cold" : "routing cache: read") >= 0);
+            REQUIRE(host_trace.IndexOf("routing cache: refused") < 0); // the real start call returned OK
+            // Loopback contacts are not eligible, so nothing replaces the old bytes (cold never writes at all).
+            REQUIRE(ReadAll(file) == garbage);
+        }
+    }
+}

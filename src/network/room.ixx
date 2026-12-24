@@ -201,6 +201,9 @@ public:
     bool SetReadDivert(std::shared_ptr<DatagramInbox> inbox);
     /// Code-room control frames dropped for arriving on the wrong ENet channel (R732), over the room's life.
     u64 ControlWrongChannel() const;
+    /// Code rooms: game or LDN datagrams dropped because their claimed source was not the sender's own address
+    /// (R734 item 4), over the room's life.
+    u64 SourceMismatches() const;
 
     /**
      * Code rooms: remote members are admitted by seat proofs checked through gate (see code_room_gate.h);

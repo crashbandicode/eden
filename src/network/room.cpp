@@ -70,6 +70,24 @@ public:
     std::shared_ptr<DatagramInbox> read_divert; ///< M3b E2, installed at Create (see SetReadDivert)
     /// Code-room control frames on the wrong channel (R732): dropped and counted, never handled.
     std::atomic<u64> control_wrong_channel{0};
+    /// Code rooms (R734 item 4): room-path datagrams whose claimed source is not the sending member's own address.
+    std::atomic<u64> source_mismatch{0};
+    /// Code rooms bind a game or LDN datagram to the connection that sent it: the claimed source must be that
+    /// member's own address, so traffic is never attributed to another member, including a later holder of an
+    /// address. Other rooms keep the stock behaviour.
+    bool SourceIsSender(const ENetPeer* peer, const IPv4Address& source) {
+        if (!code_gate) {
+            return true;
+        }
+        std::lock_guard lock(member_mutex);
+        const auto it = std::find_if(members.begin(), members.end(),
+                                     [peer](const Member& member) { return member.peer == peer; });
+        if (it != members.end() && it->fake_ip == source) {
+            return true;
+        }
+        source_mismatch.fetch_add(1);
+        return false;
+    }
     bool PeerAllowed(const ENetAddress& a) const {
         if (allowed_peers.empty()) {
             return true;
@@ -1441,9 +1459,13 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
     in_packet.Append(event->packet->data, event->packet->dataLength);
     in_packet.IgnoreBytes(sizeof(u8)); // Message type
 
-    in_packet.IgnoreBytes(sizeof(u8));          // Domain
-    in_packet.IgnoreBytes(sizeof(IPv4Address)); // IP
-    in_packet.IgnoreBytes(sizeof(u16));         // Port
+    in_packet.IgnoreBytes(sizeof(u8)); // Domain
+    IPv4Address local_ip;
+    in_packet.Read(local_ip);           // IP
+    in_packet.IgnoreBytes(sizeof(u16)); // Port
+    if (!SourceIsSender(event->peer, local_ip)) {
+        return;
+    }
 
     in_packet.IgnoreBytes(sizeof(u8)); // Domain
     IPv4Address remote_ip;
@@ -1500,8 +1522,12 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
 
     in_packet.IgnoreBytes(sizeof(u8)); // Message type
 
-    in_packet.IgnoreBytes(sizeof(u8));          // LAN packet type
-    in_packet.IgnoreBytes(sizeof(IPv4Address)); // Local IP
+    in_packet.IgnoreBytes(sizeof(u8)); // LAN packet type
+    IPv4Address local_ip;
+    in_packet.Read(local_ip); // Local IP
+    if (!SourceIsSender(event->peer, local_ip)) {
+        return;
+    }
 
     IPv4Address remote_ip;
     in_packet.Read(remote_ip); // Remote IP
@@ -1788,6 +1814,10 @@ bool Room::SetReadDivert(std::shared_ptr<DatagramInbox> inbox) {
 
 u64 Room::ControlWrongChannel() const {
     return room_impl->control_wrong_channel.load();
+}
+
+u64 Room::SourceMismatches() const {
+    return room_impl->source_mismatch.load();
 }
 
 bool Room::SetRawIntercept(RawIntercept intercept) {

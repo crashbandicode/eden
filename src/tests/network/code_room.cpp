@@ -835,6 +835,114 @@ TEST_CASE("Code room grants a just released address to nobody else before the po
     CHECK_FALSE(f.guests[2].GetJoinRefusal().has_value());
 }
 
+TEST_CASE("Code room address reuse: late traffic for a member that left reaches nobody, and datagrams are bound to "
+          "their sender (R734)",
+          "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    std::array<std::uint64_t, 2> seats{};
+    for (std::size_t i = 0; i < 2; ++i) {
+        seats[i] = f.gate->Grant(f.GuestPort(i));
+        f.JoinGuest(i, i == 0 ? "Leaver" : "Stayer", ProverFor(seats[i]));
+    }
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[0]) && Admitted(f.guests[1]); }, std::chrono::seconds(5)));
+    auto& stays = f.guests[1];
+    const auto old_address = f.guests[0].GetFakeIpAddress();
+    f.guests[0].Leave();
+    REQUIRE(WaitFor([&] { return f.room.GetRoomMemberList().size() == 2; }, std::chrono::seconds(5)));
+
+    // The replacement asks for the old holder's address and gets another one (R748); its receivers count all.
+    auto& replacement = f.guests[2];
+    Inbox inbox;
+    inbox.Install(replacement);
+    const auto new_seat = f.gate->Grant(f.GuestPort(2));
+    replacement.SetCodeRoomProver(ProverFor(new_seat));
+    replacement.Join("Newcomer", Loopback, *port, f.GuestPort(2), old_address, "");
+    REQUIRE(WaitFor([&] { return Admitted(replacement); }, std::chrono::seconds(5)));
+    REQUIRE(replacement.GetFakeIpAddress() != old_address);
+    std::mutex mutex;
+    std::vector<Network::ProxyPacket> to_new;
+    std::vector<Network::ProxyPacket> to_creator;
+    std::vector<Network::LDNPacket> ldn_new;
+    std::vector<Network::LDNPacket> ldn_creator;
+    const auto h1 = replacement.BindOnProxyPacketReceived([&](const Network::ProxyPacket& p) {
+        std::lock_guard lock{mutex};
+        to_new.push_back(p);
+    });
+    const auto h2 = f.creator.BindOnProxyPacketReceived([&](const Network::ProxyPacket& p) {
+        std::lock_guard lock{mutex};
+        to_creator.push_back(p);
+    });
+    const auto h3 = replacement.BindOnLdnPacketReceived([&](const Network::LDNPacket& p) {
+        std::lock_guard lock{mutex};
+        ldn_new.push_back(p);
+    });
+    const auto h4 = f.creator.BindOnLdnPacketReceived([&](const Network::LDNPacket& p) {
+        std::lock_guard lock{mutex};
+        ldn_creator.push_back(p);
+    });
+
+    const auto proxy = [&](const Network::IPv4Address& from, const Network::IPv4Address& to, std::uint8_t tag) {
+        Network::ProxyPacket packet{};
+        packet.local_endpoint = {Network::Domain::INET, from, 7000};
+        packet.remote_endpoint = {Network::Domain::INET, to, 7001};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = false;
+        packet.data = {tag};
+        stays.SendProxyPacket(packet);
+    };
+    const auto ldn = [&](const Network::IPv4Address& from, const Network::IPv4Address& to, std::uint8_t tag) {
+        Network::LDNPacket packet{};
+        packet.type = Network::LDNPacketType::Scan;
+        packet.local_ip = from;
+        packet.remote_ip = to;
+        packet.broadcast = false;
+        packet.data = {tag};
+        stays.SendLdnPacket(packet);
+    };
+    const auto own = stays.GetFakeIpAddress();
+    const auto creator_address = f.creator.GetFakeIpAddress();
+    // Game datagram and LDN frame classes: late traffic addressed to the old holder reaches nobody.
+    proxy(own, old_address, 1);
+    ldn(own, old_address, 1);
+    // Sent "by" another member: a claimed source that is not the sender's own address is dropped and counted.
+    proxy(replacement.GetFakeIpAddress(), creator_address, 2);
+    ldn(replacement.GetFakeIpAddress(), creator_address, 2);
+    proxy(old_address, creator_address, 3);
+    ldn(old_address, creator_address, 3);
+    // Pair (relay) class: a frame for the old holder's member ID reaches nobody.
+    const std::array<std::uint8_t, 2> marker{7, 9};
+    stays.SendCodeRoomRelay(MemberId(seats[0]), marker);
+    // The control: the sender's own traffic to the replacement arrives, attributed to the sender.
+    proxy(own, replacement.GetFakeIpAddress(), 4);
+    ldn(own, replacement.GetFakeIpAddress(), 4);
+    REQUIRE(WaitFor([&] {
+        std::lock_guard lock{mutex};
+        return !to_new.empty() && !ldn_new.empty();
+    }, std::chrono::seconds(5)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    replacement.Unbind(h1);
+    f.creator.Unbind(h2);
+    replacement.Unbind(h3);
+    f.creator.Unbind(h4);
+    std::lock_guard lock{mutex};
+    REQUIRE(to_new.size() == 1);
+    CHECK(to_new[0].data == std::vector<std::uint8_t>{4});
+    CHECK(to_new[0].local_endpoint.ip == own);
+    REQUIRE(ldn_new.size() == 1);
+    CHECK(ldn_new[0].data == std::vector<std::uint8_t>{4});
+    CHECK(ldn_new[0].local_ip == own);
+    CHECK(to_creator.empty());
+    CHECK(ldn_creator.empty());
+    CHECK(inbox.Frames().empty());
+    CHECK(f.room.SourceMismatches() == 4);
+}
+
 TEST_CASE("Code room greets a returning member, takes its report before the Join and holds its address",
           "[network][room][p2p]") {
     Fixture f;

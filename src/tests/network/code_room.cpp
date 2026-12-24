@@ -256,7 +256,8 @@ public:
         return tuple.ipv4 == LoopbackIpv4 && it != greetings.end() ? it->second
                                                                    : std::vector<std::vector<std::uint8_t>>{};
     }
-    void ControlBefore(const Network::CodeRoomTuple& tuple, std::span<const std::uint8_t> frame) override {
+    void ControlBefore(const Network::CodeRoomTuple& tuple, const Network::CodeRoomChallenge&,
+                       std::span<const std::uint8_t> frame) override {
         std::lock_guard lock{mutex};
         events.push_back("report " + std::to_string(tuple.port) + " " + std::to_string(frame.size()));
     }

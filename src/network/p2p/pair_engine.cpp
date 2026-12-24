@@ -315,6 +315,8 @@ private:
         std::uint64_t sent_hub = 0;
         std::uint64_t delivered = 0;
         std::uint64_t delivered_direct = 0;
+        std::uint64_t last_delivery_ms = 0; ///< When the last game datagram from this pair was accepted (0: none).
+        std::uint64_t max_gap_ms = 0;       ///< Longest interval between two deliveries since the last counts line.
     };
 
     void Trace(const std::string& line) const {
@@ -325,17 +327,21 @@ private:
 
     /// Log only: one counts line for a pair, named by its ordinal in this visit's pair map (never a member id).
     /// direct = the outgoing direct path is active now; fallbacks = it fell back to the hub (for good).
-    void TracePair(std::size_t ordinal, const Pair& pair, const char* when) const {
+    /// max_gap_ms = the longest interval between two accepted game datagrams from this pair (any route) since its
+    /// previous counts line (0 until two exist); each line starts a new window. A gap still open is not counted.
+    void TracePair(std::size_t ordinal, Pair& pair, const char* when) const {
         Trace("counts pair=" + std::to_string(ordinal) + " at=" + when + " proved=" + (pair.route ? "1" : "0") +
               " direct=" + (pair.direct && !pair.ended ? "1" : "0") + " fallbacks=" + (pair.ended ? "1" : "0") +
               " sent_direct=" + std::to_string(pair.sent_direct) + " sent_hub=" + std::to_string(pair.sent_hub) +
               " delivered=" + std::to_string(pair.delivered) +
-              " delivered_direct=" + std::to_string(pair.delivered_direct));
+              " delivered_direct=" + std::to_string(pair.delivered_direct) +
+              " max_gap_ms=" + std::to_string(pair.max_gap_ms));
+        pair.max_gap_ms = 0;
     }
 
-    void TraceCounts(const char* when) const {
+    void TraceCounts(const char* when) {
         std::size_t ordinal = 0;
-        for (const auto& [id, pair] : pairs) {
+        for (auto& [id, pair] : pairs) {
             TracePair(++ordinal, pair, when);
         }
     }
@@ -1140,6 +1146,10 @@ private:
             if (direct != nullptr) {
                 ++pair.delivered_direct;
             }
+            if (pair.last_delivery_ms != 0) {
+                pair.max_gap_ms = std::max(pair.max_gap_ms, now - pair.last_delivery_ms);
+            }
+            pair.last_delivery_ms = now;
             break;
         }
         case 2: { // the peer offers its direct path: accept on the hub

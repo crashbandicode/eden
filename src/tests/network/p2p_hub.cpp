@@ -271,6 +271,16 @@ struct GuestLog {
         }
         return std::nullopt;
     }
+    /// The first trace line containing `part`, whole.
+    std::optional<std::string> TracedLine(const std::string& part) {
+        std::lock_guard lock{mutex};
+        for (const auto& [text, at] : traces) {
+            if (text.find(part) != std::string::npos) {
+                return text;
+            }
+        }
+        return std::nullopt;
+    }
     /// Every trace line so far, one per line (for a failure message; traces carry no ID, address or key).
     std::string Dump() {
         std::lock_guard lock{mutex};
@@ -980,10 +990,15 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             REQUIRE(WaitFor([&] { return engines[0]->Count().pairs == 0; }, std::chrono::seconds(10)));
             const auto n = std::to_string(count);
             INFO(logs[0].Dump());
-            CHECK(logs[0]
-                      .Traced("pairs counts pair=1 at=left proved=1 direct=1 fallbacks=0 sent_direct=" + n +
-                              " sent_hub=0 delivered=" + n + " delivered_direct=" + n)
-                      .has_value());
+            const auto left = logs[0].TracedLine("pairs counts pair=1 at=left proved=1 direct=1 fallbacks=0 sent_direct=" +
+                                                 n + " sent_hub=0 delivered=" + n + " delivered_direct=" + n +
+                                                 " max_gap_ms=");
+            REQUIRE(left.has_value());
+            // The groups were paced: each waited for its delivery and then 30 ms, so the longest gap between two
+            // deliveries from this pair is at least 30 ms and well under the 5 s group limit.
+            const auto gap = std::stoull(left->substr(left->rfind("max_gap_ms=") + 11));
+            CHECK(gap >= 30);
+            CHECK(gap < 5000);
         }
         break;
     }

@@ -89,6 +89,9 @@ std::string_view RoomV3MarkName(std::uint32_t step) {
         return "lan_solicit_refused";
     case 34:
         return "lan_solicit_challenge";
+    // Telemetry only (adapter 4e04c17): a join that repeats an already admitted member's group.
+    case 35:
+        return "duplicate_join_group";
     }
     return "unknown";
 }

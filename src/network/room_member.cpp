@@ -1611,6 +1611,9 @@ std::shared_ptr<RoomMember> RoomMember::PrepareNext(bool share_socket) {
         std::lock_guard lock(impl.network_mutex);
         n.borrow = static_cast<AdoptedSocket::Native>(impl.client->socket);
         n.borrow_divert = std::move(inbox);
+        // The engine now belongs to the next room: the old room's late control and relay frames reach nobody.
+        std::lock_guard hooks(impl.code_room_hooks_mutex);
+        impl.code_room_handler.reset();
     }
     n.current_game_info = impl.current_game_info;
     // One delivery owner: what the next room sends for the game waits for the commit, in arrival order.

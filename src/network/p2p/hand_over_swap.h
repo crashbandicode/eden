@@ -39,6 +39,18 @@
 
 namespace Network::P2P {
 
+/// One trace line per swap step with its offset (no identities), through the session's trace when it has one.
+inline auto SwapMarker(const SessionOptions& options, const char* role) {
+    return [trace = options.trace, role, begun = std::chrono::steady_clock::now()](const char* step) {
+        if (trace) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                                  begun)
+                                .count();
+            trace(std::string{"swap role="} + role + " step=" + step + " ms=" + std::to_string(ms));
+        }
+    };
+}
+
 inline std::string HandOverDottedIp(std::uint32_t ip) {
     return std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 0xff) + "." +
            std::to_string((ip >> 8) & 0xff) + "." + std::to_string(ip & 0xff);
@@ -84,7 +96,9 @@ std::shared_ptr<CodeRoomHub> TakeOverRoom(Room& room, const std::shared_ptr<Memb
     }
     // E2: the new room reads the socket from its first pass; the old room's datagrams reach the member through the
     // inbox, so the member keeps its connection (and the game its LDN session) until its own commit below.
+    const auto mark = SwapMarker(options, "host");
     auto inbox = member->YieldReads();
+    mark("yielded");
     if (!inbox || !room.SetReadDivert(inbox)) {
         member->ResumeReads();
         failure = Failure::SocketError;
@@ -102,18 +116,26 @@ std::shared_ptr<CodeRoomHub> TakeOverRoom(Room& room, const std::shared_ptr<Memb
         return nullptr;
     }
     SetActiveHub(hub);
+    mark("room");
     // E3: the member's own seat in the new room is joined on a shadow over loopback, then committed.
     auto next = member->PrepareNext(false);
     if (!next) {
+        mark("no_shadow");
         failure = Failure::Cancelled;
         return hub; // the room runs; the member's old connection ends on its own
     }
     next->Join(nickname, "127.0.0.1", hub->LocalPort(), 0, kept, hub->CreatorPassword(), "", {},
                [hub](std::uint16_t port) { return hub->BindCreator(port); });
-    if (!WaitAdmitted(next, std::chrono::seconds(5)) || !member->CommitNext()) {
+    mark("connected");
+    const bool admitted = WaitAdmitted(next, std::chrono::seconds(5));
+    mark(admitted ? "admitted" : "not_admitted");
+    if (!admitted || !member->CommitNext()) {
         member->AbortNext();
         failure = Failure::Cancelled;
+        mark("aborted");
+        return hub;
     }
+    mark("committed");
     return hub;
 }
 
@@ -133,7 +155,9 @@ bool ReturnToSuccessor(const std::shared_ptr<Member>& member, const std::shared_
     const auto kept = member->GetFakeIpAddress();
     // E2/E3: a shadow joins the successor from the same socket and reads it; the old room's datagrams still reach
     // this member, which stays Joined until the commit.
+    const auto mark = SwapMarker(options, "guest");
     auto next = member->PrepareNext(true);
+    mark(next ? "yielded" : "no_shadow");
     if (!next) {
         failure = Failure::SocketError;
         return false;
@@ -150,12 +174,16 @@ bool ReturnToSuccessor(const std::shared_ptr<Member>& member, const std::shared_
     next->SetCodeRoomJoinGate(ReturnGate(pairs));
     AttachCodeRoomPairs(next, pairs, *route);
     next->Join(nickname, HandOverDottedIp(route->ip).c_str(), route->port, 0, kept, "", "");
-    if (!WaitAdmitted(next, std::chrono::seconds(10)) ||
-        !member->CommitNext([&] { pairs->Bind(MemberSink(member)); })) {
+    mark(next->GetState() == Member::State::Joining ? "connected" : "not_connected");
+    const bool admitted = WaitAdmitted(next, std::chrono::seconds(10));
+    mark(admitted ? "admitted" : "not_admitted");
+    if (!admitted || !member->CommitNext([&] { pairs->Bind(MemberSink(member)); })) {
         member->AbortNext();
         failure = Failure::Cancelled;
+        mark("aborted");
         return false;
     }
+    mark("committed");
     return true;
 }
 

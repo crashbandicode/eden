@@ -1290,6 +1290,10 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         }
         REQUIRE(WaitFor([&] { return hub->VoterKeys() == 2; }, std::chrono::seconds(5)));
         auto run_options = Offline(dht);
+        run_options.trace = [hub_log](const std::string& line) {
+            std::lock_guard lock{hub_log->mutex};
+            hub_log->traces.emplace_back("next " + line, std::chrono::steady_clock::now());
+        };
         run_options.test_room_tuple = [by_port, by_port_mutex](const Endpoint& proved) {
             std::lock_guard lock{*by_port_mutex};
             for (const auto& [port, end] : *by_port) {

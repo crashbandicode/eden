@@ -631,8 +631,11 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         code->join.assign(event->packet->data, event->packet->data + event->packet->dataLength);
     }
 
-    // Notify everyone that the user has joined.
-    SendStatusMessage(IdMemberJoin, member.nickname, "", ip);
+    const std::string joined_nickname = member.nickname;
+    if (code == nullptr) {
+        // Notify everyone that the user has joined.
+        SendStatusMessage(IdMemberJoin, joined_nickname, "", ip);
+    }
 
     bool second_member;
     {
@@ -641,7 +644,17 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         second_member = members.size() == 2;
     }
     if (code != nullptr) {
-        code_gate->Commit(code->seat);
+        // A code-room member counts only once its seat is committed; nobody has been told about it yet.
+        if (!code_gate->Commit(code->seat)) {
+            {
+                std::lock_guard lock(member_mutex);
+                std::erase_if(members, [peer = event->peer](const Member& m) { return m.peer == peer; });
+            }
+            CloseCodeConnection(event->peer);
+            SendWrongPassword(event->peer);
+            return;
+        }
+        SendStatusMessage(IdMemberJoin, joined_nickname, "", ip);
     }
     if (second_member && server->intercept) {
         RawInterceptRegistry::Admitted(server);

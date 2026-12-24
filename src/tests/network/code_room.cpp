@@ -106,9 +106,19 @@ public:
         return it->second;
     }
 
-    void Commit(std::uint64_t seat) override {
+    bool Commit(std::uint64_t seat) override {
         std::lock_guard lock{mutex};
+        if (refuse_commit) {
+            return false;
+        }
         committed.push_back(seat);
+        return true;
+    }
+
+    /// Makes the next commits fail, as an adapter whose seat lapsed in the meantime would.
+    void RefuseCommits() {
+        std::lock_guard lock{mutex};
+        refuse_commit = true;
     }
 
     void Release(std::uint64_t seat) override {
@@ -143,6 +153,7 @@ private:
     std::vector<std::uint64_t> released;
     std::vector<std::uint8_t> last_fields;
     int verify_calls = 0;
+    bool refuse_commit = false;
 };
 
 Network::CodeRoomProver ProverFor(std::uint64_t seat_key) {
@@ -315,4 +326,22 @@ TEST_CASE("Code room admits the creator by password only over loopback", "[netwo
     f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
     REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
     CHECK(f.gate->VerifyCalls() == 0); // the creator never reaches the gate
+}
+
+TEST_CASE("Code room removes a member whose seat cannot be committed", "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    f.gate->RefuseCommits();
+    const auto seat = f.gate->Grant(f.GuestPort(0));
+    f.JoinGuest(0, "Eden", ProverFor(seat));
+    REQUIRE(WaitFor([&] { return f.guests[0].GetJoinRefusal().has_value(); }, std::chrono::seconds(5)));
+    CHECK(*f.guests[0].GetJoinRefusal() == Error::WrongPassword);
+    CHECK(f.Nicknames() == std::vector<std::string>{"Eden"});
+    CHECK(f.gate->Released() == std::vector<std::uint64_t>{seat}); // the verified seat is given back
+    CHECK(f.creator.GetMemberCount() == 1);                          // nobody was told about it
 }

@@ -61,8 +61,9 @@ public:
                                                     std::span<const std::uint8_t> join_fields,
                                                     const CodeRoomProof& proof) = 0;
 
-    /// The member of this seat is in the room (called once, after insertion).
-    virtual void Commit(std::uint64_t seat) = 0;
+    /// The member of this seat is in the room (called once, after insertion and before anyone is told). False:
+    /// the seat cannot be committed; the room then removes the member again and ends the connection.
+    virtual bool Commit(std::uint64_t seat) = 0;
 
     /// The seat's member left, was removed, or failed after VerifyJoin.
     virtual void Release(std::uint64_t seat) = 0;

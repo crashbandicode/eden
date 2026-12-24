@@ -29,7 +29,7 @@ std::uint32_t CodeEntropy(void* /*context*/, std::uint8_t* out, std::size_t size
 #endif
 } // namespace
 
-// R675: the code grammar (alphabet, separators, O/I/L mapping, length) lives in the adapter only; these wrappers
+// The code grammar (alphabet, separators, O/I/L mapping, length) lives in the adapter only; these wrappers
 // hold no copy of it. A build without the secure room has no grammar, so every code is refused there.
 
 std::optional<std::string> GenerateRoomCode() {

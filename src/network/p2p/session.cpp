@@ -69,7 +69,7 @@ void SessionOptions::ApplyTestEnvironment() {
         const std::string_view mode{handoff};
         if (mode == "event") {
             punch.handoff_on_complete = true;
-        } else if (mode == "linger") { // recovery switch: the pre-R576 linger hand-off
+        } else if (mode == "linger") { // recovery switch: the earlier linger hand-off
             punch.handoff_on_complete = false;
         }
     }
@@ -111,7 +111,7 @@ const char* Describe(Failure failure) {
         return "The system random number generator is unavailable.";
     case Failure::NoMemory:
         return "Not enough memory to set up the connection.";
-    // R682: the guest endings below are SSC's texts, word for word (SSC's wording is canonical; it must fit the game
+    // The guest endings below are SSC's texts, word for word (SSC's wording is canonical; it must fit the game
     // panel). Outcomes SSC has no counterpart for keep Eden's own text.
     case Failure::InvalidCode:
         return "Enter the 8-character room code";
@@ -179,7 +179,7 @@ void StepTimeline::MarkOnce(std::string_view step, std::string_view source) {
 }
 
 namespace {
-// R636 first gameplay frame: Idle -> (room admitted) AwaitingLdn -> (the game's LDN session in the room connects)
+// First gameplay frame: Idle -> (room admitted) AwaitingLdn -> (the game's LDN session in the room connects)
 // AwaitingFrame -> (next presented frame) Idle. The frame path reads one atomic; only the frame that wins the
 // AwaitingFrame -> Idle exchange takes the mutex, once.
 enum : int { GameplayIdle, GameplayAwaitingLdn, GameplayAwaitingFrame };
@@ -260,7 +260,7 @@ CodeDisplay CodeDisplayFromWorker(std::uint32_t state, std::uint32_t remaining_s
     if (state != static_cast<std::uint32_t>(CodeDisplay::State::Current)) {
         return out; // Inactive, or a state this build does not know
     }
-    // R675: show only a code the adapter's own grammar holds canonical; anything else stays Refreshing.
+    // Show only a code the adapter's own grammar holds canonical; anything else stays Refreshing.
     const std::string_view raw{reinterpret_cast<const char*>(code.data()), code.size()};
     auto canonical = NormalizeRoomCode(raw);
     auto shown = canonical && *canonical == raw ? DisplayRoomCode(*canonical) : std::nullopt;
@@ -334,7 +334,7 @@ Session::Session(Role role_, std::string code_, SessionOptions options_, Progres
         options.bootstrap_nodes = DefaultBootstrapNodes();
     }
     secure = UsesSecureRoom(options);
-    // R636: the product accepted Create/Join now; every mark counts from here.
+    // The product accepted Create/Join now; every mark counts from here.
     timeline = std::make_shared<StepTimeline>(
         [on_mark = options.on_mark, trace = options.trace](std::string_view step, std::uint64_t ms,
                                                            std::string_view source) {
@@ -399,7 +399,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     };
 
 #ifndef EDEN_P2P_ROOM_V3
-    // R675: the code grammar is the adapter's only; a build without it can neither make nor read a code.
+    // The code grammar is the adapter's only; a build without it can neither make nor read a code.
     return fail(Failure::BackendUnavailable);
 #else
     if (code.empty()) {
@@ -490,7 +490,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
     const auto reporter_floor = options.punch.v2 ? options.min_value_reporters
                                                  : std::max<std::size_t>(2, options.min_value_reporters);
     dht.SetMinReporters(b0 ? 1 : reporter_floor);
-    // R632: re-reports re-arm an expired V2 hint. B0 and the pre-V2 machine keep one delivery per value.
+    // Re-reports re-arm an expired V2 hint. B0 and the pre-V2 machine keep one delivery per value.
     dht.SetRereportMs(options.punch.v2 && !b0 ? options.rereport_ms : 0);
 
     // The handshake starts with an unknown NAT class; the class is filled in once it settles.
@@ -645,7 +645,7 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         } else if (discovering && search_ready) {
             // The LAN-word ids (three announces, three lookups) share the adapter's send and announce budgets
             // with the main ids. They wait for the main id's first acknowledged copy, so they never delay it
-            // (R600: with them racing, the main record reached its close nodes up to 15 s late). A backend that
+            // (with them racing, the main record reached its close nodes up to 15 s late). A backend that
             // does not report acknowledgements admits them at once. The LAN broadcast is not affected.
             if (!lan_admitted && options.same_nat_path) {
                 const auto own = dht.Publication(keys.IdFor(role, own_kind));

@@ -398,7 +398,7 @@ void MainlineDht::OnPeers(const Id20& target, const Endpoint& reporter, std::spa
         const std::size_t n = reporters.size();
         // Delivered when admitted, once more when a second independent reporter corroborates a value that was
         // admitted on one report (V2 priority upgrade), and again when a later lookup still reports it at least
-        // rereport_ms after its last delivery (R632 re-arm evidence). Released values are delivered again on any
+        // rereport_ms after its last delivery (re-arm evidence). Released values are delivered again on any
         // report.
         const auto kind = done.OnReport(Key(ep), n, min_reporters, rereport_ms,
                                         static_cast<std::uint64_t>(SteadyMs()));

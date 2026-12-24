@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Room codes (eight Crockford Base32 symbols, R675) and the keys derived from them.
+// Room codes (eight Crockford Base32 symbols) and the keys derived from them.
 //
 // A code has only 40 bits (32^8; the earlier eight digits had about 27), so anyone can enumerate the DHT keys.
 // The keys are therefore derived through Argon2id (slow, memory-hard), and the two peers must prove knowledge of the derived secret
@@ -19,7 +19,7 @@
 
 namespace Network::P2P {
 
-/// R675: a room code is eight Crockford Base32 symbols (40 bits). The grammar is the adapter's
+/// A room code is eight Crockford Base32 symbols (40 bits). The grammar is the adapter's
 /// (eden_room_code_canonicalize / _display / _generate); Eden keeps no copy of it. Without the secure room (a build
 /// with no adapter) there is no grammar and every function below returns nullopt.
 constexpr std::size_t RoomCodeLength = 8;
@@ -36,7 +36,7 @@ std::optional<std::string> NormalizeRoomCode(std::string_view input);
 /// form, e.g. lower case); nullopt for anything else. Callers pass the canonical form (NormalizeRoomCode).
 std::optional<std::string> DisplayRoomCode(std::string_view canonical);
 
-/// R675 entry field: the text to show after an edit. ASCII a-z become upper case and every other character stays
+/// Entry field: the text to show after an edit. ASCII a-z become upper case and every other character stays
 /// exactly as typed (invalid text is kept for the error on submit, never stripped or truncated). When the edit added
 /// text (`grew`) and the whole field is an accepted code, the adapter's display form "XXXX-XXXX" replaces it; a
 /// deletion never reformats, so backspace over the hyphen is not undone. Never logged.

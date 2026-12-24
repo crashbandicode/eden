@@ -5,14 +5,14 @@
 // endpoint detection and rendezvous use the BitTorrent mainline DHT only (no servers of ours, no relay, no
 // public listing). On success the caller hands the result to Eden's ordinary room transport:
 //   host:  Room::Create on connection.local_port with connection.room_password, max 2 members, adopting
-//          connection.socket (R644), then join it locally;
+//          connection.socket, then join it locally;
 //   guest: RoomMember::Join(peer address, peer port, client_port = connection.local_port, password, adopting
 //          connection.socket).
 //
 // Privacy: creating or joining publishes this device's public IP address and port to DHT nodes and to anyone
 // who looks up the code.
 //
-// Protocols (R635): with the mainline backend (every product build) the session runs the secure room, EDP3
+// Protocols: with the mainline backend (every product build) the session runs the secure room, EDP3
 // through the adapter's eden_room_v3 API: SPAKE2 with mutual confirmation and a host code that rotates
 // (the adapter owns the display window and the previous code's grace). There is no fallback to the old protocol. The EDP2 path below
 // (Eden's own punch machine and MAC handshake) remains only for the explicit test switches EDEN_P2P_DHT=jech and
@@ -47,29 +47,29 @@ struct SessionOptions {
     KdfParams kdf{};
     std::uint16_t local_port = 0;                 ///< 0: the OS picks.
     bool allow_loopback = false;                  ///< Tests only.
-    /// DHT nodes that must report a peer entry before it becomes a candidate. One (Ruling 566: "acceptance of a
-    /// single reported endpoint as a candidate subject to direct handshake verification"): the authenticated
+    /// DHT nodes that must report a peer entry before it becomes a candidate. One: a single reported endpoint is
+    /// accepted as a candidate subject to direct handshake verification: the authenticated
     /// handshake gates every hand-off and V2 bounds what a stranger's entry can attract (first-probe and retry
     /// credits, one fresh slot, reply limits). A second independent reporter only raises the hint's priority.
     std::size_t min_value_reporters = 1;
     bool same_nat_path = true;                    ///< Publish/use the masked LAN endpoint (tests turn it off).
-    /// Test mode B0 (Ruling 566, opt-in only, never the default): ONE lookup target, B0Target(code) =
+    /// Test mode B0 (opt-in only, never the default): ONE lookup target, B0Target(code) =
     /// SHA-1("EDEN-P2P-B0-v1:" + the canonical code), which both sides announce (implied_port) and look up in ONE
     /// traversal on the one socket; the first valid non-self public value becomes a punch candidate (one
     /// report). No role/class ids, no class switching or symmetric refusal, no LAN path. The handshake, its
     /// keys (Argon2id), the scope filter, probing and the room hand-off are unchanged: a DHT value is only ever
     /// a hint until the authenticated handshake completes. EDEN_P2P_MODE=b0 sets it.
     bool baseline_b0 = false;
-    /// DHT implementation (ResolveDhtBackend): empty is the default, mainline (Ruling 572), which every build
+    /// DHT implementation (ResolveDhtBackend): empty is the default, mainline, which every build
     /// links unless configured with EDEN_P2P_ALLOW_JECH_ONLY=ON. "jech" is the explicit opt-in to the old node;
     /// "mainline" on a build without it fails with BackendUnavailable. EDEN_P2P_DHT sets it.
     std::string dht_backend;
     /// Tests only (EDEN_P2P_TEST_DROP_FINAL_ACK=1): do not send the ACK that completes our handshake, so the peer
-    /// must complete through a later PROBE (the linger, or the R576 responder after hand-off).
+    /// must complete through a later PROBE (the linger, or the DirectPathResponder after hand-off).
     bool test_drop_final_ack = false;
     /// Bootstrap names resolve in parallel off the packet loop; a name not answered by then counts as failed.
     std::uint64_t bootstrap_dns_timeout_ms = 3'000;
-    /// R636 step marks (see StepTimeline): step name, ms since the product accepted Create/Join, and where the
+    /// Step marks (see StepTimeline): step name, ms since the product accepted Create/Join, and where the
     /// mark came from ("adapter", "worker", "ui", "room"). Never a code, address, port or id. Empty: no marks
     /// (they still reach `trace` as "mark ..." lines when that is set).
     std::function<void(std::string_view step, std::uint64_t ms, std::string_view source)> on_mark;
@@ -77,7 +77,7 @@ struct SessionOptions {
     /// Empty: the steady clock.
     std::function<std::uint64_t()> clock_ms;
 
-    /// R645 (D) persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
+    /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
     /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.
     std::shared_ptr<RoutingStore> routing_store;
     /// The permanent cold switch (EDEN_P2P_COLD=1 also sets it): always wins over `routing_store`. No storage call
@@ -90,7 +90,7 @@ struct SessionOptions {
     /// to one seat), EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning),
     /// EDEN_P2P_MODE=b0, EDEN_P2P_DHT=jech|mainline, EDEN_P2P_HANDOFF=event|linger (event is the default) and
     /// EDEN_P2P_V2=0 (the pre-V2 candidate machine, for recovery; V2 is the default) and EDEN_P2P_COLD=1 (the
-    /// permanent routing-cache cold switch, R645).
+    /// permanent routing-cache cold switch).
     void ApplyTestEnvironment();
 
     // Nothing waits for anything else: local discovery starts at once, the DHT announces and looks up as soon
@@ -100,16 +100,16 @@ struct SessionOptions {
     std::uint64_t host_lifetime_ms = 15 * 60'000; ///< The code expires after this.
     std::uint64_t guest_find_timeout_ms = 90'000;
     std::uint64_t search_interval_ms = 2'000;     ///< Restart a finished lookup this often (never a running one).
-    /// V2 (R632): a peer value the running lookup still reports is offered to the punch machine again at most this
+    /// V2: a peer value the running lookup still reports is offered to the punch machine again at most this
     /// often, so a side whose punch window expired re-arms while the peer's record is served (0: never).
     std::uint64_t rereport_ms = 1'000;
     std::uint64_t announce_interval_ms = 30'000;
     std::uint64_t broadcast_interval_ms = 500;    ///< Local discovery PROBE to the LAN broadcast address.
     std::uint64_t symmetric_grace_ms = 10'000;    ///< Both symmetric: wait this long for another path.
-    /// Shipped hand-off (R576): event-driven. The punch closes as soon as the handshake completes and a bounded
+    /// Shipped hand-off: event-driven. The punch closes as soon as the handshake completes and a bounded
     /// DirectPathResponder on the room socket answers a lost final ACK. EDEN_P2P_HANDOFF=linger restores the
     /// linger for recovery: hand off once the peer has been quiet for 300 ms (three of its 100 ms retransmit
-    /// intervals, so two lost final ACKs are still answered; it was 1 s, R575).
+    /// intervals, so two lost final ACKs are still answered; it was 1 s before).
     PunchConfig punch{.interval_ms = 100,
                       .deadline_ms = 30'000,
                       .max_ms = 120'000,
@@ -148,19 +148,19 @@ enum class Failure : std::uint8_t {
     NoMemory, ///< The key derivation's work area (4 MiB) could not be allocated.
     BackendUnavailable, ///< The requested DHT backend is not in this build.
     NoDirectRoute,
-    /// R635: no room answers to this code: a wrong code, or one whose display window and grace (both owned by the adapter) have passed.
+    /// No room answers to this code: a wrong code, or one whose display window and grace (both owned by the adapter) have passed.
     CodeInvalidOrExpired,
     /// Discovery returned an unverified hint. A self echo, stale record or unreachable peer
     /// cannot establish that a live room exists.
     NoSecureAnswer,
-    /// R635: the other side speaks an incompatible direct-connection protocol revision.
+    /// The other side speaks an incompatible direct-connection protocol revision.
     IncompatibleVersion,
 };
 
 /// Waiting ended with a reachable DHT. Public records are hints, not proof of a live peer.
 Failure DiscoveryTimeout(Role role, std::size_t punchable_values, std::size_t symmetric_values);
 
-/// Whether the LAN-word ids may start: once our main record has an acknowledged copy (R600), or at once when the
+/// Whether the LAN-word ids may start: once our main record has an acknowledged copy, or at once when the
 /// backend does not report acknowledgements (own_main_acks is empty).
 bool LanWordsAdmitted(std::optional<std::uint32_t> own_main_acks);
 
@@ -182,7 +182,7 @@ struct Progress {
     bool lan_broadcast = false; ///< Local discovery is active (a qualifying LAN interface was found).
 };
 
-/// R633/R635: what the host screen shows for its room code, one snapshot at a time. The UI renders the code AND
+/// What the host screen shows for its room code, one snapshot at a time. The UI renders the code AND
 /// takes the copy value from the same snapshot, so it never copies a code it is not showing. The states and the
 /// numbers mirror the adapter's eden_room_v3_display out struct {u32 state; u32 remaining_seconds; u8 code[8]}.
 struct CodeDisplay {
@@ -206,7 +206,7 @@ struct CodeDisplay {
 /// Seconds left as an authenticator shows them: rounded up, so the last partial second shows 1, not 0.
 std::uint32_t CeilSeconds(std::uint64_t remaining_ms);
 
-/// R663/R669: the host countdown as minutes and seconds, "m:ss" (299 -> "4:59", 60 -> "1:00", 7 -> "0:07"). The
+/// The host countdown as minutes and seconds, "m:ss" (299 -> "4:59", 60 -> "1:00", 7 -> "0:07"). The
 /// value always comes from the adapter's display snapshot; no caller holds the code's lifetime.
 std::string CountdownText(std::uint32_t seconds);
 
@@ -217,7 +217,7 @@ std::string CountdownText(std::uint32_t seconds);
 CodeDisplay CodeDisplayFromWorker(std::uint32_t state, std::uint32_t remaining_seconds,
                                   std::span<const std::uint8_t, 8> code);
 
-/// R636: product-clock step timing. The origin is the moment the product accepted Create or Join; every mark is a
+/// Product-clock step timing. The origin is the moment the product accepted Create or Join; every mark is a
 /// step name and the milliseconds since then, on the product's own monotonic clock. Thread-safe; it outlives the
 /// session (the room admission and first gameplay frame are marked after the hand-off).
 class StepTimeline {
@@ -241,7 +241,7 @@ private:
     std::vector<std::string> once;
 };
 
-/// R636 "first gameplay frame": the first frame presented after the room admitted both players AND the game's LDN
+/// The "first gameplay frame": the first frame presented after the room admitted both players AND the game's LDN
 /// session in that room connected (Network::LdnSessionHook, reported by core's LDN service). Marks
 /// "first_gameplay_frame" once on the admitted session's timeline. Called by the frontends for every presented
 /// frame: one relaxed atomic load unless armed.
@@ -257,24 +257,24 @@ struct Connection {
     /// The punched local port. Secure room: the port `socket` is bound to (the room adopts the socket itself).
     /// Legacy path: bind Eden's room transport to this port (the session's socket is already closed).
     std::uint16_t local_port = 0;
-    /// R644 secure room: the adapter's own bound, nonblocking UDP socket (DHT, punch and handshake), taken with
+    /// Secure room: the adapter's own bound, nonblocking UDP socket (DHT, punch and handshake), taken with
     /// eden_room_v3_take_socket. Hand it to Room::Create (host) or RoomMember::Join (guest), which adopt it into
     /// ENet: the port is never closed and bound again. Closed once here if it is never handed over. Empty on the
     /// legacy path.
     Network::AdoptedSocket socket;
     Endpoint peer;                ///< The peer's punched endpoint.
-    /// The Eden room password, set by the session itself (secure room: the adapter's R636 exporter). Pass it to
+    /// The Eden room password, set by the session itself (secure room: the adapter's password exporter). Pass it to
     /// Room::Create and RoomMember::Join as is; never show or log it. WipeRoomPassword() once it is handed over.
     std::string room_password;
     void WipeRoomPassword() noexcept;
     NatClass local_nat = NatClass::Unknown;
     NatClass peer_nat = NatClass::Unknown;
     std::uint64_t punch_ms = 0;
-    /// R576 event-driven hand-off only: install on the room socket before Create/Join
+    /// Event-driven hand-off only: install on the room socket before Create/Join
     /// (DirectPathResponder::MakeIntercept) and Retire() on admission. Null with the linger.
     std::shared_ptr<DirectPathResponder> responder;
     std::uint32_t send_failures = 0; ///< Handshake datagrams whose send failed (incl. the final ACK).
-    std::shared_ptr<StepTimeline> timeline; ///< R636: mark "room_admitted" on it once both members are in.
+    std::shared_ptr<StepTimeline> timeline; ///< Mark "room_admitted" on it once both members are in.
 };
 
 class Session {
@@ -293,21 +293,21 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
-    /// The guest's typed code, or the host's code on the legacy (EDP2) path. Empty for a secure (R635) host: its
+    /// The guest's typed code, or the host's code on the legacy (EDP2) path. Empty for a secure-room host: its
     /// code rotates and only CodeDisplaySnapshot() shows it.
     const std::string& Code() const {
         return code;
     }
-    /// R635: the host's code as the screen should show it now; safe from any thread, poll it (a few times a
+    /// The host's code as the screen should show it now; safe from any thread, poll it (a few times a
     /// second). Secure room: Refreshing until the adapter's first acknowledged code, then the current code with
     /// its ceiling seconds. Legacy path: the one code without a countdown. Inactive once the session has ended,
     /// and always for a guest.
     CodeDisplay CodeDisplaySnapshot() const;
-    /// R636 step marks of this attempt (the UI marks "code_shown" on it when it presents a new code).
+    /// Step marks of this attempt (the UI marks "code_shown" on it when it presents a new code).
     const std::shared_ptr<StepTimeline>& Timeline() const {
         return timeline;
     }
-    /// True when this session runs the R635 secure room (EDP3 through the adapter).
+    /// True when this session runs the secure room (EDP3 through the adapter).
     bool SecureRoom() const {
         return secure;
     }
@@ -320,7 +320,7 @@ private:
             DoneFn on_done);
     void Run();
     std::optional<Connection> RunInner(Failure& failure);
-    /// The R635 secure room (room_v3.cpp): the adapter does discovery, punching and the handshake.
+    /// The secure room (room_v3.cpp): the adapter does discovery, punching and the handshake.
     std::optional<Connection> RunSecure(Failure& failure);
     /// The worker publishes each new snapshot here (the rotating backend: from eden_room_v3_display each tick).
     void PublishCodeDisplay(CodeDisplay snapshot);

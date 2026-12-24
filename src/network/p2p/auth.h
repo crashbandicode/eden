@@ -32,7 +32,7 @@ enum class MessageType : std::uint8_t {
 bool IsP2PDatagram(std::span<const std::uint8_t> data);
 
 /// A read-only copy of a completed handshake for the responder that keeps answering on the punched port after
-/// the hand-off to ENet (R576): the secret, both roles' nonces and our final ACK. Nothing in it changes.
+/// the hand-off to ENet: the secret, both roles' nonces and our final ACK. Nothing in it changes.
 struct FrozenHandshake {
     static constexpr std::size_t AckBytes = 56;
     ~FrozenHandshake() { Wipe(); }

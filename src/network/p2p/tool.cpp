@@ -7,16 +7,16 @@
 //                                                          whenever the secure room shows a new one)
 //   eden-p2p-tool join [options] --code-in FILE            join with the code read from FILE
 //   eden-p2p-tool roomcheck [--port P]                     ordinary room join (two members, client port 0) and a
-//                                                          join to an unreachable endpoint, timed, and the R576
+//                                                          join to an unreachable endpoint, timed, and the raw
 //                                                          hook cleanup checks (127.0.0.1 only)
 // Options: --release-file FILE (pre-staged: start the session only once FILE exists; the code is read then),
 //          --bootstrap HOST:PORT (repeatable; default: the public BitTorrent routers), --loopback,
 //          --test-kdf, --port P, --min-nodes N, --nat-wait MS, --find-timeout MS, --room (hand off to an
 //          Eden room and wait until both members are in it), --hold MS (keep the room up after that),
 //          --trace (timing lines; endpoints only as tags keyed by the room secret, never addresses),
-//          --routing-cache FILE (R656: the persistent routing store over FILE, as the desktop setting enables it;
+//          --routing-cache FILE (the persistent routing store over FILE, as the desktop setting enables it;
 //          prints the record count before the session and after its single write; EDEN_P2P_COLD=1 still wins).
-// Output never contains the code, addresses or ports: only phases, NAT classes, counts, timings and the R636
+// Output never contains the code, addresses or ports: only phases, NAT classes, counts, timings and the
 // step marks (MARK step=... ms=... src=...).
 
 #include <atomic>
@@ -193,7 +193,7 @@ bool WaitFor(const std::function<bool()>& done, std::uint64_t timeout_ms) {
         if (NowMs() >= until) {
             return false;
         }
-        // 5 ms: the timing rows measure the hand-off, so polling must not add tens of ms (R576 sweep).
+        // 5 ms: the timing rows measure the hand-off, so polling must not add tens of ms.
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     return true;
@@ -236,7 +236,7 @@ int HandOff(P2P::Connection& c, const Args& args) {
             }
             if (!room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
                 !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, "", {}, {},
-                              std::move(c.socket))) { // R644: adopts the adapter's socket
+                              std::move(c.socket))) { // adopts the adapter's socket
                 std::printf("ROOM create failed\n");
                 return 4;
             }
@@ -250,7 +250,7 @@ int HandOff(P2P::Connection& c, const Args& args) {
                       std::to_string(member.IsConnected() ? 1 : 0));
         } else {
             // The host's room needs a moment to start; ENet retries the connect itself. The first Join adopts the
-            // adapter's socket (R644); a retry reuses that client (same port), so nothing is bound again.
+            // adapter's socket; a retry reuses that client (same port), so nothing is bound again.
             const auto ip = DottedIp(c.peer.ip);
             for (attempts = 0; attempts < 3 && !member.IsConnected();) {
                 ++attempts;
@@ -276,7 +276,7 @@ int HandOff(P2P::Connection& c, const Args& args) {
         const bool both = joined && WaitFor(
             [&] { return Admitted(member) && member.GetMemberCount() == 2; }, 60000);
         if (both && c.timeline) {
-            c.timeline->MarkOnce("room_admitted", "room"); // R636
+            c.timeline->MarkOnce("room_admitted", "room"); // timing mark
         }
         const auto members = static_cast<std::size_t>(member.GetMemberCount());
         TraceLine("handoff members=" + std::to_string(members));
@@ -387,7 +387,7 @@ int RunRoomCheck(const Args& args) {
         }
     }
     {
-        // R576 hook cleanup. A hook whose join cannot bind (the port is the room's), and one whose room cannot
+        // Raw-intercept hook cleanup. A hook whose join cannot bind (the port is the room's), and one whose room cannot
         // be created (the port is taken), must be released at once. Ten hooked direct joins in a row (more than
         // the registry's 8 slots) must each install, join and be released again on Leave.
         const auto make_hook = [](std::weak_ptr<void>& watch) {

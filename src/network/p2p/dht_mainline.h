@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The mainline DHT (Rust mainline 8.0.1 with Eden's direct-Rpc patch, Ruling 572) behind the eden_dht C ABI.
+// The mainline DHT (Rust mainline 8.0.1 with Eden's direct-Rpc patch) behind the eden_dht C ABI.
 // The adapter owns the one UDP socket and is driven only from the session thread: no actor thread, no held
 // callbacks. Publication is incremental (an announce per token as it arrives, no reply quorum) and lookups start
 // at once; bootstrap contacts are added as their names resolve. EDP2 datagrams on the same socket come back as

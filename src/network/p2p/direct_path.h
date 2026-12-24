@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Event-driven hand-off (R576): a side hands its punched port to ENet as soon as its handshake is complete. If our
+// Event-driven hand-off: a side hands its punched port to ENet as soon as its handshake is complete. If our
 // final ACK was lost, the peer keeps sending PROBEs to that port, which ENet now owns; this responder, installed as
 // the ENet host's raw intercept, answers them with the same ACK so the peer completes too. It replaces the fixed
 // quiet linger.
@@ -37,7 +37,7 @@ public:
     DirectPathResponder(const FrozenHandshake& frozen, const Endpoint& peer,
                         std::uint64_t lifetime_ms = DefaultLifetimeMs,
                         std::uint32_t max_replies = DefaultMaxReplies);
-    /// R635 secure room (host): every EDP2/EDP3 datagram is consumed; a 136-byte datagram from the verified peer
+    /// Secure room (host): every EDP2/EDP3 datagram is consumed; a 136-byte datagram from the verified peer
     /// goes to the adapter's replay, which answers only the exact retransmitted confirmation. Retirement or expiry
     /// stops the adapter handle on the service thread.
     DirectPathResponder(std::shared_ptr<RoomV3Replay> replay, const Endpoint& peer,

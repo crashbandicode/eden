@@ -32,12 +32,12 @@ struct PunchConfig {
     std::size_t max_tried = 64;          ///< Expired unverified hints remembered so a mere repeat is not probed again.
     bool accept_private = true;   ///< Private/shared-space peers (the same-NAT path); off in hairpin tests.
     bool accept_loopback = false; ///< Offline tests only.
-    /// R576: report Connected as soon as the handshake completes (no linger); the caller must then install a
+    /// Report Connected as soon as the handshake completes (no linger); the caller must then install a
     /// DirectPathResponder on the room socket. Off for a bare machine; SessionOptions ships it on
     /// (EDEN_P2P_HANDOFF=linger turns it off).
     bool handoff_on_complete = false;
 
-    /// V2 candidate validation (Ruling 570 item 2). Off for a bare machine; SessionOptions ships it on
+    /// V2 candidate validation. Off for a bare machine; SessionOptions ships it on
     /// (EDEN_P2P_V2=0 turns it off). Hints (DHT values) and verified sources live in separate lists; only the room
     /// deadline (SetRoomDeadline) ends punching.
     bool v2 = false;
@@ -85,7 +85,7 @@ public:
         Duplicate,  ///< Already queued, active or verified.
         Tried,      ///< Expired before; only a DHT re-report or the peer itself (an authentic datagram) brings it back.
         OutOfScope, ///< Invalid or not an address we send to.
-        Rearmed,    ///< Expired before and reported again by the DHT: queued for one more hint life (R632).
+        Rearmed,    ///< Expired before and reported again by the DHT: queued for one more hint life.
     };
     /// `rereport`: the DHT layer saw this already delivered value again in a later lookup (fresh evidence that the
     /// record is still served). Only such a report re-arms an expired hint; any other repeat stays Tried.

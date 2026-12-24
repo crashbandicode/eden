@@ -135,7 +135,7 @@ void PunchMachine::CheckComplete(const Endpoint& from, std::uint64_t now_ms) {
         peer = from;
         complete_ms = now_ms;
         connect_ms = now_ms - started_ms;
-        // Event-driven hand-off (R576): connected at once; a lost final ACK is answered by the responder on the
+        // Event-driven hand-off: connected at once; a lost final ACK is answered by the responder on the
         // ENet socket instead of a quiet linger here. The final ACK of this datagram is still returned and sent.
         state = config.handoff_on_complete ? State::Connected : State::Lingering;
     }
@@ -181,7 +181,7 @@ std::vector<Outgoing> PunchMachine::OnDatagram(const Endpoint& from,
     return out;
 }
 
-// ---- V2 candidate validation (Ruling 570 item 2) ----
+// ---- V2 candidate validation ----
 //
 // Send priority on each pass: replies to authentic datagrams (bounded per source and in aggregate), probes on
 // verified sources, first probes of queued hints (FIFO, corroborated first at most corroborated_burst in a row),
@@ -252,7 +252,7 @@ PunchMachine::InsertResult PunchMachine::AddHint(const Endpoint& endpoint, int r
     const bool corroborated = reporters >= 2;
     bool rearm = false;
     if (const auto t = std::find(tried.begin(), tried.end(), endpoint); t != tried.end()) {
-        // R632: the peer's record is still being served. The other side may only now have found ours and opened
+        // The peer's record is still being served. The other side may only now have found ours and opened
         // its own window, so this side must be probing again for the two windows to overlap. A mere repeat (the
         // same value offered again without a new DHT report) stays retired.
         if (!rereport) {
@@ -472,7 +472,7 @@ std::vector<Outgoing> PunchMachine::TickV2(std::uint64_t now_ms) {
             send(h.ep, v2_stats.retries);
         }
     }
-    // Re-armed hints (R632): an expired hint the DHT reported again gets one more hint life (open, +retry1_ms,
+    // Re-armed hints: an expired hint the DHT reported again gets one more hint life (open, +retry1_ms,
     // +retry2_ms, expiry into tried). The opening probe is paid from the retry bucket after the retries above and
     // only into a free slot, oldest first: it never delays a fresh hint's first probe and never preempts one.
     while (active.size() < config.v2_active_slots && retry_bucket.milli >= 1000) {

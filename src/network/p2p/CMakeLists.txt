@@ -58,12 +58,12 @@ set_source_files_properties(
     ${P2P_EXTERNALS}/jech-dht/dht.c
     PROPERTIES COMPILE_DEFINITIONS "DHT_MAX_SEARCHES=16;DHT_MAX_HASHES=64;DHT_MAX_PEERS=64")
 
-target_link_libraries(network_p2p PUBLIC network_socket) # Connection::socket (R644)
+target_link_libraries(network_p2p PUBLIC network_socket) # Connection::socket (the adopted UDP socket)
 if (WIN32)
     target_link_libraries(network_p2p PRIVATE ws2_32 bcrypt iphlpapi)
 endif()
 
-# Mainline DHT backend (Ruling 572; the default backend since R582): the Rust adapter, prebuilt offline from the
+# Mainline DHT backend (the default backend): the Rust adapter, prebuilt offline from the
 # pinned bundle as one static library per target, plus its C header. Give either
 #   EDEN_P2P_MAINLINE_ROOT  a directory laid out as <root>/include/eden_dht.h (+ eden_room_v3.h) and
 #                           <root>/<rust target>/<library>
@@ -159,14 +159,14 @@ if (_p2p_lib OR _p2p_inc)
     target_compile_definitions(network_p2p PRIVATE EDEN_P2P_MAINLINE)
     target_link_libraries(network_p2p PRIVATE eden_mainline_adapter)
     message(STATUS "P2P: mainline DHT backend (default) from ${_p2p_lib}")
-    # R635 secure room: an adapter from r628/room-code-hardening on ships eden_room_v3.h next to eden_dht.h, and
+    # Secure room: an adapter from r628/room-code-hardening on ships eden_room_v3.h next to eden_dht.h, and
     # every product build needs it (no fallback to the old protocol at run time). An older adapter builds only with
     # EDEN_P2P_ALLOW_LEGACY_ROOM=ON, for comparison baselines.
     if (EXISTS "${_p2p_inc}/eden_room_v3.h")
         target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_V3)
         message(STATUS "P2P: secure room (eden_room_v3, EDP3, revision set by the adapter)")
-        # R641 pin (e00fe520) or later: step marks, the room-password exporter and the connect-timing trace marks
-        # (12-22) are required. R644 pin or later: the socket hand-off (eden_room_v3_take_socket), which gives Eden's
+        # Adapter pin e00fe520 or later: step marks, the room-password exporter and the connect-timing trace marks
+        # (12-22) are required, and so is the socket hand-off (eden_room_v3_take_socket), which gives Eden's
         # room the adapter's bound socket instead of closing it for a rebind.
         file(READ "${_p2p_inc}/eden_room_v3.h" _p2p_v3_header)
         string(FIND "${_p2p_v3_header}" "eden_room_v3_room_password" _p2p_v3_password)
@@ -177,8 +177,8 @@ if (_p2p_lib OR _p2p_inc)
             message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R641 (no next_mark, room-password "
                                 "exporter or connect-timing marks). Stage the R644 socket hand-off adapter.")
         endif()
-        # R675/R678: the room-code grammar (Crockford Base32) is the adapter's only (pin d4d1fc4 or later); Eden has no
-        # copy and no digit fallback (R650).
+        # The room-code grammar (Crockford Base32) is the adapter's only (pin d4d1fc4 or later); Eden has no
+        # copy and no digit fallback.
         string(FIND "${_p2p_v3_header}" "eden_room_code_canonicalize" _p2p_v3_code_canon)
         string(FIND "${_p2p_v3_header}" "eden_room_code_display" _p2p_v3_code_display)
         string(FIND "${_p2p_v3_header}" "eden_room_code_generate" _p2p_v3_code_generate)
@@ -188,7 +188,7 @@ if (_p2p_lib OR _p2p_inc)
         endif()
         # The P2P tests register the room-code cases only for a build with the secure room.
         set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_V3 ON)
-        # R645 (D) persistent routing state: eden_room_v3_routing_start/_export and the cache-active progress bit.
+        # Persistent routing state: eden_room_v3_routing_start/_export and the cache-active progress bit.
         # An adapter without them builds as before (persistence unavailable; the options are ignored).
         string(FIND "${_p2p_v3_header}" "eden_room_v3_routing_start" _p2p_v3_routing_start)
         string(FIND "${_p2p_v3_header}" "eden_room_v3_routing_export" _p2p_v3_routing_export)

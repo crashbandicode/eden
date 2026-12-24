@@ -78,7 +78,7 @@ public:
     }
     /// V2: the session did not keep this value (evicted before any probe), so a later report may deliver it again.
     virtual void Release(const Id20& /*id*/, const Endpoint& /*endpoint*/) {}
-    /// V2 (R632): a delivered value that DHT nodes report again at least `ms` after its last delivery is delivered
+    /// V2: a delivered value that DHT nodes report again at least `ms` after its last delivery is delivered
     /// once more, flagged as a re-report. 0 (the default) never re-delivers. Backends without re-reports ignore it.
     virtual void SetRereportMs(std::uint64_t /*ms*/) {}
 
@@ -120,7 +120,7 @@ public:
 /// tested). A value is delivered when it is admitted (min_reporters distinct reporters), once more when a second
 /// reporter corroborates a value admitted on one (Upgrade), and again (Rereport) when a report arrives at least
 /// `rereport_ms` after the value's last delivery: the lookup that keeps running still finds the record, which is
-/// the fresh evidence that lets an expired punch re-arm (R632). Reports in between are absorbed, so the burst of
+/// the fresh evidence that lets an expired punch re-arm. Reports in between are absorbed, so the burst of
 /// reporters one lookup returns delivers a value at most once.
 class ValueDeliveries {
 public:

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The R635 secure room on the session worker (adapter pin r628/room-code-hardening). One adapter handle per
+// The secure room on the session worker (adapter pin r628/room-code-hardening). One adapter handle per
 // attempt, ticked only from this worker; the host's handle moves to the room's ENet thread after the hand-off for
 // the bounded final-reply repair. Logs and marks never carry a code, address, port, key or id.
 
@@ -25,7 +25,7 @@
 namespace Network::P2P {
 
 std::string_view RoomV3MarkName(std::uint32_t step) {
-    // The R636 step numbers (EDEN_ROOM_V3_MARK_*), frozen with the caller API.
+    // The adapter's step numbers (EDEN_ROOM_V3_MARK_*), frozen with the caller API.
     switch (step) {
     case 0:
         return "overflow";
@@ -51,7 +51,7 @@ std::string_view RoomV3MarkName(std::uint32_t step) {
         return "next_ready";
     case 11:
         return "refreshing";
-    // R640/R641 trace fields: first publication steps and which path admitted the Hello.
+    // Connect-timing trace fields: first publication steps and which path admitted the Hello.
     case 12:
         return "main_token";
     case 13:
@@ -74,7 +74,7 @@ std::string_view RoomV3MarkName(std::uint32_t step) {
         return "challenge_received";
     case 22:
         return "hello_retry_advanced";
-    // R645 cold work (23-28 unassigned): what became of a promoted Hello retry. Names only; an adapter without
+    // Later marks (23-28 unassigned): what became of a promoted Hello retry. Names only; an adapter without
     // these marks never emits them.
     case 29:
         return "hello_retry_sent";
@@ -202,7 +202,7 @@ void PutIpv4(std::uint8_t (&out)[4], std::uint32_t ip) {
     out[3] = static_cast<std::uint8_t>(ip);
 }
 
-/// The Eden room password (R636 exporter, the derivation SSC shares): 32 lowercase hex characters from the
+/// The Eden room password (the adapter's exporter, the derivation SSC shares): 32 lowercase hex characters from the
 /// confirmed session key. Eden passes it to Room::Create and RoomMember::Join itself; it is never shown or logged.
 bool RoomPassword(const eden_room_v3_handoff& handoff, std::string& out) {
     std::uint8_t hex[32]{};
@@ -237,7 +237,7 @@ Failure GuestEnd(const eden_room_v3_poll& polled, std::uint32_t contacts, bool o
     return Failure::CodeInvalidOrExpired;
 }
 
-/// The one adapter call that moves the socket (R644 ABI): the output starts at the sentinel, and the owner is armed
+/// The one adapter call that moves the socket: the output starts at the sentinel, and the owner is armed
 /// only on success, so a failed take changes neither. A success without a socket is treated as a failure.
 std::uint32_t TakeSocket(eden_room_v3_handle* handle, eden_room_v3_handoff& handoff, Network::AdoptedSocket& owner) {
     std::uintptr_t native = Network::AdoptedSocket::Invalid;
@@ -322,7 +322,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             options.trace("secure " + line);
         }
     };
-    // R645 (D): persistent routing state. Declared before the handle's guard, so its commit (the one file write)
+    // Persistent routing state. Declared before the handle's guard, so its commit (the one file write)
     // runs after the handle is stopped. Default off; the cold switch always wins (routing_cache.h).
     RoutingAttempt routing{options.routing_store, options.routing_adapter, options.routing_cold,
                            [&](const std::string& note) { strace(note); }};
@@ -383,7 +383,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     }
     progress.lan_broadcast = config.use_lan == 1 && !options.allow_loopback;
 
-    // R636: adapter marks count from the now_ms given to open; the product's acceptance came earlier. The offset
+    // Adapter marks count from the now_ms given to open; the product's acceptance came earlier. The offset
     // between the two is carried once, as the "open" mark, and added to every adapter mark.
     std::uint64_t open_offset = 0;
     eden_room_v3_handle* raw = nullptr;
@@ -395,7 +395,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             host ? nullptr : reinterpret_cast<const std::uint8_t(*)[8]>(digits.data());
         return eden_room_v3_open(&config, nullptr, 0, code_in, nullptr, UtcSeconds(), now, &raw);
     };
-    // R648: which port the room socket got, for the open trace line (the same classes SSC logs): "lan" = the
+    // Which port the room socket got, for the open trace line (the same classes SSC logs): "lan" = the
     // preferred LAN port, "set" = an explicitly configured port, "os" = an OS-chosen port.
     const char* port_class = port == 0 ? "os" : (options.local_port != 0 ? "set" : "lan");
     std::uint32_t rc = open_room(port);
@@ -414,11 +414,11 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     HandleGuard guard{raw};
     eden_room_v3_handle* const handle = raw;
     timeline->MarkAt("open", open_offset, "caller");
-    // R648: the port class as a product mark too (port_lan / port_set / port_os), because the open trace line
+    // The port class as a product mark too (port_lan / port_set / port_os), because the open trace line
     // below reaches only callers with a trace sink (the game-less tool), not the Qt or Android product log.
     timeline->MarkAt(std::string{"port_"} + port_class, open_offset, "caller");
 
-    // R636 step marks: the adapter's exact transition times (ms from open's now_ms), drained after open, after
+    // Step marks: the adapter's exact transition times (ms from open's now_ms), drained after open, after
     // every tick including the terminal one, and after take. An overflow mark means marks were dropped, so the
     // timing row is invalid; it is traced and passed on as the "overflow" step.
     RoomV3DhtEvidence evidence;
@@ -543,7 +543,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         std::this_thread::sleep_for(TickPeriod);
     }
 
-    // Hand-off (R644): take_socket stops DHT reads and gives us the adapter's bound socket itself; the room adopts
+    // Hand-off: take_socket stops DHT reads and gives us the adapter's bound socket itself; the room adopts
     // it into ENet, so the port is never closed and bound again. Until then `connection.socket` owns it and closes
     // it once on any failure. The handle keeps its marks and the replay state; stop never closes the socket.
     eden_room_v3_handoff handoff{};

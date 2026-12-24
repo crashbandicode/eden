@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// R645 (D) persistent routing state, the caller's half (see routing_cache.h). Opaque bytes only: nothing here
+// Persistent routing state, the caller's half (see routing_cache.h). Opaque bytes only: nothing here
 // parses, logs or names the contents or the file.
 
 #include <algorithm>
@@ -260,7 +260,7 @@ private:
 #endif
 
 #ifdef EDEN_P2P_ROUTING
-/// The shipped adapter's routing calls (R645). The input is borrowed for the call only; the output buffer is
+/// The shipped adapter's routing calls. The input is borrowed for the call only; the output buffer is
 /// caller-owned and does not overlap `out_len`.
 class ShippedAdapter final : public RoutingAdapter {
 public:
@@ -429,7 +429,7 @@ void RoutingAttempt::Begin(void* handle_, std::uint64_t utc_seconds) {
     auto bytes = store->Load(&status);
     read_failed = status == RoutingStorage::ReadResult::Error;
     if (status == RoutingStorage::ReadResult::Ok && bytes.empty()) {
-        // R664: distinguish rejected local input from absence without passing an oversized file.
+        // Distinguish rejected local input from absence without passing an oversized file.
         bytes.push_back(0);
         say("routing cache: rejected size");
     } else if (read_failed) {

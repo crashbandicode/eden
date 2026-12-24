@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// R645 (D) persistent routing state, the caller's half. The adapter owns the contact blob's format and validates it
+// Persistent routing state, the caller's half. The adapter owns the contact blob's format and validates it
 // (eden_room_v3_routing_start / eden_room_v3_routing_export); this file only moves opaque bytes: one private file,
 // read once before the first tick (at most 2 KiB), one export just before the adapter's ownership ends, and a
 // write by atomic replacement, at most once per 60 s and only when the bytes changed. The caller never parses the
@@ -184,11 +184,11 @@ private:
     std::vector<std::uint8_t> snapshot;
 };
 
-/// What an empty bootstrap DNS result means (R645): the attempt may end as "no route" only if DNS produced no seed,
+/// What an empty bootstrap DNS result means: the attempt may end as "no route" only if DNS produced no seed,
 /// no LAN path exists and the adapter reports no cache activity after this tick. With a usable imported contact
 /// queued, a matching cache request outstanding or a validated cache response, zero DNS answers alone never fail
 /// an attempt; the adapter's own deadline still ends it. `progress_flags` is the poll sampled after this tick.
-/// R662: positive evidence survives table churn and display transitions. Pending cache work alone
+/// Positive evidence survives table churn and display transitions. Pending cache work alone
 /// is transient and never sets this latch.
 struct RoomV3DhtEvidence {
     bool answered = false;
@@ -198,7 +198,7 @@ struct RoomV3DhtEvidence {
     }
 };
 
-/// R656: the DHT is not "unreachable" once it has demonstrably answered. The cache bit clears when the imported
+/// The DHT is not "unreachable" once it has demonstrably answered. The cache bit clears when the imported
 /// contacts have done their job, so a table that holds contacts (`table_contacts`, counted this tick) or prior
 /// evidence (`answered`, sticky for the attempt) also keeps the attempt alive until its own deadline.
 constexpr bool RoomV3EmptyDnsIsTerminal(bool resolver_done, int seeded, bool lan_enabled,

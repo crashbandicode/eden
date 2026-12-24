@@ -32,7 +32,7 @@ There is no relay, no server of ours, and no public listing. At most two peers.
 
 ## 2. Room code
 
-R675: a code is eight Crockford Base32 symbols from the alphabet
+A code is eight Crockford Base32 symbols from the alphabet
 `0123456789ABCDEFGHJKMNPQRSTVWXYZ` (40 bits). The grammar is implemented once, in the adapter
 (`eden_room_code_canonicalize`, `eden_room_code_display`, `eden_room_code_generate`); Eden calls it
 and keeps no copy.
@@ -74,7 +74,7 @@ t = 0 to 1; production never hits either clamp.
   time (inferred, not measured): ~0.05 s on a desktop core, ~0.3–0.6 s on the Switch's A57 cores.
 - **What it costs an attacker (inferred from public GPU Argon2id rates, order of magnitude only).**
   A current high-end GPU manages roughly 10³–10⁴ evaluations per second at this cost. The old
-  eight-digit space (10⁸ codes) therefore took about 3–30 GPU-hours; the R675 Base32 space
+  eight-digit space (10⁸ codes) therefore took about 3–30 GPU-hours; the current Base32 space
   (32⁸ ≈ 1.1×10¹² codes) is about 10⁴ times larger. The rest of this section was written for
   digits. Because the salt is fixed, that
   is a **one-time** cost: the resulting table (10⁸ × 4 ids) maps every room id back to its code for
@@ -351,15 +351,15 @@ answered nor adopted.
   Discovery continues until authentication, cancellation, transport failure or
   the absolute room deadline (section 7.3). Hints never reset that deadline.
 - On completion, record the peer endpoint (the source of the completing datagram), send the final
-  ACK, and hand off at once (**event hand-off**, the default since R576). The state is Connected.
+  ACK, and hand off at once (**event hand-off**, the default). The state is Connected.
   The room socket then carries a bounded responder that answers only a MAC-valid PROBE from the
   verified peer tuple carrying the verified peer nonce, with the precomputed ACK. It allows at
   most 20 replies and lives at most 10 s, it is retired when the second member is admitted, and
   its secret is wiped on expiry. A peer whose final ACK was lost therefore still completes through
   its next PROBE.
-- Recovery switch `EDEN_P2P_HANDOFF=linger` (the pre-R576 behaviour): **linger** instead. Keep
+- Recovery switch `EDEN_P2P_HANDOFF=linger` (the earlier default behaviour): **linger** instead. Keep
   answering PROBEs, so the peer can complete too, even if our ACKs are being lost. The linger ends
-  300 ms (1 s before R575) after the later of completion and the last authentic datagram from the
+  300 ms (formerly 1 s) after the later of completion and the last authentic datagram from the
   peer (a complete peer stops probing), and never more than 5 s after completion. Then the state is
   Connected.
 - Known limits of the event default:

@@ -1,0 +1,96 @@
+diff --git a/host.c b/host.c
+index 96b90a9..cb0c2b0 100644
+--- a/host.c
++++ b/host.c
+@@ -112,6 +112,7 @@ enet_host_create (const ENetAddress * address, size_t peerCount, size_t channelL
+     host -> intercept = NULL;
+     host -> receiveLimit = 0;
+     host -> receiveExhausted = 0;
++    host -> noReceive = 0;
+ 
+     enet_list_clear (& host -> dispatchQueue);
+ 
+diff --git a/include/enet/enet.h b/include/enet/enet.h
+index 572051e..53affa3 100644
+--- a/include/enet/enet.h
++++ b/include/enet/enet.h
+@@ -402,6 +402,7 @@ typedef struct _ENetHost
+    size_t               maximumWaitingData;          /**< the maximum aggregate amount of buffer space a peer may use waiting for packets to be delivered */
+    enet_uint32          receiveLimit;                /**< datagrams read per receive pass; 0 keeps the default of 256 */
+    int                  receiveExhausted;            /**< a limited pass made progress: yield before a second pass */
++   int                  noReceive;                   /**< another host reads this socket: never read or wait on it; feed datagrams with enet_host_inject */
+ } ENetHost;
+ 
+ /**
+@@ -572,6 +573,10 @@ ENET_API ENetPeer * enet_host_connect (ENetHost *, const ENetAddress *, size_t,
+ ENET_API int        enet_host_check_events (ENetHost *, ENetEvent *);
+ ENET_API int        enet_host_service (ENetHost *, ENetEvent *, enet_uint32);
+ ENET_API void       enet_host_flush (ENetHost *);
++/* Handles one datagram that another reader took from this host's socket, as if this host had read it from address.
++   Call only on the thread that services this host. Events are queued and returned by the next enet_host_service.
++   Returns 0, or -1 for an invalid argument or a protocol error. */
++ENET_API int        enet_host_inject (ENetHost *, const ENetAddress *, const void *, size_t);
+ ENET_API void       enet_host_broadcast (ENetHost *, enet_uint8, ENetPacket *);
+ ENET_API void       enet_host_compress (ENetHost *, const ENetCompressor *);
+ ENET_API int        enet_host_compress_with_range_coder (ENetHost * host);
+diff --git a/protocol.c b/protocol.c
+index a9ff7ae..dcf0a57 100644
+--- a/protocol.c
++++ b/protocol.c
+@@ -1236,6 +1236,9 @@ enet_protocol_receive_incoming_commands (ENetHost * host, ENetEvent * event)
+ 
+     host -> receiveExhausted = 0;
+ 
++    if (host -> noReceive)
++      return 0;
++
+     /* A short burst followed by WouldBlock must yield before another
+        pass can reset this worker turn's socket budget. */
+     for (packets = 0; packets < limit;
+@@ -1765,6 +1768,34 @@ enet_host_flush (ENetHost * host)
+     enet_protocol_send_outgoing_commands (host, NULL, 0);
+ }
+ 
++/** Handles one datagram another reader took from this host's socket, as if
++    this host had read it from address. Events are queued for the next
++    enet_host_service. Call only on the thread that services the host.
++
++    @returns 0 on success, -1 for an invalid argument or a protocol error
++    @ingroup host
++*/
++int
++enet_host_inject (ENetHost * host, const ENetAddress * address, const void * data, size_t length)
++{
++    if (host == NULL || address == NULL || data == NULL || length == 0 ||
++        length > sizeof (host -> packetData [0]))
++      return -1;
++
++    memcpy (host -> packetData [0], data, length);
++
++    host -> receivedAddress = * address;
++    host -> receivedData = host -> packetData [0];
++    host -> receivedDataLength = length;
++
++    host -> totalReceivedData += length;
++    host -> totalReceivedPackets ++;
++
++    host -> serviceTime = enet_time_get ();
++
++    return enet_protocol_handle_incoming_commands (host, NULL) < 0 ? -1 : 0;
++}
++
+ /** Checks for any queued events on the host and dispatches one if available.
+ 
+     @param host    host to check for events
+@@ -1906,6 +1937,11 @@ enet_host_service (ENetHost * host, ENetEvent * event, enet_uint32 timeout)
+        if (host -> receiveExhausted)
+          return 0;
+ 
++       /* Another host reads the socket: one pass, no wait on it. The owner
++          waits for its injected datagrams itself. */
++       if (host -> noReceive)
++         return 0;
++
+        if (ENET_TIME_GREATER_EQUAL (host -> serviceTime, timeout))
+          return 0;
+ 

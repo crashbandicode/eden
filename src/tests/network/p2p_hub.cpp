@@ -234,6 +234,10 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         auto m = weak.lock();
         return m && m->DeliverCodeRoomMessage(message);
     };
+    sink.control = [weak](std::span<const std::uint8_t> frame) {
+        auto m = weak.lock();
+        return m && m->SendCodeRoomControl(frame);
+    };
     pairs->Bind(std::move(sink));
     member->SetNextCodeRoomHooks(
         [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
@@ -408,6 +412,15 @@ TEST_CASE("Hub: two guests carry their room messages on their pair", "[network][
     // Each guest was introduced to the other (over loopback there is no direct candidate: the pair uses the hub).
     REQUIRE(WaitFor([&] { return engines[0]->Count().pairs == 1 && engines[1]->Count().pairs == 1; },
                     std::chrono::seconds(5)));
+    // M3 enrolment: each guest registered one voting key on its own control; the unarmed room waited for none.
+    if (HandOverAvailable()) {
+        REQUIRE(WaitFor([&] { return hub->VoterKeys() == Guests; }, std::chrono::seconds(5)));
+        CHECK(engines[0]->VoterKeySent());
+        CHECK(engines[1]->VoterKeySent());
+        CHECK(hub->Admission() == HubAdmission::Open);
+    } else {
+        CHECK(hub->VoterKeys() == 0);
+    }
 
     std::mutex mutex;
     std::vector<Network::ProxyPacket> received;
@@ -455,6 +468,8 @@ TEST_CASE("Hub: two guests carry their room messages on their pair", "[network][
     guests[0]->Leave();
     REQUIRE(WaitFor([&] { return engines[1]->Count().pairs == 0; }, std::chrono::seconds(10)));
     CHECK(Admitted(*guests[1]));
+    // The departed seat's key goes with it.
+    REQUIRE(WaitFor([&] { return hub->VoterKeys() == (HandOverAvailable() ? 1u : 0u); }, std::chrono::seconds(5)));
 
     guests[1]->Unbind(handle);
     for (auto& guest : guests) {

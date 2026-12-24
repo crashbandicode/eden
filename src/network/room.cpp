@@ -318,6 +318,7 @@ public:
 
     /// Code rooms: a member's pair frame for another member, forwarded under the sender's own member ID.
     void HandleCodeRoomRelay(const ENetEvent* event);
+    void HandleCodeRoomControl(const ENetEvent* event);
     /// The live code connection holding this seat, if its member is in the room.
     const CodeConnection* SeatConnection(u64 seat) const;
 
@@ -388,6 +389,9 @@ void Room::RoomImpl::StartLoop() {
                         break;
                     case IdCodeRoomRelay:
                         HandleCodeRoomRelay(&event);
+                        break;
+                    case IdCodeRoomControl:
+                        HandleCodeRoomControl(&event);
                         break;
                     case IdLdnPacket:
                         HandleLdnPacket(&event);
@@ -1283,6 +1287,17 @@ void Room::RoomImpl::HandleCodeRoomRelay(const ENetEvent* event) {
     ENetPeer* peer = destination->peer;
     code_gate->RelayFailed(seat);
     enet_peer_disconnect(peer, 0);
+}
+
+void Room::RoomImpl::HandleCodeRoomControl(const ENetEvent* event) {
+    const auto size = event->packet->dataLength;
+    const auto* code = code_gate ? FindCodeConnection(event->peer) : nullptr;
+    // Only a committed member's frame on its own live seat, channel 0; the creator has no seat control.
+    if (code == nullptr || code->seat == 0 || event->channelID != 0 || size <= 1 || size > 1 + CodeRoomRelayMax ||
+        SeatConnection(code->seat) != code) {
+        return;
+    }
+    code_gate->ControlFrom(code->seat, std::span<const u8>{event->packet->data + 1, size - 1});
 }
 
 void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {

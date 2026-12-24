@@ -438,6 +438,10 @@ struct CodeRoomHub::Impl {
         eden_room_m2_control* control = nullptr;
         eden_room_m2_member_info info{};
         bool mapped = false;
+#ifdef EDEN_P2P_ROOM_M3
+        /// The member's voting key as it registered it on this control (first one only; kept for a hand-over).
+        std::optional<eden_room_m3_voter_info> voter;
+#endif
     };
     std::map<std::uint64_t, MemberControl> controls;
     /// The creator's stable member ID for this room's rosters (random, nonzero).
@@ -851,6 +855,11 @@ void CodeRoomHub::Release(std::uint64_t seat) {
     // The adapter has committed the release: the remaining guests get the new roster, which revokes their pairs
     // with the departed member. Pairs between the others stay.
     if (const auto it = impl->controls.find(seat); it != impl->controls.end()) {
+#ifdef EDEN_P2P_ROOM_M3
+        if (it->second.voter) {
+            voter_keys.fetch_sub(1);
+        }
+#endif
         eden_room_m2_control_stop(it->second.control);
         impl->controls.erase(it);
     }
@@ -896,6 +905,31 @@ std::optional<std::uint64_t> CodeRoomHub::RelayTarget(std::uint64_t from_seat, s
     (void)from;
 #endif
     return std::nullopt;
+}
+
+void CodeRoomHub::ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) {
+#ifdef EDEN_P2P_ROOM_M3
+    constexpr std::uint8_t VoterKeyKind = 5;
+    const auto it = impl->controls.find(seat);
+    if (it == impl->controls.end() || frame.size() != EDEN_ROOM_M3_VOTER_KEY_LEN || frame[5] != VoterKeyKind) {
+        return; // only a live member's own key, by size and kind; other member frames come with the hand-over
+    }
+    if (it->second.voter) {
+        impl->Trace("voting key refused: this seat has one");
+        return;
+    }
+    eden_room_m3_voter_info info{};
+    if (eden_room_m3_open_voter_key(it->second.control, frame.data(), &info) != EDEN_DHT_OK ||
+        !std::equal(std::begin(info.member), std::end(info.member), std::begin(it->second.info.member))) {
+        impl->Trace("voting key refused");
+        return;
+    }
+    it->second.voter = info;
+    voter_keys.fetch_add(1);
+#else
+    (void)seat;
+    (void)frame;
+#endif
 }
 
 void CodeRoomHub::RelayFailed(std::uint64_t seat) {

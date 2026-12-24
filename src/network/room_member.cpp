@@ -161,7 +161,9 @@ public:
      * Sends data to the room. It will be send on channel 0 with flag RELIABLE
      * @param packet The data to send
      */
-    bool Send(Packet&& packet, bool relay = false);
+    /// relay: only while a connected code-room member. optional: refused (without ending the visit) once the queue
+    /// is half full.
+    bool Send(Packet&& packet, bool relay = false, bool optional = false);
     // Six guest pairs may each replay eight retained frames plus control in one pass.
     static constexpr std::size_t CodeQueueLimit = 128;
     std::atomic<bool> outbound_failed{false};
@@ -395,10 +397,13 @@ void RoomMember::RoomMemberImpl::StartLoop() {
     });
 }
 
-bool RoomMember::RoomMemberImpl::Send(Packet&& packet, bool relay) {
+bool RoomMember::RoomMemberImpl::Send(Packet&& packet, bool relay, bool optional) {
     std::lock_guard lock(send_list_mutex);
     if (outbound_failed.load() || (relay && (!code_room_member.load() || !IsConnected()))) {
         return false;
+    }
+    if (optional && send_list.size() >= CodeQueueLimit / 2) {
+        return false; // the caller keeps it and offers it again; never at the cost of the mandatory traffic
     }
     if (code_room_member.load() && send_list.size() >= CodeQueueLimit) {
         outbound_failed.store(true);
@@ -1021,6 +1026,16 @@ bool RoomMember::SendCodeRoomRelay(std::span<const u8, 16> member, std::span<con
     packet.Append(member.data(), member.size());
     packet.Append(frame.data(), frame.size());
     return room_member_impl->Send(std::move(packet), true);
+}
+
+bool RoomMember::SendCodeRoomControl(std::span<const u8> frame) {
+    if (frame.empty() || frame.size() > CodeRoomRelayMax || !room_member_impl->code_room_member.load()) {
+        return false;
+    }
+    Packet packet;
+    packet.Write(static_cast<u8>(IdCodeRoomControl));
+    packet.Append(frame.data(), frame.size());
+    return room_member_impl->Send(std::move(packet), true, true);
 }
 
 void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,

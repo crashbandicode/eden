@@ -133,6 +133,13 @@ public:
     std::optional<std::uint64_t> RelayTarget(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
                                              std::array<std::uint8_t, 16>& from) override;
     void RelayFailed(std::uint64_t seat) override;
+    // M3 (room service thread): a member's own control frame; the hub records its voting key (enrolment only:
+    // an ordinary room seals no cohort, takes no lease and waits for no vote).
+    void ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) override;
+    /// Any thread: live seats whose voting key the hub has recorded.
+    std::size_t VoterKeys() const {
+        return voter_keys.load();
+    }
 
 private:
     struct Impl;
@@ -149,6 +156,7 @@ private:
     std::atomic<bool> reopen_requested{false};
     /// The creator's exact loopback tuple once bound (1 << 48 | ip << 16 | port), 0 before (room service thread).
     std::atomic<std::uint64_t> creator_tuple{0};
+    std::atomic<std::size_t> voter_keys{0};
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.
     HubSeats seats;       ///< Guarded by snapshot_mutex.

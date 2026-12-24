@@ -187,6 +187,14 @@ public:
         }
         return std::nullopt;
     }
+    void ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) override {
+        std::lock_guard lock{mutex};
+        controls_from.emplace_back(seat, std::vector<std::uint8_t>(frame.begin(), frame.end()));
+    }
+    std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> ControlsFrom() {
+        std::lock_guard lock{mutex};
+        return controls_from;
+    }
     void Joined(std::uint64_t seat) override {
         Network::CodeRoomLink* current;
         {
@@ -237,6 +245,7 @@ private:
     int link_changes = 0;
     int release_maps = 0;
     int relay_requests = 0;
+    std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> controls_from;
     bool control_on_join = false;
     std::vector<bool> control_sent;
     std::vector<bool> seat_known;
@@ -541,6 +550,43 @@ TEST_CASE("Code room relays a pair frame under the sender's own member ID", "[ne
     CHECK(frames[0].body == Concat(MemberId(seats[1]), marker));
     CHECK(inboxes[1].Frames().empty());
     CHECK(f.gate->RelayRequests() == 3); // the empty and oversized frames never left the sender
+}
+
+TEST_CASE("Code room hands a member's own control frame to the gate under its seat", "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    std::array<std::uint64_t, 2> seats{};
+    for (std::size_t i = 0; i < 2; ++i) {
+        seats[i] = f.gate->Grant(f.GuestPort(i));
+        f.JoinGuest(i, "Eden", ProverFor(seats[i]));
+    }
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[0]) && Admitted(f.guests[1]); }, std::chrono::seconds(5)));
+
+    // Not queued: the creator holds no seat control, and an empty or oversized frame never leaves a member.
+    const std::array<std::uint8_t, 3> key{5, 6, 7};
+    CHECK_FALSE(f.creator.SendCodeRoomControl(key));
+    CHECK_FALSE(f.guests[0].SendCodeRoomControl({}));
+    CHECK_FALSE(f.guests[0].SendCodeRoomControl(std::vector<std::uint8_t>(Network::CodeRoomRelayMax + 1, 1)));
+    // Each member's frame reaches the gate once, under that member's own seat.
+    CHECK(f.guests[1].SendCodeRoomControl(key));
+    CHECK(f.guests[0].SendCodeRoomControl(key));
+    REQUIRE(WaitFor([&] { return f.gate->ControlsFrom().size() == 2; }, std::chrono::seconds(5)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto got = f.gate->ControlsFrom();
+    REQUIRE(got.size() == 2);
+    // Two members' connections carry no order between them: one frame under each seat.
+    std::sort(got.begin(), got.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    auto expected = seats;
+    std::sort(expected.begin(), expected.end());
+    CHECK(got[0].first == expected[0]);
+    CHECK(got[1].first == expected[1]);
+    for (const auto& entry : got) {
+        CHECK(entry.second == std::vector<std::uint8_t>(key.begin(), key.end()));
+    }
 }
 
 TEST_CASE("Code room sends a member's control frames after its JoinSuccess", "[network][room][p2p]") {

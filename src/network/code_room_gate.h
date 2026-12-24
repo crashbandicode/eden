@@ -114,6 +114,12 @@ public:
     virtual void RelayFailed(std::uint64_t seat) {
         (void)seat;
     }
+    /// A committed member's own `0x1a` frame (without the type byte) on its seat's channel, e.g. its voting key.
+    /// The hub opens it with that seat's control; framing alone grants nothing.
+    virtual void ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) {
+        (void)seat;
+        (void)frame;
+    }
 };
 
 /**

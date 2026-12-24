@@ -43,6 +43,8 @@ public:
             datagram;
         /// A room message that arrived over a pair, delivered as if the room had sent it.
         std::function<bool(std::span<const std::uint8_t> message)> deliver;
+        /// `0x1a || frame` from this member to the hub (its voting key); false when not queued (offered again).
+        std::function<bool(std::span<const std::uint8_t> frame)> control;
     };
     struct Counters {
         std::uint32_t pairs = 0;     ///< Introduced pairs alive now.
@@ -67,7 +69,14 @@ public:
     /// the engine's timers on the idle hook.
     virtual Network::RawIntercept MakeIntercept(const Endpoint& room) = 0;
     virtual Counters Count() const = 0;
+    /// True once this member's voting key is queued for the hub (planned hand-over builds only).
+    virtual bool VoterKeySent() const {
+        return false;
+    }
 };
+
+/// True when this build links the planned hand-over calls (an adapter with eden_room_m3).
+bool HandOverAvailable();
 
 /// Installs a guest's pairs on its room member before the Join (Member: Network::RoomMember). The member keeps the
 /// engine alive through its hooks; the engine holds the member weakly. Leave clears the hooks.
@@ -92,6 +101,10 @@ void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::share
     sink.deliver = [weak](std::span<const std::uint8_t> message) {
         auto m = weak.lock();
         return m && m->DeliverCodeRoomMessage(message);
+    };
+    sink.control = [weak](std::span<const std::uint8_t> frame) {
+        auto m = weak.lock();
+        return m && m->SendCodeRoomControl(frame);
     };
     pairs->Bind(std::move(sink));
     member->SetNextCodeRoomHooks(

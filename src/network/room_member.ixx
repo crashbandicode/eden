@@ -180,6 +180,10 @@ public:
     /// Code rooms: `0x1b || member || frame` to the room, which forwards it to that member. Any thread. False when
     /// it was not queued. Overflow terminates the connection so later frames cannot overtake a lost head.
     bool SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame);
+    /// Code rooms: this member's own `0x1a || frame` to the room's hub (e.g. its voting key). Any thread. False when
+    /// not queued, including when the outgoing queue is busy; that refusal never ends the visit, so the caller keeps
+    /// the frame and offers it again.
+    bool SendCodeRoomControl(std::span<const u8> frame);
     /// Code rooms: a raw datagram from the room connection's own socket (pair probes and data). Queued and sent
     /// by the network thread on its next pass. Any thread. ip is in network order as written.
     /// failed, if set, runs on queue overflow or on a hard socket send error. It must be thread-safe.

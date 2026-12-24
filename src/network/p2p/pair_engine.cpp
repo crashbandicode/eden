@@ -9,6 +9,9 @@ namespace Network::P2P {
 bool PairsAvailable() {
     return false;
 }
+bool HandOverAvailable() {
+    return false;
+}
 } // namespace Network::P2P
 
 #else
@@ -29,6 +32,14 @@ namespace Network::P2P {
 
 bool PairsAvailable() {
     return true;
+}
+
+bool HandOverAvailable() {
+#ifdef EDEN_P2P_ROOM_M3
+    return true;
+#else
+    return false;
+#endif
 }
 
 namespace {
@@ -77,9 +88,19 @@ public:
             eden_room_m2_pair_stop(pair.handle);
         }
         pairs.clear();
+#ifdef EDEN_P2P_ROOM_M3
+        if (voter != nullptr) {
+            eden_room_m3_voter_stop(voter);
+        }
+#endif
         if (control != nullptr) {
             eden_room_m2_control_stop(control);
         }
+    }
+
+    bool VoterKeySent() const override {
+        std::lock_guard lock{mutex};
+        return voter_key_sent;
     }
 
     void Bind(Sink sink_) override {
@@ -220,6 +241,7 @@ private:
                 return;
             }
             std::copy(std::begin(grant.member), std::end(grant.member), self_id.begin());
+            OpenVoter();
         }
         switch (frame[5]) {
         case RosterKind:
@@ -245,6 +267,41 @@ private:
             break;
         default:
             break;
+        }
+    }
+
+    // --- voting key (planned hand-over) ----------------------------------------------------------------------------
+
+    /// Enrolment in an unarmed room: one ephemeral voting key per visit, sealed once on this member's control and
+    /// offered to the hub until its queue takes it. Nothing waits on it and a refusal never ends the visit.
+    void OpenVoter() {
+#ifdef EDEN_P2P_ROOM_M3
+        eden_room_m3_voter_info info{};
+        if (eden_room_m3_voter_open(grant.room, grant.member, &RoomAbi::OsEntropy, nullptr, &voter, &info) !=
+                EDEN_DHT_OK ||
+            voter == nullptr) {
+            voter = nullptr;
+            Trace("voter not opened; this member cannot take part in a hand-over");
+            return;
+        }
+        crypto_wipe(&info, sizeof(info));
+        std::array<std::uint8_t, EDEN_ROOM_M3_VOTER_KEY_LEN> frame{};
+        if (eden_room_m3_seal_voter_key(control, voter, frame.data()) != EDEN_DHT_OK) {
+            Trace("voting key not sealed");
+            return;
+        }
+        voter_key = frame;
+        OfferVoterKey();
+#endif
+    }
+
+    void OfferVoterKey() {
+        if (!voter_key || !sink.control) {
+            return;
+        }
+        if (sink.control(std::span<const std::uint8_t>{voter_key->data(), voter_key->size()})) {
+            voter_key.reset();
+            voter_key_sent = true;
         }
     }
 
@@ -549,6 +606,7 @@ private:
     }
 
     void Tick(std::uint64_t now) {
+        OfferVoterKey();
         for (auto& [id, pair] : pairs) {
             if (!pair.route && !pair.ended && now >= pair.next_probe_ms) {
                 pair.next_probe_ms = now + ProbeEveryMs;
@@ -602,6 +660,11 @@ private:
     eden_room_m2_control* control = nullptr;
     eden_room_m2_member_info grant{};
     bool failed = false;
+#ifdef EDEN_P2P_ROOM_M3
+    eden_room_m3_voter* voter = nullptr;
+#endif
+    std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.
+    bool voter_key_sent = false;
     MemberId self_id{};
     eden_room_m2_roster_info roster{};
     std::size_t roster_count = 0;

@@ -438,6 +438,7 @@ std::optional<CodeRoomProof> ParseCodeRoomProof(std::string_view text) {
 } // namespace
 
 void Room::RoomImpl::OpenCodeConnection(ENetPeer* peer) {
+    CloseCodeConnection(peer); // a reused slot: whatever an earlier connection on it left behind is gone
     if (!code_gate->RouteAllowed(TupleOf(peer->address))) {
         // Without a seat only the creator's loopback tuple may stay; it joins with the in-process password.
         if (!IsLoopbackCreator(peer->address)) {
@@ -466,15 +467,19 @@ void Room::RoomImpl::OpenCodeConnection(ENetPeer* peer) {
 }
 
 void Room::RoomImpl::CloseCodeConnection(ENetPeer* peer) {
-    auto it = std::find_if(code_connections.begin(), code_connections.end(), [peer](const auto& c) {
-        return c.peer == peer && c.connect_id == peer->connectID;
+    // By slot, not by connect ID: ENet resets the peer (connectID 0) before it returns the DISCONNECT event, and
+    // a slot has at most one live connection, so every entry on it belongs to a connection that is ending or gone.
+    std::vector<u64> seats;
+    std::erase_if(code_connections, [&](const CodeConnection& c) {
+        if (c.peer != peer) {
+            return false;
+        }
+        if (c.seat != 0) {
+            seats.push_back(c.seat);
+        }
+        return true;
     });
-    if (it == code_connections.end()) {
-        return;
-    }
-    const u64 seat = it->seat;
-    code_connections.erase(it);
-    if (seat != 0) {
+    for (const u64 seat : seats) {
         code_gate->Release(seat);
     }
 }

@@ -215,6 +215,17 @@ Network::IPv4Address Host(unsigned host) {
     return {192, 168, 1, static_cast<std::uint8_t>(host)};
 }
 
+// Element-wise: the Windows (clang, MSVC STL) module build finds no operator== for std::array/std::optional of
+// Network::IPv4Address in this test unit.
+bool IsHost(const Network::IPv4Address& addr, unsigned host) {
+    const auto want = Host(host);
+    return std::equal(addr.begin(), addr.end(), want.begin(), want.end());
+}
+
+bool IsHost(const std::optional<Network::IPv4Address>& addr, unsigned host) {
+    return addr.has_value() && IsHost(*addr, host);
+}
+
 } // namespace
 
 TEST_CASE("Reusing a room starts the address cursor in the new pool", "[network][room]") {
@@ -225,7 +236,7 @@ TEST_CASE("Reusing a room starts the address cursor in the new pool", "[network]
         REQUIRE(port.has_value());
         member->Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, Password);
         REQUIRE(WaitFor([&] { return Admitted(*member); }, std::chrono::seconds(5)));
-        const bool first = member->GetFakeIpAddress() == Host(1);
+        const bool first = IsHost(member->GetFakeIpAddress(), 1);
         CHECK(first);
         member->Leave();
         f.room.Destroy();
@@ -246,26 +257,26 @@ TEST_CASE("Room address pool hands out round-robin in the room's /24", "[network
     auto cursor = Host(0);
     for (unsigned host = 1; host <= 5; ++host) {
         const auto next = NextPoolAddress(cursor, taken);
-        REQUIRE(next == Host(host));
+        REQUIRE(IsHost(next, host));
         taken_hosts.insert(host);
         cursor = *next;
     }
     taken_hosts.erase(2);
-    CHECK(NextPoolAddress(cursor, taken) == Host(6));
+    CHECK(IsHost(NextPoolAddress(cursor, taken), 6));
     // It wraps within the /24 (host 254, then 1) and skips what is taken; a restored room continues after the
     // successor's own address.
     taken_hosts = {1};
-    CHECK(NextPoolAddress(Host(254), taken) == Host(2));
-    CHECK(NextPoolAddress(Host(253), taken) == Host(254));
+    CHECK(IsHost(NextPoolAddress(Host(254), taken), 2));
+    CHECK(IsHost(NextPoolAddress(Host(253), taken), 254));
     taken_hosts = {41, 42};
-    CHECK(NextPoolAddress(Host(40), taken) == Host(43));
+    CHECK(IsHost(NextPoolAddress(Host(40), taken), 43));
     // Every host taken: no address (the room then falls back to its other ranges).
     for (unsigned host = 1; host <= 254; ++host) {
         taken_hosts.insert(host);
     }
     CHECK_FALSE(NextPoolAddress(Host(7), taken).has_value());
     taken_hosts.erase(7);
-    CHECK(NextPoolAddress(Host(7), taken) == Host(7)); // the only free one, after a full cycle
+    CHECK(IsHost(NextPoolAddress(Host(7), taken), 7)); // the only free one, after a full cycle
 }
 
 TEST_CASE("Room address pool survives many hand-overs and turnover at capacity", "[network][room]") {

@@ -124,6 +124,7 @@ std::string g_hand_over_text;
 std::optional<std::chrono::steady_clock::time_point> g_hand_over_until;
 /// A creator's hand-over runs on a helper thread (the control or a leave); the control is offered once.
 std::atomic<bool> g_handing_over{false};
+std::atomic<bool> g_room_closing{false};
 
 void HandOverLogLine(const std::string& line) {
     LOG_INFO(Network, "{}", line);
@@ -429,16 +430,19 @@ namespace AndroidP2P {
 /// it over yet, hands it over first (Ruling 704) and then calls `close` (leave and destroy, as before) on a helper
 /// thread; true when it took over the leave.
 bool HandOverOnLeave(std::function<void()> close) {
+    if (g_room_closing.load()) {
+        return true;
+    }
     const auto hub = P2P::ActiveHub();
     auto member = Network::GetRoomMember().lock();
-    if (!hub || !member || member->GetMemberCount() < 2) {
+    auto room = Network::GetRoom().lock();
+    if (!member || !room || (!hub && !member->IsCodeRoomMember() && !member->CodeSwapRunning())) {
         return false;
     }
-    const auto stage = hub->HandOver();
-    const bool startable = stage == P2P::HubHandOver::None || stage == P2P::HubHandOver::Refused;
-    if (!startable && !g_handing_over.load()) {
-        return false; // handed over, failed, or nothing left to wait for: leave as before
+    if (g_room_closing.exchange(true)) {
+        return true;
     }
+    const bool startable = hub && hub->CanHandOver() && member->GetMemberCount() >= 2;
     ++g_closing; // a new room waits until this one is closed
     try {
         std::thread([hub, member, startable, finish = std::move(close)] {
@@ -447,7 +451,7 @@ bool HandOverOnLeave(std::function<void()> close) {
                 g_handing_over.store(false);
             } else {
                 // The control's hand-over is under way: the leave waits for it, at most the window.
-                const auto until = std::chrono::steady_clock::now() + P2P::HandOverWindow + std::chrono::seconds(1);
+                const auto until = std::chrono::steady_clock::now() + P2P::HandOverWindow;
                 while (g_handing_over.load() && std::chrono::steady_clock::now() < until) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
@@ -455,9 +459,11 @@ bool HandOverOnLeave(std::function<void()> close) {
             finish();
             ClearHandOverText();
             --g_closing;
+            g_room_closing.store(false);
         }).detach();
     } catch (const std::system_error&) {
         --g_closing;
+        g_room_closing.store(false);
         return false;
     }
     return true;
@@ -472,7 +478,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
     const auto hub = P2P::ActiveHub();
     auto member = Network::GetRoomMember().lock();
-    if (!hub || !member || g_handing_over.exchange(true)) {
+    if (!hub || !member || g_room_closing.load() || !hub->CanHandOver() || g_handing_over.exchange(true)) {
         return JNI_FALSE;
     }
     try {
@@ -491,11 +497,10 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
 JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PHandOverOffered(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
     const auto hub = P2P::ActiveHub();
-    if (!hub || g_handing_over.load() || hub->Seats().members < 2) {
+    if (!hub || g_room_closing.load() || g_handing_over.load() || hub->Seats().members < 2) {
         return JNI_FALSE;
     }
-    const auto stage = hub->HandOver();
-    return (stage == P2P::HubHandOver::None || stage == P2P::HubHandOver::Refused) ? JNI_TRUE : JNI_FALSE;
+    return hub->CanHandOver() ? JNI_TRUE : JNI_FALSE;
 }
 
 /// The hand-over's line (SSC's wording), in place of the room-code line while it applies; "" when none.

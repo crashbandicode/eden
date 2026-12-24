@@ -59,6 +59,7 @@ std::string DottedIp(std::uint32_t ip) {
 QString g_hand_over_text;
 /// A creator's hand-over runs on a helper thread (the control or a close); the control is offered once.
 std::atomic<bool> g_handing_over{false};
+std::atomic<bool> g_room_closing{false};
 
 void HandOverLogLine(const std::string& line) {
     LOG_INFO(Network, "{}", line);
@@ -284,9 +285,8 @@ void P2PRoomWindow::UpdateCodeDisplay() {
     if (hub) {
         // The host's line, as SSC words it: waiting for players, then players in the room out of the capacity.
         const auto seats = hub->Seats();
-        const auto stage = hub->HandOver();
         hand_over_button->setVisible(seats.members >= 2 && !g_handing_over.load() &&
-                                     (stage == P2P::HubHandOver::None || stage == P2P::HubHandOver::Refused));
+                                     hub->CanHandOver());
         if (!g_hand_over_text.isEmpty()) {
             status->setText(g_hand_over_text); // the hand-over's line replaces the code line while it applies
         } else if (hub->Admission() == P2P::HubAdmission::Ended) {
@@ -396,7 +396,7 @@ bool P2PRoomWindow::StillClosing() {
 void P2PRoomWindow::StartHandOver() {
     const auto hub = P2P::ActiveHub();
     auto member = Network::GetRoomMember().lock();
-    if (!hub || !member || g_handing_over.exchange(true)) {
+    if (!hub || !member || g_room_closing.load() || !hub->CanHandOver() || g_handing_over.exchange(true)) {
         return;
     }
     hand_over_button->setVisible(false);
@@ -413,17 +413,19 @@ void P2PRoomWindow::StartHandOver() {
 }
 
 bool P2PRoomWindow::HandOverOnClose(QWidget* state) {
+    if (g_room_closing.load()) {
+        return true;
+    }
     const auto hub = P2P::ActiveHub();
     auto member = Network::GetRoomMember().lock();
     auto room = Network::GetRoom().lock();
-    if (!hub || !member || !room || member->GetMemberCount() < 2) {
+    if (!member || !room || (!hub && !member->IsCodeRoomMember() && !member->CodeSwapRunning())) {
         return false;
     }
-    const auto stage = hub->HandOver();
-    const bool startable = stage == P2P::HubHandOver::None || stage == P2P::HubHandOver::Refused;
-    if (!startable && !g_handing_over.load()) {
-        return false; // handed over, failed, or nothing left to wait for: close as before
+    if (g_room_closing.exchange(true)) {
+        return true;
     }
+    const bool startable = hub && hub->CanHandOver() && member->GetMemberCount() >= 2;
     ++g_closing; // a new room waits until this one is closed
     QPointer<QWidget> owner{state};
     try {
@@ -434,20 +436,21 @@ bool P2PRoomWindow::HandOverOnClose(QWidget* state) {
                 g_handing_over.store(false);
             } else {
                 // The control's hand-over is under way: the close waits for it, at most the window.
-                const auto until = std::chrono::steady_clock::now() + P2P::HandOverWindow + std::chrono::seconds(1);
+                const auto until = std::chrono::steady_clock::now() + P2P::HandOverWindow;
                 while (g_handing_over.load() && std::chrono::steady_clock::now() < until) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
             }
+            member->Leave();
+            if (room->GetState() == Network::Room::State::Open) {
+                room->Destroy();
+            }
             QMetaObject::invokeMethod(
                 QCoreApplication::instance(),
-                [member, room, owner] {
-                    member->Leave();
-                    if (room->GetState() == Network::Room::State::Open) {
-                        room->Destroy();
-                    }
+                [owner] {
                     g_hand_over_text.clear();
                     --g_closing;
+                    g_room_closing.store(false);
                     LOG_DEBUG(Frontend, "Closed the room by code after its hand-over");
                     if (auto* multiplayer = qobject_cast<MultiplayerState*>(owner.data())) {
                         multiplayer->UpdateNotificationStatus();
@@ -457,6 +460,7 @@ bool P2PRoomWindow::HandOverOnClose(QWidget* state) {
         }).detach();
     } catch (const std::system_error&) {
         --g_closing;
+        g_room_closing.store(false);
         return false;
     }
     return true;

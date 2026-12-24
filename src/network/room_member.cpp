@@ -109,6 +109,7 @@ public:
     std::atomic<const void*> code_visit{nullptr};
     // Swap re-enters Join, which may itself retire the previous visit. Never taken by the ENet thread.
     std::recursive_mutex lifecycle;
+    std::atomic<bool> swapping{false};
     std::shared_ptr<const CodeRoomMessageHandler> code_room_handler;
     std::shared_ptr<const CodeRoomPairRouter> code_room_router;
     struct RawDatagram {
@@ -1102,13 +1103,25 @@ void RoomMember::SendProxyPacket(const ProxyPacket& proxy_packet) {
     room_member_impl->Send(std::move(packet));
 }
 
+bool RoomMember::CodeSwapRunning() const {
+    return room_member_impl->swapping.load();
+}
+
 bool RoomMember::OwnsCodeVisit(const void* visit) const {
     return visit && room_member_impl->code_visit.load() == visit;
 }
 
 bool RoomMember::SwapCodeVisit(const void* visit, const std::function<bool()>& swap) {
     std::lock_guard lifecycle_lock(room_member_impl->lifecycle);
-    return OwnsCodeVisit(visit) && IsConnected() && swap();
+    if (!OwnsCodeVisit(visit) || !IsConnected()) {
+        return false;
+    }
+    struct Clear {
+        std::atomic<bool>& flag;
+        ~Clear() { flag.store(false); }
+    } clear{room_member_impl->swapping};
+    room_member_impl->swapping.store(true);
+    return swap();
 }
 
 void RoomMember::SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router, const void* visit) {

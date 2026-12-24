@@ -194,6 +194,7 @@ public:
     void SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router,
                               const void* visit = nullptr);
     /// A watcher holds the pair engine alive. Only the visit that installed it may move the socket.
+    bool CodeSwapRunning() const;
     bool OwnsCodeVisit(const void* visit) const;
     bool SwapCodeVisit(const void* visit, const std::function<bool()>& swap);
     /// Code rooms: `0x1b || member || frame` to the room, which forwards it to that member. Any thread. False when

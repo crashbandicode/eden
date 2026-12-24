@@ -117,7 +117,10 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions&, std::sh
 std::vector<std::vector<std::uint8_t>> CodeRoomHub::Greeting(const Network::CodeRoomTuple&) {
     return {};
 }
-void CodeRoomHub::ControlBefore(const Network::CodeRoomTuple&, std::span<const std::uint8_t>) {}
+std::optional<std::array<std::uint8_t, 4>> CodeRoomHub::RestoredCreatorAddress() const {
+    return std::nullopt;
+}
+void CodeRoomHub::ControlBefore(const Network::CodeRoomTuple&, const Network::CodeRoomChallenge&, std::span<const std::uint8_t>) {}
 bool CodeRoomHub::AddressReserved(const std::array<std::uint8_t, 4>&, const Network::CodeRoomTuple&) {
     return false;
 }
@@ -1080,6 +1083,7 @@ struct CodeRoomHub::Impl {
         std::array<std::uint8_t, 4> address{};
         Endpoint peer;
         std::optional<eden_room_m3_voter_info> voter;
+        std::optional<Network::CodeRoomChallenge> key_connection;
         bool reported = false;
     };
     bool restored = false;
@@ -1122,16 +1126,17 @@ struct CodeRoomHub::Impl {
         return {};
     }
 
-    void OnReturningControl(ReturningMember& member, std::span<const std::uint8_t> frame) {
+    void OnReturningControl(ReturningMember& member, const Network::CodeRoomChallenge& challenge, std::span<const std::uint8_t> frame) {
         if (frame.size() == EDEN_ROOM_M3_VOTER_KEY_LEN && frame[5] == VoterKeyKind) {
             eden_room_m3_voter_info info{};
             if (!member.voter && eden_room_m3_open_voter_key(member.control, frame.data(), &info) == EDEN_DHT_OK &&
                 std::equal(std::begin(info.member), std::end(info.member), std::begin(member.info.member))) {
                 member.voter = info;
+                member.key_connection = challenge;
             }
             return;
         }
-        if (frame[5] != AuthorityKind || member.reported) {
+        if (frame[5] != AuthorityKind || member.reported || member.key_connection != challenge) {
             return;
         }
         std::uint8_t plain[EDEN_ROOM_M3_AUTHORITY_MAX];
@@ -1397,7 +1402,7 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoin(const Network::CodeRoomTupl
     // that seat's own control (the room's proof field carries nothing it needs), and it keeps its address.
     if (const auto [seat, back] = impl->ReturningAt(peer); back != nullptr) {
         const auto address = Impl::JoinAddress(join_fields);
-        if (!back->reported || !address || *address != back->address) {
+        if (!back->reported || back->key_connection != challenge || !address || *address != back->address) {
             impl->Trace(back->reported ? "returning join refused: not its address"
                                        : "returning join refused: no report");
             return std::nullopt;
@@ -1602,17 +1607,27 @@ std::vector<std::vector<std::uint8_t>> CodeRoomHub::Greeting(const Network::Code
     return {};
 }
 
-void CodeRoomHub::ControlBefore(const Network::CodeRoomTuple& tuple, std::span<const std::uint8_t> frame) {
+std::optional<std::array<std::uint8_t, 4>> CodeRoomHub::RestoredCreatorAddress() const {
+#ifdef EDEN_P2P_ROOM_M3
+    if (impl->restored) {
+        return impl->creator_address;
+    }
+#endif
+    return std::nullopt;
+}
+
+void CodeRoomHub::ControlBefore(const Network::CodeRoomTuple& tuple, const Network::CodeRoomChallenge& challenge, std::span<const std::uint8_t> frame) {
 #ifdef EDEN_P2P_ROOM_M3
     if (frame.size() < 6) {
         return;
     }
     if (const auto [seat, returning_member] = impl->ReturningAt(Endpoint{tuple.ipv4, tuple.port});
         returning_member != nullptr) {
-        impl->OnReturningControl(*returning_member, frame);
+        impl->OnReturningControl(*returning_member, challenge, frame);
     }
 #else
     (void)tuple;
+    (void)challenge;
     (void)frame;
 #endif
 }

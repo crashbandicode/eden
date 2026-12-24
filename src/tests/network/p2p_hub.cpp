@@ -635,6 +635,8 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
                        [next](std::uint16_t port) { return next->BindCreator(port); });
         REQUIRE(WaitFor([&] { return Admitted(successor); }, std::chrono::seconds(5)));
         CHECK(successor.GetFakeIpAddress() == kept);
+        REQUIRE(next->RestoredCreatorAddress().has_value());
+        CHECK(*next->RestoredCreatorAddress() == kept);
         CHECK(next->HandOver() == HubHandOver::None); // the new room is unarmed
         successor.Leave();
         successor_room.Destroy();

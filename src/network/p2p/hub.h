@@ -198,7 +198,8 @@ public:
     }
     // M3, a successor's room (room service thread): returning members are greeted, report, then join.
     std::vector<std::vector<std::uint8_t>> Greeting(const Network::CodeRoomTuple& tuple) override;
-    void ControlBefore(const Network::CodeRoomTuple& tuple, std::span<const std::uint8_t> frame) override;
+    std::optional<std::array<std::uint8_t, 4>> RestoredCreatorAddress() const override;
+    void ControlBefore(const Network::CodeRoomTuple& tuple, const Network::CodeRoomChallenge& challenge, std::span<const std::uint8_t> frame) override;
     bool AddressReserved(const std::array<std::uint8_t, 4>& address, const Network::CodeRoomTuple& joining) override;
     /// Any thread: staying guests of the predecessor this successor still waits for (zero in an ordinary room).
     std::size_t Returning() const {

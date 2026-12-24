@@ -131,9 +131,13 @@ public:
         (void)tuple;
         return {};
     }
+    /// A successor keeps the original address range even before its local Join.
+    virtual std::optional<std::array<std::uint8_t, 4>> RestoredCreatorAddress() const {
+        return std::nullopt;
+    }
     /// A `0x1a` frame (without the type byte) on channel 0 of a gated connection that is not a member yet: a
     /// returning member's voting key and its report of the lease it followed. Framing alone grants nothing.
-    virtual void ControlBefore(const CodeRoomTuple& tuple, std::span<const std::uint8_t> frame) {
+    virtual void ControlBefore(const CodeRoomTuple& tuple, const CodeRoomChallenge&, std::span<const std::uint8_t> frame) {
         (void)tuple;
         (void)frame;
     }

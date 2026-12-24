@@ -155,6 +155,23 @@ TEST_CASE("P2P room code entry field keeps the edit and formats a complete code"
 }
 #endif // EDEN_P2P_ROOM_V3
 
+TEST_CASE("P2P nickname suggested from the profile name", "[network][p2p]") {
+    REQUIRE(NicknameFromProfileName("Player.One_2-b") == "Player.One_2-b");
+    REQUIRE(NicknameFromProfileName("Eden") == "Eden");
+    // Characters outside the allowed set are dropped (non-ASCII bytes included); surrounding spaces trimmed.
+    REQUIRE(NicknameFromProfileName("J\xc3\xa9r\xc3\xb4me!") == "Jrme");
+    REQUIRE(NicknameFromProfileName("  Sam Lee  ") == "Sam Lee");
+    REQUIRE(NicknameFromProfileName("a@b#c$d") == "abcd");
+    // Cut to 20; a trailing space left by the cut is trimmed.
+    REQUIRE(NicknameFromProfileName("abcdefghijklmnopqrstuvwxyz") == "abcdefghijklmnopqrst");
+    REQUIRE(NicknameFromProfileName("abcdefghijklmnopqrs tuv") == "abcdefghijklmnopqrs");
+    // Fewer than 4 allowed characters: no suggestion.
+    REQUIRE(NicknameFromProfileName("") == "");
+    REQUIRE(NicknameFromProfileName("ab!") == "");
+    REQUIRE(NicknameFromProfileName("\xe5\xa4\xaa\xe9\x83\x8e") == "");
+    REQUIRE(NicknameFromProfileName(std::string_view{"ab\0cd", 5}) == "abcd");
+}
+
 TEST_CASE("P2P code to key derivation", "[network][p2p]") {
     const auto a1 = DeriveRoomKeys("12345678", TestKdfParams);
     const auto a2 = DeriveRoomKeys("12345678", TestKdfParams);

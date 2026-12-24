@@ -29,6 +29,7 @@
 #include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"
 #include "network/p2p/pair_engine.h"
+#include "network/p2p/room_code.h"
 #include "qt_common/config/uisettings.h"
 #include "yuzu/multiplayer/message.h"
 #include "yuzu/multiplayer/p2p_room.h"
@@ -500,11 +501,25 @@ void P2PRoomWindow::CancelSession() {
     SetBusy(false);
 }
 
+void P2PRoomWindow::SuggestNickname(std::string_view profile_name) {
+    if (!nickname->text().isEmpty()) {
+        return;
+    }
+    const auto suggested = Network::P2P::NicknameFromProfileName(profile_name);
+    if (suggested.empty()) {
+        return;
+    }
+    nickname->setText(QString::fromStdString(suggested));
+    LOG_INFO(Network, "P2P: nickname filled from the user profile");
+}
+
 bool P2PRoomWindow::PrepareMember(const char* action) {
     // One line before each refusal or dialog, so a held click is told apart from a network failure in the log.
     if (!nickname->hasAcceptableInput()) {
+        // The status line with the field focused, not a modal box: a box behind a game window was never seen.
         LOG_INFO(Network, "P2P: {} held: nickname", action);
-        NetworkMessage::ErrorManager::ShowError(NetworkMessage::ErrorManager::USERNAME_NOT_VALID);
+        status->setText(tr("Enter a nickname (4–20 characters)"));
+        nickname->setFocus();
         return false;
     }
     if (!Network::GetSelectedNetworkInterface()) {

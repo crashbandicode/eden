@@ -24,10 +24,29 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import org.yuzu.yuzu_emu.NativeLibrary
 import org.yuzu.yuzu_emu.R
 import org.yuzu.yuzu_emu.features.settings.model.StringSetting
 import org.yuzu.yuzu_emu.network.NetDataValidators
 import org.yuzu.yuzu_emu.network.NetPlayManager
+import org.yuzu.yuzu_emu.utils.Log
+import org.yuzu.yuzu_emu.utils.NativeConfig
+
+/**
+ * The nickname suggested for an empty username from the current Eden user profile's name, as on desktop
+ * (Network::P2P::NicknameFromProfileName): only ASCII letters, digits, '.', '_', ' ' and '-' are kept, cut to 20 and
+ * trimmed of surrounding spaces; empty when fewer than 4 characters remain.
+ */
+internal fun nicknameFromProfileName(profileName: String): String {
+    val kept = StringBuilder()
+    for (ch in profileName) {
+        val allowed = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' ||
+            ch == '.' || ch == '_' || ch == ' ' || ch == '-'
+        if (allowed && !(ch == ' ' && kept.isEmpty())) kept.append(ch)
+    }
+    val nickname = kept.take(20).trimEnd(' ')
+    return if (nickname.length >= 4) nickname else ""
+}
 
 /** Upper-cases ASCII a-z only; every other character (including non-ASCII, which Char.uppercase would expand) stays. */
 internal fun asciiUpperCase(text: String): String {
@@ -229,7 +248,6 @@ class P2PRoomDialog(private val context: Context) {
             }
         }
 
-        val username = StringSetting.WEB_USERNAME.getString()
         createButton.setOnClickListener {
             if (NetPlayManager.netPlayP2PState() == HOSTING) {
                 // "New code": the hosted room asks for a fresh code; its members stay.
@@ -237,7 +255,7 @@ class P2PRoomDialog(private val context: Context) {
                 createButton.isEnabled = false
                 return@setOnClickListener
             }
-            if (!checkReady(username)) return@setOnClickListener
+            val username = readyUsername("create") ?: return@setOnClickListener
             NetPlayManager.netPlayP2PSetPrivateDir(context.filesDir?.absolutePath.orEmpty())
             if (!NetPlayManager.netPlayP2PCreate(username)) {
                 showStatus(context.getString(R.string.multiplayer_p2p_busy))
@@ -266,7 +284,7 @@ class P2PRoomDialog(private val context: Context) {
             handler.postDelayed({ copyButton.setText(R.string.multiplayer_p2p_copy) }, 1500)
         }
         joinButton.setOnClickListener {
-            if (!checkReady(username)) return@setOnClickListener
+            val username = readyUsername("join") ?: return@setOnClickListener
             // The same texts as SSC; an empty field asks for the code.
             if (codeInput.text.isBlank()) {
                 showStatus(context.getString(R.string.multiplayer_p2p_empty_code))
@@ -301,12 +319,30 @@ class P2PRoomDialog(private val context: Context) {
         }
     }
 
-    private fun checkReady(username: String): Boolean {
-        if (!NetDataValidators.username(username)) {
-            showStatus(context.getString(R.string.multiplayer_nickname_invalid))
-            return false
+    /**
+     * The username for this click (read at click time, so a change in settings counts), or null with the reason in
+     * the status line and one log line. An empty username is first filled from the current Eden user profile's name
+     * and saved, as desktop does with its empty nickname field.
+     */
+    private fun readyUsername(action: String): String? {
+        var username = StringSetting.WEB_USERNAME.getString()
+        if (username.isEmpty()) {
+            val uuid = NativeLibrary.getCurrentUser()
+            val suggested =
+                nicknameFromProfileName(uuid?.let { NativeLibrary.getUserUsername(it) }.orEmpty())
+            if (suggested.isNotEmpty()) {
+                StringSetting.WEB_USERNAME.setString(suggested)
+                NativeConfig.saveGlobalConfig()
+                Log.info("[P2P] nickname filled from the user profile")
+                username = suggested
+            }
         }
-        return true
+        if (!NetDataValidators.username(username)) {
+            Log.info("[P2P] $action held: nickname")
+            showStatus(context.getString(R.string.multiplayer_p2p_nickname_needed))
+            return null
+        }
+        return username
     }
 
     /** Sets the status line; a changed text is scrolled into view (in landscape a new status could be off screen). */

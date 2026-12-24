@@ -10,6 +10,7 @@
 #include <QStandardItemModel>
 #include "common/logging.h"
 #include "core/core.h"
+#include "core/hle/service/acc/profile_manager.h"
 #include "qt_common/config/uisettings.h"
 #include "yuzu/game/game_list.h"
 #include "yuzu/multiplayer/client_room.h"
@@ -20,6 +21,9 @@
 #include "yuzu/multiplayer/message.h"
 #include "yuzu/multiplayer/state.h"
 #include "yuzu/util/clickable_label.h"
+
+import common;
+import common.settings;
 
 #ifdef ENABLE_WEB_SERVICE
 import web_service;
@@ -341,6 +345,14 @@ void MultiplayerState::OnP2PRoom() {
     if (p2p_room == nullptr) {
         p2p_room = new P2PRoomWindow(this);
         connect(p2p_room, &P2PRoomWindow::SaveConfig, this, &MultiplayerState::OnSaveConfig);
+    }
+    // An empty nickname (a fresh profile) takes the current Eden user's profile name, as the lobby's default does.
+    auto& profiles = system.GetProfileManager();
+    Service::Account::ProfileBase profile{};
+    if (const auto user = profiles.GetUser(Settings::values.current_user.GetValue());
+        user.has_value() && profiles.GetProfileBase(*user, profile)) {
+        p2p_room->SuggestNickname(Common::StringFromFixedZeroTerminatedBuffer(
+            reinterpret_cast<const char*>(profile.username.data()), profile.username.size()));
     }
     BringWidgetToFront(p2p_room);
 }

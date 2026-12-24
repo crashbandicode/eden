@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 #include <QDialog>
 #include <QString>
@@ -34,6 +35,10 @@ public:
     /// and has not handed it over yet, hands it over first (Ruling 704) and then leaves and closes it as before, on
     /// its own; true when it took over the close. `state` shows the status texts and is the MultiplayerState.
     static bool HandOverOnClose(QWidget* state);
+
+    /// Fills an empty nickname field from the current Eden user profile's name (NicknameFromProfileName: allowed
+    /// characters, cut to 20); leaves a typed nickname alone and the field empty when no valid suggestion remains.
+    void SuggestNickname(std::string_view profile_name);
 
 signals:
     void SaveConfig();

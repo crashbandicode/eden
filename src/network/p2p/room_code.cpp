@@ -105,6 +105,26 @@ std::string RoomCodeEntryText(std::string_view typed, bool grew) {
     return text;
 }
 
+std::string NicknameFromProfileName(std::string_view profile_name) {
+    constexpr std::size_t MaxNickname = 20;
+    constexpr std::size_t MinNickname = 4;
+    std::string nickname;
+    for (const char ch : profile_name) {
+        const bool allowed = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                             ch == '.' || ch == '_' || ch == ' ' || ch == '-';
+        if (allowed && !(ch == ' ' && nickname.empty())) {
+            nickname.push_back(ch);
+        }
+    }
+    if (nickname.size() > MaxNickname) {
+        nickname.resize(MaxNickname);
+    }
+    while (!nickname.empty() && nickname.back() == ' ') {
+        nickname.pop_back();
+    }
+    return nickname.size() >= MinNickname ? nickname : std::string{};
+}
+
 void KeyedHash(const Key32& key, std::string_view label, const void* data, std::size_t size,
                std::uint8_t* out, std::size_t out_size) {
     crypto_blake2b_ctx ctx;

@@ -42,6 +42,11 @@ std::optional<std::string> DisplayRoomCode(std::string_view canonical);
 /// deletion never reformats, so backspace over the hyphen is not undone. Never logged.
 std::string RoomCodeEntryText(std::string_view typed, bool grew);
 
+/// Nickname suggested for an empty nickname field from the current Eden user profile's name: only the characters
+/// the nickname check allows (ASCII letters, digits, '.', '_', ' ', '-') are kept, cut to 20 and trimmed of
+/// surrounding spaces; empty when fewer than 4 characters remain (the field then stays empty).
+std::string NicknameFromProfileName(std::string_view profile_name);
+
 /// Argon2id cost (PROTOCOL.md 3.1). Production: 4 MiB x 8 passes, chosen so a Switch (Skyline plugin) heap can
 /// afford it; the code's real protection is the short code lifetime and the mutual proof, not this cost.
 struct KdfParams {

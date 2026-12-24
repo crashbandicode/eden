@@ -13,6 +13,7 @@ module;
 #include <vector>
 
 #include "network/adopted_socket.h"
+#include "network/code_room_gate.h"
 #include "network/raw_intercept.h"
 
 export module network:member;
@@ -152,6 +153,13 @@ public:
      */
     void SetRawIntercept(RawIntercept intercept);
     void ClearRawIntercept();
+
+    /**
+     * Code rooms: the next Join waits for the room's challenge and answers it with a proof from prover in
+     * the password field (the password argument is then unused, and the verification token is sent empty).
+     * Applies to the next Join only; Leave and every Join clear it.
+     */
+    void SetCodeRoomProver(CodeRoomProver prover);
 
     /**
      * Returns information about the members in the room we're currently connected to.

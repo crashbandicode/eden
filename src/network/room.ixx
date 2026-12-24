@@ -12,6 +12,7 @@ module;
 #include <vector>
 
 #include "network/adopted_socket.h"
+#include "network/code_room_gate.h"
 #include "network/raw_intercept.h"
 
 export module network:room;
@@ -83,7 +84,11 @@ enum RoomMessageTypes : u8 {
     IdModPermissionDenied,
     IdModNoSuchUser,
     IdJoinSuccessAsMod,
+    /// Code rooms: the room's per-connection challenge (16 bytes) after a gated CONNECT. The member answers
+    /// with its Join, whose password field carries the proof. Fixed at 25: SSC uses the same value.
+    IdJoinChallenge,
 };
+static_assert(IdJoinChallenge == 25, "the code-room challenge type is shared with SSC");
 
 /// Types of system status messages
 enum StatusMessageTypes : u8 {
@@ -164,6 +169,13 @@ public:
      */
     bool SetRawIntercept(RawIntercept intercept);
     void ClearRawIntercept();
+
+    /**
+     * Code rooms: remote members are admitted by seat proofs checked through gate (see code_room_gate.h);
+     * only the loopback creator uses the password. Must be called before Create; returns false otherwise.
+     * The room keeps the gate until Destroy and calls it only on its service thread.
+     */
+    bool SetCodeRoomGate(std::shared_ptr<CodeRoomGate> gate);
 
     /**
      * Sets the verification GUID of the room.

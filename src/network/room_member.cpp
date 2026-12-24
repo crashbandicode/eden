@@ -15,6 +15,8 @@ module;
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
 
 #include "common/assert.h"
 #include "common/logging.h"
@@ -25,6 +27,7 @@ module;
 #endif
 
 #include "enet/enet.h"
+#include "network/code_room_gate.h"
 #include "network/enet_adopt.h"
 #define EDEN_RAW_INTERCEPT_ENET
 #include "network/raw_intercept.h"
@@ -74,6 +77,15 @@ public:
     ENetPeer* server = nullptr; ///< The server peer the client is connected to
     /// Direct (P2P) joins only: raw hook for the punched client socket, installed by the next Join.
     RawIntercept raw_intercept;
+    /// Code rooms: the prover for the next Join (set before it) and for the current one (taken by Join).
+    CodeRoomProver next_prover;
+    CodeRoomProver prover;
+    /// Code rooms: the Join fields kept until the room's challenge arrives; answered once per connection.
+    IPv4Address pending_fake_ip{};
+    bool challenge_answered = false;
+
+    /// Code rooms: answers the room's challenge with a Join that carries the proof (loop thread only).
+    void HandleJoinChallenge(const ENetEvent* event);
 
     /// Information about the clients connected to the same room as us.
     std::atomic<u32> member_count{0};
@@ -224,6 +236,9 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     case IdRoomInformation:
                         HandleRoomInformationPacket(&event);
                         break;
+                    case IdJoinChallenge:
+                        HandleJoinChallenge(&event);
+                        break;
                     case IdJoinSuccess:
                     case IdJoinSuccessAsMod:
                         // The join request was successful, we are now in the room.
@@ -326,6 +341,46 @@ void RoomMember::RoomMemberImpl::SendJoinRequest(const std::string& nickname_,
     packet.Write(password);
     packet.Write(token);
     Send(std::move(packet));
+}
+
+void RoomMember::RoomMemberImpl::HandleJoinChallenge(const ENetEvent* event) {
+    // Only a code-room Join expects a challenge, and only one per connection.
+    if (!prover || challenge_answered || state != State::Joining) {
+        return;
+    }
+    if (event->packet->dataLength != sizeof(u8) + CodeRoomChallengeSize) {
+        EndWith(Error::UnknownError);
+        return;
+    }
+    challenge_answered = true;
+    CodeRoomChallenge challenge{};
+    std::copy_n(event->packet->data + sizeof(u8), challenge.size(), challenge.begin());
+
+    // The proof covers exactly the Join's wire bytes between its type and its password.
+    Packet fields;
+    fields.Write(nickname);
+    fields.Write(pending_fake_ip);
+    fields.Write(network_version);
+    const auto* begin = static_cast<const u8*>(fields.GetData());
+    const auto proof = prover(challenge, std::span<const u8>{begin, fields.GetDataSize()});
+    if (!proof) {
+        EndWith(Error::UnknownError);
+        return;
+    }
+    static constexpr char Hex[] = "0123456789abcdef";
+    std::string text(CodeRoomProofSize * 2, '0');
+    for (std::size_t i = 0; i < proof->size(); ++i) {
+        text[2 * i] = Hex[(*proof)[i] >> 4];
+        text[2 * i + 1] = Hex[(*proof)[i] & 0xF];
+    }
+    SendJoinRequest(nickname, pending_fake_ip, text, "");
+    // After the Join: the room serves a connection nothing else until it is a member.
+    Packet game;
+    game.Write(static_cast<u8>(IdSetGameInfo));
+    game.Write(current_game_info.name);
+    game.Write(current_game_info.id);
+    game.Write(current_game_info.version);
+    Send(std::move(game));
 }
 
 void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* event) {
@@ -650,6 +705,8 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     // bind must also release the pending context rather than leak it to a retry.
     auto next_intercept = std::move(room_member_impl->raw_intercept);
     room_member_impl->raw_intercept = {};
+    auto next_prover = std::move(room_member_impl->next_prover);
+    room_member_impl->next_prover = nullptr;
     room_member_impl->join_refusal = -1;
     // If the member is connected, kill the connection first
     if (room_member_impl->loop_thread && room_member_impl->loop_thread->joinable()) {
@@ -747,9 +804,15 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     }
     if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
         room_member_impl->nickname = nick;
+        room_member_impl->challenge_answered = false;
+        room_member_impl->pending_fake_ip = preferred_fake_ip;
+        room_member_impl->prover = std::move(next_prover);
+        const bool code_room = static_cast<bool>(room_member_impl->prover);
         room_member_impl->StartLoop();
-        room_member_impl->SendJoinRequest(nick, preferred_fake_ip, password, token);
-        SendGameInfo(room_member_impl->current_game_info);
+        if (!code_room) {
+            room_member_impl->SendJoinRequest(nick, preferred_fake_ip, password, token);
+            SendGameInfo(room_member_impl->current_game_info);
+        } // a code-room Join waits for the room's challenge (HandleJoinChallenge)
     } else {
         LOG_WARNING(Network, "Room connection failed: service={} event={}", net,
                     net > 0 ? static_cast<int>(event.type) : -1);
@@ -891,12 +954,18 @@ void RoomMember::Leave() {
     // The loop has stopped: no callback can run, and no stale entry survives address reuse.
     RawInterceptRegistry::Remove(room_member_impl->client);
     room_member_impl->raw_intercept = {};
+    room_member_impl->prover = nullptr;
+    room_member_impl->next_prover = nullptr;
     enet_host_destroy(room_member_impl->client);
     room_member_impl->client = nullptr;
 }
 
 void RoomMember::SetRawIntercept(RawIntercept intercept) {
     room_member_impl->raw_intercept = std::move(intercept);
+}
+
+void RoomMember::SetCodeRoomProver(CodeRoomProver prover) {
+    room_member_impl->next_prover = std::move(prover);
 }
 
 void RoomMember::ClearRawIntercept() {

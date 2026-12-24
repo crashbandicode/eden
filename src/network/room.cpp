@@ -9,14 +9,18 @@ module;
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
 #include <regex>
 #include <shared_mutex>
+#include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <format>
 
@@ -28,6 +32,7 @@ module;
 #endif
 
 #include "enet/enet.h"
+#include "network/code_room_gate.h"
 #include "network/enet_adopt.h"
 #define EDEN_RAW_INTERCEPT_ENET
 #include "network/raw_intercept.h"
@@ -73,6 +78,54 @@ public:
             return p.port != 0 && p.host == a.host && p.port == a.port;
         });
     }
+
+    /// Code rooms only: remote admission by seat proof, set before Create and kept until Destroy.
+    std::shared_ptr<CodeRoomGate> code_gate;
+
+    /// Code rooms only: one entry per remote connection, from its CONNECT to its departure. Service thread only.
+    struct CodeConnection {
+        ENetPeer* peer = nullptr;
+        u32 connect_id = 0; ///< ENet reuses peer slots; the connect ID tells two connections on one slot apart.
+        CodeRoomChallenge challenge{};
+        u64 seat = 0;          ///< Nonzero once VerifyJoin accepted this connection's proof.
+        std::vector<u8> join;  ///< The accepted Join packet, so an identical retransmission is ignored.
+    };
+    std::vector<CodeConnection> code_connections;
+
+    /// Code rooms: the local creator's loopback entry (port 0) in allowed_peers.
+    bool IsLoopbackCreator(const ENetAddress& a) const {
+        return std::any_of(allowed_peers.begin(), allowed_peers.end(), [&](const ENetAddress& p) {
+            return p.port == 0 && p.host == a.host;
+        });
+    }
+    static CodeRoomTuple TupleOf(const ENetAddress& a) {
+        return {ENET_NET_TO_HOST_32(a.host), a.port};
+    }
+    CodeConnection* FindCodeConnection(const ENetPeer* peer) {
+        auto it = std::find_if(code_connections.begin(), code_connections.end(), [peer](const auto& c) {
+            return c.peer == peer && c.connect_id == peer->connectID;
+        });
+        return it == code_connections.end() ? nullptr : &*it;
+    }
+    bool HasCodeConnection(const ENetPeer* peer) const {
+        return std::any_of(code_connections.begin(), code_connections.end(), [peer](const auto& c) {
+            return c.peer == peer && c.connect_id == peer->connectID;
+        });
+    }
+    bool IsMember(const ENetPeer* peer) const {
+        std::shared_lock lock(member_mutex);
+        return std::any_of(members.begin(), members.end(),
+                           [peer](const auto& member) { return member.peer == peer; });
+    }
+
+    /// Code rooms: a new connection. The creator's loopback tuple goes on to the password Join; any other
+    /// tuple must hold an attaching or active seat and receives a fresh challenge for its Join proof.
+    void OpenCodeConnection(ENetPeer* peer);
+    /// Code rooms: the connection is gone or refused. Releases its seat, if it had one, exactly once.
+    void CloseCodeConnection(ENetPeer* peer);
+    /// Code rooms: disconnects connections that have not joined yet and whose seat the gate has dropped
+    /// (an attach that ran past its deadline).
+    void SweepCodeConnections();
 
     struct Member {
         std::string nickname; ///< The nickname of the member.
@@ -288,9 +341,17 @@ void Room::RoomImpl::StartLoop() {
         while (state != State::Closed) {
             ENetEvent event;
             RawInterceptRegistry::Idle(server);
+            if (code_gate) {
+                SweepCodeConnections();
+            }
             if (enet_host_service(server, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
+                    // A code room serves nothing but the Join to a connection that is not a member yet.
+                    if (code_gate && event.packet->data[0] != IdJoinRequest && !IsMember(event.peer)) {
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
                     switch (event.packet->data[0]) {
                     case IdJoinRequest:
                         HandleJoinRequest(&event);
@@ -327,6 +388,10 @@ void Room::RoomImpl::StartLoop() {
                     HandleClientDisconnection(event.peer);
                     break;
                 case ENET_EVENT_TYPE_CONNECT:
+                    if (code_gate) {
+                        OpenCodeConnection(event.peer);
+                        break;
+                    }
                     // A direct room admits only the verified peer's tuple and the local creator.
                     if (!PeerAllowed(event.peer->address)) {
                         enet_peer_disconnect_now(event.peer, 0);
@@ -342,8 +407,109 @@ void Room::RoomImpl::StartLoop() {
     });
 }
 
+namespace {
+
+/// A code-room Join proof as sent in the password field: exactly 64 lowercase hexadecimal characters.
+std::optional<CodeRoomProof> ParseCodeRoomProof(std::string_view text) {
+    if (text.size() != CodeRoomProofSize * 2) {
+        return std::nullopt;
+    }
+    const auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        return -1;
+    };
+    CodeRoomProof proof{};
+    for (std::size_t i = 0; i < proof.size(); ++i) {
+        const int high = nibble(text[2 * i]);
+        const int low = nibble(text[2 * i + 1]);
+        if (high < 0 || low < 0) {
+            return std::nullopt;
+        }
+        proof[i] = static_cast<u8>((high << 4) | low);
+    }
+    return proof;
+}
+
+} // namespace
+
+void Room::RoomImpl::OpenCodeConnection(ENetPeer* peer) {
+    if (!code_gate->RouteAllowed(TupleOf(peer->address))) {
+        // Without a seat only the creator's loopback tuple may stay; it joins with the in-process password.
+        if (!IsLoopbackCreator(peer->address)) {
+            enet_peer_disconnect_now(peer, 0);
+        }
+        return;
+    }
+    CodeConnection connection;
+    connection.peer = peer;
+    connection.connect_id = peer->connectID;
+    // std::random_device draws from the operating system's generator on every supported platform. The
+    // challenge only has to be unpredictable and fresh per connection; the proof's key stays in the adapter.
+    std::random_device os_random;
+    for (std::size_t i = 0; i < connection.challenge.size(); i += sizeof(u32)) {
+        const u32 word = os_random();
+        std::memcpy(connection.challenge.data() + i, &word, sizeof(word));
+    }
+    Packet packet;
+    packet.Write(static_cast<u8>(IdJoinChallenge));
+    packet.Append(connection.challenge.data(), connection.challenge.size());
+    code_connections.push_back(std::move(connection));
+    ENetPacket* enet_packet =
+        enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
+    enet_peer_send(peer, 0, enet_packet);
+    enet_host_flush(server);
+}
+
+void Room::RoomImpl::CloseCodeConnection(ENetPeer* peer) {
+    auto it = std::find_if(code_connections.begin(), code_connections.end(), [peer](const auto& c) {
+        return c.peer == peer && c.connect_id == peer->connectID;
+    });
+    if (it == code_connections.end()) {
+        return;
+    }
+    const u64 seat = it->seat;
+    code_connections.erase(it);
+    if (seat != 0) {
+        code_gate->Release(seat);
+    }
+}
+
+void Room::RoomImpl::SweepCodeConnections() {
+    for (std::size_t i = 0; i < code_connections.size();) {
+        auto& connection = code_connections[i];
+        if (connection.seat != 0 || code_gate->RouteAllowed(TupleOf(connection.peer->address))) {
+            ++i;
+            continue;
+        }
+        ENetPeer* peer = connection.peer;
+        code_connections.erase(code_connections.begin() + static_cast<std::ptrdiff_t>(i));
+        enet_peer_disconnect_now(peer, 0);
+    }
+}
+
 void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
-    if (!PeerAllowed(event->peer->address)) {
+    // Code rooms: a remote Join answers this connection's challenge with a seat proof.
+    CodeConnection* code = code_gate ? FindCodeConnection(event->peer) : nullptr;
+    if (code_gate && code == nullptr && !IsLoopbackCreator(event->peer->address)) {
+        enet_peer_disconnect_now(event->peer, 0); // a remote Join without a challenge on this connection
+        return;
+    }
+    if (code != nullptr) {
+        if (code->seat != 0) {
+            // Already admitted on this connection: an identical retransmission is ignored, anything else
+            // ends the connection.
+            const auto* data = event->packet->data;
+            if (!std::equal(code->join.begin(), code->join.end(), data, data + event->packet->dataLength)) {
+                HandleClientDisconnection(event->peer);
+            }
+            return;
+        }
+    } else if (!PeerAllowed(event->peer->address)) {
         enet_peer_disconnect_now(event->peer, 0); // never reaches the password check
         return;
     }
@@ -359,6 +525,9 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     packet.IgnoreBytes(sizeof(u8)); // Ignore the message type
     std::string nickname;
     packet.Read(nickname);
+    // The authenticated Join fields of a code room: the wire bytes after the type and before the password
+    // (nickname length u32 and bytes, preferred IPv4, version u32), measured before any renaming.
+    const std::size_t join_fields_size = sizeof(u32) + nickname.size() + sizeof(IPv4Address) + sizeof(u32);
 
     IPv4Address preferred_fake_ip;
     packet.Read(preferred_fake_ip);
@@ -372,7 +541,15 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     std::string token;
     packet.Read(token);
 
-    if (pass != password) {
+    std::optional<CodeRoomProof> proof;
+    if (code != nullptr) {
+        proof = ParseCodeRoomProof(pass);
+        if (!proof || join_fields_size > CodeRoomMaxJoinFields ||
+            sizeof(u8) + join_fields_size > event->packet->dataLength) {
+            SendWrongPassword(event->peer);
+            return;
+        }
+    } else if (pass != password) {
         SendWrongPassword(event->peer);
         return;
     }
@@ -441,6 +618,19 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         }
     }
 
+    // Code rooms: every other check passed, so the proof is verified (and spent) only now.
+    if (code != nullptr) {
+        const std::span<const u8> fields{event->packet->data + sizeof(u8), join_fields_size};
+        const auto seat =
+            code_gate->VerifyJoin(TupleOf(event->peer->address), code->challenge, fields, *proof);
+        if (!seat || *seat == 0) {
+            SendWrongPassword(event->peer);
+            return;
+        }
+        code->seat = *seat;
+        code->join.assign(event->packet->data, event->packet->data + event->packet->dataLength);
+    }
+
     // Notify everyone that the user has joined.
     SendStatusMessage(IdMemberJoin, member.nickname, "", ip);
 
@@ -449,6 +639,9 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         std::lock_guard lock(member_mutex);
         members.push_back(std::move(member));
         second_member = members.size() == 2;
+    }
+    if (code != nullptr) {
+        code_gate->Commit(code->seat);
     }
     if (second_member && server->intercept) {
         RawInterceptRegistry::Admitted(server);
@@ -495,6 +688,9 @@ void Room::RoomImpl::HandleModKickPacket(const ENetEvent* event) {
         ip = ip_raw.data();
 
         enet_peer_disconnect(target_member->peer, 0);
+        if (code_gate) {
+            CloseCodeConnection(target_member->peer); // the seat is free for a replacement at once
+        }
         members.erase(target_member);
     }
 
@@ -537,6 +733,9 @@ void Room::RoomImpl::HandleModBanPacket(const ENetEvent* event) {
         ip = ip_raw.data();
 
         enet_peer_disconnect(target_member->peer, 0);
+        if (code_gate) {
+            CloseCodeConnection(target_member->peer); // the seat is free for a replacement at once
+        }
         members.erase(target_member);
     }
 
@@ -632,7 +831,9 @@ std::optional<std::string> Room::RoomImpl::AssignDirectNickname(const std::strin
     if (!IsWellFormedNickname(requested)) {
         return std::nullopt;
     }
-    const bool remote = IsVerifiedRemote(peer->address);
+    // In a code room every member but the loopback creator is remote; in a two-seat direct room only the
+    // verified peer is.
+    const bool remote = code_gate ? HasCodeConnection(peer) : IsVerifiedRemote(peer->address);
     std::lock_guard lock(member_mutex);
     if (std::any_of(members.begin(), members.end(),
                     [peer](const auto& member) { return member.peer == peer; })) {
@@ -1117,6 +1318,10 @@ void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
         }
     }
 
+    if (code_gate) {
+        CloseCodeConnection(client); // frees the seat for a replacement
+    }
+
     // Announce the change to all clients.
     enet_peer_disconnect(client, 0);
     if (!nickname.empty())
@@ -1207,6 +1412,14 @@ void Room::ClearRawIntercept() {
     }
 }
 
+bool Room::SetCodeRoomGate(std::shared_ptr<CodeRoomGate> gate) {
+    if (room_impl->state != State::Closed) {
+        return false; // only before Create: the room thread uses the gate without a lock
+    }
+    room_impl->code_gate = std::move(gate);
+    return true;
+}
+
 bool Room::SetAllowedPeers(const std::vector<std::pair<std::string, u16>>& peers) {
     if (room_impl->state != State::Closed) {
         return false; // only before Create: the room thread reads the list without a lock
@@ -1279,6 +1492,8 @@ void Room::Destroy() {
     room_impl->room_information.member_slots = 0;
     room_impl->room_information.name.clear();
     room_impl->allowed_peers.clear(); // the thread is gone; a later ordinary room admits anyone again
+    room_impl->code_connections.clear();
+    room_impl->code_gate.reset(); // its owner stops admission; no seat outlives the room
 }
 
 } // namespace Network

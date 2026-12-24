@@ -31,11 +31,12 @@ create_target_directory_groups(network)
 
 target_link_libraries(network PRIVATE common enet::enet Boost::headers)
 
-# The owner of the P2P adapter's socket on its way into the room's ENet host (plain C++, no module), shared by
-# the room module and the p2p library.
+# The owner of the P2P adapter's socket on its way into the room's ENet host, and the code-room admission
+# interface (plain C++, no module), shared by the room module and the p2p library.
 add_library(network_socket STATIC
     adopted_socket.cpp
-    adopted_socket.h)
+    adopted_socket.h
+    code_room_gate.h)
 create_target_directory_groups(network_socket)
 if (WIN32)
     target_link_libraries(network_socket PRIVATE ws2_32)

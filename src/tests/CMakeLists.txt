@@ -44,8 +44,9 @@ if (_p2p_tests_room_v3)
     target_compile_definitions(network-p2p-tests PRIVATE EDEN_P2P_ROOM_V3)
 endif()
 add_test(NAME network-p2p-tests COMMAND network-p2p-tests)
-# Room admission (direct-room nicknames) and adoption of a bound socket on 127.0.0.1: the room module and ENet only.
-add_executable(network-room-tests network/room.cpp network/socket_adopt.cpp)
+# Room admission (direct-room nicknames, code-room seat proofs) and adoption of a bound socket on 127.0.0.1:
+# the room module and ENet only.
+add_executable(network-room-tests network/room.cpp network/code_room.cpp network/socket_adopt.cpp)
 target_link_libraries(network-room-tests PRIVATE network common enet::enet Catch2::Catch2WithMain)
 if (WIN32)
     target_link_libraries(network-room-tests PRIVATE winmm) # ENet's timer calls

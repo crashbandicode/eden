@@ -90,6 +90,12 @@ TEST_CASE("ENet receive limit bounds reads per service call", "[network][enet]")
     CHECK(g_reads == 96);
     CHECK(enet_host_service(host, &event, 0) == 0);
     CHECK(g_reads == 100); // the remainder, then the socket is empty
+    // A partial burst must also hand control back before a second read pass.
+    Flood(host, 3);
+    const auto partial = std::chrono::steady_clock::now();
+    CHECK(enet_host_service(host, &event, 1000) == 0);
+    CHECK(std::chrono::steady_clock::now() - partial < std::chrono::milliseconds(500));
+    CHECK(g_reads == 103);
     enet_host_destroy(host);
 }
 

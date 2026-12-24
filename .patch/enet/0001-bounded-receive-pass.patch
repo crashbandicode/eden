@@ -20,7 +20,7 @@ index 3001018..9495938 100644
     size_t               maximumPacketSize;           /**< the maximum allowable packet size that may be sent or received on a peer */
     size_t               maximumWaitingData;          /**< the maximum aggregate amount of buffer space a peer may use waiting for packets to be delivered */
 +   enet_uint32          receiveLimit;                /**< datagrams read per receive pass; 0 keeps the default of 256 */
-+   int                  receiveExhausted;            /**< a limited pass ended at its limit: service returns instead of waiting */
++   int                  receiveExhausted;            /**< a limited pass made progress: yield before a second pass */
  } ENetHost;
  
  /**
@@ -28,7 +28,7 @@ diff --git a/protocol.c b/protocol.c
 index 843a719..ad8e3a6 100644
 --- a/protocol.c
 +++ b/protocol.c
-@@ -1232,8 +1232,11 @@ static int
+@@ -1232,8 +1232,14 @@ static int
  enet_protocol_receive_incoming_commands (ENetHost * host, ENetEvent * event)
  {
      int packets;
@@ -37,11 +37,14 @@ index 843a719..ad8e3a6 100644
 -    for (packets = 0; packets < 256; ++ packets)
 +    host -> receiveExhausted = 0;
 +
-+    for (packets = 0; packets < limit; ++ packets)
++    /* A short burst followed by WouldBlock must yield before another
++       pass can reset this worker turn's socket budget. */
++    for (packets = 0; packets < limit;
++         ++ packets, host -> receiveExhausted = host -> receiveLimit != 0)
      {
         int receivedLength;
         ENetBuffer buffer;
-@@ -1292,6 +1295,9 @@ enet_protocol_receive_incoming_commands (ENetHost * host, ENetEvent * event)
+@@ -1292,6 +1298,9 @@ enet_protocol_receive_incoming_commands (ENetHost * host, ENetEvent * event)
         }
      }
  
@@ -51,7 +54,7 @@ index 843a719..ad8e3a6 100644
      return 0;
  }
  
-@@ -1894,6 +1900,9 @@ enet_host_service (ENetHost * host, ENetEvent * event, enet_uint32 timeout)
+@@ -1894,6 +1903,9 @@ enet_host_service (ENetHost * host, ENetEvent * event, enet_uint32 timeout)
            }
         }
  

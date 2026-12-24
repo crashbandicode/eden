@@ -105,6 +105,7 @@ public:
                                             const CodeRoomProof& proof) override {
         std::lock_guard lock{mutex};
         ++verify_calls;
+        events.push_back("verify " + std::to_string(tuple.port));
         const auto it = routes.find(tuple.port);
         if (tuple.ipv4 != LoopbackIpv4 || it == routes.end() || spent.contains(it->second)) {
             return std::nullopt;
@@ -240,7 +241,43 @@ public:
         return seat_known;
     }
 
+    // M3 (a handed-over room): greeting frames per returning tuple, reports before the Join, held addresses.
+    void Greet(std::uint16_t port, std::vector<std::vector<std::uint8_t>> frames) {
+        std::lock_guard lock{mutex};
+        greetings[port] = std::move(frames);
+    }
+    void Reserve(const std::array<std::uint8_t, 4>& address, std::uint16_t port) {
+        std::lock_guard lock{mutex};
+        reserved[address] = port;
+    }
+    std::vector<std::vector<std::uint8_t>> Greeting(const Network::CodeRoomTuple& tuple) override {
+        std::lock_guard lock{mutex};
+        const auto it = greetings.find(tuple.port);
+        return tuple.ipv4 == LoopbackIpv4 && it != greetings.end() ? it->second
+                                                                   : std::vector<std::vector<std::uint8_t>>{};
+    }
+    void ControlBefore(const Network::CodeRoomTuple& tuple, std::span<const std::uint8_t> frame) override {
+        std::lock_guard lock{mutex};
+        events.push_back("report " + std::to_string(tuple.port) + " " + std::to_string(frame.size()));
+    }
+    bool AddressReserved(const std::array<std::uint8_t, 4>& address, const Network::CodeRoomTuple& joining) override {
+        std::lock_guard lock{mutex};
+        const auto it = reserved.find(address);
+        return it != reserved.end() && !(joining.ipv4 == LoopbackIpv4 && joining.port == it->second);
+    }
+    void Unreserve(const std::array<std::uint8_t, 4>& address) {
+        std::lock_guard lock{mutex};
+        reserved.erase(address);
+    }
+    std::vector<std::string> Events() {
+        std::lock_guard lock{mutex};
+        return events;
+    }
+
 private:
+    std::map<std::uint16_t, std::vector<std::vector<std::uint8_t>>> greetings;
+    std::map<std::array<std::uint8_t, 4>, std::uint16_t> reserved;
+    std::vector<std::string> events;
     Network::CodeRoomLink* link = nullptr;
     int link_changes = 0;
     int release_maps = 0;
@@ -749,4 +786,80 @@ TEST_CASE("A rejected code-room relay ends the visit before the next sequence", 
     REQUIRE(WaitFor([&] { return rejected.load() && !guest.IsConnected(); }, std::chrono::seconds(5)));
     CHECK_FALSE(bypass.load());
     CHECK(f.gate->RelayRequests() == 0);
+}
+
+TEST_CASE("Code room greets a returning member, takes its report before the Join and holds its address",
+          "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    const Network::IPv4Address held{192, 168, 1, 2};
+    // Guest 0 returns from the predecessor: greeted with two frames, its address held for it alone.
+    f.gate->Greet(f.GuestPort(0), {{0xE1, 1}, {0xE2, 2, 2}});
+    f.gate->Reserve(held, f.GuestPort(0));
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+
+    // Nobody else gets the held address: asked for, it is a collision; picked by the room, it is skipped.
+    f.guests[1].SetCodeRoomProver(ProverFor(f.gate->Grant(f.GuestPort(1))));
+    f.guests[1].Join("Eden", Loopback, *port, f.GuestPort(1), held, "");
+    REQUIRE(WaitFor([&] { return f.guests[1].GetState() == State::Idle; }, std::chrono::seconds(5)));
+    CHECK(f.guests[1].GetJoinRefusal() == Error::IpCollision);
+    f.JoinGuest(2, "Eden", ProverFor(f.gate->Grant(f.GuestPort(2))));
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[2]); }, std::chrono::seconds(5)));
+    CHECK(f.guests[2].GetFakeIpAddress() == Network::IPv4Address{192, 168, 1, 3});
+
+    // The returning member sees its greeting before it is admitted, reports, and only then answers the challenge.
+    std::mutex frames_mutex;
+    std::vector<std::vector<std::uint8_t>> greeted;
+    std::atomic<bool> reported{false};
+    auto& guest = f.guests[0];
+    guest.SetNextCodeRoomHooks(
+        [&](std::uint8_t type, std::span<const std::uint8_t> body) {
+            std::lock_guard lock{frames_mutex};
+            if (type != 0x1a || reported) {
+                return;
+            }
+            greeted.emplace_back(body.begin(), body.end());
+            if (greeted.size() == 2) {
+                const std::array<std::uint8_t, 3> report{0x77, 1, 2};
+                reported = guest.SendCodeRoomControl(report);
+            }
+        },
+        {});
+    guest.SetCodeRoomJoinGate([&] { return reported.load(); });
+    const auto seat = f.gate->Grant(f.GuestPort(0));
+    guest.SetCodeRoomProver(ProverFor(seat));
+    guest.Join("Eden", Loopback, *port, f.GuestPort(0), held, "");
+    REQUIRE(WaitFor([&] { return Admitted(guest); }, std::chrono::seconds(5)));
+    CHECK(guest.GetFakeIpAddress() == held);
+    {
+        std::lock_guard lock{frames_mutex};
+        CHECK(greeted == std::vector<std::vector<std::uint8_t>>{{0xE1, 1}, {0xE2, 2, 2}});
+    }
+    const auto events = f.gate->Events();
+    const auto report = std::find(events.begin(), events.end(), "report " + std::to_string(f.GuestPort(0)) + " 3");
+    const auto verify = std::find(events.begin(), events.end(), "verify " + std::to_string(f.GuestPort(0)));
+    REQUIRE(report != events.end());
+    REQUIRE(verify != events.end());
+    CHECK(report < verify);
+    // An ordinary connection is not greeted and its frames before the Join reach nobody.
+    CHECK(std::count_if(events.begin(), events.end(), [](const auto& e) { return e.starts_with("report"); }) == 1);
+
+    // A member leaving for the next room keeps its socket: the room sees it go at once, and the same socket joins
+    // again.
+    auto socket = guest.DetachSocket();
+    REQUIRE(socket.Valid());
+    CHECK(guest.GetState() == State::Idle);
+    REQUIRE(WaitFor(
+        [&] {
+            const auto released = f.gate->Released();
+            return std::find(released.begin(), released.end(), seat) != released.end();
+        },
+        std::chrono::seconds(2)));
+    f.gate->Unreserve(held);
+    guest.SetCodeRoomProver(ProverFor(f.gate->Grant(f.GuestPort(0))));
+    guest.Join("Eden", Loopback, *port, f.GuestPort(0), Network::NoPreferredIP, "", "", std::move(socket));
+    REQUIRE(WaitFor([&] { return Admitted(guest); }, std::chrono::seconds(5)));
 }

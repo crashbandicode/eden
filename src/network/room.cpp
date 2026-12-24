@@ -205,7 +205,7 @@ public:
      * Returns whether the fake ip address is valid, ie. isn't already taken by someone else in the
      * room.
      */
-    bool IsValidFakeIPAddress(const IPv4Address& address) const;
+    bool IsValidFakeIPAddress(const IPv4Address& address, const CodeRoomTuple& joining = {}) const;
 
     /**
      * Returns whether a user has mod permissions.
@@ -372,8 +372,11 @@ void Room::RoomImpl::StartLoop() {
                         enet_packet_destroy(event.packet);
                         break;
                     }
-                    // A code room serves nothing but the Join to a connection that is not a member yet.
-                    if (code_gate && event.packet->data[0] != IdJoinRequest && !IsMember(event.peer)) {
+                    // A code room serves nothing but the Join (and, from a gated connection, its own control
+                    // frames: a returning member reports itself before its Join) to a connection that is not a
+                    // member yet.
+                    if (code_gate && event.packet->data[0] != IdJoinRequest &&
+                        event.packet->data[0] != IdCodeRoomControl && !IsMember(event.peer)) {
                         enet_packet_destroy(event.packet);
                         break;
                     }
@@ -495,6 +498,25 @@ void Room::RoomImpl::OpenCodeConnection(ENetPeer* peer) {
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(peer, 0, enet_packet);
+    // A handed-over room greets a returning member right behind the challenge, on the same reliable channel.
+    for (const auto& frame : code_gate->Greeting(TupleOf(peer->address))) {
+        if (frame.empty() || frame.size() > CodeRoomRelayMax) {
+            continue;
+        }
+        std::vector<u8> bytes;
+        bytes.reserve(frame.size() + 1);
+        bytes.push_back(static_cast<u8>(IdCodeRoomControl));
+        bytes.insert(bytes.end(), frame.begin(), frame.end());
+        ENetPacket* greeting = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
+        if (greeting == nullptr || enet_peer_send(peer, 0, greeting) != 0) {
+            if (greeting != nullptr) {
+                enet_packet_destroy(greeting);
+            }
+            enet_peer_disconnect_now(peer, 0); // a member missing its greeting could never report itself
+            CloseCodeConnection(peer);
+            return;
+        }
+    }
     enet_host_flush(server);
 }
 
@@ -612,7 +634,8 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
 
     if (preferred_fake_ip != NoPreferredIP) {
         // Verify if the preferred fake ip is available
-        if (!IsValidFakeIPAddress(preferred_fake_ip)) {
+        if (!IsValidFakeIPAddress(preferred_fake_ip,
+                                  code != nullptr ? TupleOf(event->peer->address) : CodeRoomTuple{})) {
             SendIPCollision(event->peer);
             return;
         }
@@ -932,8 +955,12 @@ std::optional<std::string> Room::RoomImpl::AssignDirectNickname(const std::strin
     return std::nullopt;
 }
 
-bool Room::RoomImpl::IsValidFakeIPAddress(const IPv4Address& address) const {
-    // An IP address is valid if it is not already taken by anybody else in the room.
+bool Room::RoomImpl::IsValidFakeIPAddress(const IPv4Address& address, const CodeRoomTuple& joining) const {
+    // An IP address is valid if it is not already taken by anybody else in the room, nor held for another member
+    // of a handed-over room that has not come back yet (code rooms; the gate is called on this service thread).
+    if (code_gate && code_gate->AddressReserved(address, joining)) {
+        return false;
+    }
     std::lock_guard lock(member_mutex);
     return std::all_of(members.begin(), members.end(),
                        [&address](const auto& member) { return member.fake_ip != address; });
@@ -1175,7 +1202,8 @@ IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
     for (u8 i = 0x01; i < 0xFF; ++i)
         for (u8 j = 0x01; j < 0xFF; ++j) {
             IPv4Address addr{192, 168, i, j};
-            if (std::all_of(members.begin(), members.end(), [&addr](auto const& member) { return member.fake_ip != addr; }))
+            if (std::all_of(members.begin(), members.end(), [&addr](auto const& member) { return member.fake_ip != addr; }) &&
+                !(code_gate && code_gate->AddressReserved(addr, CodeRoomTuple{})))
                 return addr;
         }
     LOG_ERROR(Network, "All addresses are taken");
@@ -1292,12 +1320,22 @@ void Room::RoomImpl::HandleCodeRoomRelay(const ENetEvent* event) {
 void Room::RoomImpl::HandleCodeRoomControl(const ENetEvent* event) {
     const auto size = event->packet->dataLength;
     const auto* code = code_gate ? FindCodeConnection(event->peer) : nullptr;
-    // Only a committed member's frame on its own live seat, channel 0; the creator has no seat control.
-    if (code == nullptr || code->seat == 0 || event->channelID != 0 || size <= 1 || size > 1 + CodeRoomRelayMax ||
-        SeatConnection(code->seat) != code) {
+    if (code == nullptr || event->channelID != 0 || size <= 1 || size > 1 + CodeRoomRelayMax) {
+        return; // the creator has no seat control
+    }
+    const std::span<const u8> frame{event->packet->data + 1, size - 1};
+    if (code->seat == 0) {
+        // Before its Join: only a connection still gated by its tuple (a returning member reporting itself).
+        if (!IsMember(event->peer) && code->connect_id == event->peer->connectID) {
+            code_gate->ControlBefore(TupleOf(event->peer->address), frame);
+        }
         return;
     }
-    code_gate->ControlFrom(code->seat, std::span<const u8>{event->packet->data + 1, size - 1});
+    // A committed member's frame on its own live seat.
+    if (SeatConnection(code->seat) != code) {
+        return;
+    }
+    code_gate->ControlFrom(code->seat, frame);
 }
 
 void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {

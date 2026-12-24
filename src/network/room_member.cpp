@@ -86,9 +86,18 @@ public:
     IPv4Address pending_fake_ip{};
     bool challenge_answered = false;
     std::atomic<bool> code_room_member{false}; ///< The current join uses a prover (for the frontends).
+    /// Code rooms: the gate for the next Join and the current one; a challenge waits here until it opens.
+    std::function<bool()> next_join_gate;
+    std::function<bool()> join_gate;
+    std::optional<CodeRoomChallenge> held_challenge;
+    /// Set by DetachSocket: the loop sends what is queued and ends the connection without waiting.
+    std::atomic<bool> detaching{false};
 
     /// Code rooms: answers the room's challenge with a Join that carries the proof (loop thread only).
     void HandleJoinChallenge(const ENetEvent* event);
+    void AnswerChallenge(const CodeRoomChallenge& challenge);
+    /// The loop's last step on DetachSocket: queued packets out, then an immediate disconnect.
+    void DropConnection();
 
     /// Code rooms: the M2 hooks (see RoomMember). Snapshots are taken under the mutex and called outside it.
     struct PendingHooks {
@@ -351,6 +360,12 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     break;
                 }
             }
+            // A held challenge (a returning member reports itself first) is answered once the gate opens.
+            if (held_challenge && prover && state == State::Joining && join_gate && join_gate()) {
+                const auto challenge = *held_challenge;
+                held_challenge.reset();
+                AnswerChallenge(challenge);
+            }
             std::vector<Packet> packets;
             std::vector<RawDatagram> datagrams;
             {
@@ -359,6 +374,12 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 datagrams.swap(raw_datagrams);
             }
             if (!IsConnected()) {
+                if (detaching.load()) {
+                    // Leaving for the next room: what was queued still goes out before the disconnect.
+                    std::lock_guard send_lock(send_list_mutex);
+                    send_list.insert(send_list.begin(), std::make_move_iterator(packets.begin()),
+                                     std::make_move_iterator(packets.end()));
+                }
                 break;
             }
             if (outbound_failed.load()) {
@@ -393,8 +414,38 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             }
             enet_host_flush(client);
         }
-        Disconnect();
+        if (detaching.load()) {
+            DropConnection();
+        } else {
+            Disconnect();
+        }
     });
+}
+
+void RoomMember::RoomMemberImpl::DropConnection() {
+    member_count = 0;
+    member_information.clear();
+    room_information.member_slots = 0;
+    room_information.name.clear();
+    if (!server) {
+        return;
+    }
+    std::vector<Packet> packets;
+    {
+        std::lock_guard send_lock(send_list_mutex);
+        packets.swap(send_list);
+        raw_datagrams.clear();
+    }
+    for (const auto& packet : packets) {
+        ENetPacket* enet_packet =
+            enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
+        if (enet_packet != nullptr && enet_peer_send(server, 0, enet_packet) != 0) {
+            enet_packet_destroy(enet_packet);
+        }
+    }
+    enet_host_flush(client);
+    enet_peer_disconnect_now(server, 0); // the room learns at once; nothing waits for its answer
+    server = nullptr;
 }
 
 bool RoomMember::RoomMemberImpl::Send(Packet&& packet, bool relay, bool optional) {
@@ -439,7 +490,14 @@ void RoomMember::RoomMemberImpl::HandleJoinChallenge(const ENetEvent* event) {
     challenge_answered = true;
     CodeRoomChallenge challenge{};
     std::copy_n(event->packet->data + sizeof(u8), challenge.size(), challenge.begin());
+    if (join_gate && !join_gate()) {
+        held_challenge = challenge; // answered by the loop once the gate opens
+        return;
+    }
+    AnswerChallenge(challenge);
+}
 
+void RoomMember::RoomMemberImpl::AnswerChallenge(const CodeRoomChallenge& challenge) {
     // The proof covers exactly the Join's wire bytes between its type and its password.
     Packet fields;
     fields.Write(nickname);
@@ -838,6 +896,8 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     room_member_impl->next_hooks = {};
     auto next_prover = std::move(room_member_impl->next_prover);
     room_member_impl->next_prover = nullptr;
+    auto next_join_gate = std::move(room_member_impl->next_join_gate);
+    room_member_impl->next_join_gate = nullptr;
     room_member_impl->join_refusal = -1;
     // If the member is connected, kill the connection first
     if (room_member_impl->loop_thread && room_member_impl->loop_thread->joinable()) {
@@ -951,6 +1011,8 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->prover = std::move(next_prover);
         room_member_impl->code_room_member = static_cast<bool>(room_member_impl->prover);
         const bool code_room = static_cast<bool>(room_member_impl->prover);
+        room_member_impl->join_gate = code_room ? std::move(next_join_gate) : nullptr;
+        room_member_impl->held_challenge.reset();
         if (code_room) {
             std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
             if (hooks.handler) {
@@ -1181,6 +1243,9 @@ void RoomMember::Leave() {
     room_member_impl->prover = nullptr;
     room_member_impl->code_room_member = false;
     room_member_impl->next_prover = nullptr;
+    room_member_impl->next_join_gate = nullptr;
+    room_member_impl->join_gate = nullptr;
+    room_member_impl->held_challenge.reset();
     room_member_impl->next_hooks = {};
     {
         std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
@@ -1195,6 +1260,54 @@ void RoomMember::Leave() {
     }
     enet_host_destroy(room_member_impl->client);
     room_member_impl->client = nullptr;
+}
+
+AdoptedSocket RoomMember::DetachSocket() {
+    auto& impl = *room_member_impl;
+    impl.detaching = true;
+    impl.SetState(State::Idle);
+    impl.loop_thread.reset(); // joins: the loop sent what was queued and dropped the connection
+    impl.detaching = false;
+    if (impl.server != nullptr) {
+        enet_peer_reset(impl.server); // a connection the loop never ran for
+        impl.server = nullptr;
+    }
+    // As Leave, except that the socket outlives the host.
+    RawInterceptRegistry::Remove(impl.client);
+    impl.raw_intercept = {};
+    impl.prover = nullptr;
+    impl.code_room_member = false;
+    impl.next_prover = nullptr;
+    impl.next_join_gate = nullptr;
+    impl.join_gate = nullptr;
+    impl.held_challenge.reset();
+    impl.next_hooks = {};
+    {
+        std::lock_guard lock(impl.code_room_hooks_mutex);
+        impl.code_room_handler.reset();
+        impl.code_room_router.reset();
+    }
+    {
+        std::lock_guard lock(impl.send_list_mutex);
+        impl.outbound_failed.store(false);
+        impl.send_list.clear();
+        impl.raw_datagrams.clear();
+    }
+    if (impl.client == nullptr) {
+        return AdoptedSocket{AdoptedSocket::Invalid};
+    }
+    const ENetSocket native = impl.client->socket;
+    impl.client->socket = ENET_SOCKET_NULL; // enet_host_destroy leaves it open
+    enet_host_destroy(impl.client);
+    impl.client = nullptr;
+    if (native == ENET_SOCKET_NULL) {
+        return AdoptedSocket{AdoptedSocket::Invalid};
+    }
+    return AdoptedSocket{static_cast<AdoptedSocket::Native>(native)};
+}
+
+void RoomMember::SetCodeRoomJoinGate(std::function<bool()> ready) {
+    room_member_impl->next_join_gate = std::move(ready);
 }
 
 void RoomMember::SetRawIntercept(RawIntercept intercept) {

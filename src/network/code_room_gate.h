@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace Network {
 
@@ -119,6 +120,29 @@ public:
     virtual void ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) {
         (void)seat;
         (void)frame;
+    }
+
+    // A handed-over room (M3): members of the predecessor come back to the successor from their own tuples, which
+    // the room already holds as seats. Each is greeted before its Join and reports itself before it may join.
+
+    /// Frames (without the `0x1a` type) the room sends right behind the challenge on a new connection from this
+    /// tuple, in order: a returning member's roster and address map. Empty for an ordinary connection.
+    virtual std::vector<std::vector<std::uint8_t>> Greeting(const CodeRoomTuple& tuple) {
+        (void)tuple;
+        return {};
+    }
+    /// A `0x1a` frame (without the type byte) on channel 0 of a gated connection that is not a member yet: a
+    /// returning member's voting key and its report of the lease it followed. Framing alone grants nothing.
+    virtual void ControlBefore(const CodeRoomTuple& tuple, std::span<const std::uint8_t> frame) {
+        (void)tuple;
+        (void)frame;
+    }
+    /// Whether this room address is held for a member that has not come back yet, and `joining` (the tuple asking
+    /// for it; zero when the room picks an address itself) is not that member: never given to anyone else.
+    virtual bool AddressReserved(const std::array<std::uint8_t, 4>& address, const CodeRoomTuple& joining) {
+        (void)address;
+        (void)joining;
+        return false;
     }
 };
 

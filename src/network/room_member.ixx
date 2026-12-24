@@ -162,8 +162,20 @@ public:
      * Applies to the next Join only; Leave and every Join clear it.
      */
     void SetCodeRoomProver(CodeRoomProver prover);
+    /**
+     * Code rooms: the next Join holds its answer to the room's challenge until ready returns true (asked on the
+     * network thread after each frame and on each pass; never blocking). A member returning to a handed-over room
+     * first reports itself on the control channel. Applies to the next Join only, like SetCodeRoomProver.
+     */
+    void SetCodeRoomJoinGate(std::function<bool()> ready);
     /// Whether the current join is a member of a room by code (it answered with a seat proof). Any thread.
     bool IsCodeRoomMember() const;
+    /**
+     * Code rooms: leaves the room at once and keeps the socket open for the caller (a hand-over moves the member's
+     * socket to the next room). What was queued is sent first; the room is told by an immediate disconnect, not
+     * waited for. Clears the hooks like Leave. Not from the network thread. Empty when there is no socket.
+     */
+    AdoptedSocket DetachSocket();
 
     /// Code rooms: a control (`IdCodeRoomControl`) or relay (`IdCodeRoomRelay`) frame from the room. The body
     /// excludes the type byte. Called on the network thread; it may call SendCodeRoomRelay, SendRawDatagram and

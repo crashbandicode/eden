@@ -45,7 +45,8 @@ private:
     void SetBusy(bool busy);
     void OnProgress(const Network::P2P::Progress& progress);
     void OnDone(std::optional<Network::P2P::Connection> connection, Network::P2P::Failure failure);
-    bool PrepareMember();
+    /// `action` ("join" / "create") names the click in the log line written before each refusal or dialog.
+    bool PrepareMember(const char* action);
     static Network::P2P::SessionOptions Options();
     void reject() override;
     /// Ends a session without blocking the UI thread: the worker is joined on a helper thread.

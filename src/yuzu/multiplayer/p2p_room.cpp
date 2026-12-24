@@ -500,23 +500,29 @@ void P2PRoomWindow::CancelSession() {
     SetBusy(false);
 }
 
-bool P2PRoomWindow::PrepareMember() {
+bool P2PRoomWindow::PrepareMember(const char* action) {
+    // One line before each refusal or dialog, so a held click is told apart from a network failure in the log.
     if (!nickname->hasAcceptableInput()) {
+        LOG_INFO(Network, "P2P: {} held: nickname", action);
         NetworkMessage::ErrorManager::ShowError(NetworkMessage::ErrorManager::USERNAME_NOT_VALID);
         return false;
     }
     if (!Network::GetSelectedNetworkInterface()) {
+        LOG_INFO(Network, "P2P: {} held: interface", action);
         NetworkMessage::ErrorManager::ShowError(
             NetworkMessage::ErrorManager::NO_INTERFACE_SELECTED);
         return false;
     }
     if (const auto member = Network::GetRoomMember().lock()) {
         if (member->GetState() == Network::RoomMember::State::Joining) {
+            LOG_INFO(Network, "P2P: {} held: still joining", action);
             return false;
         }
         if (member->IsConnected()) {
+            LOG_INFO(Network, "P2P: {} held: in a room (confirm)", action);
             auto* state = qobject_cast<MultiplayerState*>(parentWidget());
             if (state == nullptr || !state->OnCloseRoom()) {
+                LOG_INFO(Network, "P2P: {} held: in a room (kept)", action);
                 return false;
             }
         }
@@ -540,6 +546,16 @@ P2P::SessionOptions P2PRoomWindow::Options() {
     options.on_mark = [](std::string_view step, std::uint64_t ms, std::string_view source) {
         LOG_INFO(Network, "P2P mark step={} ms={} src={}", step, ms, source);
     };
+    // The library's event lines (as Android logs them): endpoints appear only as keyed tags, never in plain form.
+    const auto t0 = std::chrono::steady_clock::now();
+    options.trace = [t0](const std::string& line) {
+        const auto t =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+        LOG_INFO(Network, "P2P trace t={} wall={} {}", t, wall, line);
+    };
     return options;
 }
 
@@ -554,7 +570,7 @@ void P2PRoomWindow::StartHost() {
         status->setText(tr("Refreshing code..."));
         return;
     }
-    if (session || StillClosing() || !PrepareMember()) {
+    if (session || StillClosing() || !PrepareMember("create")) {
         return;
     }
     QPointer<P2PRoomWindow> self{this};
@@ -597,7 +613,7 @@ void P2PRoomWindow::StartJoin() {
         status->setText(QString::fromUtf8(P2P::Describe(P2P::Failure::InvalidCode)));
         return;
     }
-    if (StillClosing() || !PrepareMember()) {
+    if (StillClosing() || !PrepareMember("join")) {
         return;
     }
     QPointer<P2PRoomWindow> self{this};

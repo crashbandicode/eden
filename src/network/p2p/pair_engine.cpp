@@ -17,6 +17,7 @@ bool HandOverAvailable() {
 #else
 
 #include <algorithm>
+#include <iterator>
 #include <atomic>
 #include <cstring>
 #include <deque>
@@ -72,6 +73,7 @@ constexpr std::uint64_t SuccessionMs = 20'000;
 constexpr std::size_t PayloadMax = EDEN_ROOM_M2_PAIR_PAYLOAD_MAX;
 constexpr std::size_t FrameMax = PayloadMax + EDEN_ROOM_M2_PAIR_OVERHEAD;
 constexpr std::uint64_t ProbeEveryMs = 200;
+constexpr std::uint64_t CountsEveryMs = 30'000; ///< Log only: the per-pair counts lines.
 constexpr std::uint64_t StallMs = 250;
 
 // An IdProxyPacket room message: type, local (family, ip[4], port), remote (family, ip[4], port), protocol,
@@ -98,6 +100,7 @@ public:
         : take{std::move(take_)}, trace{std::move(trace_)} {}
 
     ~GuestPairs() override {
+        TraceCounts("end");
         for (auto& [id, pair] : pairs) {
             eden_room_m2_pair_stop(pair.handle);
         }
@@ -201,6 +204,7 @@ public:
         }
         // The links lived by the old creator's channels: they end with them. The successor introduces every two
         // members again under the new term once both are back.
+        TraceCounts("handover");
         for (auto& [id, pair] : pairs) {
             eden_room_m2_pair_stop(pair.handle);
         }
@@ -306,11 +310,33 @@ private:
         std::uint64_t watermark = 0;  ///< The peer's highest cumulative delivery acknowledgement.
         std::uint64_t next_probe_ms = 0;
         std::uint64_t progress_ms = 0; ///< Last strict delivery progress (or when frames started waiting).
+        // Log only: this pair's frames by path (the engine-wide Counters stay as they are).
+        std::uint64_t sent_direct = 0;
+        std::uint64_t sent_hub = 0;
+        std::uint64_t delivered = 0;
+        std::uint64_t delivered_direct = 0;
     };
 
     void Trace(const std::string& line) const {
         if (trace) {
             trace("pairs " + line);
+        }
+    }
+
+    /// Log only: one counts line for a pair, named by its ordinal in this visit's pair map (never a member id).
+    /// direct = the outgoing direct path is active now; fallbacks = it fell back to the hub (for good).
+    void TracePair(std::size_t ordinal, const Pair& pair, const char* when) const {
+        Trace("counts pair=" + std::to_string(ordinal) + " at=" + when + " proved=" + (pair.route ? "1" : "0") +
+              " direct=" + (pair.direct && !pair.ended ? "1" : "0") + " fallbacks=" + (pair.ended ? "1" : "0") +
+              " sent_direct=" + std::to_string(pair.sent_direct) + " sent_hub=" + std::to_string(pair.sent_hub) +
+              " delivered=" + std::to_string(pair.delivered) +
+              " delivered_direct=" + std::to_string(pair.delivered_direct));
+    }
+
+    void TraceCounts(const char* when) const {
+        std::size_t ordinal = 0;
+        for (const auto& [id, pair] : pairs) {
+            TracePair(++ordinal, pair, when);
         }
     }
 
@@ -944,11 +970,14 @@ private:
         }
         // A member that left takes its address and its pair with it; the others keep theirs until the new map.
         std::erase_if(addresses, [this](const auto& entry) { return !Listed(entry.first); });
+        std::size_t ordinal = 0;
         for (auto it = pairs.begin(); it != pairs.end();) {
+            ++ordinal;
             if (Listed(it->first)) {
                 ++it;
                 continue;
             }
+            TracePair(ordinal, it->second, "left");
             eden_room_m2_pair_stop(it->second.handle);
             it = pairs.erase(it);
         }
@@ -973,6 +1002,7 @@ private:
         const bool first = std::equal(self_id.begin(), self_id.end(), info.members[0]);
         std::copy(std::begin(info.members[first ? 1 : 0]), std::end(info.members[first ? 1 : 0]), other.begin());
         if (const auto old = pairs.find(other); old != pairs.end()) {
+            TracePair(static_cast<std::size_t>(std::distance(pairs.begin(), old)) + 1, old->second, "replaced");
             eden_room_m2_pair_stop(old->second.handle);
             pairs.erase(old);
         }
@@ -1016,8 +1046,10 @@ private:
             }
             Datagram(FromAbi(result.endpoint), frame.data(), result.bytes, &pair);
             ++counters.sent_direct;
+            ++pair.sent_direct;
         } else if (Relay(other, frame.data(), result.bytes)) {
             ++counters.sent_hub;
+            ++pair.sent_hub;
         } else {
             ++counters.refused;
             Trace("hub frame not queued");
@@ -1059,6 +1091,7 @@ private:
                 break;
             }
             ++counters.sent_hub;
+            ++pair.sent_hub;
         }
         pair.relay_blocked = false;
     }
@@ -1103,6 +1136,10 @@ private:
             }
             deliveries.emplace_back(message.begin(), message.end());
             ++counters.delivered;
+            ++pair.delivered;
+            if (direct != nullptr) {
+                ++pair.delivered_direct;
+            }
             break;
         }
         case 2: { // the peer offers its direct path: accept on the hub
@@ -1235,6 +1272,12 @@ private:
     }
 
     void Tick(std::uint64_t now) {
+        if (now >= next_counts_ms) {
+            if (next_counts_ms != 0) {
+                TraceCounts("periodic");
+            }
+            next_counts_ms = now + CountsEveryMs;
+        }
         OfferVoterKey();
 #ifdef EDEN_P2P_ROOM_M3
         TrySignRemoval(now);
@@ -1340,6 +1383,7 @@ private:
     std::map<MemberId, std::array<std::uint8_t, 4>> addresses; ///< From the latest map, members on the roster.
     std::map<MemberId, Pair> pairs;
     Counters counters;
+    std::uint64_t next_counts_ms = 0; ///< Log only: when the next periodic counts lines are due.
 };
 
 } // namespace

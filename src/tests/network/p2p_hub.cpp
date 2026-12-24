@@ -1179,6 +1179,47 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         };
         const auto successor_kept = guests[successor]->GetFakeIpAddress();
         const auto follower_kept = guests[follower]->GetFakeIpAddress();
+        // E3: neither guest ever reports another state, nor IsConnected()==false, from here to the end of the swap.
+        std::array<std::atomic<int>, 2> state_events{};
+        std::array<Network::RoomMember::CallbackHandle<Network::RoomMember::State>, 2> state_handles;
+        for (std::size_t i = 0; i < 2; ++i) {
+            state_handles[i] = guests[i]->BindOnStateChanged(
+                [&state_events, i](const Network::RoomMember::State& state) {
+                    // Joined -> Moderator in the successor's own room is allowed; leaving the room is not.
+                    if (state != Network::RoomMember::State::Joined &&
+                        state != Network::RoomMember::State::Moderator) {
+                        state_events[i].fetch_add(1);
+                    }
+                });
+        }
+        std::atomic<bool> sampling{true};
+        std::array<std::atomic<int>, 2> disconnected_samples{};
+        std::atomic<int> samples{0};
+        std::thread sampler([&] {
+            while (sampling.load()) {
+                for (std::size_t i = 0; i < 2; ++i) {
+                    if (!guests[i]->IsConnected()) {
+                        disconnected_samples[i].fetch_add(1);
+                    }
+                }
+                samples.fetch_add(1);
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+            }
+        });
+        const auto stop_sampling = [&] {
+            if (sampling.exchange(false)) {
+                sampler.join();
+                for (std::size_t i = 0; i < 2; ++i) {
+                    guests[i]->Unbind(state_handles[i]);
+                }
+            }
+        };
+        struct StopSampling {
+            std::function<void()> stop;
+            ~StopSampling() {
+                stop();
+            }
+        } stop_on_exit{stop_sampling};
         Failure failure = Failure::None;
         next_hub = TakeOverRoom(next_room, guests[successor], engines[successor], swap_options,
                                 timelines[successor], "Guest", failure);
@@ -1216,6 +1257,22 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         CHECK(engines[follower]->HandOver().reported);
         CHECK(logs[follower].Traced("reported the followed lease to the successor").has_value());
         CHECK(guests[successor]->GetMemberCount() == 2);
+        stop_sampling();
+        CHECK(failure == Failure::None);
+        CHECK(samples.load() > 0);
+        CHECK(state_events[0].load() == 0);
+        CHECK(state_events[1].load() == 0);
+        CHECK(disconnected_samples[0].load() == 0);
+        CHECK(disconnected_samples[1].load() == 0);
+        for (const auto who : {successor, follower}) {
+            const auto counts = guests[who]->LastHandOff();
+            WARN((who == successor ? "successor" : "follower")
+                          << " gap_ms=" << counts.gap_ms << " diverted=" << counts.diverted
+                          << " dropped=" << counts.dropped << " late_dropped=" << counts.late_dropped
+                          << " held=" << counts.held << " held_dropped=" << counts.held_dropped);
+            CHECK(counts.gap_ms < 200);
+            CHECK(counts.held_dropped == 0);
+        }
         // The new room carries room messages both ways.
         send(follower, 0, 3, false, successor);
         REQUIRE(WaitFor([&] { return logs[successor].Received() == 3; }, std::chrono::seconds(5)));

@@ -309,6 +309,7 @@ struct CodeRoomHub::Impl {
 #ifdef EDEN_P2P_ROOM_M3
         StopHandOver();
         StopReturning();
+        StopCertification();
 #endif
 #ifdef EDEN_P2P_ROOM_M2
         for (auto& [seat, member] : controls) {
@@ -700,7 +701,9 @@ struct CodeRoomHub::Impl {
     static constexpr std::uint64_t HandOverWindowMs = 20'000;
 
     struct HandOver {
-        eden_room_m3_voter* voter = nullptr;   ///< The creator's own, opened at the hand-over only.
+        /// The creator's own: opened at the hand-over, or the certifying chair's (borrowed, not stopped here).
+        eden_room_m3_voter* voter = nullptr;
+        bool borrowed_voter = false;
         eden_room_m3_roster* cohort = nullptr; ///< The live cohort: the creator and every guest.
         eden_room_m3_roster* next = nullptr;   ///< The guests alone, one generation on.
         eden_room_m3_lease_attempt* attempt = nullptr;
@@ -748,6 +751,9 @@ struct CodeRoomHub::Impl {
     }
 
     void Stage(CodeRoomHub& hub, HubHandOver stage, const char* why = nullptr) {
+        if (stage != HubHandOver::Checking) {
+            certified_wait_since = 0;
+        }
         hub.hand_over.store(stage);
         Trace(std::string{"hand-over "} + StageName(stage) + (why != nullptr ? std::string{": "} + why : ""));
     }
@@ -763,10 +769,154 @@ struct CodeRoomHub::Impl {
         eden_room_m3_lease_attempt_stop(hand_over.attempt);
         eden_room_m3_roster_stop(hand_over.next);
         eden_room_m3_roster_stop(hand_over.cohort);
-        if (hand_over.voter != nullptr) {
+        if (hand_over.voter != nullptr && !hand_over.borrowed_voter) {
             eden_room_m3_voter_stop(hand_over.voter);
         }
         hand_over = HandOver{};
+    }
+
+    // --- background certification of the electorate (Ruling 753) -------------------------------------------------
+    //
+    // The creator's voter is drawn when the room opens, before any reservation, and the adapter certifies it alone as
+    // generation one. From then on every committed join or release only marks the live generation; after the
+    // ordinary work of each pass the hub lets the adapter collect ballots and install certificates (poll), then
+    // offers each member's control at most one certification frame (EDMI 11), queued like any control frame. A frame
+    // the queue cannot take now is not committed and comes again on a later pass. A member answers on its own
+    // control. Nothing waits for it: admission, rosters and the code go on as before, and it pauses while a
+    // hand-over runs. A hand-over then takes the exact certified electorate when it is the live one.
+
+    static constexpr std::uint8_t CertificationKind = 11;
+    /// How long a hand-over request waits, before anything freezes, for the live electorate to be certified.
+    static constexpr std::uint64_t CertifiedWaitMs = 3'000;
+
+    eden_room_m3_voter* chair = nullptr; ///< The creator's voter from the room's creation (certifying rooms only).
+    bool certifying = false;
+#ifdef EDEN_P2P_ROOM_CERTIFY
+    std::unique_ptr<eden_room_m3b_cert_buffers> certification_work; ///< Off the service thread's stack, reused.
+#endif
+    std::uint64_t certification_sent = 0;
+    std::uint64_t certification_heard = 0;
+    std::uint64_t certification_refused = 0;
+    std::uint64_t certification_installed = 0;
+    std::uint64_t certified_wait_since = 0; ///< A hand-over request waiting for the certified electorate, or 0.
+
+    /// Open: before the first reservation, the creator alone becomes the room's certified electorate.
+    void CertifyGenesis() {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        std::array<std::uint8_t, 16> room{};
+        eden_room_m3_voter_info own{};
+        eden_room_m3_roster* genesis = nullptr;
+        auto work = std::make_unique<eden_room_m3b_cert_buffers>();
+        const bool enabled =
+            eden_room_m3b_certify_genesis_room(handle, room.data()) == EDEN_DHT_OK &&
+            eden_room_m3_voter_open(room.data(), creator_id.data(), &RoomAbi::OsEntropy, nullptr, &chair, &own) ==
+                EDEN_DHT_OK &&
+            chair != nullptr && eden_room_m3_roster_open(room.data(), 1, &own, 1, &genesis) == EDEN_DHT_OK &&
+            eden_room_m3b_certify_enable(handle, chair, genesis) == EDEN_DHT_OK;
+        eden_room_m3_roster_stop(genesis);
+        crypto_wipe(room.data(), room.size());
+        crypto_wipe(&own, sizeof(own));
+        if (enabled) {
+            certification_work = std::move(work);
+            certifying = true;
+        } else if (chair != nullptr) {
+            eden_room_m3_voter_stop(chair);
+            chair = nullptr;
+        }
+        Trace(std::string{"certification start=genesis enabled="} + (enabled ? "1" : "0"));
+#else
+        Trace("certification start=genesis enabled=0 (adapter has no certification calls)");
+#endif
+    }
+
+#ifdef EDEN_P2P_ROOM_CERTIFY
+    struct CertificationTarget {
+        Impl* impl;
+        std::uint64_t seat;
+    };
+
+    /// The adapter's submit: a copy into the member's reliable control queue, or refused (nothing re-enters it).
+    static std::uint32_t SubmitCertification(void* context, const std::uint8_t* frame, std::size_t size) {
+        const auto* target = static_cast<const CertificationTarget*>(context);
+        auto* link = target->impl->link;
+        const bool queued = link != nullptr && size != 0 &&
+                            link->SendControl(target->seat, std::span<const std::uint8_t>{frame, size});
+        return queued ? EDEN_DHT_OK : EDEN_DHT_INVALID;
+    }
+#endif
+
+    /// After the pass's ordinary work: the chair's share, then at most one frame per member. Not while a hand-over
+    /// runs (the adapter refuses it too once the room is frozen, leased or retired).
+    void ServiceCertification(CodeRoomHub& hub, std::uint64_t now) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        const auto stage = hub.hand_over.load();
+        if (!certifying || frozen || link == nullptr ||
+            !(stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Checking)) {
+            return;
+        }
+        if (eden_room_m3b_certify_poll(handle, chair, now) == EDEN_DHT_OK) {
+            ++certification_installed;
+            Trace("certification installed count=" + std::to_string(certification_installed));
+        }
+        for (auto& [seat, member] : controls) {
+            CertificationTarget target{this, seat};
+            if (eden_room_m3b_certify_host_send(handle, member.control, nullptr, now, certification_work.get(),
+                                                &SubmitCertification, &target) == EDEN_DHT_OK) {
+                ++certification_sent;
+            }
+        }
+#else
+        (void)hub;
+        (void)now;
+#endif
+    }
+
+    /// A member's certification frame on its own control: its vote or its install acknowledgement.
+    void OnCertification(MemberControl& member, std::span<const std::uint8_t> frame, std::uint64_t now) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        if (!certifying) {
+            return;
+        }
+        if (eden_room_m3b_certify_host_receive(handle, member.control, nullptr, now, frame.data(), frame.size(),
+                                               certification_work.get()) == EDEN_DHT_OK) {
+            ++certification_heard;
+        } else {
+            ++certification_refused;
+        }
+#else
+        (void)member;
+        (void)frame;
+        (void)now;
+#endif
+    }
+
+    /// The certified electorate when it is the live one (owned), else null.
+    eden_room_m3_roster* CertifiedLive() const {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        eden_room_m3_roster* certified = nullptr;
+        if (certifying && eden_room_m3b_certify_current(handle, &certified) == EDEN_DHT_OK) {
+            return certified;
+        }
+        eden_room_m3_roster_stop(certified);
+#endif
+        return nullptr;
+    }
+
+    void StopCertification() {
+        if (certifying || chair != nullptr) {
+            Trace("certification sent=" + std::to_string(certification_sent) +
+                  " heard=" + std::to_string(certification_heard) +
+                  " refused=" + std::to_string(certification_refused) +
+                  " installed=" + std::to_string(certification_installed));
+        }
+        if (chair != nullptr) {
+            eden_room_m3_voter_stop(chair);
+            chair = nullptr;
+        }
+        certifying = false;
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        certification_work.reset();
+#endif
     }
 
     /// One EDAE message on a member's control (EDMI 7, sent as 0x1a).
@@ -836,6 +986,24 @@ struct CodeRoomHub::Impl {
                 }
             }
         }
+        // A certifying room hands over its exact certified electorate, and only while that is the live one: a
+        // change still being certified gets a short wait here (certification keeps running), then the request is
+        // declined before anything freezes and the room carries on (the R738 fail-safe).
+        eden_room_m3_roster* certified = nullptr;
+        if (certifying) {
+            certified = CertifiedLive();
+            if (certified == nullptr) {
+                if (certified_wait_since == 0) {
+                    certified_wait_since = now;
+                }
+                if (now - certified_wait_since < CertifiedWaitMs) {
+                    return; // still Checking
+                }
+                Stage(hub, HubHandOver::Refused, "electorate not certified");
+                return;
+            }
+        }
+        certified_wait_since = 0;
         frozen = true;
         auto& h = hand_over;
         h.started = now;
@@ -843,27 +1011,34 @@ struct CodeRoomHub::Impl {
         h.term = first.coordinator_generation;
         h.generation = generation;
 
-        eden_room_m3_voter_info own{};
-        if (eden_room_m3_voter_open(h.room.data(), creator_id.data(), &RoomAbi::OsEntropy, nullptr, &h.voter,
-                                    &own) != EDEN_DHT_OK ||
-            h.voter == nullptr) {
-            h.voter = nullptr;
-            Fail(hub, "no voter");
-            return;
-        }
-        std::vector<eden_room_m3_voter_info> cohort{own};
         for (const auto& [seat, member] : controls) {
-            cohort.push_back(*member.voter);
             h.guests.push_back(*member.voter);
         }
-        std::sort(cohort.begin(), cohort.end(), Before);
         std::sort(h.guests.begin(), h.guests.end(), Before);
-        h.voters = cohort.size();
-        if (eden_room_m3_roster_open(h.room.data(), generation, cohort.data(), cohort.size(), &h.cohort) !=
-                EDEN_DHT_OK ||
-            eden_room_m3_voter_register(h.voter, h.cohort) != EDEN_DHT_OK) {
-            Fail(hub, "cohort not opened");
-            return;
+        h.voters = h.guests.size() + 1;
+        if (certified != nullptr) {
+            // The chair's voter already holds this electorate: nothing to register.
+            h.voter = chair;
+            h.borrowed_voter = true;
+            h.cohort = certified;
+        } else {
+            eden_room_m3_voter_info own{};
+            if (eden_room_m3_voter_open(h.room.data(), creator_id.data(), &RoomAbi::OsEntropy, nullptr, &h.voter,
+                                        &own) != EDEN_DHT_OK ||
+                h.voter == nullptr) {
+                h.voter = nullptr;
+                Fail(hub, "no voter");
+                return;
+            }
+            std::vector<eden_room_m3_voter_info> cohort{h.guests};
+            cohort.push_back(own);
+            std::sort(cohort.begin(), cohort.end(), Before);
+            if (eden_room_m3_roster_open(h.room.data(), generation, cohort.data(), cohort.size(), &h.cohort) !=
+                    EDEN_DHT_OK ||
+                eden_room_m3_voter_register(h.voter, h.cohort) != EDEN_DHT_OK) {
+                Fail(hub, "cohort not opened");
+                return;
+            }
         }
         std::uint8_t frame[EDEN_ROOM_M3_VOTER_ROSTER_LEN];
         for (auto& [seat, member] : controls) {
@@ -1260,6 +1435,9 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
     impl->routing.Begin(impl->handle, UtcSeconds()); // before the first tick
     impl->Trace(std::string{"open capacity="} + std::to_string(HubCapacity) +
                 " lan=" + std::to_string(config.common.use_lan) + " port=" + port_class);
+#ifdef EDEN_P2P_ROOM_M3
+    impl->CertifyGenesis(); // before the room can reserve its first seat
+#endif
 
     std::shared_ptr<CodeRoomHub> hub{new CodeRoomHub(std::move(impl))};
     hub->creator_password = std::move(*password);
@@ -1374,6 +1552,7 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
         impl.ServiceHostWork(reopen, utc, now);
     }
 #ifdef EDEN_P2P_ROOM_M3
+    impl.ServiceCertification(*self, now);
     impl.ServiceHandOver(*self, now);
     impl.SweepReturning(*self, now);
 #endif
@@ -1595,6 +1774,10 @@ void CodeRoomHub::ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> 
     }
     if (frame[5] == Impl::AuthorityKind) {
         impl->OnAuthority(*this, it->second, frame); // a ballot for the hand-over in progress, if any
+        return;
+    }
+    if (frame[5] == Impl::CertificationKind) {
+        impl->OnCertification(it->second, frame, impl->clock()); // typed: spends no other reader's sequence
         return;
     }
     if (frame.size() != EDEN_ROOM_M3_VOTER_KEY_LEN || frame[5] != Impl::VoterKeyKind) {

@@ -60,6 +60,7 @@ constexpr std::uint8_t AddressesKind = 4;
 constexpr std::uint8_t SnapshotKind = 3;    ///< The live snapshot, sealed while the creator is leased.
 constexpr std::uint8_t VoterRosterKind = 6; ///< The creator's live cohort, sent only at a hand-over.
 constexpr std::uint8_t AuthorityKind = 7;   ///< An EDAE message on the control.
+constexpr std::uint8_t CertificationKind = 11; ///< The host's background certification (Ruling 753).
 /// A guest signs the creator's removal once its lease vote is no longer held (5 s), within this long.
 constexpr std::uint64_t RemovalWaitMs = 8'000;
 /// The successor turn rule (both products): a guest with a proved route to every other staying guest asks at
@@ -114,6 +115,7 @@ public:
         eden_room_m3_snapshot_stop(snapshot);
         eden_room_m3_roster_stop(next_cohort);
         eden_room_m3_roster_stop(cohort);
+        StopCertification();
         if (voter != nullptr) {
             eden_room_m3_voter_stop(voter);
         }
@@ -214,6 +216,8 @@ public:
         }
         control = follow_control;
         follow_control = nullptr;
+        // Its certification state belonged to the old control; the successor's room does not certify (M3a lease).
+        StopCertification();
         grant.coordinator_generation = next_term;
         roster = {};
         roster_count = 0;
@@ -430,6 +434,9 @@ private:
         case AuthorityKind:
             OnAuthority(frame);
             break;
+        case CertificationKind:
+            OnCertification(frame);
+            break;
 #endif
         default:
             break;
@@ -455,7 +462,7 @@ private:
         }
         eden_room_m3_roster* opened = nullptr;
         if (eden_room_m3_open_voter_roster(control, voter, frame.data(), &opened) != EDEN_DHT_OK ||
-            eden_room_m3_voter_register(voter, opened) != EDEN_DHT_OK) {
+            !Register(opened)) {
             eden_room_m3_roster_stop(opened);
             Trace("cohort refused");
             return;
@@ -463,6 +470,75 @@ private:
         cohort = opened;
         cohort_generation = roster.generation;
         view.cohort = true;
+    }
+
+    /// The hand-over's cohort for this member's voter. In a certifying room the voter already installed the
+    /// certified electorate, and the creator hands over exactly that one: the planned entry accepts the identical
+    /// electorate again (and only it). Without certification it registers the first cohort, as before.
+    bool Register(const eden_room_m3_roster* opened) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        return eden_room_m3b_voter_register_planned(voter, opened) == EDEN_DHT_OK;
+#else
+        return eden_room_m3_voter_register(voter, opened) == EDEN_DHT_OK;
+#endif
+    }
+
+    // --- background certification (Ruling 753), the member's part ----------------------------------------------
+    //
+    // The host offers each change of the electorate on this member's control (EDMI 11): the prior cohort, the
+    // proposal, then both certified halves. The adapter checks each against this member's voter and answers with
+    // at most one frame (its vote or its install acknowledgement), which goes into the outbox in order behind the
+    // voting key. Nothing here waits or ends the visit; a refused frame is only counted.
+
+    void OnCertification(std::span<const std::uint8_t> frame) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        if (voter == nullptr) {
+            return;
+        }
+        if (certification == nullptr) {
+            certification = eden_room_m3b_certify_member_open();
+            certification_work = std::make_unique<eden_room_m3b_cert_buffers>();
+            if (certification == nullptr) {
+                return;
+            }
+        }
+        if (eden_room_m3b_certify_member_receive(control, certification, voter, 0, SteadyMs(), frame.data(),
+                                                 frame.size(), certification_work.get()) != EDEN_DHT_OK) {
+            ++certification_refused;
+            return;
+        }
+        ++certification_heard;
+        if (eden_room_m3b_certify_member_send(control, certification, certification_work.get(), &QueueCertification,
+                                              this) == EDEN_DHT_OK) {
+            ++certification_sent;
+        }
+        Flush();
+#else
+        (void)frame;
+#endif
+    }
+
+#ifdef EDEN_P2P_ROOM_CERTIFY
+    /// The adapter's submit: a copy into the outbox (bounded by one answer per frame heard; nothing re-enters).
+    static std::uint32_t QueueCertification(void* context, const std::uint8_t* frame, std::size_t size) {
+        auto* self = static_cast<GuestPairs*>(context);
+        self->outbox.emplace_back(frame, frame + size);
+        return EDEN_DHT_OK;
+    }
+#endif
+
+    void StopCertification() {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        if (certification != nullptr || certification_heard != 0 || certification_refused != 0) {
+            Trace("certification heard=" + std::to_string(certification_heard) +
+                  " sent=" + std::to_string(certification_sent) +
+                  " refused=" + std::to_string(certification_refused));
+        }
+        eden_room_m3b_certify_member_stop(certification);
+        certification = nullptr;
+        certification_work.reset();
+        certification_heard = certification_sent = certification_refused = 0;
+#endif
     }
 
     void OnSnapshot(std::span<const std::uint8_t> frame) {
@@ -1382,6 +1458,13 @@ private:
     bool install_reported = false;
     bool returning = false;                    ///< On the follower control, back at the successor.
     bool report_queued = false;                ///< Its key and EDAE 7 are sealed for the successor.
+#ifdef EDEN_P2P_ROOM_CERTIFY
+    eden_room_m3b_cert_member* certification = nullptr; ///< This member's part on its current control.
+    std::unique_ptr<eden_room_m3b_cert_buffers> certification_work; ///< Off the stack, reused.
+    std::uint64_t certification_heard = 0;
+    std::uint64_t certification_sent = 0;
+    std::uint64_t certification_refused = 0;
+#endif
 #endif
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.
     bool voter_key_sent = false;

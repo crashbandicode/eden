@@ -281,6 +281,13 @@ struct GuestLog {
         }
         return std::nullopt;
     }
+    /// How many trace lines so far contain `part`.
+    std::size_t Count(const std::string& part) {
+        std::lock_guard lock{mutex};
+        return static_cast<std::size_t>(std::count_if(traces.begin(), traces.end(), [&](const auto& entry) {
+            return entry.first.find(part) != std::string::npos;
+        }));
+    }
     /// Every trace line so far, one per line (for a failure message; traces carry no ID, address or key).
     std::string Dump() {
         std::lock_guard lock{mutex};
@@ -722,6 +729,130 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         }
         CHECK(hub->HandOver() == HubHandOver::Removed);
     }
+
+    for (auto& guest : guests) {
+        guest->Leave();
+    }
+    creator.Leave();
+    room.Destroy();
+}
+
+TEST_CASE("Hub: the electorate is certified in the background and a hand-over takes it (R753)",
+          "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable()) {
+        SUCCEED("built without the hand-over calls");
+        return;
+    }
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+
+    auto host_options = Offline(dht);
+    auto hub_log = std::make_shared<GuestLog>();
+    host_options.trace = [hub_log](const std::string& line) {
+        std::lock_guard lock{hub_log->mutex};
+        hub_log->traces.emplace_back(line, std::chrono::steady_clock::now());
+    };
+    Outcome host_done;
+    auto host = Session::Host(host_options, nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                        "Host", {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password,
+                 "", {}, [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    const std::string code = hub->Display().code;
+
+    if (hub_log->Count("certification start=genesis enabled=1") == 0) {
+        // An adapter without the certification calls: the cohort is still taken at the hand-over.
+        CHECK(hub_log->Count("certification start=genesis enabled=0") == 1);
+        creator.Leave();
+        room.Destroy();
+        SUCCEED("built without the certification calls");
+        return;
+    }
+
+    constexpr std::size_t Guests = 3;
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::unique_ptr<Session>> sessions;
+    const auto installed = [&] { return hub_log->Count("certification installed"); };
+    for (std::size_t i = 0; i < Guests; ++i) {
+        const auto before = installed();
+        Outcome done;
+        sessions.push_back(Session::Join(code, Offline(dht), nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        AttachCodeRoomPairs(guest, joined->pairs, joined->peer);
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        engines.push_back(joined->pairs);
+        guests.push_back(std::move(guest));
+        REQUIRE(WaitFor([&] { return hub->VoterKeys() == i + 1; }, std::chrono::seconds(5)));
+        // Each join is certified in the background: nothing waited for it, and the room stayed open.
+        if (!WaitFor([&] { return installed() > before; }, std::chrono::seconds(5))) {
+            FAIL("join " << i << " not certified\n" << hub_log->Dump());
+        }
+        CHECK(hub->Admission() == HubAdmission::Open);
+        CHECK(hub->HandOver() == HubHandOver::None);
+        CHECK_FALSE(engines.back()->HandOver().cohort); // still unarmed
+    }
+
+    // One graceful leave: the three that stay still hold the old majority, so the smaller electorate is certified
+    // without the departed member.
+    {
+        const auto before = installed();
+        guests.back()->Leave();
+        guests.pop_back();
+        engines.pop_back();
+        REQUIRE(WaitFor([&] { return hub->VoterKeys() == Guests - 1; }, std::chrono::seconds(5)));
+        if (!WaitFor([&] { return installed() > before; }, std::chrono::seconds(5))) {
+            FAIL("leave not certified\n" << hub_log->Dump());
+        }
+    }
+
+    // The hand-over takes the certified electorate: every guest's voter already holds it and accepts the same one
+    // again, votes the lease and holds the snapshot.
+    REQUIRE(hub->BeginHandOver());
+    if (!WaitFor(
+            [&] {
+                const auto stage = hub->HandOver();
+                return stage == HubHandOver::Retired || stage == HubHandOver::Removing ||
+                       stage == HubHandOver::Removed;
+            },
+            std::chrono::seconds(8))) {
+        FAIL("hand-over stage " << static_cast<int>(hub->HandOver()) << "\n" << hub_log->Dump());
+    }
+    CHECK(hub_log->Count("electorate not certified") == 0);
+    CHECK(hub_log->Count("cohort not opened") == 0);
+    for (const auto& engine : engines) {
+        REQUIRE(WaitFor([&] { return engine->HandOver().snapshot; }, std::chrono::seconds(2)));
+        CHECK(engine->HandOver().cohort);
+        CHECK(engine->HandOver().voted);
+    }
+    // Certification pauses while the hand-over runs.
+    const auto frozen_installs = installed();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    CHECK(installed() == frozen_installs);
 
     for (auto& guest : guests) {
         guest->Leave();

@@ -154,9 +154,16 @@ public:
         return admission.load();
     }
     /// Any thread: asks for a fresh code after admission ended (the host's explicit action). The service thread
-    /// starts it on its next pass; ignored while admission is open.
+    /// starts it on its next pass; ignored while admission is open, and always in a successor's room.
     void RequestReopen() {
-        reopen_requested.store(true);
+        if (!successor_room) {
+            reopen_requested.store(true);
+        }
+    }
+    /// Any thread: false in a room that was handed over (Ruling 710). It keeps the members that return and admits
+    /// nobody new: no code, no fresh code, no new seat. To let more players in, its host creates a new room.
+    bool AdmitsNewPlayers() const {
+        return !successor_room;
     }
 
     // Only the creator's bound socket can enter ENet before password Join.

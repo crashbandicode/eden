@@ -617,6 +617,11 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         REQUIRE(next != nullptr);
         CHECK(engines[0]->HandOver().restored);
         CHECK(next->Returning() == 0);
+        // Returning members only (Ruling 710), from the start: before its first tick it admits nobody and shows
+        // no code.
+        CHECK_FALSE(next->AdmitsNewPlayers());
+        CHECK(next->Admission() == HubAdmission::Ended);
+        CHECK_FALSE(next->Display().HasCode());
         Failure again = Failure::None;
         CHECK(engines[0]->OpenSuccessor(Offline(dht), timelines[0], guests[0]->NativeSocket(), again) == nullptr);
         const auto loan = guests[0]->NativeSocket();
@@ -667,6 +672,34 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         CHECK_FALSE(next->CanHandOver());
         CHECK_FALSE(next->BeginHandOver());
         CHECK(next->HandOver() == HubHandOver::None); // the new room is unarmed
+        // No fresh code on request, and a third player who tries the room's code is admitted nowhere: not by the
+        // successor (an inherited invite may answer while the lease holds, but gets no seat) and not by the
+        // retired creator.
+        next->RequestReopen();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1'500));
+        CHECK_FALSE(next->Display().HasCode());
+        CHECK(next->Admission() == HubAdmission::Ended);
+        {
+            Outcome late_done;
+            auto late_session = Session::Join(code, Offline(dht), nullptr, late_done.Fn());
+            REQUIRE(late_done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+            auto [late, late_failure] = late_done.future.get();
+            if (late_failure == Failure::None && late.has_value()) {
+                auto third = std::make_shared<Network::RoomMember>();
+                third->SetCodeRoomProver(late->prover);
+                if (late->pairs) {
+                    AttachCodeRoomPairs(third, late->pairs, late->peer);
+                }
+                third->Join("Late", DottedIp(late->peer.ip).c_str(), late->peer.port, late->local_port,
+                            Network::NoPreferredIP, "", "", std::move(late->socket));
+                CHECK_FALSE(WaitFor([&] { return Admitted(*third); }, std::chrono::seconds(5)));
+                third->Leave();
+            } else {
+                CHECK(late_failure != Failure::None);
+            }
+        }
+        CHECK(successor.GetMemberCount() == 1);
+        CHECK(next->Seats().members <= 1);
         successor.Leave();
         successor_room.Destroy();
     } else {

@@ -1339,6 +1339,12 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
     // Granted seats on their way in.
     eden_room_m1_attachment attachment{};
     while (eden_room_m1_next_attachment(impl.handle, &attachment) == EDEN_DHT_OK) {
+        if (self->successor_room && !impl.seats.contains(attachment.seat)) {
+            // A handed-over room admits nobody new (Ruling 710): an inherited invite may still be answered while
+            // the taker's lease holds, but its grant gets no route here and lapses at its attach deadline.
+            impl.Trace("successor: a new player's attachment refused");
+            continue;
+        }
         impl.seats[attachment.seat] = Impl::Seat{FromAbi(attachment.peer), false};
     }
     // A grant whose attach deadline passed is gone; the room then disconnects its connection.
@@ -1352,7 +1358,8 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
 
     // Admission ends with the code's lifetime or a close; the room and its members carry on.
     // Full (including reservations) is transient. Only actual expiry permits a new code.
-    const bool open = rc == EDEN_DHT_OK && polled.availability <= 1;
+    // A successor's room never shows a code, publishes, rotates or reopens (Ruling 710).
+    const bool open = !self->successor_room && rc == EDEN_DHT_OK && polled.availability <= 1;
     if (open != impl.admission_open) {
         impl.admission_open = open;
         impl.Trace(std::string{"admission "} + (open ? "open" : "ended") +
@@ -1363,7 +1370,9 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
 #ifdef EDEN_P2P_ROOM_M2
     reopen = reopen && !impl.frozen;
 #endif
-    impl.ServiceHostWork(reopen, utc, now);
+    if (!self->successor_room) {
+        impl.ServiceHostWork(reopen, utc, now);
+    }
 #ifdef EDEN_P2P_ROOM_M3
     impl.ServiceHandOver(*self, now);
     impl.SweepReturning(*self, now);
@@ -1417,6 +1426,10 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoin(const Network::CodeRoomTupl
         return seat;
     }
 #endif
+    if (successor_room) {
+        impl->Trace("successor: join refused, returning members only");
+        return std::nullopt;
+    }
 #ifdef EDEN_P2P_ROOM_M2
     if (impl->frozen) {
         return std::nullopt; // a hand-over has begun
@@ -1462,6 +1475,9 @@ bool CodeRoomHub::Commit(std::uint64_t seat) {
         return true;
     }
 #endif
+    if (successor_room) {
+        return false; // returning members only (Ruling 710)
+    }
 #ifdef EDEN_P2P_ROOM_M2
     if (impl->frozen) {
         return false; // a hand-over has begun: the live cohort is fixed
@@ -1741,10 +1757,13 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     hub->capacity = HubCapacity;
     hub->local_port = bound->port;
     hub->successor_room = true;
+    // Returning members only (Ruling 710): admission is over from the start, and no code is ever shown.
+    hub->impl->admission_open = false;
+    hub->admission.store(HubAdmission::Ended);
     hub->returning.store(count);
     {
         std::lock_guard lock{hub->snapshot_mutex};
-        hub->display.state = CodeDisplay::State::Refreshing;
+        hub->display.state = CodeDisplay::State::Inactive;
         hub->seats.capacity = HubCapacity;
     }
     return hub;

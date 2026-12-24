@@ -206,6 +206,7 @@
     <string name="multiplayer_p2p_joined_line">Room by code · connected · %1$d/%2$d</string>
     <string name="multiplayer_p2p_new_code">New code</string>
     <string name="multiplayer_p2p_hand_over">Hand over room</string>
+    <string name="multiplayer_p2p_handed_over_line">Room by code · %1$s</string>
     <string name="multiplayer_p2p_code_expired">The code expired. Players in the room stay; create a new code to admit more.</string>
     <string name="multiplayer_p2p_copy">Copy</string>
     <string name="multiplayer_p2p_copied">Copied</string>

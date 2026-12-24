@@ -368,6 +368,8 @@ class P2PRoomDialog(private val context: Context) {
         val members = parts.getOrNull(0)?.toIntOrNull() ?: return
         val capacity = parts.getOrNull(1)?.toIntOrNull() ?: return
         val ended = parts.getOrNull(2) == "1"
+        // A handed-over room keeps its members and admits nobody new: no code and no "New code".
+        val handedOver = parts.getOrNull(2) == "2"
         createButton.setText(if (ended) R.string.multiplayer_p2p_new_code else R.string.multiplayer_p2p_create)
         createButton.isEnabled = ended
         handOverButton.visibility =
@@ -386,6 +388,7 @@ class P2PRoomDialog(private val context: Context) {
         }
         showStatus(
             when {
+                handedOver -> context.getString(R.string.multiplayer_p2p_handed_over_line, tail)
                 ended -> context.getString(R.string.multiplayer_p2p_code_expired)
                 roomCode.isEmpty() -> context.getString(R.string.multiplayer_p2p_refreshing_line, tail)
                 roomSeconds > 0 -> context.getString(

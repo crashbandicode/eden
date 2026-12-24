@@ -87,18 +87,20 @@ On Android:
 
 In a room with several players, the player who created it can leave without ending it for the others. On Switch (SSC) the creator holds the Left Stick button for one second in the waiting room. In Eden the creator presses **Hand over room** in the room window. This button appears to the creator once at least one guest is in the room. In Eden, leaving or closing the room does the same automatically.
 
-One of the guests takes the room over and the others follow. Each keeps its place and room address. The new host's room has no code until it creates one. The creator stays in the room until the hand-over is done, for at most 20 seconds, and then leaves.
+One of the guests takes the room over and the others follow. Each keeps its place and room address. The creator stays in the room until the hand-over is done, for at most 20 seconds, and then leaves.
+
+A room that was handed over keeps the players who return to it and takes no new ones: it shows no code and offers no **New Code**. To let more players in, the new host closes the room and creates a new one.
 
 | Message | Who sees it | What it means |
 | --- | --- | --- |
 | Handing the room over… stay in the room | Creator | The hand-over is running. |
-| Room handed over · you can leave | Creator | A guest now hosts the room and the others are with them. |
+| Room handed over · you can leave | Creator | A guest has set up the room as its new host. The others join it there. |
 | Hand-over did not finish · the room closes when you leave | Creator | No guest could take the room in time, or a player left meanwhile. |
 | Not ready to hand over · try again in a moment | Creator | A player has just joined and is not set up yet. |
-| You host this room now | The guest that took the room | Press **New Code** to let more players in. |
+| You host this room now | The guest that took the room | The players who return stay. The room takes no new players. |
 | Room has a new host | The other guests | Shown for three seconds. |
 
-A room can be handed over once. A room in a match is not carried over: the match ends with the old host.
+A room can be handed over once: the new host cannot hand it over again. A room in a match is not carried over: the match ends with the old host.
 
 ### Compatibility
 

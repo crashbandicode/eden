@@ -287,8 +287,16 @@ void P2PRoomWindow::UpdateCodeDisplay() {
         const auto seats = hub->Seats();
         hand_over_button->setVisible(seats.members >= 2 && !g_handing_over.load() &&
                                      hub->CanHandOver());
+        const QString tail = seats.members <= 1
+                                 ? tr("waiting for players")
+                                 : QStringLiteral("%1/%2").arg(seats.members).arg(seats.capacity);
         if (!g_hand_over_text.isEmpty()) {
             status->setText(g_hand_over_text); // the hand-over's line replaces the code line while it applies
+        } else if (!hub->AdmitsNewPlayers()) {
+            // A handed-over room keeps its members and admits nobody new (Ruling 710): no code, no New Code.
+            create_button->setText(tr("Create Room"));
+            create_button->setEnabled(false);
+            status->setText(tr("Room by code · %1").arg(tail));
         } else if (hub->Admission() == P2P::HubAdmission::Ended) {
             status->setText(tr("The code expired. Players in the room stay; create a new code to admit more."));
             create_button->setText(tr("New Code"));
@@ -297,9 +305,6 @@ void P2PRoomWindow::UpdateCodeDisplay() {
             create_button->setText(tr("Create Room"));
             create_button->setEnabled(false);
             // SSC's host line: "Room code: XXXX-XXXX · 4:59 · waiting for players", then "· n/8".
-            const QString tail = seats.members <= 1
-                                     ? tr("waiting for players")
-                                     : QStringLiteral("%1/%2").arg(seats.members).arg(seats.capacity);
             if (shown.HasCode()) {
                 const QString code = QString::fromStdString(shown.shown);
                 status->setText(shown.remaining_seconds
@@ -540,6 +545,9 @@ P2P::SessionOptions P2PRoomWindow::Options() {
 
 void P2PRoomWindow::StartHost() {
     if (const auto hub = P2P::ActiveHub()) {
+        if (!hub->AdmitsNewPlayers()) {
+            return; // a handed-over room takes no new players (Ruling 710)
+        }
         // "New Code": a present host asks the existing room for a fresh code; members stay.
         hub->RequestReopen();
         create_button->setEnabled(false);

@@ -196,7 +196,7 @@ if (_p2p_lib OR _p2p_inc)
         if (NOT _p2p_v3_routing_start EQUAL -1 AND NOT _p2p_v3_routing_export EQUAL -1 AND
             NOT _p2p_v3_routing_bit EQUAL -1)
             target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROUTING)
-            message(STATUS "P2P: routing persistence calls available (default off at run time)")
+            message(STATUS "P2P: routing persistence calls available (on by default in the desktop and Android apps)")
         else()
             message(STATUS "P2P: adapter has no routing persistence calls; persistence unavailable")
         endif()

@@ -68,7 +68,7 @@ std::vector<std::uint8_t> Bep42Reply(std::uint32_t ip, std::uint16_t port) {
 #ifndef EDEN_P2P_ROOM_V3
 // Without the secure room there is no code grammar; every helper refuses, so Host and Join end with
 // BackendUnavailable before any network work.
-TEST_CASE("P2P room codes are refused without the adapter (R675)", "[network][p2p]") {
+TEST_CASE("P2P room codes are refused without the adapter", "[network][p2p]") {
     REQUIRE_FALSE(GenerateRoomCode().has_value());
     REQUIRE_FALSE(NormalizeRoomCode("ABCDEFGH").has_value());
     REQUIRE_FALSE(DisplayRoomCode("ABCDEFGH").has_value());
@@ -80,7 +80,7 @@ namespace {
 constexpr std::string_view CrockfordAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 }
 
-TEST_CASE("P2P room codes are eight random Crockford Base32 symbols (R675)", "[network][p2p]") {
+TEST_CASE("P2P room codes are eight random Crockford Base32 symbols", "[network][p2p]") {
     std::set<std::string> seen;
     for (int i = 0; i < 200; ++i) {
         const auto code = GenerateRoomCode();
@@ -96,7 +96,7 @@ TEST_CASE("P2P room codes are eight random Crockford Base32 symbols (R675)", "[n
     REQUIRE(seen.size() >= 199);
 }
 
-TEST_CASE("P2P room code normalization (R675)", "[network][p2p]") {
+TEST_CASE("P2P room code normalization", "[network][p2p]") {
     // Case, hyphens and ASCII spaces in any place; one canonical form.
     for (const std::string_view input : {"ABCDEFGH", "abcd-efgh", "ABCD-EFGH", " A-bC --DE FgH ", "abcd efgh"}) {
         REQUIRE(NormalizeRoomCode(input) == "ABCDEFGH");
@@ -115,7 +115,7 @@ TEST_CASE("P2P room code normalization (R675)", "[network][p2p]") {
     REQUIRE_FALSE(NormalizeRoomCode(std::string_view{"ABCD\0EFGH", 9}).has_value());
 }
 
-TEST_CASE("P2P room code display (R675)", "[network][p2p]") {
+TEST_CASE("P2P room code display", "[network][p2p]") {
     REQUIRE(DisplayRoomCode("ABCDEFGH") == "ABCD-EFGH");
     REQUIRE(DisplayRoomCode("00001111") == "0000-1111");
     // Display takes eight symbols the adapter accepts (it re-validates them); anything else gives no text.
@@ -126,7 +126,7 @@ TEST_CASE("P2P room code display (R675)", "[network][p2p]") {
     REQUIRE(NormalizeRoomCode(*DisplayRoomCode("Z9Y8X7W6")) == "Z9Y8X7W6");
 }
 
-TEST_CASE("P2P room code entry field keeps the edit and formats a complete code (R675)", "[network][p2p]") {
+TEST_CASE("P2P room code entry field keeps the edit and formats a complete code", "[network][p2p]") {
     // Partial edits: ASCII upper case only, everything else as typed.
     REQUIRE(RoomCodeEntryText("ab", true) == "AB");
     REQUIRE(RoomCodeEntryText("abcd-", true) == "ABCD-");
@@ -381,7 +381,7 @@ TEST_CASE("P2P unverified discovery does not claim a live room", "[network][p2p]
     REQUIRE(std::string{Describe(Failure::NoSecureAnswer)} != Describe(Failure::CodeInvalidOrExpired));
 }
 
-TEST_CASE("P2P guest endings use SSC's texts word for word (R682)", "[network][p2p]") {
+TEST_CASE("P2P guest endings use SSC's texts word for word", "[network][p2p]") {
     REQUIRE(std::string{Describe(Failure::InvalidCode)} == "Enter the 8-character room code");
     REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} == "Room not found. Check code and version.");
     REQUIRE(std::string{Describe(Failure::CodeNotFound)} == "Room not found. Check code and version.");
@@ -1506,11 +1506,11 @@ TEST_CASE("P2P V2 the room deadline alone ends punching", "[network][p2p]") {
 
 // ---- A side whose punch window expired re-arms on fresh evidence ----
 
-TEST_CASE("P2P R632 value deliveries: one per lookup burst, re-reports paced", "[network][p2p]") {
+TEST_CASE("P2P value deliveries: one per lookup burst, re-reports paced", "[network][p2p]") {
     ValueDeliveries d;
     using Kind = ValueDeliveries::Kind;
     const std::uint64_t v = 42;
-    SECTION("re-reports off: the pre-R632 delivery") {
+    SECTION("re-reports off: one delivery per lookup") {
         REQUIRE(d.OnReport(v, 1, 1, 0, 0) == Kind::Admit);
         REQUIRE(d.OnReport(v, 2, 1, 0, 10) == Kind::Upgrade);
         for (std::uint64_t t = 20; t < 60'000; t += 500) {
@@ -1540,7 +1540,7 @@ TEST_CASE("P2P R632 value deliveries: one per lookup burst, re-reports paced", "
     }
 }
 
-TEST_CASE("P2P R632 an expired hint re-arms on a re-report, without bursts or unfair first probes",
+TEST_CASE("P2P an expired hint re-arms on a re-report, without bursts or unfair first probes",
           "[network][p2p]") {
     const RoomKeys keys{};
     Handshake hs{keys, Role::Guest, NatClass::Unknown, MakeNonce(7)};
@@ -1617,7 +1617,7 @@ TEST_CASE("P2P R632 an expired hint re-arms on a re-report, without bursts or un
     }
 }
 
-TEST_CASE("P2P R632 an inbound PROBE after the local window expired is answered and completes",
+TEST_CASE("P2P an inbound PROBE after the local window expired is answered and completes",
           "[network][p2p]") {
     const RoomKeys keys{};
     Handshake guest{keys, Role::Guest, NatClass::Unknown, MakeNonce(1)};
@@ -1781,7 +1781,7 @@ RowTimes RunRow(std::uint64_t join_ms, std::uint64_t guest_sees_ms, std::uint64_
 
 } // namespace
 
-TEST_CASE("P2P R632 late host: reproduction and control without re-reports", "[network][p2p]") {
+TEST_CASE("P2P late host: reproduction and control without re-reports", "[network][p2p]") {
     // Without re-reports: windows that do not overlap never connect, for the whole 90 s find window.
     const auto missed = RunRow(1000, 1000, 20'000, 0);
     REQUIRE(missed.host_ms == 0);
@@ -1792,7 +1792,7 @@ TEST_CASE("P2P R632 late host: reproduction and control without re-reports", "[n
     REQUIRE(overlap.guest_ms != 0);
 }
 
-TEST_CASE("P2P R632 late host: both sides connect once either finds the other", "[network][p2p]") {
+TEST_CASE("P2P late host: both sides connect once either finds the other", "[network][p2p]") {
     // Acceptance row: the guest joins 1 s, 20 s and 60 s after the room opened; either side's lookup may be late.
     for (const std::uint64_t join : {std::uint64_t{1000}, std::uint64_t{20'000}, std::uint64_t{60'000}}) {
         for (const std::uint64_t late :
@@ -1810,7 +1810,7 @@ TEST_CASE("P2P R632 late host: both sides connect once either finds the other", 
     }
 }
 
-TEST_CASE("P2P R632 a guest re-joining the same open room is punched again", "[network][p2p]") {
+TEST_CASE("P2P a guest re-joining the same open room is punched again", "[network][p2p]") {
     // E1 retry: the first guest gave up; the host had punched its endpoint once and retired it. The same guest
     // joins again from the same public endpoint (same code, same derived port) with a new nonce.
     const RoomKeys keys{};

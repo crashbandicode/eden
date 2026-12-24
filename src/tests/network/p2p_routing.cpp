@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// R645 (D) persistent routing state, the caller's half. The adapter's routing calls and the storage sit behind
+// Persistent routing state, the caller's half. The adapter's routing calls and the storage sit behind
 // seams, so these tests run with neither the real symbols nor a real contact blob: every byte string below is an
 // arbitrary pattern, never an address (and certainly not a real one).
 
@@ -600,7 +600,7 @@ TEST_CASE("Routing cache: empty DNS is terminal only while no cache contact is a
     static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, true, 0, 0, false));
     // Other flag bits are not cache activity.
     static_assert(RoomV3EmptyDnsIsTerminal(true, 0, false, 0x3Fu, 0, false));
-    // R656: after the cache bit has cleared, a table with contacts or a peer record already seen means the DHT
+    // After the cache bit has cleared, a table with contacts or a peer record already seen means the DHT
     // answered, so an empty DNS result is not terminal (warm guest and warm host with every seed unresolvable).
     static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 1, false));
     static_assert(!RoomV3EmptyDnsIsTerminal(true, 0, false, 0, 57, false));
@@ -933,7 +933,7 @@ TEST_CASE("Routing cache: the real adapter accepts the startup call, a garbage f
             if (cold) {
                 REQUIRE(ReadAll(file) == garbage); // a cold run never writes
             } else {
-                // R664/R669: the adapter rejected the file, so its export is the canonical empty v2 envelope
+                // The adapter rejected the file, so its export is the canonical empty v2 envelope
                 // (loopback contacts are not eligible), and that replaces the garbage after a successful room.
                 const std::vector<std::uint8_t> empty{0x45, 0x44, 0x52, 0x43, 0x02, 0x00, 0x23, 0x00,
                                                       0x00, 0x00, 0x00, 0x00, 0xb0, 0x75, 0x67, 0x2c};

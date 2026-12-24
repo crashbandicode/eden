@@ -66,7 +66,7 @@ std::vector<std::uint8_t> Bep42Reply(std::uint32_t ip, std::uint16_t port) {
 } // namespace
 
 #ifndef EDEN_P2P_ROOM_V3
-// R675: without the secure room there is no code grammar; every helper refuses, so Host and Join end with
+// Without the secure room there is no code grammar; every helper refuses, so Host and Join end with
 // BackendUnavailable before any network work.
 TEST_CASE("P2P room codes are refused without the adapter (R675)", "[network][p2p]") {
     REQUIRE_FALSE(GenerateRoomCode().has_value());
@@ -372,7 +372,7 @@ TEST_CASE("P2P discovery timeout distinguishes a missing record from an unusable
     REQUIRE(DiscoveryTimeout(Role::Guest, 0, 1) == Failure::NoDirectRoute);
     REQUIRE(DiscoveryTimeout(Role::Guest, 1, 1) == Failure::NoDirectRoute);
     REQUIRE(std::string{Describe(Failure::NoDirectRoute)} == "No direct path to the other player");
-    // R663/R669: the host's room lifetime ending is not a display rotation.
+    // The host's room lifetime ending is not a display rotation.
     REQUIRE(std::string{Describe(Failure::CodeExpired)} == "The room expired.");
 }
 
@@ -1041,7 +1041,7 @@ TEST_CASE("P2P punch linger survives lost final ACKs", "[network][p2p]") {
     Handshake ha{keys, Role::Host, NatClass::Unknown, MakeNonce(7)};
     Handshake hb{keys, Role::Guest, NatClass::Unknown, MakeNonce(8)};
     PunchConfig cfg = SessionOptions{}.punch; // the linger (300 ms quiet), max linger 5 s
-    REQUIRE(cfg.handoff_on_complete);         // shipped default: event hand-off (R576)
+    REQUIRE(cfg.handoff_on_complete);         // shipped default: event hand-off
     cfg.handoff_on_complete = false;          // this fixture pins the legacy linger (EDEN_P2P_HANDOFF=linger)
     REQUIRE(cfg.linger_ms > 2 * cfg.interval_ms); // a peer still probing always keeps the linger alive
     PunchMachine ma{ha, cfg};
@@ -1243,7 +1243,7 @@ TEST_CASE("P2P event hand-off chooses one route when paths cross", "[network][p2
     REQUIRE(host.RoomPassword() == guest.RoomPassword());
 }
 
-// ---- V2 candidate validation (Ruling 570 item 2; reviewer tests of 00:34:08Z) ----
+// ---- V2 candidate validation ----
 namespace {
 Endpoint HintEp(int i) {
     return Endpoint{Ip(81, 3, static_cast<std::uint8_t>(i / 256), static_cast<std::uint8_t>(i % 256)),
@@ -1504,7 +1504,7 @@ TEST_CASE("P2P V2 the room deadline alone ends punching", "[network][p2p]") {
     REQUIRE(m.GetState() == PunchMachine::State::TimedOut);
 }
 
-// ---- R632: a side whose punch window expired re-arms on fresh evidence ----
+// ---- A side whose punch window expired re-arms on fresh evidence ----
 
 TEST_CASE("P2P R632 value deliveries: one per lookup burst, re-reports paced", "[network][p2p]") {
     ValueDeliveries d;
@@ -1652,7 +1652,7 @@ namespace {
 
 /// A seat behind a NAT with endpoint-independent mapping and endpoint-dependent filtering: a datagram from X gets
 /// in only within `filter_ms` of our last datagram to X. With a short filter life only overlapping punch windows
-/// connect, which is what the R627 device rows showed.
+/// connect, as observed on real devices.
 struct Seat {
     Seat(const RoomKeys& keys, Role role, std::uint8_t seed, Endpoint pub_, Endpoint peer_, std::uint64_t deadline_ms)
         : hs{keys, role, NatClass::EndpointIndependent, MakeNonce(seed)}, pm{hs, SessionOptions{}.punch}, pub{pub_},
@@ -1671,7 +1671,7 @@ struct Seat {
             sent_to.emplace_back(to, now);
         }
     }
-    /// One DHT report of the peer's value through the R632 delivery rules.
+    /// One DHT report of the peer's value through the re-report delivery rules.
     void Report(const Endpoint& value, std::size_t reporters, std::uint64_t now, std::uint64_t rereport_ms) {
         const auto kind = deliveries.OnReport((std::uint64_t{value.ip} << 16) | value.port, reporters, 1,
                                               rereport_ms, now);
@@ -1782,11 +1782,11 @@ RowTimes RunRow(std::uint64_t join_ms, std::uint64_t guest_sees_ms, std::uint64_
 } // namespace
 
 TEST_CASE("P2P R632 late host: reproduction and control without re-reports", "[network][p2p]") {
-    // Pre-R632 delivery: windows that do not overlap never connect, for the whole 90 s find window.
+    // Without re-reports: windows that do not overlap never connect, for the whole 90 s find window.
     const auto missed = RunRow(1000, 1000, 20'000, 0);
     REQUIRE(missed.host_ms == 0);
     REQUIRE(missed.guest_ms == 0);
-    // Overlapping windows connected even before R632.
+    // Overlapping windows connect even without re-reports.
     const auto overlap = RunRow(1000, 1000, 1500, 0);
     REQUIRE(overlap.host_ms != 0);
     REQUIRE(overlap.guest_ms != 0);

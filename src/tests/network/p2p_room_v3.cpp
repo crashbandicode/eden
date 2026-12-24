@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// R635 secure room through the adapter's eden_room_v3 API, offline: host and guest sessions in this process on
+// Secure room through the adapter's eden_room_v3 API, offline: host and guest sessions in this process on
 // loopback, with one local DHT node (Eden's jech node) as their only bootstrap. Rotation and grace use an injected
 // monotonic clock (SessionOptions::clock_ms), so no test waits for a code window.
 //
-// The adapter owns the code timing (R663/R669: 300 s display, next code prepared 8 s before the deadline, 60 s
+// The adapter owns the code timing (300 s display, next code prepared 8 s before the deadline, 60 s
 // grace for the previous code). These tests check that behaviour through the API; the product never copies it.
 
 #include <algorithm>
@@ -211,7 +211,7 @@ TEST_CASE("P2P secure room: connect on loopback, same room password, marks in or
     REQUIRE(host_connection->peer.port == guest_connection->local_port);
     REQUIRE(host_connection->responder != nullptr); // the final-reply repair rides on the room's socket
     REQUIRE(guest_connection->responder == nullptr);
-    // R644: each side holds the adapter's own socket, still bound to the port it punched from, for the room to
+    // Each side holds the adapter's own socket, still bound to the port it punched from, for the room to
     // adopt. Here nobody adopts it, so the owners close each exactly once.
     REQUIRE(host_connection->socket.Valid());
     REQUIRE(guest_connection->socket.Valid());
@@ -248,7 +248,7 @@ TEST_CASE("P2P secure room: connect on loopback, same room password, marks in or
         REQUIRE(*marks->At("open") <= *marks->At("derive"));
         REQUIRE(*marks->At("derive") <= *marks->At("confirmed"));
         REQUIRE(std::count(names.begin(), names.end(), "overflow") == 0);
-        // R648: exactly one port-class mark, carried at the open offset.
+        // Exactly one port-class mark, carried at the open offset.
         const auto port_marks = std::count_if(names.begin(), names.end(), [](const std::string& n) {
             return n == "port_lan" || n == "port_set" || n == "port_os";
         });

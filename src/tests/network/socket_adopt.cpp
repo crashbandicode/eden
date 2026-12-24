@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// R644: the room's ENet host adopts the P2P adapter's bound UDP socket instead of the adapter closing it and ENet
+// The room's ENet host adopts the P2P adapter's bound UDP socket instead of the adapter closing it and ENet
 // binding the same port again. These tests stand in for the adapter with their own bound sockets on 127.0.0.1, so
 // the owner and the ENet adoption are tested without the adapter: same socket and endpoint before and after, a
 // datagram queued before the adoption is read after it, the socket is closed exactly once on every path.

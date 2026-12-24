@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The multi-member code room's host side (the hub): one bound UDP socket that Eden's room owns from the start,
+// shared by the room's ENet transport and the adapter's admission (DHT publication, SPAKE2 handshakes, Grant).
+//
+// Life cycle. Open (on the session worker) binds the socket and opens the adapter host with eden_room_m1_open_host,
+// whose first code derivation runs there. The frontend then creates the room on that socket with the hub as its
+// CodeRoomGate and raw intercept, and joins it locally with CreatorPassword() over loopback. From then on every
+// adapter call happens on the room's service thread: the intercept hands each datagram to the adapter's ingest
+// before any tuple check, and the idle hook ticks the adapter, drains its marks and seat events, and publishes
+// the code display and seat counts. Code rotation and an explicit reopen derive on a helper thread and commit
+// back on the service thread. The adapter keeps admitting while a seat is free; members are never affected by
+// admission ending (expiry or close).
+//
+// Privacy: logs, traces and marks never carry a code, address, port, key or member identity.
+
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+
+#include "network/adopted_socket.h"
+#include "network/code_room_gate.h"
+#include "network/p2p/session.h"
+#include "network/raw_intercept.h"
+
+namespace Network::P2P {
+
+/// True when this build links the multi-member code room (an adapter with the eden_room_m1 calls).
+bool HubAvailable();
+
+/// The most members of an Eden hub, the host included (the adapter enforces it as the room's capacity).
+inline constexpr std::uint32_t HubCapacity = 8;
+
+/// Seat counts of a hub, the host included (eden_room_m1_occupancy).
+struct HubSeats {
+    std::uint32_t capacity = 0;
+    std::uint32_t reserved = 0;  ///< Handshakes holding a seat.
+    std::uint32_t attaching = 0; ///< Granted, not yet joined.
+    std::uint32_t members = 0;   ///< In the room.
+};
+
+/// Whether the hub still admits players.
+enum class HubAdmission : std::uint8_t {
+    Open,    ///< Publishing a code and admitting while a seat is free.
+    Ended,   ///< The code expired or admission closed; members stay. A present host may reopen.
+    Stopped, ///< The hub is gone (the room closed).
+};
+
+class CodeRoomHub final : public Network::CodeRoomGate, public std::enable_shared_from_this<CodeRoomHub> {
+public:
+    /// What Open hands the frontend for Room::Create.
+    struct Opened {
+        std::shared_ptr<CodeRoomHub> hub;
+        Network::AdoptedSocket socket; ///< The bound socket; the room adopts it (closed here if never adopted).
+        std::uint16_t local_port = 0;
+    };
+
+    /// Session worker: binds the socket, opens the adapter host (the first derivation runs here) and starts
+    /// bootstrap name resolution. On failure `failure` says why.
+    static std::optional<Opened> Open(const SessionOptions& options, std::shared_ptr<StepTimeline> timeline,
+                                      Failure& failure);
+
+    ~CodeRoomHub() override;
+    CodeRoomHub(const CodeRoomHub&) = delete;
+    CodeRoomHub& operator=(const CodeRoomHub&) = delete;
+
+    /// The room's raw-datagram hook; keeps the hub alive while installed.
+    Network::RawIntercept MakeIntercept();
+
+    /// The local creator's room password (random, in-process only; never shown or logged).
+    const std::string& CreatorPassword() const {
+        return creator_password;
+    }
+    std::uint32_t Capacity() const {
+        return capacity;
+    }
+
+    /// Any thread: the code as the host screen shows it now (Inactive once admission has ended).
+    CodeDisplay Display() const;
+    /// Any thread: the latest seat counts.
+    HubSeats Seats() const;
+    /// Any thread: whether the hub is still admitting.
+    HubAdmission Admission() const {
+        return admission.load();
+    }
+    /// Any thread: asks for a fresh code after admission ended (the host's explicit action). The service thread
+    /// starts it on its next pass; ignored while admission is open.
+    void RequestReopen() {
+        reopen_requested.store(true);
+    }
+
+    // CodeRoomGate (room service thread).
+    bool RouteAllowed(const Network::CodeRoomTuple& tuple) override;
+    std::optional<std::uint64_t> VerifyJoin(const Network::CodeRoomTuple& tuple,
+                                            const Network::CodeRoomChallenge& challenge,
+                                            std::span<const std::uint8_t> join_fields,
+                                            const Network::CodeRoomProof& proof) override;
+    bool Commit(std::uint64_t seat) override;
+    void Release(std::uint64_t seat) override;
+
+private:
+    struct Impl;
+    explicit CodeRoomHub(std::unique_ptr<Impl> impl);
+
+    static bool OnDatagram(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                           std::size_t size, const std::uint8_t** reply, std::size_t* reply_size) noexcept;
+    static void OnIdle(void* context) noexcept;
+
+    std::unique_ptr<Impl> impl;
+    std::string creator_password;
+    std::uint32_t capacity = HubCapacity;
+    std::atomic<HubAdmission> admission{HubAdmission::Open};
+    std::atomic<bool> reopen_requested{false};
+    mutable std::mutex snapshot_mutex;
+    CodeDisplay display;  ///< Guarded by snapshot_mutex.
+    HubSeats seats;       ///< Guarded by snapshot_mutex.
+};
+
+} // namespace Network::P2P

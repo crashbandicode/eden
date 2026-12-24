@@ -17,6 +17,8 @@ add_library(network_p2p STATIC
     dht_node.h
     direct_path.cpp
     direct_path.h
+    hub.cpp
+    hub.h
     lan.cpp
     lan.h
     nat_probe.cpp
@@ -200,6 +202,16 @@ if (_p2p_lib OR _p2p_inc)
             message(STATUS "P2P: routing persistence calls available (on by default in the desktop and Android apps)")
         else()
             message(STATUS "P2P: adapter has no routing persistence calls; persistence unavailable")
+        endif()
+        # Multi-member code rooms (the hub): the adapter's eden_room_m1 calls. Without them hosts keep the two-player
+        # secure room.
+        string(FIND "${_p2p_v3_header}" "eden_room_m1_open_host" _p2p_m1_open)
+        string(FIND "${_p2p_v3_header}" "eden_room_m1_attach_proof" _p2p_m1_proof)
+        if (NOT _p2p_m1_open EQUAL -1 AND NOT _p2p_m1_proof EQUAL -1)
+            target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_M1)
+            message(STATUS "P2P: multi-member code rooms available (eden_room_m1)")
+        else()
+            message(STATUS "P2P: adapter has no multi-member calls; hosts keep two-player rooms")
         endif()
         if (_p2p_v3_take_socket EQUAL -1)
             message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no socket hand-off (no "

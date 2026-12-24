@@ -93,6 +93,7 @@ public:
     std::vector<CodeConnection> code_connections;
     /// Code rooms: the creator's exact loopback tuple once it joined by password; other creator connections are refused.
     std::optional<ENetAddress> code_creator;
+    u32 creator_connect_id = 0;
     bool IsOtherCreator(const ENetAddress& a) const {
         return code_creator && (code_creator->host != a.host || code_creator->port != a.port);
     }
@@ -673,6 +674,7 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     if (code_gate && code == nullptr && !code_creator) {
         // The creator, by the in-process password: bind its exact tuple for the room's life.
         code_creator = event->peer->address;
+        creator_connect_id = event->peer->connectID;
         code_gate->CreatorBound(TupleOf(event->peer->address));
     }
     if (code == nullptr) {
@@ -729,6 +731,7 @@ void Room::RoomImpl::HandleModKickPacket(const ENetEvent* event) {
     packet.Read(nickname);
 
     std::string ip;
+    ENetPeer* removed = nullptr;
     {
         std::lock_guard lock(member_mutex);
         const auto target_member =
@@ -746,11 +749,13 @@ void Room::RoomImpl::HandleModKickPacket(const ENetEvent* event) {
         enet_address_get_host_ip(&target_member->peer->address, ip_raw.data(), sizeof(ip_raw) - 1);
         ip = ip_raw.data();
 
-        enet_peer_disconnect(target_member->peer, 0);
-        if (code_gate) {
-            CloseCodeConnection(target_member->peer); // the seat is free for a replacement at once
-        }
+        removed = target_member->peer;
         members.erase(target_member);
+    }
+    enet_peer_disconnect(removed, 0);
+    if (code_gate) {
+        // Release synchronously reads the surviving members to publish their roster.
+        CloseCodeConnection(removed);
     }
 
     // Announce the change to all clients.
@@ -772,6 +777,7 @@ void Room::RoomImpl::HandleModBanPacket(const ENetEvent* event) {
     packet.Read(nickname);
 
     std::string ip;
+    ENetPeer* removed = nullptr;
     {
         std::lock_guard lock(member_mutex);
         const auto target_member =
@@ -791,11 +797,13 @@ void Room::RoomImpl::HandleModBanPacket(const ENetEvent* event) {
         enet_address_get_host_ip(&target_member->peer->address, ip_raw.data(), sizeof(ip_raw) - 1);
         ip = ip_raw.data();
 
-        enet_peer_disconnect(target_member->peer, 0);
-        if (code_gate) {
-            CloseCodeConnection(target_member->peer); // the seat is free for a replacement at once
-        }
+        removed = target_member->peer;
         members.erase(target_member);
+    }
+    enet_peer_disconnect(removed, 0);
+    if (code_gate) {
+        // Release synchronously reads the surviving members to publish their roster.
+        CloseCodeConnection(removed);
     }
 
     {
@@ -1227,7 +1235,8 @@ std::optional<std::array<u8, 4>> Room::RoomImpl::CreatorAddress() {
     // transport tuple is the bound creator tuple.
     std::shared_lock lock(member_mutex);
     const auto it = std::find_if(members.begin(), members.end(), [this](const Member& m) {
-        return m.peer != nullptr && m.peer->address.host == code_creator->host &&
+        return m.peer != nullptr && m.peer->state == ENET_PEER_STATE_CONNECTED &&
+               m.peer->connectID == creator_connect_id && m.peer->address.host == code_creator->host &&
                m.peer->address.port == code_creator->port;
     });
     if (it == members.end()) {

@@ -133,6 +133,9 @@ public:
 
     void Release(std::uint64_t seat) override {
         std::lock_guard lock{mutex};
+        if (control_on_join && link != nullptr && link->CreatorAddress()) {
+            ++release_maps;
+        }
         released.push_back(seat);
         std::erase_if(routes, [seat](const auto& entry) { return entry.second == seat; });
     }
@@ -203,6 +206,10 @@ public:
         std::lock_guard lock{mutex};
         control_on_join = true;
     }
+    int ReleaseMaps() {
+        std::lock_guard lock{mutex};
+        return release_maps;
+    }
     int RelayRequests() {
         std::lock_guard lock{mutex};
         return relay_requests;
@@ -227,6 +234,7 @@ public:
 private:
     Network::CodeRoomLink* link = nullptr;
     int link_changes = 0;
+    int release_maps = 0;
     int relay_requests = 0;
     bool control_on_join = false;
     std::vector<bool> control_sent;
@@ -634,4 +642,23 @@ TEST_CASE("Code room pair router takes unicast messages and delivery reproduces 
         CHECK(routed.size() == 1);
     }
     f.guests[1].Unbind(handle);
+}
+TEST_CASE("Code room moderation publishes the surviving roster outside the member lock", "[network][room][p2p]") {
+    for (const auto action : {Network::IdModKick, Network::IdModBan}) {
+        Fixture f;
+        REQUIRE(f.initialised);
+        f.gate->SendControlOnJoin();
+        const auto port = f.Create(4);
+        REQUIRE(port.has_value());
+        f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+        REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+        const auto seat = f.gate->Grant(f.GuestPort(0));
+        f.JoinGuest(0, "First", ProverFor(seat));
+        f.JoinGuest(1, "Other", ProverFor(f.gate->Grant(f.GuestPort(1))));
+        REQUIRE(WaitFor([&] { return Admitted(f.guests[0]) && Admitted(f.guests[1]); }, std::chrono::seconds(5)));
+        f.creator.SendModerationRequest(action, "First");
+        REQUIRE(WaitFor([&] { return f.gate->ReleaseMaps() == 1; }, std::chrono::seconds(5)));
+        CHECK(f.gate->Released() == std::vector<std::uint64_t>{seat});
+        CHECK(Admitted(f.guests[1]));
+    }
 }

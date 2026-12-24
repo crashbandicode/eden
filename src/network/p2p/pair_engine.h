@@ -132,11 +132,10 @@ inline std::function<bool()> ReturnGate(const std::shared_ptr<CodeRoomPairs>& pa
 /// True when this build links the planned hand-over calls (an adapter with eden_room_m3).
 bool HandOverAvailable();
 
-/// Installs a guest's pairs on its room member before the Join (Member: Network::RoomMember). The member keeps the
-/// engine alive through its hooks; the engine holds the member weakly. Leave clears the hooks.
+/// The engine's outputs through `member` (held weakly). A hand-over's commit points the engine at the bound member
+/// with this (RoomMember::CommitNext), after the shadow joined with AttachCodeRoomPairs.
 template <typename Member>
-void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
-                         const Endpoint& room) {
+CodeRoomPairs::Sink MemberSink(const std::shared_ptr<Member>& member) {
     std::weak_ptr<Member> weak = member;
     CodeRoomPairs::Sink sink;
     sink.relay = [weak](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
@@ -160,7 +159,15 @@ void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::share
         auto m = weak.lock();
         return m && m->SendCodeRoomControl(frame);
     };
-    pairs->Bind(std::move(sink));
+    return sink;
+}
+
+/// Installs a guest's pairs on its room member before the Join (Member: Network::RoomMember). The member keeps the
+/// engine alive through its hooks; the engine holds the member weakly. Leave clears the hooks.
+template <typename Member>
+void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
+                         const Endpoint& room) {
+    pairs->Bind(MemberSink(member));
     member->SetNextCodeRoomHooks(
         [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
         [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); }, pairs.get());

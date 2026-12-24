@@ -5,14 +5,20 @@
 // network threads (it waits for a connection). Room and Member are Network::Room and Network::RoomMember (the
 // network module), as in AttachCodeRoomPairs.
 //
-// Successor (its engine's HandOver().leased): the room is restored on the member's own socket while the member still
-// holds it, the old creator is told (EDAE 7, queued on the old connection, which leaves first), then the socket moves
-// to a new room with the restored hub as its gate and the member joins it as the creator at its kept address.
+// Make before break (M3b E2/E3): the member never leaves its old room before it is admitted to the next one. Its
+// state stays Joined and IsConnected() true throughout; one ENet host reads the socket and passes the old room's
+// datagrams to the member (RoomMember::YieldReads); a shadow member does the admission and CommitNext moves it in.
 //
-// Follower (HandOver().followed): the member leaves the old room keeping its socket, switches its engine to the
-// follower control, and joins the successor from the same tuple. The successor greets it before its Join; the Join
-// waits until the member's voting key and its report of the followed lease are queued, and asks for its kept address.
-// The successor admits it on its restored seat, whatever the proof field carries.
+// Successor (its engine's HandOver().leased): the room is restored on the member's own socket while the member still
+// holds it. The new room reads that socket at once and diverts the old room's datagrams to the member; the old
+// creator is told (EDAE 7, on the old connection) and the socket becomes the room's. The member's seat in the new room
+// is joined over loopback on a shadow at its kept address, then committed; the old connection then leaves.
+//
+// Follower (HandOver().followed): a shadow joins the successor from the same socket (it reads it; the old room's
+// datagrams still reach the member) after the engine switched to the follower control. The successor greets it before
+// its Join; the Join waits until the member's voting key and its report of the followed lease are queued, and asks for
+// its kept address. The successor admits it on its restored seat, whatever the proof field carries. The commit then
+// points the engine at the member.
 //
 // Privacy: nothing here logs an address, port, code or key.
 
@@ -38,6 +44,22 @@ inline std::string HandOverDottedIp(std::uint32_t ip) {
            std::to_string((ip >> 8) & 0xff) + "." + std::to_string(ip & 0xff);
 }
 
+/// A shadow member's admission (RoomMember::PrepareNext): true once Joined, false when refused or out of time.
+template <typename Member>
+bool WaitAdmitted(const std::shared_ptr<Member>& next, std::chrono::milliseconds limit) {
+    const auto until = std::chrono::steady_clock::now() + limit;
+    for (;;) {
+        const auto state = next->GetState();
+        if (state == Member::State::Joined || state == Member::State::Moderator) {
+            return true;
+        }
+        if (state == Member::State::Idle || std::chrono::steady_clock::now() >= until) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
 /// Successor: returns the new room's hub (also the active hub), or null with `failure` set.
 template <typename Room, typename Member>
 std::shared_ptr<CodeRoomHub> TakeOverRoom(Room& room, const std::shared_ptr<Member>& member,
@@ -60,19 +82,38 @@ std::shared_ptr<CodeRoomHub> TakeOverRoom(Room& room, const std::shared_ptr<Memb
         failure = Failure::SocketError;
         return nullptr;
     }
+    // E2: the new room reads the socket from its first pass; the old room's datagrams reach the member through the
+    // inbox, so the member keeps its connection (and the game its LDN session) until its own commit below.
+    auto inbox = member->YieldReads();
+    if (!inbox || !room.SetReadDivert(inbox)) {
+        member->ResumeReads();
+        failure = Failure::SocketError;
+        return nullptr;
+    }
     if (!room.Create("Room by code", "", "", hub->LocalPort(), hub->CreatorPassword(), hub->Capacity(), nickname, {},
                      {}, {}, loan, [&] {
                          if (!pairs->ReportInstalled()) {
                              return AdoptedSocket{};
                          }
-                         return member->DetachSocket();
+                         return member->ReleaseSocket();
                      })) {
+        member->ResumeReads(); // nothing took the socket over
         failure = Failure::SocketError;
         return nullptr;
     }
     SetActiveHub(hub);
-    member->Join(nickname, "127.0.0.1", hub->LocalPort(), 0, kept, hub->CreatorPassword(), "", {},
-                 [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    // E3: the member's own seat in the new room is joined on a shadow over loopback, then committed.
+    auto next = member->PrepareNext(false);
+    if (!next) {
+        failure = Failure::Cancelled;
+        return hub; // the room runs; the member's old connection ends on its own
+    }
+    next->Join(nickname, "127.0.0.1", hub->LocalPort(), 0, kept, hub->CreatorPassword(), "", {},
+               [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    if (!WaitAdmitted(next, std::chrono::seconds(5)) || !member->CommitNext()) {
+        member->AbortNext();
+        failure = Failure::Cancelled;
+    }
     return hub;
 }
 
@@ -90,18 +131,31 @@ bool ReturnToSuccessor(const std::shared_ptr<Member>& member, const std::shared_
         route = options.test_room_tuple(*route);
     }
     const auto kept = member->GetFakeIpAddress();
-    auto socket = member->DetachSocket();
-    if (!socket.Valid() || !pairs->PrepareReturn()) {
+    // E2/E3: a shadow joins the successor from the same socket and reads it; the old room's datagrams still reach
+    // this member, which stays Joined until the commit.
+    auto next = member->PrepareNext(true);
+    if (!next) {
+        failure = Failure::SocketError;
+        return false;
+    }
+    if (!pairs->PrepareReturn()) {
+        member->AbortNext();
         failure = Failure::SocketError;
         return false;
     }
     // The successor admits a returning member by its report on the restored seat; the proof field is unused.
-    member->SetCodeRoomProver([](const CodeRoomChallenge&, std::span<const std::uint8_t>) {
+    next->SetCodeRoomProver([](const CodeRoomChallenge&, std::span<const std::uint8_t>) {
         return std::optional<CodeRoomProof>{CodeRoomProof{}};
     });
-    member->SetCodeRoomJoinGate(ReturnGate(pairs));
-    AttachCodeRoomPairs(member, pairs, *route);
-    member->Join(nickname, HandOverDottedIp(route->ip).c_str(), route->port, 0, kept, "", "", std::move(socket));
+    next->SetCodeRoomJoinGate(ReturnGate(pairs));
+    AttachCodeRoomPairs(next, pairs, *route);
+    next->Join(nickname, HandOverDottedIp(route->ip).c_str(), route->port, 0, kept, "", "");
+    if (!WaitAdmitted(next, std::chrono::seconds(10)) ||
+        !member->CommitNext([&] { pairs->Bind(MemberSink(member)); })) {
+        member->AbortNext();
+        failure = Failure::Cancelled;
+        return false;
+    }
     return true;
 }
 
@@ -269,7 +323,7 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
             const bool moved = member->SwapCodeVisit(pairs.get(), [&] {
                 return TakeOverRoom(room, member, pairs, options, timeline, nickname, failure) != nullptr;
             });
-            if (moved && wait(in_room, seconds(5))) {
+            if (moved && failure == Failure::None && wait(in_room, seconds(5))) {
                 status(HandOverText::YouHost);
                 log("p2p succession role=host ms=" + ms());
             } else {

@@ -47,12 +47,16 @@ struct RawIntercept {
 
 #include <enet/enet.h>
 
+#include "network/datagram_inbox.h"
+
 namespace Network::RawInterceptRegistry {
 
 // At most a room server and a member client per process use this (plus tests): a small fixed table.
 struct Entry {
     ENetHost* host = nullptr;
     RawIntercept intercept;
+    /// E2: datagrams from the inbox's sender go there for an older ENet host on the same socket (before the hook).
+    std::shared_ptr<DatagramInbox> divert;
 };
 inline std::mutex g_mutex;
 inline std::array<Entry, 8> g_entries;
@@ -68,7 +72,26 @@ inline RawIntercept Find(ENetHost* host) {
     return {};
 }
 
+inline std::shared_ptr<DatagramInbox> FindDivert(ENetHost* host) {
+    std::lock_guard lock{g_mutex};
+    for (const auto& e : g_entries) {
+        if (e.host == host) {
+            return e.divert;
+        }
+    }
+    return {};
+}
+
 inline int ENET_CALLBACK Trampoline(ENetHost* host, ENetEvent* event) noexcept try {
+    if (const auto divert = FindDivert(host);
+        divert && ENET_NET_TO_HOST_32(host->receivedAddress.host) == divert->FromIp() &&
+        host->receivedAddress.port == divert->FromPort()) {
+        (void)divert->Push(host->receivedData, host->receivedDataLength); // a drop is counted there
+        if (event != nullptr) {
+            event->type = ENET_EVENT_TYPE_NONE;
+        }
+        return 1;
+    }
     const RawIntercept hook = Find(host);
     if (!hook) {
         return 0;
@@ -129,12 +152,58 @@ inline void Remove(ENetHost* host) {
         return;
     }
     RawIntercept old;
+    std::shared_ptr<DatagramInbox> old_divert;
     {
         std::lock_guard lock{g_mutex};
         for (auto& e : g_entries) {
             if (e.host == host) {
                 old = std::exchange(e.intercept, {});
+                old_divert = std::exchange(e.divert, {});
                 e.host = nullptr;
+            }
+        }
+    }
+}
+
+/// E2: sends `host`'s datagrams from the inbox's sender to the inbox (before any hook), until RemoveDivert or
+/// Remove. False when the table is full. `host` must not have been serviced with another intercept.
+inline bool InstallDivert(ENetHost* host, std::shared_ptr<DatagramInbox> inbox) {
+    if (host == nullptr || !inbox) {
+        return false;
+    }
+    std::unique_lock lock{g_mutex};
+    Entry* slot = nullptr;
+    for (auto& e : g_entries) {
+        if (e.host == host) {
+            slot = &e;
+            break;
+        }
+        if (slot == nullptr && e.host == nullptr) {
+            slot = &e;
+        }
+    }
+    if (slot == nullptr) {
+        return false;
+    }
+    auto old = std::exchange(slot->divert, std::move(inbox));
+    slot->host = host;
+    host->intercept = &Trampoline;
+    lock.unlock();
+    return true;
+}
+
+inline void RemoveDivert(ENetHost* host) {
+    if (host == nullptr) {
+        return;
+    }
+    std::shared_ptr<DatagramInbox> old;
+    std::lock_guard lock{g_mutex};
+    for (auto& e : g_entries) {
+        if (e.host == host) {
+            old = std::exchange(e.divert, {});
+            if (!e.intercept) {
+                e.host = nullptr; // nothing else installed: the slot is free again
+                host->intercept = nullptr;
             }
         }
     }

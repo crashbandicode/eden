@@ -18,6 +18,8 @@ module;
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "common/assert.h"
 #include "common/logging.h"
@@ -92,6 +94,68 @@ public:
     std::optional<CodeRoomChallenge> held_challenge;
     /// Set by DetachSocket: the loop sends what is queued and ends the connection without waiting.
     std::atomic<bool> detaching{false};
+
+    // --- M3b E2/E3 (see RoomMember::YieldReads) ---
+    /// Set while this host does not read its socket: the new reader fills it (network_mutex for the pointer).
+    std::shared_ptr<DatagramInbox> inbox;
+    ENetAddress inbox_from{};
+    /// The socket is not this member's to close (lent to a successor's room, or borrowed by a shadow).
+    bool socket_borrowed = false;
+    /// A shadow's Join adopts this socket without owning it, and installs this divert first (set by PrepareNext).
+    AdoptedSocket::Native borrow = AdoptedSocket::Invalid;
+    std::shared_ptr<DatagramInbox> borrow_divert;
+    std::shared_ptr<RoomMember> shadow; ///< lifecycle
+    /// Stops the loop with the connection up (CommitNext): no Disconnect, no state change.
+    std::atomic<bool> handing_off{false};
+    /// The previous connection after a commit: serviced by the loop until it left or 1 s passed. Loop thread only.
+    struct Retiring {
+        ENetHost* client = nullptr;
+        ENetPeer* server = nullptr;
+        std::shared_ptr<DatagramInbox> inbox;
+        ENetAddress from{};
+        bool keep_socket = false;
+        bool disconnect_sent = false;
+        std::chrono::steady_clock::time_point until{};
+    };
+    std::optional<Retiring> retiring;
+    void ServiceRetiring();
+    void RetireNow(bool gone);
+    /// A shadow's game packets until the commit (bounded; arrival order kept across both kinds).
+    struct Held {
+        static constexpr std::size_t Limit = 512;
+        std::mutex mutex;
+        std::vector<std::pair<std::optional<ProxyPacket>, std::optional<LDNPacket>>> items;
+        u64 held = 0;
+        u64 dropped = 0;
+    };
+    std::shared_ptr<Held> held;
+    mutable std::mutex counts_mutex;
+    RoomMember::HandOffCounts last_hand_off{};
+    std::shared_ptr<DatagramInbox> last_inbox; ///< counts_mutex
+    std::atomic<u64> late_packets{0};
+    /// One loop pass's receive: from the socket, or (yielded) from the inbox by injection.
+    int ServiceOnce(ENetEvent* event, u32 timeout_ms);
+    /// Removes the hooks and destroys the client; a borrowed socket stays open for its owner.
+    void DestroyClient() {
+        if (client == nullptr) {
+            return;
+        }
+        RawInterceptRegistry::Remove(client);
+        if (socket_borrowed) {
+            client->socket = ENET_SOCKET_NULL;
+        }
+        enet_host_destroy(client);
+        client = nullptr;
+        socket_borrowed = false;
+        inbox.reset();
+    }
+    /// Leaves the uncommitted next room (its connection says goodbye on the shared socket) and frees the shadow.
+    void DropShadow() {
+        if (shadow) {
+            shadow->Leave();
+            shadow.reset();
+        }
+    }
 
     /// Code rooms: answers the room's challenge with a Join that carries the proof (loop thread only).
     void HandleJoinChallenge(const ENetEvent* event);
@@ -253,7 +317,7 @@ public:
 void RoomMember::RoomMemberImpl::StartLoop() {
     loop_thread.emplace([&](std::stop_token stoken) {
         // Receive packets while the connection is open
-        while (IsConnected()) {
+        while (IsConnected() && !handing_off.load()) {
             std::lock_guard lock(network_mutex);
             ENetEvent event;
             if (prover && state == State::Joining && std::chrono::steady_clock::now() >= join_deadline) {
@@ -262,7 +326,8 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 break;
             }
             RawInterceptRegistry::Idle(client);
-            if (enet_host_service(client, &event, 5) > 0) {
+            ServiceRetiring();
+            if (ServiceOnce(&event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
                     if (event.packet->dataLength == 0) {
@@ -419,12 +484,89 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             }
             enet_host_flush(client);
         }
+        if (handing_off.load()) {
+            return; // CommitNext moves this connection on; nothing is said to the room
+        }
+        if (retiring) {
+            std::lock_guard lock(network_mutex);
+            RetireNow(false);
+        }
         if (detaching.load()) {
             DropConnection();
         } else {
             Disconnect();
         }
     });
+}
+
+int RoomMember::RoomMemberImpl::ServiceOnce(ENetEvent* event, u32 timeout_ms) {
+    if (!inbox) {
+        return enet_host_service(client, event, timeout_ms);
+    }
+    // Yielded: the new reader fills the inbox; injection stays on this thread. ENet still sends, resends and times
+    // out on its own (noReceive skips only the socket read and wait).
+    if (inbox->Queued() == 0 && enet_list_empty(&client->dispatchQueue)) {
+        inbox->WaitFor(std::chrono::milliseconds(timeout_ms));
+    }
+    inbox->Drain([this](const u8* data, std::size_t size) {
+        if (enet_host_inject(client, &inbox_from, data, size) < 0) {
+            LOG_DEBUG(Network, "Hand-over: an old-room datagram was not accepted");
+        }
+    });
+    return enet_host_service(client, event, 0);
+}
+
+void RoomMember::RoomMemberImpl::ServiceRetiring() {
+    if (!retiring) {
+        return;
+    }
+    auto& old = *retiring;
+    if (old.inbox) {
+        old.inbox->Drain([&old](const u8* data, std::size_t size) {
+            (void)enet_host_inject(old.client, &old.from, data, size);
+        });
+    }
+    if (!old.disconnect_sent && old.server != nullptr) {
+        enet_peer_disconnect_later(old.server, 0); // after what is still queued for the old room
+        old.disconnect_sent = true;
+    }
+    bool gone = old.server == nullptr;
+    ENetEvent event{};
+    while (!gone && enet_host_service(old.client, &event, 0) > 0) {
+        if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+            // R734 item 4: the old room's late messages are never delivered, so never attributed to anyone here.
+            enet_packet_destroy(event.packet);
+            late_packets.fetch_add(1, std::memory_order_relaxed);
+        } else if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
+            gone = true;
+        }
+    }
+    if (gone || std::chrono::steady_clock::now() >= old.until) {
+        RetireNow(gone);
+    }
+}
+
+void RoomMember::RoomMemberImpl::RetireNow(bool gone) {
+    if (!retiring) {
+        return;
+    }
+    auto& old = *retiring;
+    if (!gone && old.server != nullptr) {
+        enet_peer_disconnect_now(old.server, 0);
+    }
+    if (old.inbox) {
+        old.inbox->Close(); // later datagrams from the old room are refused and counted
+    }
+    RawInterceptRegistry::Remove(old.client);
+    if (old.keep_socket) {
+        old.client->socket = ENET_SOCKET_NULL; // another host reads and owns it now
+    }
+    enet_host_destroy(old.client);
+    {
+        std::lock_guard lock(counts_mutex);
+        last_inbox = old.inbox; // its late count keeps growing while the new reader still diverts
+    }
+    retiring.reset();
 }
 
 void RoomMember::RoomMemberImpl::DropConnection() {
@@ -864,10 +1006,8 @@ RoomMember::~RoomMember() {
     if (room_member_impl->loop_thread) {
         Leave();
     } else if (room_member_impl->client) {
-        // A client kept after a failed or never-serviced join: its socket closes once here.
-        RawInterceptRegistry::Remove(room_member_impl->client);
-        enet_host_destroy(room_member_impl->client);
-        room_member_impl->client = nullptr;
+        // A client kept after a failed or never-serviced join: its socket closes once here (unless borrowed).
+        room_member_impl->DestroyClient();
     }
 }
 
@@ -938,13 +1078,30 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     // A nonzero client_port binds the local side (a punched port for direct connections). Recreate the
     // client when the wanted binding differs from the existing one, and always for an adopted socket.
     const bool adopting = adopted_socket.Valid();
+    // A shadow (PrepareNext with a shared socket) reads its member's socket without owning it.
+    const auto borrowed = std::exchange(room_member_impl->borrow, AdoptedSocket::Invalid);
+    auto borrowed_divert = std::move(room_member_impl->borrow_divert);
+    room_member_impl->borrow_divert.reset();
     if (room_member_impl->client &&
-        (adopting || bind_creator || room_member_impl->client->address.port != client_port)) {
-        RawInterceptRegistry::Remove(room_member_impl->client);
-        enet_host_destroy(room_member_impl->client);
-        room_member_impl->client = nullptr;
+        (adopting || borrowed != AdoptedSocket::Invalid || bind_creator ||
+         room_member_impl->client->address.port != client_port)) {
+        room_member_impl->DestroyClient();
     }
-    if (adopting) {
+    if (borrowed != AdoptedSocket::Invalid) {
+        room_member_impl->client = PrepareEnetHost(borrowed, client_port, 1, NumChannels, 0, 0);
+        if (room_member_impl->client) {
+            room_member_impl->socket_borrowed = true;
+            client_port = room_member_impl->client->address.port;
+        }
+        // The old room's datagrams go to the member that still holds that connection, from the first read on.
+        if (!room_member_impl->client ||
+            (borrowed_divert && !RawInterceptRegistry::InstallDivert(room_member_impl->client, borrowed_divert))) {
+            room_member_impl->DestroyClient();
+            room_member_impl->SetState(State::Idle);
+            room_member_impl->SetError(Error::UnknownError);
+            return;
+        }
+    } else if (adopting) {
         // The P2P adapter's bound socket, adopted as it is (no close and rebind of the punched port). On
         // failure adopted_socket still owns it and closes it once when Join returns.
         room_member_impl->client = AdoptEnetHost(adopted_socket, client_port, 1, NumChannels, 0, 0);
@@ -968,8 +1125,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
     }
     if (bind_creator && !bind_creator(room_member_impl->client->address.port)) {
-        enet_host_destroy(room_member_impl->client);
-        room_member_impl->client = nullptr;
+        room_member_impl->DestroyClient();
         room_member_impl->SetState(State::Idle);
         room_member_impl->SetError(Error::CouldNotConnect);
         return;
@@ -978,8 +1134,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     // (also when the client is reused). Ordinary joins never set a hook.
     if (next_intercept && client_port != 0 &&
         !RawInterceptRegistry::Install(room_member_impl->client, std::move(next_intercept))) {
-        enet_host_destroy(room_member_impl->client);
-        room_member_impl->client = nullptr;
+        room_member_impl->DestroyClient();
         room_member_impl->SetState(State::Idle);
         room_member_impl->SetError(Error::UnknownError);
         return;
@@ -1286,6 +1441,7 @@ void RoomMember::Unbind(CallbackHandle<T> handle) {
 void RoomMember::Leave() {
     std::lock_guard lifecycle_lock(room_member_impl->lifecycle);
     room_member_impl->code_visit = nullptr;
+    room_member_impl->DropShadow(); // a next room that was not committed is left too
     room_member_impl->SetState(State::Idle);
     room_member_impl->loop_thread.reset();
     // The loop has stopped: no callback can run, and no stale entry survives address reuse.
@@ -1309,8 +1465,7 @@ void RoomMember::Leave() {
         room_member_impl->send_list.clear();
         room_member_impl->raw_datagrams.clear();
     }
-    enet_host_destroy(room_member_impl->client);
-    room_member_impl->client = nullptr;
+    room_member_impl->DestroyClient();
 }
 
 AdoptedSocket RoomMember::DetachSocket() {
@@ -1346,9 +1501,15 @@ AdoptedSocket RoomMember::DetachSocket() {
         impl.send_list.clear();
         impl.raw_datagrams.clear();
     }
+    impl.DropShadow();
     if (impl.client == nullptr) {
         return AdoptedSocket{AdoptedSocket::Invalid};
     }
+    if (impl.socket_borrowed) {
+        impl.DestroyClient(); // not this member's socket to hand on
+        return AdoptedSocket{AdoptedSocket::Invalid};
+    }
+    impl.inbox.reset();
     const ENetSocket native = impl.client->socket;
     impl.client->socket = ENET_SOCKET_NULL; // enet_host_destroy leaves it open
     enet_host_destroy(impl.client);
@@ -1365,6 +1526,225 @@ AdoptedSocket::Native RoomMember::NativeSocket() const {
         return AdoptedSocket::Invalid;
     }
     return static_cast<AdoptedSocket::Native>(client->socket);
+}
+
+std::shared_ptr<DatagramInbox> RoomMember::YieldReads() {
+    auto& impl = *room_member_impl;
+    std::lock_guard lifecycle_lock(impl.lifecycle);
+    std::lock_guard lock(impl.network_mutex);
+    if (!impl.IsConnected() || impl.client == nullptr || impl.server == nullptr || impl.inbox) {
+        return nullptr;
+    }
+    impl.inbox_from = impl.server->address;
+    impl.inbox = std::make_shared<DatagramInbox>(ENET_NET_TO_HOST_32(impl.server->address.host),
+                                                 impl.server->address.port);
+    impl.client->noReceive = 1;
+    return impl.inbox;
+}
+
+void RoomMember::ResumeReads() {
+    auto& impl = *room_member_impl;
+    std::lock_guard lifecycle_lock(impl.lifecycle);
+    std::lock_guard lock(impl.network_mutex);
+    if (!impl.inbox || impl.client == nullptr || impl.socket_borrowed) {
+        return; // never yielded, or the socket is another host's now
+    }
+    impl.inbox->Drain([&impl](const u8* data, std::size_t size) {
+        (void)enet_host_inject(impl.client, &impl.inbox_from, data, size);
+    });
+    impl.inbox->Close();
+    impl.inbox.reset();
+    impl.client->noReceive = 0;
+}
+
+AdoptedSocket RoomMember::ReleaseSocket() {
+    auto& impl = *room_member_impl;
+    std::lock_guard lifecycle_lock(impl.lifecycle);
+    std::lock_guard lock(impl.network_mutex);
+    if (impl.client == nullptr || impl.socket_borrowed || impl.client->socket == ENET_SOCKET_NULL) {
+        return AdoptedSocket{AdoptedSocket::Invalid};
+    }
+    impl.socket_borrowed = true; // the connection stays; the socket is the taker's to close
+    return AdoptedSocket{static_cast<AdoptedSocket::Native>(impl.client->socket)};
+}
+
+std::shared_ptr<RoomMember> RoomMember::PrepareNext(bool share_socket) {
+    auto& impl = *room_member_impl;
+    std::lock_guard lifecycle_lock(impl.lifecycle);
+    if (impl.shadow || !impl.IsConnected()) {
+        return nullptr;
+    }
+    auto next = std::make_shared<RoomMember>();
+    auto& n = *next->room_member_impl;
+    if (share_socket) {
+        auto inbox = YieldReads();
+        if (!inbox) {
+            return nullptr;
+        }
+        std::lock_guard lock(impl.network_mutex);
+        n.borrow = static_cast<AdoptedSocket::Native>(impl.client->socket);
+        n.borrow_divert = std::move(inbox);
+    }
+    n.current_game_info = impl.current_game_info;
+    // One delivery owner: what the next room sends for the game waits for the commit, in arrival order.
+    auto held = std::make_shared<RoomMemberImpl::Held>();
+    n.held = held;
+    const auto hold = [held](std::optional<ProxyPacket> proxy, std::optional<LDNPacket> ldn) {
+        std::lock_guard lock(held->mutex);
+        if (held->items.size() >= RoomMemberImpl::Held::Limit) {
+            ++held->dropped;
+            return;
+        }
+        held->items.emplace_back(std::move(proxy), std::move(ldn));
+        ++held->held;
+    };
+    next->BindOnProxyPacketReceived([hold](const ProxyPacket& packet) { hold(packet, std::nullopt); });
+    next->BindOnLdnPacketReceived([hold](const LDNPacket& packet) { hold(std::nullopt, packet); });
+    impl.shadow = next;
+    return next;
+}
+
+bool RoomMember::CommitNext(const std::function<void()>& rebind) {
+    using namespace std::chrono;
+    auto& impl = *room_member_impl;
+    std::lock_guard lifecycle_lock(impl.lifecycle);
+    if (!impl.shadow) {
+        return false;
+    }
+    const auto shadow = impl.shadow;
+    auto& n = *shadow->room_member_impl;
+    std::lock_guard shadow_lifecycle(n.lifecycle);
+    const auto admitted = [](State s) { return s == State::Joined || s == State::Moderator; };
+    if (!admitted(n.state.load()) || !impl.IsConnected()) {
+        return false;
+    }
+    const auto begun = steady_clock::now();
+    n.handing_off = true;
+    n.loop_thread.reset(); // the shadow's loop ends with its connection up
+    n.handing_off = false;
+    const auto next_state = n.state.load();
+    if (!admitted(next_state) || n.client == nullptr || n.server == nullptr) {
+        return false; // lost meanwhile: the caller aborts
+    }
+    impl.handing_off = true;
+    impl.loop_thread.reset(); // so does this member's; its state stays as it is
+    impl.handing_off = false;
+
+    impl.RetireNow(false); // a previous hand-over still draining
+    impl.late_packets = 0;
+    std::shared_ptr<DatagramInbox> old_inbox = impl.inbox;
+    const bool same_socket = impl.client != nullptr && impl.client->socket == n.client->socket;
+    if (impl.client != nullptr) {
+        RoomMemberImpl::Retiring old;
+        old.client = impl.client;
+        old.server = impl.server;
+        old.inbox = impl.inbox;
+        old.from = impl.inbox_from;
+        old.keep_socket = impl.socket_borrowed || same_socket;
+        old.until = steady_clock::now() + seconds(1);
+        impl.retiring = std::move(old);
+    }
+    // A shadow that borrowed this member's socket owns it from now on, unless this member had lent it on.
+    impl.socket_borrowed = same_socket ? impl.socket_borrowed : n.socket_borrowed;
+    impl.client = std::exchange(n.client, nullptr);
+    impl.server = std::exchange(n.server, nullptr);
+    n.socket_borrowed = false;
+    impl.inbox.reset();
+    impl.inbox_from = {};
+
+    impl.member_information = std::move(n.member_information);
+    impl.room_information = n.room_information;
+    impl.member_count = n.member_count.load();
+    impl.fake_ip = n.fake_ip;
+    impl.nickname = n.nickname;
+    {
+        std::scoped_lock names(impl.username_mutex, n.username_mutex);
+        impl.username = n.username;
+    }
+    impl.prover = std::move(n.prover);
+    impl.join_gate = std::move(n.join_gate);
+    impl.held_challenge = n.held_challenge;
+    impl.challenge_answered = n.challenge_answered;
+    impl.pending_fake_ip = n.pending_fake_ip;
+    impl.join_deadline = n.join_deadline;
+    impl.join_refusal = -1;
+    impl.code_room_member = n.code_room_member.load();
+    impl.code_visit = n.code_visit.load();
+    {
+        std::scoped_lock hooks(impl.code_room_hooks_mutex, n.code_room_hooks_mutex);
+        impl.code_room_handler = std::move(n.code_room_handler);
+        impl.code_room_router = std::move(n.code_room_router);
+    }
+    {
+        std::scoped_lock sends(impl.send_list_mutex, n.send_list_mutex);
+        // Game traffic queued meanwhile goes to the new room, then what the shadow had queued itself.
+        impl.send_list.insert(impl.send_list.end(), std::make_move_iterator(n.send_list.begin()),
+                              std::make_move_iterator(n.send_list.end()));
+        n.send_list.clear();
+        impl.raw_datagrams.insert(impl.raw_datagrams.end(), std::make_move_iterator(n.raw_datagrams.begin()),
+                                  std::make_move_iterator(n.raw_datagrams.end()));
+        n.raw_datagrams.clear();
+        impl.outbound_failed.store(n.outbound_failed.load());
+    }
+    n.code_visit = nullptr;
+    n.code_room_member = false;
+    n.state = State::Idle; // a plain store: the shadow has no state callbacks, and holds no connection now
+
+    if (rebind) {
+        rebind();
+    }
+    impl.SetState(next_state); // Joined stays Joined: no callback
+    std::vector<std::pair<std::optional<ProxyPacket>, std::optional<LDNPacket>>> held;
+    u64 held_count = 0;
+    u64 held_dropped = 0;
+    if (n.held) {
+        std::lock_guard lock(n.held->mutex);
+        held.swap(n.held->items);
+        held_count = n.held->held;
+        held_dropped = n.held->dropped;
+    }
+    for (const auto& [proxy, ldn] : held) {
+        if (proxy) {
+            impl.Invoke<ProxyPacket>(*proxy);
+        } else if (ldn) {
+            impl.Invoke<LDNPacket>(*ldn);
+        }
+    }
+    impl.Invoke(impl.room_information);
+    impl.StartLoop();
+    const auto gap = duration_cast<milliseconds>(steady_clock::now() - begun).count();
+    {
+        std::lock_guard lock(impl.counts_mutex);
+        impl.last_hand_off = {};
+        impl.last_hand_off.diverted = old_inbox ? old_inbox->accepted.load() : 0;
+        impl.last_hand_off.dropped =
+            old_inbox ? old_inbox->dropped_full.load() + old_inbox->dropped_oversize.load() : 0;
+        impl.last_hand_off.held = held_count;
+        impl.last_hand_off.held_dropped = held_dropped;
+        impl.last_hand_off.gap_ms = static_cast<u32>(gap);
+        impl.last_inbox = old_inbox;
+    }
+    impl.shadow.reset();
+    LOG_INFO(Network, "Hand-over: committed gap_ms={} diverted={} dropped={} held={} held_dropped={}", gap,
+             old_inbox ? old_inbox->accepted.load() : 0,
+             old_inbox ? old_inbox->dropped_full.load() + old_inbox->dropped_oversize.load() : 0, held_count,
+             held_dropped);
+    return true;
+}
+
+void RoomMember::AbortNext() {
+    auto& impl = *room_member_impl;
+    std::lock_guard lifecycle_lock(impl.lifecycle);
+    impl.DropShadow(); // its client, and with it the divert, goes first
+    ResumeReads();
+}
+
+RoomMember::HandOffCounts RoomMember::LastHandOff() const {
+    auto& impl = *room_member_impl;
+    std::lock_guard lock(impl.counts_mutex);
+    auto counts = impl.last_hand_off;
+    counts.late_dropped = impl.late_packets.load() + (impl.last_inbox ? impl.last_inbox->late.load() : 0);
+    return counts;
 }
 
 void RoomMember::SetCodeRoomJoinGate(std::function<bool()> ready) {

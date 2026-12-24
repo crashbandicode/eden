@@ -16,6 +16,7 @@ module;
 
 #include "network/adopted_socket.h"
 #include "network/code_room_gate.h"
+#include "network/datagram_inbox.h"
 #include "network/raw_intercept.h"
 
 export module network:member;
@@ -179,6 +180,48 @@ public:
     /// Code rooms: the member's bound socket as the adapter ABI carries it, still owned by the member (a successor
     /// lends it to its room's adapter before it detaches), or AdoptedSocket::Invalid. The joining thread only.
     AdoptedSocket::Native NativeSocket() const;
+
+    // --- M3b E2/E3: the next room is joined before this one is left (make before break) ---
+    //
+    // One reader per socket: YieldReads stops this member's ENet host reading; the socket's new reader diverts the
+    // datagrams of this member's room server to the returned inbox (RawInterceptRegistry::InstallDivert) and this
+    // member's network thread injects them. A shadow member (PrepareNext) does the whole admission to the next room
+    // while this member stays Joined: no state callback, IsConnected() never false. CommitNext moves the shadow's
+    // connection here; the old one leaves its room within 1 s, and anything it still receives is dropped and counted,
+    // never delivered. Not from the network thread.
+
+    /// Stops reading; null when not connected or already yielded.
+    std::shared_ptr<DatagramInbox> YieldReads();
+    /// Reads again (an aborted hand-over), unless the socket was released.
+    void ResumeReads();
+    /// The socket now belongs to another host (a successor's room server): this member never closes it, and keeps
+    /// its connection until CommitNext retires it. Returns the socket for the taker to Release; empty if none.
+    AdoptedSocket ReleaseSocket();
+    /**
+     * Creates the shadow member for the next room, or null (not connected, or one exists). share_socket: the shadow
+     * reads this member's socket (this member yields its reads here); stage its hooks (prover, gate, pairs) on the
+     * shadow and Join it without an adopted socket. Otherwise the shadow binds its own (the successor's loopback
+     * member). The shadow has no callbacks: what it receives for the game before the commit is held and delivered,
+     * in order, by CommitNext.
+     */
+    std::shared_ptr<RoomMember> PrepareNext(bool share_socket);
+    /**
+     * Moves the admitted shadow's connection here. rebind (optional) runs while both network threads are stopped,
+     * e.g. to point a pair engine's sink at this member. False, with nothing changed, unless the shadow is Joined.
+     */
+    bool CommitNext(const std::function<void()>& rebind = {});
+    /// Drops the shadow (its connection leaves the next room); this member reads again unless the socket was released.
+    void AbortNext();
+    struct HandOffCounts {
+        u64 diverted = 0;     ///< old-room datagrams the new reader passed to this member
+        u64 dropped = 0;      ///< diverted datagrams dropped (inbox full or oversize)
+        u64 late_dropped = 0; ///< old-room packets and datagrams after the commit, never delivered
+        u64 held = 0;         ///< game packets the shadow held until the commit
+        u64 held_dropped = 0; ///< held packets over the bound
+        u32 gap_ms = 0;       ///< both network threads stopped during the commit
+    };
+    /// The last commit's counts (any thread after CommitNext returned).
+    HandOffCounts LastHandOff() const;
 
     /// Code rooms: a control (`IdCodeRoomControl`) or relay (`IdCodeRoomRelay`) frame from the room. The body
     /// excludes the type byte. Called on the network thread; it may call SendCodeRoomRelay, SendRawDatagram and

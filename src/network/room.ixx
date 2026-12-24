@@ -15,6 +15,7 @@ module;
 
 #include "network/adopted_socket.h"
 #include "network/code_room_gate.h"
+#include "network/datagram_inbox.h"
 #include "network/raw_intercept.h"
 
 export module network:room;
@@ -190,6 +191,11 @@ public:
      */
     bool SetRawIntercept(RawIntercept intercept);
     void ClearRawIntercept();
+    /**
+     * M3b E2: a successor's room reads the socket it was lent at once; the datagrams of the member's old room go to
+     * this inbox (RoomMember::YieldReads) for the member's network thread. Before Create only; false otherwise.
+     */
+    bool SetReadDivert(std::shared_ptr<DatagramInbox> inbox);
 
     /**
      * Code rooms: remote members are admitted by seat proofs checked through gate (see code_room_gate.h);

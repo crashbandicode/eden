@@ -66,6 +66,7 @@ public:
     std::vector<ENetAddress> allowed_peers;
     /// Direct (P2P) rooms only: raw hook for the punched socket, set before Create.
     RawIntercept raw_intercept;
+    std::shared_ptr<DatagramInbox> read_divert; ///< M3b E2, installed at Create (see SetReadDivert)
     bool PeerAllowed(const ENetAddress& a) const {
         if (allowed_peers.empty()) {
             return true;
@@ -1619,6 +1620,7 @@ bool Room::Create(const std::string& name, const std::string& description,
     const bool staged = loan != AdoptedSocket::Invalid;
     if (staged != static_cast<bool>(take_installed) ||
         (staged && (adopted_socket.Valid() || !room_impl->code_gate || !room_impl->raw_intercept))) {
+        room_impl->read_divert.reset();
         return false;
     }
     // In order to send the room is full message to the connecting client, we need to leave one
@@ -1644,6 +1646,7 @@ bool Room::Create(const std::string& name, const std::string& description,
     }
     if (!room_impl->server) {
         room_impl->allowed_peers.clear();
+        room_impl->read_divert.reset();
         room_impl->raw_intercept = {};
         room_impl->code_gate.reset(); // never left set for a later ordinary room
         return false;
@@ -1663,6 +1666,18 @@ bool Room::Create(const std::string& name, const std::string& description,
             room_impl->code_gate.reset();
             return false;
         }
+    }
+    if (auto divert = std::exchange(room_impl->read_divert, nullptr);
+        divert && !RawInterceptRegistry::InstallDivert(room_impl->server, std::move(divert))) {
+        RawInterceptRegistry::Remove(room_impl->server);
+        if (staged) {
+            room_impl->server->socket = ENET_SOCKET_NULL;
+        }
+        enet_host_destroy(room_impl->server);
+        room_impl->server = nullptr;
+        room_impl->allowed_peers.clear();
+        room_impl->code_gate.reset();
+        return false;
     }
     if (room_impl->code_gate) {
         // A shared code-room socket also carries DHT and rendezvous traffic, so its reads are budgeted.
@@ -1712,6 +1727,14 @@ bool Room::Create(const std::string& name, const std::string& description,
 
 Room::State Room::GetState() const {
     return room_impl->state;
+}
+
+bool Room::SetReadDivert(std::shared_ptr<DatagramInbox> inbox) {
+    if (room_impl->state != State::Closed) {
+        return false;
+    }
+    room_impl->read_divert = std::move(inbox);
+    return true;
 }
 
 bool Room::SetRawIntercept(RawIntercept intercept) {

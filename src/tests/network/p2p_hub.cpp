@@ -5,10 +5,16 @@
 // with the hub as its code gate, and guest sessions found by the published code join by their seats' proofs.
 // One jech DHT node on 127.0.0.1 stands in for the public DHT. Builds without the multi-member adapter skip.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <array>
 #include <functional>
+#include <map>
+#include <span>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -19,6 +25,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "network/code_room_gate.h"
 #include "network/p2p/dht_node.h"
@@ -104,6 +111,166 @@ struct NetworkScope {
         Network::Shutdown();
     }
 };
+
+/// The guests' pair datagrams between two non-loopback test endpoints, carried in memory (never on a socket) with
+/// per-datagram faults. Delivery runs on the wire's own thread, as a socket's would, never inside the sender's call.
+class PairWire {
+public:
+    enum class Fate { Deliver, Drop, Fail };
+    struct Verdict {
+        Fate fate = Fate::Deliver;
+        std::chrono::milliseconds delay{0};
+    };
+    /// from/to are end indexes; bytes is the whole datagram.
+    using Policy = std::function<Verdict(std::size_t from, std::size_t to, std::span<const std::uint8_t> bytes)>;
+
+    explicit PairWire(std::vector<Endpoint> ends_) : ends{std::move(ends_)}, hooks(ends.size()) {
+        pump = std::thread([this] { Run(); });
+    }
+    ~PairWire() {
+        {
+            std::lock_guard lock{mutex};
+            stop = true;
+        }
+        wake.notify_all();
+        pump.join();
+    }
+    PairWire(const PairWire&) = delete;
+    PairWire& operator=(const PairWire&) = delete;
+
+    void Install(std::size_t end, Network::RawIntercept hook) {
+        std::lock_guard lock{mutex};
+        hooks[end] = std::move(hook);
+    }
+    void SetPolicy(Policy next) {
+        std::lock_guard lock{mutex};
+        policy = std::move(next);
+    }
+    void Send(std::size_t from, const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed) {
+        std::function<void()> refuse;
+        {
+            std::lock_guard lock{mutex};
+            const auto it = std::find(ends.begin(), ends.end(), to);
+            if (it == ends.end()) {
+                return; // nobody listens there
+            }
+            const auto dest = static_cast<std::size_t>(it - ends.begin());
+            const auto verdict = policy ? policy(from, dest, bytes) : Verdict{};
+            if (verdict.fate == Fate::Drop) {
+                return;
+            }
+            if (verdict.fate == Fate::Fail) {
+                refuse = std::move(failed);
+            } else {
+                queue.push_back({std::chrono::steady_clock::now() + verdict.delay, from, dest, std::move(bytes)});
+            }
+        }
+        if (refuse) {
+            refuse(); // the socket's hard error: the datagram never leaves
+        }
+        wake.notify_all();
+    }
+
+private:
+    struct InFlight {
+        std::chrono::steady_clock::time_point due;
+        std::size_t from;
+        std::size_t to;
+        std::vector<std::uint8_t> bytes;
+    };
+
+    void Run() {
+        std::unique_lock lock{mutex};
+        while (!stop) {
+            if (queue.empty()) {
+                wake.wait(lock);
+                continue;
+            }
+            // The earliest due datagram; equal times keep their sending order.
+            const auto next = std::min_element(queue.begin(), queue.end(),
+                                               [](const InFlight& a, const InFlight& b) { return a.due < b.due; });
+            if (std::chrono::steady_clock::now() < next->due) {
+                wake.wait_until(lock, next->due);
+                continue;
+            }
+            InFlight item = std::move(*next);
+            queue.erase(next);
+            const auto hook = hooks[item.to];
+            const auto from = ends[item.from];
+            lock.unlock();
+            if (hook) {
+                const std::uint8_t* reply = nullptr;
+                std::size_t reply_size = 0;
+                (void)hook.on_datagram(hook.context.get(), from.ip, from.port, item.bytes.data(), item.bytes.size(),
+                                       &reply, &reply_size);
+            }
+            lock.lock();
+        }
+    }
+
+    const std::vector<Endpoint> ends;
+    std::vector<Network::RawIntercept> hooks;
+    Policy policy;
+    std::deque<InFlight> queue;
+    bool stop = false;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::thread pump;
+};
+
+/// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`.
+void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
+                    const Endpoint& room, PairWire& wire, std::size_t end) {
+    std::weak_ptr<Network::RoomMember> weak = member;
+    CodeRoomPairs::Sink sink;
+    sink.relay = [weak](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
+        auto m = weak.lock();
+        return m && m->SendCodeRoomRelay(id, frame);
+    };
+    sink.datagram = [&wire, end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed) {
+        wire.Send(end, to, std::move(bytes), std::move(failed));
+    };
+    sink.deliver = [weak](std::span<const std::uint8_t> message) {
+        auto m = weak.lock();
+        return m && m->DeliverCodeRoomMessage(message);
+    };
+    pairs->Bind(std::move(sink));
+    member->SetNextCodeRoomHooks(
+        [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
+        [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); });
+    auto hook = pairs->MakeIntercept(room);
+    wire.Install(end, hook);
+    member->SetRawIntercept(std::move(hook));
+}
+
+bool IsKind(std::span<const std::uint8_t> bytes, const char (&magic)[6]) {
+    return bytes.size() >= 5 && std::equal(magic, magic + 5, bytes.begin());
+}
+
+/// What one guest received from the room, with the time each pair trace line was written.
+struct GuestLog {
+    std::mutex mutex;
+    std::vector<std::vector<std::uint8_t>> payloads;
+    std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> traces;
+
+    std::size_t Received() {
+        std::lock_guard lock{mutex};
+        return payloads.size();
+    }
+    std::optional<std::chrono::steady_clock::time_point> Traced(const std::string& line) {
+        std::lock_guard lock{mutex};
+        for (const auto& [text, at] : traces) {
+            if (text.find(line) != std::string::npos) {
+                return at;
+            }
+        }
+        return std::nullopt;
+    }
+};
+
+std::vector<std::uint8_t> Numbered(std::uint16_t n) {
+    return {static_cast<std::uint8_t>(n >> 8), static_cast<std::uint8_t>(n), 0xD1};
+}
 
 } // namespace
 
@@ -290,6 +457,246 @@ TEST_CASE("Hub: two guests carry their room messages on their pair", "[network][
     CHECK(Admitted(*guests[1]));
 
     guests[1]->Unbind(handle);
+    for (auto& guest : guests) {
+        guest->Leave();
+    }
+    creator.Leave();
+    room.Destroy();
+}
+
+// The direct path at run time: a creator and two guests, whose pair datagrams travel between two non-loopback test
+// endpoints on an in-memory wire (the hub introduces each guest by its end; all room traffic is real, on loopback).
+// Each case is a fresh room and a fresh pair.
+TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path", "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    enum class Case { Direct, LateFrom0, LateFrom1, Stall, SendError, Window };
+    const Case which = GENERATE(Case::Direct, Case::LateFrom0, Case::LateFrom1, Case::Stall, Case::SendError,
+                                Case::Window);
+    INFO("case " << static_cast<int>(which));
+
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+
+    std::array<GuestLog, 2> logs;
+    const std::vector<Endpoint> ends{{0x0A4D0001u, 41001}, {0x0A4D0002u, 41002}}; // 10.77.0.1, 10.77.0.2
+    PairWire wire{ends};
+    using Fate = PairWire::Fate;
+    using Verdict = PairWire::Verdict;
+
+    // Proof flights: the first EDMP datagram each way is lost, and one guest's flights arrive 200 ms late. One of
+    // the two cases delays the final Confirmed flight behind the other end's hub offer.
+    if (which == Case::LateFrom0 || which == Case::LateFrom1) {
+        const std::size_t late = which == Case::LateFrom0 ? 0 : 1;
+        auto lost = std::make_shared<std::array<bool, 2>>();
+        wire.SetPolicy([late, lost](std::size_t from, std::size_t, std::span<const std::uint8_t> bytes) {
+            if (!IsKind(bytes, "EDMP\x01")) {
+                return Verdict{};
+            }
+            if (!(*lost)[from]) {
+                (*lost)[from] = true;
+                return Verdict{Fate::Drop};
+            }
+            return from == late ? Verdict{Fate::Deliver, std::chrono::milliseconds(200)} : Verdict{};
+        });
+    }
+
+    auto by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    auto by_port_mutex = std::make_shared<std::mutex>();
+    auto host_options = Offline(dht);
+    host_options.test_pair_candidate = [by_port, by_port_mutex](const Endpoint& seen) {
+        std::lock_guard lock{*by_port_mutex};
+        const auto it = by_port->find(seen.port);
+        return it == by_port->end() ? Endpoint{} : it->second;
+    };
+
+    Outcome host_done;
+    auto host = Session::Host(host_options, nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                        "Host", {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password,
+                 "", {}, [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    const std::string code = hub->Display().code;
+
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<decltype(guests[0]->BindOnProxyPacketReceived({}))> handles;
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+        auto options = Offline(dht);
+        options.trace = [&log = logs[i]](const std::string& line) {
+            std::lock_guard lock{log.mutex};
+            log.traces.emplace_back(line, std::chrono::steady_clock::now());
+        };
+        Outcome done;
+        sessions.push_back(Session::Join(code, options, nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        {
+            std::lock_guard lock{*by_port_mutex};
+            (*by_port)[joined->local_port] = ends[i];
+        }
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, i);
+        handles.push_back(guest->BindOnProxyPacketReceived([&log = logs[i]](const Network::ProxyPacket& packet) {
+            std::lock_guard lock{log.mutex};
+            log.payloads.push_back(packet.data);
+        }));
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        engines.push_back(joined->pairs);
+        guests.push_back(std::move(guest));
+    }
+
+    // Both ends prove the route with probes, then each one's offer is accepted: both outgoing paths are direct.
+    REQUIRE(WaitFor([&] { return engines[0]->Count().direct == 1 && engines[1]->Count().direct == 1; },
+                    std::chrono::seconds(10)));
+    for (const auto& engine : engines) {
+        CHECK(engine->Count().pairs == 1);
+        CHECK(engine->Count().proved == 1);
+        CHECK(engine->Count().fallbacks == 0);
+    }
+
+    const auto send = [&](std::size_t from, std::uint16_t first, std::uint16_t count, bool broadcast = false) {
+        Network::ProxyPacket packet{};
+        packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
+        packet.remote_endpoint = {Network::Domain::INET, guests[1 - from]->GetFakeIpAddress(), 7001};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = broadcast;
+        for (std::uint16_t n = first; n < first + count; ++n) {
+            packet.data = Numbered(n);
+            guests[from]->SendProxyPacket(packet);
+        }
+    };
+    // Exactly `count` numbered messages, in order, each once (a late duplicate gets 100 ms to show).
+    const auto expect_numbered = [&](std::size_t to, std::uint16_t count) {
+        REQUIRE(WaitFor([&] { return logs[to].Received() >= count; }, std::chrono::seconds(5)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::lock_guard lock{logs[to].mutex};
+        REQUIRE(logs[to].payloads.size() == count);
+        for (std::uint16_t n = 0; n < count; ++n) {
+            CHECK(logs[to].payloads[n] == Numbered(n));
+        }
+    };
+    const auto data_from = [](std::size_t from) {
+        return [from](std::size_t sender, std::size_t, std::span<const std::uint8_t> bytes) {
+            return sender == from && IsKind(bytes, "EDMT\x01");
+        };
+    };
+
+    switch (which) {
+    case Case::Direct:
+    case Case::LateFrom0:
+    case Case::LateFrom1: {
+        // At most four unacknowledged at a time (a ninth would rightly force the window fallback): each group waits
+        // for its delivery and the ACK's way back, as paced game traffic would.
+        const std::uint16_t count = which == Case::Direct ? 20 : 5;
+        for (std::uint16_t first = 0; first < count; first += 4) {
+            const auto group = static_cast<std::uint16_t>(std::min<int>(4, count - first));
+            send(0, first, group);
+            send(1, first, group);
+            const auto upto = static_cast<std::size_t>(first + group);
+            REQUIRE(WaitFor([&] { return logs[0].Received() == upto && logs[1].Received() == upto; },
+                            std::chrono::seconds(5)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        expect_numbered(1, count);
+        expect_numbered(0, count);
+        for (const auto& engine : engines) {
+            const auto c = engine->Count();
+            CHECK(c.sent_direct == count);
+            CHECK(c.sent_hub == 0);
+            CHECK(c.delivered == count);
+            CHECK(c.refused == 0);
+            CHECK(c.fallbacks == 0);
+        }
+        // A broadcast stays on the room.
+        send(0, count, 1, true);
+        REQUIRE(WaitFor([&] { return logs[1].Received() == count + 1u; }, std::chrono::seconds(5)));
+        CHECK(engines[1]->Count().delivered == count);
+        CHECK(engines[0]->Count().sent_direct == count);
+        break;
+    }
+    case Case::Stall: {
+        // Guest 0's direct frames vanish (its probes and the hub stay): no ACK advances, so after 250 ms or more
+        // it falls back and resends what is unacknowledged through the hub, once and in order.
+        const auto lose = data_from(0);
+        wire.SetPolicy([lose](std::size_t f, std::size_t t, std::span<const std::uint8_t> b) {
+            return lose(f, t, b) ? Verdict{Fate::Drop} : Verdict{};
+        });
+        const auto start = std::chrono::steady_clock::now();
+        send(0, 0, 3);
+        REQUIRE(WaitFor([&] { return logs[0].Traced("fallback stall").has_value(); }, std::chrono::seconds(3)));
+        CHECK(*logs[0].Traced("fallback stall") - start >= std::chrono::milliseconds(250));
+        expect_numbered(1, 3);
+        send(0, 3, 3); // later messages follow on the hub
+        expect_numbered(1, 6);
+        CHECK(engines[0]->Count().fallbacks == 1);
+        CHECK(engines[0]->Count().sent_direct == 3);
+        CHECK(engines[0]->Count().sent_hub == 6);
+        CHECK(engines[1]->Count().delivered == 6);
+        CHECK_FALSE(logs[0].Traced("fallback send").has_value());
+        break;
+    }
+    case Case::SendError: {
+        // The socket refuses guest 0's direct frames: it falls back on its next pass, not after the stall time.
+        const auto refuse = data_from(0);
+        wire.SetPolicy([refuse](std::size_t f, std::size_t t, std::span<const std::uint8_t> b) {
+            return refuse(f, t, b) ? Verdict{Fate::Fail} : Verdict{};
+        });
+        send(0, 0, 3);
+        REQUIRE(WaitFor([&] { return logs[0].Traced("fallback send").has_value(); }, std::chrono::seconds(3)));
+        CHECK_FALSE(logs[0].Traced("fallback stall").has_value());
+        expect_numbered(1, 3);
+        send(0, 3, 3);
+        expect_numbered(1, 6);
+        CHECK(engines[0]->Count().fallbacks == 1);
+        CHECK(engines[1]->Count().delivered == 6);
+        break;
+    }
+    case Case::Window: {
+        // Guest 1's direct ACKs vanish: eight frames fill guest 0's window, the ninth forces the fallback, and all
+        // nine arrive once and in order.
+        const auto lose = data_from(1);
+        wire.SetPolicy([lose](std::size_t f, std::size_t t, std::span<const std::uint8_t> b) {
+            return lose(f, t, b) ? Verdict{Fate::Drop} : Verdict{};
+        });
+        send(0, 0, 9);
+        REQUIRE(WaitFor([&] { return logs[0].Traced("fallback window").has_value(); }, std::chrono::seconds(3)));
+        expect_numbered(1, 9);
+        CHECK(engines[0]->Count().fallbacks == 1);
+        CHECK(engines[0]->Count().sent_direct == 8);
+        CHECK(engines[1]->Count().delivered == 9);
+        break;
+    }
+    }
+
+    for (std::size_t i = 0; i < guests.size(); ++i) {
+        guests[i]->Unbind(handles[i]);
+    }
     for (auto& guest : guests) {
         guest->Leave();
     }

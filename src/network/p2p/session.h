@@ -80,6 +80,10 @@ struct SessionOptions {
     /// Tests only: the monotonic millisecond clock of the secure room (rotation and grace without real waiting).
     /// Empty: the steady clock.
     std::function<std::uint64_t()> clock_ms;
+    /// Tests only, with allow_loopback: the hub's introduction candidate for a guest whose room tuple it sees on
+    /// loopback (no direct candidate otherwise). Lets a fixture carry the guests' pair datagrams itself between two
+    /// non-loopback test endpoints. Empty: loopback guests get no candidate.
+    std::function<Endpoint(const Endpoint& seen)> test_pair_candidate;
 
     /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
     /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.

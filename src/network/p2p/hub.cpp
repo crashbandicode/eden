@@ -550,7 +550,13 @@ struct CodeRoomHub::Impl {
         }
         const auto seen = [this](std::uint64_t s) {
             const auto it = seats.find(s);
-            return it == seats.end() ? eden_dht_endpoint{} : Candidate(it->second.peer);
+            if (it == seats.end()) {
+                return eden_dht_endpoint{};
+            }
+            if (options.allow_loopback && options.test_pair_candidate && it->second.peer.ip == LoopbackIpv4) {
+                return Candidate(options.test_pair_candidate(it->second.peer));
+            }
+            return Candidate(it->second.peer);
         };
         for (auto& [other, member] : controls) {
             if (other == seat || !member.mapped) {

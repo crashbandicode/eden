@@ -148,6 +148,19 @@ public:
     mutable std::shared_mutex member_mutex; ///< Mutex for locking the members list
     /// The last address the pool handed out (GenerateFakeIPAddress, under member_mutex); unset until the first.
     std::optional<IPv4Address> pool_cursor;
+    /// Code rooms (Ruling 748, option b): addresses of members that left, until the round-robin cursor has passed
+    /// them. Until then a different member asking for one gets the next pool address instead. Under member_mutex.
+    std::vector<IPv4Address> released_addresses;
+    void ReleaseAddress(const IPv4Address& address) {
+        if (code_gate && std::find(released_addresses.begin(), released_addresses.end(), address) ==
+                             released_addresses.end()) {
+            released_addresses.push_back(address);
+        }
+    }
+    bool ReleasedUnpassed(const IPv4Address& address) const {
+        std::lock_guard lock(member_mutex);
+        return std::find(released_addresses.begin(), released_addresses.end(), address) != released_addresses.end();
+    }
 
     UsernameBanList username_ban_list; ///< List of banned usernames
     IPBanList ip_ban_list;             ///< List of banned IP addresses
@@ -652,10 +665,19 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         return;
     }
 
+    const auto joining_tuple = code != nullptr ? TupleOf(event->peer->address) : CodeRoomTuple{};
+    // Ruling 748 (b): an address a member just released goes to nobody else before the round-robin passed it (late
+    // traffic for the old member must never reach a newcomer); such a request gets the next pool address. The member
+    // the address is reserved for (a returning one) still gets it.
+    if (preferred_fake_ip != NoPreferredIP && code_gate && ReleasedUnpassed(preferred_fake_ip) &&
+        !(code_gate->AddressReserved(preferred_fake_ip, CodeRoomTuple{}) &&
+          !code_gate->AddressReserved(preferred_fake_ip, joining_tuple))) {
+        LOG_INFO(Network, "Code room: a just released address was asked for; the next pool address is granted");
+        preferred_fake_ip = NoPreferredIP;
+    }
     if (preferred_fake_ip != NoPreferredIP) {
         // Verify if the preferred fake ip is available
-        if (!IsValidFakeIPAddress(preferred_fake_ip,
-                                  code != nullptr ? TupleOf(event->peer->address) : CodeRoomTuple{})) {
+        if (!IsValidFakeIPAddress(preferred_fake_ip, joining_tuple)) {
             SendIPCollision(event->peer);
             return;
         }
@@ -797,6 +819,7 @@ void Room::RoomImpl::HandleModKickPacket(const ENetEvent* event) {
         ip = ip_raw.data();
 
         removed = target_member->peer;
+        ReleaseAddress(target_member->fake_ip);
         members.erase(target_member);
     }
     enet_peer_disconnect(removed, 0);
@@ -845,6 +868,7 @@ void Room::RoomImpl::HandleModBanPacket(const ENetEvent* event) {
         ip = ip_raw.data();
 
         removed = target_member->peer;
+        ReleaseAddress(target_member->fake_ip);
         members.erase(target_member);
     }
     enet_peer_disconnect(removed, 0);
@@ -1246,6 +1270,17 @@ IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
         pool_cursor = kept ? *kept : IPv4Address{192, 168, 1, 0};
     }
     if (const auto next = NextPoolAddress(*pool_cursor, taken)) {
+        // Ruling 748 (b): released addresses the cursor walked over (up to and including this one) are passed.
+        const auto from = *pool_cursor;
+        const unsigned start = from[3] >= 1 && from[3] <= 254 ? from[3] : 0;
+        const unsigned end = (*next)[3];
+        std::erase_if(released_addresses, [&](const IPv4Address& addr) {
+            if (addr[0] != from[0] || addr[1] != from[1] || addr[2] != from[2]) {
+                return false;
+            }
+            const unsigned host = addr[3];
+            return start < end ? (host > start && host <= end) : (host > start || host <= end);
+        });
         pool_cursor = *next;
         return *next;
     }
@@ -1591,6 +1626,7 @@ void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
             enet_address_get_host_ip(&member->peer->address, ip_raw.data(), sizeof(ip_raw) - 1);
             ip = ip_raw.data();
 
+            ReleaseAddress(member->fake_ip);
             members.erase(member);
         }
     }
@@ -1834,6 +1870,7 @@ void Room::Destroy() {
         std::lock_guard lock(room_impl->member_mutex);
         room_impl->members.clear();
         room_impl->pool_cursor.reset();
+        room_impl->released_addresses.clear();
     }
     room_impl->room_information.member_slots = 0;
     room_impl->room_information.name.clear();

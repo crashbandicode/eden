@@ -1236,7 +1236,8 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             break;
         }
         if (!WaitFor([&] { return Admitted(*guests[successor]); }, std::chrono::seconds(5))) {
-            FAIL_CHECK("successor not in its room: " + views());
+            FAIL_CHECK("successor not in its room: failure " + std::to_string(static_cast<int>(failure)) +
+                       " state " + std::to_string(static_cast<int>(guests[successor]->GetState())) + "\n" + views());
             break;
         }
         CHECK(guests[successor]->GetFakeIpAddress() == successor_kept);

@@ -789,6 +789,38 @@ TEST_CASE("A rejected code-room relay ends the visit before the next sequence", 
     CHECK(f.gate->RelayRequests() == 0);
 }
 
+TEST_CASE("Code room grants a just released address to nobody else before the pool passed it (R748)",
+          "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    f.JoinGuest(0, "First", ProverFor(f.gate->Grant(f.GuestPort(0))));
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[0]); }, std::chrono::seconds(5)));
+    const auto released = f.guests[0].GetFakeIpAddress();
+    CHECK(released == Network::IPv4Address{192, 168, 1, 2});
+
+    // A preference for any other free address is granted as before (and does not move the pool's cursor).
+    const Network::IPv4Address chosen{192, 168, 1, 9};
+    f.guests[1].SetCodeRoomProver(ProverFor(f.gate->Grant(f.GuestPort(1))));
+    f.guests[1].Join("Second", Loopback, *port, f.GuestPort(1), chosen, "");
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[1]); }, std::chrono::seconds(5)));
+    CHECK(f.guests[1].GetFakeIpAddress() == chosen);
+
+    f.guests[0].Leave();
+    REQUIRE(WaitFor([&] { return f.room.GetRoomMemberList().size() == 2; }, std::chrono::seconds(5)));
+
+    // A newcomer asking for the address that was just released gets the next pool address, not a refusal.
+    f.guests[2].SetCodeRoomProver(ProverFor(f.gate->Grant(f.GuestPort(2))));
+    f.guests[2].Join("Third", Loopback, *port, f.GuestPort(2), released, "");
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[2]); }, std::chrono::seconds(5)));
+    CHECK(f.guests[2].GetFakeIpAddress() != released);
+    CHECK(f.guests[2].GetFakeIpAddress() == Network::IPv4Address{192, 168, 1, 3});
+    CHECK_FALSE(f.guests[2].GetJoinRefusal().has_value());
+}
+
 TEST_CASE("Code room greets a returning member, takes its report before the Join and holds its address",
           "[network][room][p2p]") {
     Fixture f;

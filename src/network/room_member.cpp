@@ -135,6 +135,19 @@ public:
     std::atomic<u64> late_packets{0};
     /// One loop pass's receive: from the socket, or (yielded) from the inbox by injection.
     int ServiceOnce(ENetEvent* event, u32 timeout_ms);
+    /// Set by the loop when the old room ended the connection while this member had yielded its reads for a
+    /// hand-over: the member stays Joined until CommitNext (or AbortNext reports the loss). Loop thread, or stopped.
+    bool old_gone = false;
+    bool OldRoomEndedDuringHandOver() {
+        if (!inbox || (state != State::Joined && state != State::Moderator)) {
+            return false;
+        }
+        if (!old_gone) {
+            LOG_INFO(Network, "Hand-over: the old room ended this connection before the commit");
+        }
+        old_gone = true;
+        return true;
+    }
     /// Removes the hooks and destroys the client; a borrowed socket stays open for its owner.
     void DestroyClient() {
         if (client == nullptr) {
@@ -393,6 +406,9 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         EndWith(Error::WrongPassword);
                         break;
                     case IdCloseRoom:
+                        if (OldRoomEndedDuringHandOver()) {
+                            break;
+                        }
                         SetState(State::Idle);
                         SetError(Error::LostConnection);
                         break;
@@ -413,6 +429,10 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     enet_packet_destroy(event.packet);
                     break;
                 case ENET_EVENT_TYPE_DISCONNECT:
+                    if (OldRoomEndedDuringHandOver()) {
+                        server = nullptr; // the peer is gone; nothing more is sent to it
+                        break;
+                    }
                     if (prover && state == State::Joining) {
                         prover = nullptr;
                         EndWith(Error::CouldNotConnect);
@@ -466,6 +486,13 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         datagram.failed();
                     }
                 }
+            }
+            if (server == nullptr) {
+                // The old room ended during a hand-over: what the game sends waits for the next room's connection.
+                std::lock_guard send_lock(send_list_mutex);
+                send_list.insert(send_list.begin(), std::make_move_iterator(packets.begin()),
+                                 std::make_move_iterator(packets.end()));
+                packets.clear();
             }
             for (auto const& packet : packets) {
                 ENetPacket* enetPacket = enet_packet_create(packet.GetData(), packet.GetDataSize(),
@@ -1632,6 +1659,7 @@ bool RoomMember::CommitNext(const std::function<void()>& rebind) {
 
     impl.RetireNow(false); // a previous hand-over still draining
     impl.late_packets = 0;
+    impl.old_gone = false;
     std::shared_ptr<DatagramInbox> old_inbox = impl.inbox;
     const bool same_socket = impl.client != nullptr && impl.client->socket == n.client->socket;
     if (impl.client != nullptr) {
@@ -1737,6 +1765,16 @@ void RoomMember::AbortNext() {
     std::lock_guard lifecycle_lock(impl.lifecycle);
     impl.DropShadow(); // its client, and with it the divert, goes first
     ResumeReads();
+    bool lost = false;
+    {
+        std::lock_guard lock(impl.network_mutex);
+        lost = std::exchange(impl.old_gone, false);
+    }
+    if (lost && impl.IsConnected()) {
+        // The old room had ended this connection while the next one was being joined: now that is the outcome.
+        impl.SetState(State::Idle);
+        impl.SetError(Error::LostConnection);
+    }
 }
 
 RoomMember::HandOffCounts RoomMember::LastHandOff() const {

@@ -217,6 +217,21 @@ Network::IPv4Address Host(unsigned host) {
 
 } // namespace
 
+TEST_CASE("Reusing a room starts the address cursor in the new pool", "[network][room]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    for (auto* member : {&f.a, &f.b}) {
+        const auto port = f.Create(false, 2, "Eden");
+        REQUIRE(port.has_value());
+        member->Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, Password);
+        REQUIRE(WaitFor([&] { return Admitted(*member); }, std::chrono::seconds(5)));
+        const bool first = member->GetFakeIpAddress() == Host(1);
+        CHECK(first);
+        member->Leave();
+        f.room.Destroy();
+    }
+}
+
 TEST_CASE("Room address pool hands out round-robin in the room's /24", "[network][room]") {
     using Network::NextPoolAddress;
     std::set<unsigned> taken_hosts;

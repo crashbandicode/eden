@@ -44,6 +44,7 @@
 namespace Network::P2P {
 
 class CodeRoomHub;
+class CodeRoomPairs;
 
 struct SessionOptions {
     std::vector<std::string> bootstrap_nodes;     ///< Empty: DefaultBootstrapNodes().
@@ -288,6 +289,9 @@ struct Connection {
     /// Multi-member guest only: answers the room's challenge for the next Join (RoomMember::SetCodeRoomProver);
     /// room_password is then unused. Empty for a two-player connection.
     Network::CodeRoomProver prover;
+    /// Multi-member guest only, with an adapter that has the pair calls: install with AttachCodeRoomPairs before the
+    /// Join, in place of MakeGuestDemux. Null otherwise (every message then stays on the hub).
+    std::shared_ptr<CodeRoomPairs> pairs;
     /// Multi-member guest only: the room's capacity from the host's authenticated Grant (host included).
     std::uint32_t capacity = 0;
 };

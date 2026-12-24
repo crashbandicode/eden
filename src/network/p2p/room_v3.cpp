@@ -132,6 +132,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
 #include "network/p2p/direct_path.h"
 #include "network/p2p/lan.h"
 #include "network/p2p/os_random.h"
+#include "network/p2p/pair_engine.h"
 #include "network/p2p/room_code.h"
 #include "network/p2p/room_v3_abi.h"
 
@@ -224,18 +225,17 @@ struct HandleGuard {
 /// A multi-member guest's answer to the room's challenge: the adapter handle that verified the Grant computes the
 /// attach proof over the challenge and the Join's fields. The last copy of the prover (the member drops it when the
 /// Join ends) stops the handle. Calls are serialised; the member's service thread makes them.
-Network::CodeRoomProver MakeGuestProver(eden_room_v3_handle* handle) {
-    struct Holder {
-        std::mutex mutex;
-        eden_room_v3_handle* handle = nullptr;
-        ~Holder() {
-            if (handle != nullptr) {
-                eden_room_v3_stop(&handle);
-            }
+struct GuestHandle {
+    std::mutex mutex;
+    eden_room_v3_handle* handle = nullptr;
+    ~GuestHandle() {
+        if (handle != nullptr) {
+            eden_room_v3_stop(&handle);
         }
-    };
-    auto holder = std::make_shared<Holder>();
-    holder->handle = handle;
+    }
+};
+
+Network::CodeRoomProver MakeGuestProver(std::shared_ptr<GuestHandle> holder) {
     return [holder](const Network::CodeRoomChallenge& challenge,
                     std::span<const std::uint8_t> fields) -> std::optional<Network::CodeRoomProof> {
         std::lock_guard lock{holder->mutex};
@@ -544,7 +544,24 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         connection.capacity = guest.capacity;
         connection.punch_ms = timeline->Elapsed() - open_offset;
         connection.timeline = timeline;
-        connection.prover = MakeGuestProver(guard.Release());
+        auto holder = std::make_shared<GuestHandle>();
+        holder->handle = guard.Release();
+        connection.prover = MakeGuestProver(holder);
+#ifdef EDEN_P2P_ROOM_M2
+        // The same handle gives this guest its control channel once the room has admitted it.
+        connection.pairs = MakeGuestPairs(
+            [holder](void* info) -> eden_room_m2_control* {
+                std::lock_guard lock{holder->mutex};
+                eden_room_m2_control* control = nullptr;
+                if (holder->handle == nullptr ||
+                    eden_room_m2_take_control(holder->handle, 0, SteadyMs(), &control,
+                                              static_cast<eden_room_m2_member_info*>(info)) != EDEN_DHT_OK) {
+                    return nullptr;
+                }
+                return control;
+            },
+            options.trace);
+#endif
         strace("handoff guest capacity=" + std::to_string(guest.capacity) +
                " ms=" + std::to_string(connection.punch_ms));
         set_phase(Phase::Connected);

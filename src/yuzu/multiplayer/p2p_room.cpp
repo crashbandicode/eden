@@ -27,6 +27,7 @@
 #include "core/internal_network/network_interface.h"
 #include "network/p2p/dht_backend.h"
 #include "network/p2p/hub.h"
+#include "network/p2p/pair_engine.h"
 #include "qt_common/config/uisettings.h"
 #include "yuzu/multiplayer/message.h"
 #include "yuzu/multiplayer/p2p_room.h"
@@ -565,7 +566,12 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
                 // Multi-member room: answer the host's per-seat challenge; traffic from anyone but the host
                 // (late DHT or rendezvous datagrams) never reaches ENet.
                 member->SetCodeRoomProver(c->prover);
-                member->SetRawIntercept(P2P::MakeGuestDemux(c->peer));
+                if (c->pairs) {
+                    // With pairs: the same demux, plus direct paths to the other guests.
+                    P2P::AttachCodeRoomPairs(member, c->pairs, c->peer);
+                } else {
+                    member->SetRawIntercept(P2P::MakeGuestDemux(c->peer));
+                }
             } else if (c->responder) {
                 member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c->responder));
             }

@@ -11,6 +11,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -22,6 +23,7 @@
 #include "network/code_room_gate.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/hub.h"
+#include "network/p2p/pair_engine.h"
 #include "network/p2p/session.h"
 
 import network;
@@ -176,6 +178,118 @@ TEST_CASE("Hub: a room by code admits several guests by their seats' proofs", "[
     REQUIRE(WaitFor([&] { return creator.GetMemberCount() == Guests; }, std::chrono::seconds(10)));
     REQUIRE(WaitFor([&] { return hub->Seats().members == Guests; }, std::chrono::seconds(10)));
 
+    for (auto& guest : guests) {
+        guest->Leave();
+    }
+    creator.Leave();
+    room.Destroy();
+}
+
+TEST_CASE("Hub: two guests carry their room messages on their pair", "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+
+    Outcome host_done;
+    auto host = Session::Host(Offline(dht), nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                        "Host", {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password,
+                 "", {}, [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    const std::string code = hub->Display().code;
+
+    constexpr std::size_t Guests = 2;
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::unique_ptr<Session>> sessions;
+    for (std::size_t i = 0; i < Guests; ++i) {
+        Outcome done;
+        sessions.push_back(Session::Join(code, Offline(dht), nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        AttachCodeRoomPairs(guest, joined->pairs, joined->peer);
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        engines.push_back(joined->pairs);
+        guests.push_back(std::move(guest));
+    }
+    // Each guest was introduced to the other (over loopback there is no direct candidate: the pair uses the hub).
+    REQUIRE(WaitFor([&] { return engines[0]->Count().pairs == 1 && engines[1]->Count().pairs == 1; },
+                    std::chrono::seconds(5)));
+
+    std::mutex mutex;
+    std::vector<Network::ProxyPacket> received;
+    const auto handle = guests[1]->BindOnProxyPacketReceived([&](const Network::ProxyPacket& packet) {
+        std::lock_guard lock{mutex};
+        received.push_back(packet);
+    });
+    Network::ProxyPacket packet{};
+    packet.local_endpoint = {Network::Domain::INET, guests[0]->GetFakeIpAddress(), 7000};
+    packet.remote_endpoint = {Network::Domain::INET, guests[1]->GetFakeIpAddress(), 7001};
+    packet.protocol = Network::Protocol::UDP;
+    packet.broadcast = false;
+    for (std::uint8_t i = 0; i < 20; ++i) {
+        packet.data = {i, 0xAB};
+        guests[0]->SendProxyPacket(packet);
+    }
+    REQUIRE(WaitFor(
+        [&] {
+            std::lock_guard lock{mutex};
+            return received.size() == 20;
+        },
+        std::chrono::seconds(5)));
+    {
+        std::lock_guard lock{mutex};
+        for (std::uint8_t i = 0; i < 20; ++i) {
+            CHECK(received[i].data == std::vector<std::uint8_t>{i, 0xAB}); // in order, each once
+        }
+    }
+    CHECK(engines[0]->Count().sent_hub == 20);
+    CHECK(engines[1]->Count().delivered == 20);
+    CHECK(engines[1]->Count().refused == 0);
+
+    // A broadcast stays on the room.
+    packet.broadcast = true;
+    guests[0]->SendProxyPacket(packet);
+    REQUIRE(WaitFor(
+        [&] {
+            std::lock_guard lock{mutex};
+            return received.size() == 21;
+        },
+        std::chrono::seconds(5)));
+    CHECK(engines[1]->Count().delivered == 20);
+
+    // A departure ends the pair on the other side; the guest stays in the room.
+    guests[0]->Leave();
+    REQUIRE(WaitFor([&] { return engines[1]->Count().pairs == 0; }, std::chrono::seconds(10)));
+    CHECK(Admitted(*guests[1]));
+
+    guests[1]->Unbind(handle);
     for (auto& guest : guests) {
         guest->Leave();
     }

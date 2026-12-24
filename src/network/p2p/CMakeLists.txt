@@ -25,6 +25,8 @@ add_library(network_p2p STATIC
     nat_probe.h
     os_random.cpp
     os_random.h
+    pair_engine.cpp
+    pair_engine.h
     punch.cpp
     punch.h
     room_code.cpp

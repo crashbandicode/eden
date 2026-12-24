@@ -154,6 +154,10 @@ private:
         bool direct = false;           ///< Our outgoing direct path is active.
         bool ended = false;            ///< Fell back to the hub for good.
         bool ack_due = false;
+        /// Our proof ended by answering with the final EDMP flight (Confirmed), which may still be on its way.
+        /// We offer only once the peer's offer arrives, so our offer never reaches an end that has not proved
+        /// the route (the rule SSC follows; an SSC end refuses an offer before its proof and keeps no copy).
+        bool offer_deferred = false;
         bool stall_seen = false;    ///< The stall deadline passed on the last pass; decide on the next one.
         bool relay_blocked = false; ///< A fallback frame could not be queued; the drain resumes from it.
         /// The socket refused a direct frame (set on the network thread, after the datagram left this engine).
@@ -339,6 +343,14 @@ private:
         }
     }
 
+    void Offer(const MemberId& other, Pair& pair) {
+        std::uint8_t offer[512];
+        const auto n = eden_room_m2_switch(pair.handle, 0, 0, 0, offer, sizeof(offer));
+        if (n != 0 && !Relay(other, offer, n)) {
+            Trace("offer not queued");
+        }
+    }
+
     /// Ends the direct path: tells the peer, then queues every unacknowledged frame on the hub in order.
     void Fallback(const MemberId& other, Pair& pair, const char* why) {
         std::uint8_t control_frame[512];
@@ -417,6 +429,10 @@ private:
             const auto n = eden_room_m2_switch(pair.handle, 1, result.incarnation, result.first_sequence, reply,
                                                sizeof(reply));
             Relay(from, reply, n);
+            if (pair.offer_deferred) {
+                pair.offer_deferred = false; // the peer has proved the route: our offer can no longer arrive early
+                Offer(from, pair);
+            }
             break;
         }
         case 3: // our offer was accepted: our next frames go direct
@@ -511,9 +527,11 @@ private:
             if (result.kind == 1 && !pair.route) {
                 pair.route = FromAbi(result.endpoint);
                 ++counters.proved;
-                std::uint8_t offer[512];
-                const auto n = eden_room_m2_switch(pair.handle, 0, 0, 0, offer, sizeof(offer));
-                Relay(id, offer, n);
+                if (result.bytes != 0) {
+                    pair.offer_deferred = true; // our Confirmed is the peer's last proof flight
+                } else {
+                    Offer(id, pair);
+                }
                 if (pair.early_offer) {
                     const auto pending = *pair.early_offer;
                     pair.early_offer.reset();

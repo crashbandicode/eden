@@ -861,6 +861,98 @@ TEST_CASE("Hub: the electorate is certified in the background and a hand-over ta
     room.Destroy();
 }
 
+TEST_CASE("Hub: a graceful leave carries the departure vote; the front end does not wait (R753 carrier)",
+          "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable()) {
+        SUCCEED("built without the hand-over calls");
+        return;
+    }
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+
+    auto host_options = Offline(dht);
+    auto hub_log = std::make_shared<GuestLog>();
+    host_options.trace = [hub_log](const std::string& line) {
+        std::lock_guard lock{hub_log->mutex};
+        hub_log->traces.emplace_back(line, std::chrono::steady_clock::now());
+    };
+    Outcome host_done;
+    auto host = Session::Host(host_options, nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                        "Host", {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password,
+                 "", {}, [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    const std::string code = hub->Display().code;
+    if (hub_log->Count("certification start=genesis enabled=1") == 0) {
+        creator.Leave();
+        room.Destroy();
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    const auto installed = [&] { return hub_log->Count("certification installed"); };
+
+    // Two voters: the creator and one guest. Without the guest's own old-half vote, one of two is no strict
+    // majority, so the electorate without it can be certified only through the departure carrier.
+    const auto before_join = installed();
+    Outcome done;
+    auto session = Session::Join(code, Offline(dht), nullptr, done.Fn());
+    REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+    auto [joined, failure] = done.future.get();
+    REQUIRE(failure == Failure::None);
+    REQUIRE(joined.has_value());
+    auto guest = std::make_shared<Network::RoomMember>();
+    guest->SetCodeRoomProver(joined->prover);
+    AttachCodeRoomPairs(guest, joined->pairs, joined->peer);
+    guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                Network::NoPreferredIP, "", "", std::move(joined->socket));
+    REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+    REQUIRE(WaitFor([&] { return hub->VoterKeys() == 1; }, std::chrono::seconds(5)));
+    if (!WaitFor([&] { return installed() > before_join; }, std::chrono::seconds(5))) {
+        FAIL("join not certified\n" << hub_log->Dump());
+    }
+
+    // The leave returns at once and the member is gone for everyone; only its old control stays, for the vote.
+    const auto before_leave = installed();
+    const auto started = std::chrono::steady_clock::now();
+    guest->Leave();
+    const auto took = std::chrono::steady_clock::now() - started;
+    CHECK(took < std::chrono::milliseconds(500));
+    CHECK_FALSE(guest->IsConnected());
+    CHECK(guest->CodeRoomControlCounts().departures == 1);
+    REQUIRE(WaitFor([&] { return room.GetRoomMemberList().size() == 1; }, std::chrono::seconds(2)));
+    REQUIRE(WaitFor([&] { return hub->VoterKeys() == 0; }, std::chrono::seconds(2)));
+    if (!WaitFor([&] { return installed() > before_leave; }, std::chrono::seconds(5))) {
+        FAIL("departure not certified\n" << hub_log->Dump());
+    }
+    CHECK(hub_log->Count("departure carrier open") == 1);
+    CHECK(hub_log->Count("departure vote heard") >= 1);
+    // The carrier closes on the delivered vote, well before its deadline.
+    REQUIRE(WaitFor([&] { return !guest->CodeRoomControlCounts().lingering; }, std::chrono::seconds(6)));
+    CHECK(guest->CodeRoomControlCounts().departure_votes == 1);
+    REQUIRE(WaitFor([&] { return hub_log->Count("departure carrier closed") == 1; }, std::chrono::seconds(6)));
+    CHECK(room.ControlWrongChannel() == 0);
+
+    guest.reset();
+    creator.Leave();
+    room.Destroy();
+}
+
 TEST_CASE("Hub: a guest's failed succession names SSC's reason", "[network][p2p][hub]") {
     CodeRoomPairs::HandOverView view;
     CHECK(std::string{SuccessionFailureReason(view)} == "state");

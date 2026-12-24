@@ -23,6 +23,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "network/code_room_channels.h"
 #include "network/code_room_gate.h"
 
 import network;
@@ -140,6 +141,20 @@ public:
         }
         released.push_back(seat);
         std::erase_if(routes, [seat](const auto& entry) { return entry.second == seat; });
+    }
+
+    bool Departing(std::uint64_t seat) override {
+        std::lock_guard lock{mutex};
+        departing.push_back(seat);
+        return keep_carrier;
+    }
+    void KeepCarriers(bool keep) {
+        std::lock_guard lock{mutex};
+        keep_carrier = keep;
+    }
+    std::vector<std::uint64_t> Departures() {
+        std::lock_guard lock{mutex};
+        return departing;
     }
 
     void CreatorBound(const Network::CodeRoomTuple& tuple) override {
@@ -297,6 +312,8 @@ private:
     std::vector<Network::CodeRoomTuple> creators;
     int verify_calls = 0;
     bool refuse_commit = false;
+    bool keep_carrier = false;
+    std::vector<std::uint64_t> departing;
 };
 
 Network::CodeRoomProver ProverFor(std::uint64_t seat_key) {
@@ -941,6 +958,67 @@ TEST_CASE("Code room address reuse: late traffic for a member that left reaches 
     CHECK(ldn_creator.empty());
     CHECK(inbox.Frames().empty());
     CHECK(f.room.SourceMismatches() == 4);
+}
+
+TEST_CASE("Code room leave notice: a kept carrier leaves the member list at once, carries control only and ends "
+          "by its deadline",
+          "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    std::array<std::uint64_t, 2> seats{};
+    for (std::size_t i = 0; i < 2; ++i) {
+        seats[i] = f.gate->Grant(f.GuestPort(i));
+        f.JoinGuest(i, i == 0 ? "Carrier" : "Ordinary", ProverFor(seats[i]));
+    }
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[0]) && Admitted(f.guests[1]); }, std::chrono::seconds(5)));
+    std::mutex mutex;
+    std::vector<Network::ProxyPacket> to_creator;
+    const auto handle = f.creator.BindOnProxyPacketReceived([&](const Network::ProxyPacket& p) {
+        std::lock_guard lock{mutex};
+        to_creator.push_back(p);
+    });
+
+    // The gate keeps a carrier: the member is gone at once, its seat is not released yet.
+    f.gate->KeepCarriers(true);
+    REQUIRE(f.guests[0].SendCodeRoomControl(Network::CodeRoomLeaveNotice));
+    REQUIRE(WaitFor([&] { return f.room.GetRoomMemberList().size() == 2; }, std::chrono::seconds(2)));
+    const auto noticed = std::chrono::steady_clock::now();
+    CHECK(f.gate->Departures() == std::vector<std::uint64_t>{seats[0]});
+    CHECK(f.gate->Released().empty());
+    // Its old connection carries control to the gate and nothing else (no game data reaches anyone).
+    const std::array<std::uint8_t, 3> vote{1, 2, 3};
+    REQUIRE(f.guests[0].SendCodeRoomControl(vote));
+    Network::ProxyPacket packet{};
+    packet.local_endpoint = {Network::Domain::INET, f.guests[0].GetFakeIpAddress(), 7000};
+    packet.remote_endpoint = {Network::Domain::INET, f.creator.GetFakeIpAddress(), 7001};
+    packet.protocol = Network::Protocol::UDP;
+    packet.data = {9};
+    f.guests[0].SendProxyPacket(packet);
+    REQUIRE(WaitFor([&] { return f.gate->ControlsFrom().size() == 1; }, std::chrono::seconds(2)));
+    CHECK(f.gate->ControlsFrom()[0].first == seats[0]);
+    CHECK(f.gate->ControlsFrom()[0].second == std::vector<std::uint8_t>(vote.begin(), vote.end()));
+    // The deadline ends it (forced), and only then is the seat released, once.
+    REQUIRE(WaitFor([&] { return f.gate->Released() == std::vector<std::uint64_t>{seats[0]}; },
+                    std::chrono::seconds(7)));
+    const auto lasted = std::chrono::steady_clock::now() - noticed;
+    CHECK(lasted >= std::chrono::milliseconds(Network::DepartureCarrierMs - 200));
+    CHECK(lasted < std::chrono::milliseconds(Network::DepartureCarrierMs + 1500));
+    {
+        std::lock_guard lock{mutex};
+        CHECK(to_creator.empty());
+    }
+
+    // The gate keeps no carrier: an ordinary departure, released once.
+    f.gate->KeepCarriers(false);
+    REQUIRE(f.guests[1].SendCodeRoomControl(Network::CodeRoomLeaveNotice));
+    REQUIRE(WaitFor([&] { return f.gate->Released().size() == 2; }, std::chrono::seconds(3)));
+    CHECK(f.gate->Released()[1] == seats[1]);
+    CHECK(f.room.GetRoomMemberList().size() == 1);
+    f.creator.Unbind(handle);
 }
 
 TEST_CASE("Code room greets a returning member, takes its report before the Join and holds its address",

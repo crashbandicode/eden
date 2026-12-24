@@ -800,6 +800,50 @@ struct CodeRoomHub::Impl {
     std::uint64_t certification_installed = 0;
     std::uint64_t certified_wait_since = 0; ///< A hand-over request waiting for the certified electorate, or 0.
 
+    // Graceful leave (DESIGN "Graceful-leave carrier"): a member's leave notice frees its seat at once; when the
+    // adapter issues a departure token, that member's old control stays as the carrier of its one old-half vote
+    // until its connection closes or the room's DepartureCarrierMs runs out (then Release ends it). No gameplay,
+    // relay or admission goes over it: it is in neither `seats` nor `controls`.
+#ifdef EDEN_P2P_ROOM_CERTIFY
+    struct Carrier {
+        Endpoint peer;
+        eden_room_m2_control* control = nullptr;
+        eden_room_m3b_cert_departure* token = nullptr;
+    };
+    std::map<std::uint64_t, Carrier> carriers;
+#endif
+    std::uint64_t departures_carried = 0;
+    std::uint64_t departure_votes = 0;
+
+    /// The old tuple of a departure carrier: its datagrams still reach ENet (never a new admission).
+    bool CarrierRoute(const Endpoint& peer) const {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        return std::any_of(carriers.begin(), carriers.end(),
+                           [&peer](const auto& entry) { return entry.second.peer == peer; });
+#else
+        (void)peer;
+        return false;
+#endif
+    }
+
+    /// Ends this seat's departure carrier, if it has one.
+    bool EndCarrier(std::uint64_t seat) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        const auto it = carriers.find(seat);
+        if (it == carriers.end()) {
+            return false;
+        }
+        eden_room_m3b_certify_depart_stop(it->second.token);
+        eden_room_m2_control_stop(it->second.control);
+        carriers.erase(it);
+        Trace("departure carrier closed votes=" + std::to_string(departure_votes));
+        return true;
+#else
+        (void)seat;
+        return false;
+#endif
+    }
+
     /// Open: before the first reservation, the creator alone becomes the room's certified electorate.
     void CertifyGenesis() {
 #ifdef EDEN_P2P_ROOM_CERTIFY
@@ -865,6 +909,15 @@ struct CodeRoomHub::Impl {
                 ++certification_sent;
             }
         }
+        // A departed member's carrier: the proposal for its old-half vote, on its old control with its token.
+        for (auto& [seat, carrier] : carriers) {
+            CertificationTarget target{this, seat};
+            if (eden_room_m3b_certify_host_send(handle, carrier.control, carrier.token, now,
+                                                certification_work.get(), &SubmitCertification,
+                                                &target) == EDEN_DHT_OK) {
+                ++certification_sent;
+            }
+        }
 #else
         (void)hub;
         (void)now;
@@ -890,6 +943,28 @@ struct CodeRoomHub::Impl {
 #endif
     }
 
+    /// A frame on a departure carrier: only its certification answer (the old-half vote) is taken.
+    void OnCarrierFrame(std::uint64_t seat, std::span<const std::uint8_t> frame, std::uint64_t now) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        const auto it = carriers.find(seat);
+        if (it == carriers.end() || !certifying || frame.size() < 6 || frame[5] != CertificationKind) {
+            return;
+        }
+        if (eden_room_m3b_certify_host_receive(handle, it->second.control, it->second.token, now, frame.data(),
+                                               frame.size(), certification_work.get()) == EDEN_DHT_OK) {
+            ++certification_heard;
+            ++departure_votes;
+            Trace("departure vote heard");
+        } else {
+            ++certification_refused;
+        }
+#else
+        (void)seat;
+        (void)frame;
+        (void)now;
+#endif
+    }
+
     /// The certified electorate when it is the live one (owned), else null.
     eden_room_m3_roster* CertifiedLive() const {
 #ifdef EDEN_P2P_ROOM_CERTIFY
@@ -907,8 +982,15 @@ struct CodeRoomHub::Impl {
             Trace("certification sent=" + std::to_string(certification_sent) +
                   " heard=" + std::to_string(certification_heard) +
                   " refused=" + std::to_string(certification_refused) +
-                  " installed=" + std::to_string(certification_installed));
+                  " installed=" + std::to_string(certification_installed) +
+                  " departures=" + std::to_string(departures_carried) +
+                  " departure_votes=" + std::to_string(departure_votes));
         }
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        while (!carriers.empty()) {
+            EndCarrier(carriers.begin()->first);
+        }
+#endif
         if (chair != nullptr) {
             eden_room_m3_voter_stop(chair);
             chair = nullptr;
@@ -1488,7 +1570,7 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
     }
     // Transport traffic: only an attaching or active seat's exact tuple, or the creator over loopback (its exact
     // tuple is registered before CONNECT).
-    if (impl.FindRoute(from) != nullptr) {
+    if (impl.FindRoute(from) != nullptr || impl.CarrierRoute(from)) {
         return false;
     }
     if (ip == LoopbackIpv4) {
@@ -1683,6 +1765,9 @@ bool CodeRoomHub::Commit(std::uint64_t seat) {
 }
 
 void CodeRoomHub::Release(std::uint64_t seat) {
+    if (impl->EndCarrier(seat)) {
+        return; // the seat was freed at the leave notice; only its vote carrier ended now
+    }
 #ifdef EDEN_P2P_ROOM_M2
     const auto entry = impl->seats.find(seat);
     bool committed = entry != impl->seats.end() && entry->second.member;
@@ -1766,7 +1851,52 @@ std::optional<std::uint64_t> CodeRoomHub::RelayTarget(std::uint64_t from_seat, s
     return std::nullopt;
 }
 
+bool CodeRoomHub::Departing(std::uint64_t seat) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+    auto& d = *impl;
+    const auto stage = hand_over.load();
+    const auto it = d.controls.find(seat);
+    const auto entry = d.seats.find(seat);
+    // Only on the active, certifying hub with no hand-over in progress (no such notice during retirement).
+    if (!d.certifying || d.frozen || successor_room || it == d.controls.end() || entry == d.seats.end() ||
+        !entry->second.member ||
+        !(stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Checking)) {
+        return false;
+    }
+    eden_room_m3b_cert_departure* token = nullptr;
+    const auto rc = eden_room_m3b_certify_depart(d.handle, it->second.control, seat, d.clock(), &token);
+    if (rc != EDEN_DHT_OK || token == nullptr) {
+        eden_room_m3b_certify_depart_stop(token);
+        d.Trace("departure without a carrier rc=" + std::to_string(rc));
+        return false; // the ordinary loss path: the room disconnects, Release follows
+    }
+    // The adapter released the seat: the others get the roster without it. The old control stays only as the
+    // carrier of the departed member's old-half vote.
+    if (it->second.voter) {
+        voter_keys.fetch_sub(1);
+    }
+    const auto departed = Impl::IdOf(it->second.info);
+    std::erase_if(d.introduced, [&](const auto& pair) { return pair.first == departed || pair.second == departed; });
+    d.carriers.emplace(seat, Impl::Carrier{entry->second.peer, it->second.control, token});
+    d.controls.erase(it);
+    d.seats.erase(entry);
+    ++d.departures_carried;
+    d.Trace("departure carrier open");
+    d.SendRosters();
+    return true;
+#else
+    (void)seat;
+    return false;
+#endif
+}
+
 void CodeRoomHub::ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+    if (impl->carriers.contains(seat)) {
+        impl->OnCarrierFrame(seat, frame, impl->clock());
+        return;
+    }
+#endif
 #ifdef EDEN_P2P_ROOM_M3
     const auto it = impl->controls.find(seat);
     if (it == impl->controls.end() || frame.size() < 6) {

@@ -96,11 +96,14 @@ public:
     /// Code rooms (R732): control goes on channel 1 once the Join result arrived; channel-1 control that came first
     /// waits in early_control (loop thread; freed with the visit). Counts are over this member's life.
     std::atomic<bool> control_admitted{false};
+    /// The connection settled on the control channel (set by the loop at the Join result, read by any thread).
+    std::atomic<bool> control_channel_open{false};
     EarlyControlQueue early_control;
     std::atomic<u64> control_wrong_channel{0};
     std::atomic<u64> control_gap{0};
     void ResetControl() {
         control_admitted = false;
+        control_channel_open = false;
         early_control.Clear();
     }
     /// The channel a queued packet goes out on: an admitted member's code-room control on channel 1 when the
@@ -112,6 +115,22 @@ public:
                    ? ControlChannel
                    : RoomChannel;
     }
+    /// Code rooms, graceful leave (DESIGN "Graceful-leave carrier"): after Leave the loop keeps this member's old
+    /// connection for its departure vote alone, at most DepartureCarrierMs, while the front end already sees Idle.
+    RoomMember::CodeRoomDeparture departure;   ///< The visit's hooks (network_mutex).
+    std::atomic<bool> lingering{false};        ///< The loop serves the carrier.
+    std::atomic<bool> linger_stop{false};      ///< A new Join, Leave, DetachSocket or destruction ends it now.
+    bool linger_allowed = true;                ///< False while Join or the destructor leave (lifecycle).
+    bool linger_disconnecting = false;         ///< Loop: the vote went out and the disconnect follows it.
+    std::chrono::steady_clock::time_point linger_until{};
+    std::atomic<u64> departures{0};
+    std::atomic<u64> departure_votes{0};
+    /// Leave, under lifecycle: when this visit can carry its departure vote, queues the leave notice, shows Idle
+    /// and lets the loop run on alone. False: leave as before.
+    bool StartLinger();
+    /// Loop, under network_mutex: true when the carrier ends now (stopped, deadline, or its vote delivered and the
+    /// disconnect done).
+    bool ServiceLinger();
     /// Set by DetachSocket: the loop sends what is queued and ends the connection without waiting.
     std::atomic<bool> detaching{false};
 
@@ -201,6 +220,7 @@ public:
         CodeRoomMessageHandler handler;
         CodeRoomPairRouter router;
         const void* visit = nullptr;
+        CodeRoomDeparture departure;
     } next_hooks;
     std::mutex code_room_hooks_mutex;
     std::atomic<const void*> code_visit{nullptr};
@@ -363,7 +383,7 @@ public:
 void RoomMember::RoomMemberImpl::StartLoop() {
     loop_thread.emplace([&](std::stop_token stoken) {
         // Receive packets while the connection is open
-        while (IsConnected() && !handing_off.load()) {
+        while ((IsConnected() || lingering.load()) && !handing_off.load()) {
             // The loop re-locks at once after each pass and std::mutex is not fair: step aside for callers that
             // wait for it (YieldReads and friends), or they can starve for seconds.
             while (outside_waiters.load(std::memory_order_acquire) > 0) {
@@ -371,6 +391,9 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             }
             std::lock_guard lock(network_mutex);
             ENetEvent event;
+            if (lingering.load() && ServiceLinger()) {
+                break;
+            }
             if (prover && state == State::Joining && std::chrono::steady_clock::now() >= join_deadline) {
                 prover = nullptr;
                 EndWith(Error::CouldNotConnect);
@@ -381,8 +404,9 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             if (ServiceOnce(&event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
-                    if (event.packet->dataLength == 0) {
-                        enet_packet_destroy(event.packet);
+                    if (event.packet->dataLength == 0 ||
+                        (lingering.load() && event.packet->data[0] != IdCodeRoomControl)) {
+                        enet_packet_destroy(event.packet); // a member that left hears its control alone
                         break;
                     }
                     switch (event.packet->data[0]) {
@@ -472,6 +496,11 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         server = nullptr; // the peer is gone; nothing more is sent to it
                         break;
                     }
+                    if (lingering.load()) {
+                        server = nullptr; // the departure carrier closed: the front end was told long ago
+                        lingering = false;
+                        break;
+                    }
                     if (prover && state == State::Joining) {
                         prover = nullptr;
                         EndWith(Error::CouldNotConnect);
@@ -502,7 +531,15 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 packets.swap(send_list);
                 datagrams.swap(raw_datagrams);
             }
-            if (!IsConnected()) {
+            if (lingering.load()) {
+                // The member left: only its control (the leave notice and the departure vote) still goes out.
+                std::erase_if(packets, [](const Packet& packet) {
+                    return packet.GetDataSize() == 0 ||
+                           static_cast<const u8*>(packet.GetData())[0] != IdCodeRoomControl;
+                });
+                datagrams.clear();
+            }
+            if (!IsConnected() && !lingering.load()) {
                 if (detaching.load()) {
                     // Leaving for the next room: what was queued still goes out before the disconnect.
                     std::lock_guard send_lock(send_list_mutex);
@@ -612,6 +649,65 @@ void RoomMember::RoomMemberImpl::ServiceRetiring() {
     }
 }
 
+bool RoomMember::RoomMemberImpl::StartLinger() {
+    if (!linger_allowed || !loop_thread || !code_room_member.load() || !control_admitted.load() ||
+        !(state == State::Joined || state == State::Moderator)) {
+        return false;
+    }
+    {
+        OutsideLock lock(*this);
+        if (server == nullptr || server->channelCount <= ControlChannel || retiring || !departure.begin ||
+            !departure.begin()) {
+            return false;
+        }
+        Packet notice;
+        notice.Write(static_cast<u8>(IdCodeRoomControl));
+        notice.Append(CodeRoomLeaveNotice.data(), CodeRoomLeaveNotice.size());
+        {
+            std::lock_guard send_lock(send_list_mutex);
+            send_list.clear(); // nothing the game queued goes out any more
+            raw_datagrams.clear();
+            send_list.push_back(std::move(notice));
+        }
+        linger_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(DepartureCarrierMs);
+        linger_disconnecting = false;
+        linger_stop = false;
+        lingering = true;
+    }
+    departures.fetch_add(1);
+    LOG_INFO(Network, "Code room: left; the departure vote is carried for at most {} ms", DepartureCarrierMs);
+    SetState(State::Idle); // the front end is told at once; the loop runs on for the vote alone
+    return true;
+}
+
+bool RoomMember::RoomMemberImpl::ServiceLinger() {
+    if (server == nullptr) {
+        lingering = false;
+        return true;
+    }
+    if (linger_stop.load() || std::chrono::steady_clock::now() >= linger_until) {
+        enet_peer_disconnect_now(server, 0); // control shutdown or the deadline: never longer, never reconnected
+        server = nullptr;
+        lingering = false;
+        return true;
+    }
+    if (!linger_disconnecting && departure.voted && departure.voted()) {
+        bool queued;
+        {
+            std::lock_guard send_lock(send_list_mutex);
+            queued = !send_list.empty();
+        }
+        // Once ENet holds nothing unacknowledged, the vote is delivered: the disconnect follows it in order.
+        if (!queued && enet_list_empty(&server->sentReliableCommands) &&
+            enet_list_empty(&server->outgoingCommands) && enet_list_empty(&server->outgoingSendReliableCommands)) {
+            departure_votes.fetch_add(1);
+            enet_peer_disconnect_later(server, 0);
+            linger_disconnecting = true;
+        }
+    }
+    return false;
+}
+
 void RoomMember::RoomMemberImpl::RetireNow(bool gone) {
     if (!retiring) {
         return;
@@ -683,7 +779,7 @@ void RoomMember::RoomMemberImpl::DropConnection() {
 
 bool RoomMember::RoomMemberImpl::Send(Packet&& packet, bool relay, bool optional) {
     std::lock_guard lock(send_list_mutex);
-    if (outbound_failed.load() || (relay && (!code_room_member.load() || !IsConnected()))) {
+    if (outbound_failed.load() || (relay && (!code_room_member.load() || (!IsConnected() && !lingering.load())))) {
         return false;
     }
     if (optional && send_list.size() >= CodeQueueLimit / 2) {
@@ -847,7 +943,7 @@ void RoomMember::RoomMemberImpl::HandleCodeRoomFrame(const ENetEvent* event) {
         return;
     }
     // Control: channel 1 once admitted; before the Join result channel 0 is admission only and channel 1 waits.
-    const bool admitted = state == State::Joined || state == State::Moderator;
+    const bool admitted = state == State::Joined || state == State::Moderator || lingering.load();
     switch (MemberControlVerdict(event->channelID, admitted)) {
     case ControlVerdict::Deliver:
         (*handler)(whole[0], whole.subspan(1));
@@ -870,6 +966,7 @@ void RoomMember::RoomMemberImpl::HandleCodeRoomFrame(const ENetEvent* event) {
 }
 
 void RoomMember::RoomMemberImpl::DrainEarlyControl() {
+    control_channel_open = server != nullptr && server->channelCount > ControlChannel;
     control_admitted = true;
     if (early_control.Size() == 0) {
         early_control.Clear();
@@ -1115,6 +1212,7 @@ RoomMember::RoomMember() : room_member_impl{std::make_unique<RoomMemberImpl>()} 
 RoomMember::~RoomMember() {
     ASSERT_MSG(!IsConnected(), "RoomMember is being destroyed while connected");
     if (room_member_impl->loop_thread) {
+        room_member_impl->linger_allowed = false; // destruction ends any departure carrier at once
         Leave();
     } else if (room_member_impl->client) {
         // A client kept after a failed or never-serviced join: its socket closes once here (unless borrowed).
@@ -1177,9 +1275,12 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     auto next_join_gate = std::move(room_member_impl->next_join_gate);
     room_member_impl->next_join_gate = nullptr;
     room_member_impl->join_refusal = -1;
-    // If the member is connected, kill the connection first
+    // If the member is connected (or still carries a departure vote), kill the connection first: a new visit is
+    // a control shutdown for the old one, so nothing lingers.
     if (room_member_impl->loop_thread && room_member_impl->loop_thread->joinable()) {
+        room_member_impl->linger_allowed = false;
         Leave();
+        room_member_impl->linger_allowed = true;
     }
     // If the thread isn't running but the ptr still exists, reset it
     else if (room_member_impl->loop_thread) {
@@ -1316,6 +1417,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
             if (hooks.router) {
                 room_member_impl->code_room_router = std::make_shared<const CodeRoomPairRouter>(std::move(hooks.router));
             }
+            room_member_impl->departure = std::move(hooks.departure); // the loop has not started yet
         }
         room_member_impl->StartLoop();
         if (!code_room) {
@@ -1392,7 +1494,11 @@ bool RoomMember::SwapCodeVisit(const void* visit, const std::function<bool()>& s
 }
 
 void RoomMember::SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router, const void* visit) {
-    room_member_impl->next_hooks = {std::move(handler), std::move(router), visit};
+    room_member_impl->next_hooks = {std::move(handler), std::move(router), visit, {}};
+}
+
+void RoomMember::SetNextCodeRoomDeparture(CodeRoomDeparture departure) {
+    room_member_impl->next_hooks.departure = std::move(departure);
 }
 
 bool RoomMember::SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame) {
@@ -1441,8 +1547,8 @@ void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vec
 
 bool RoomMember::DeliverCodeRoomMessage(std::span<const u8> message) {
     auto proxy_packet = RoomMemberImpl::ParseProxyPacket(message);
-    if (!proxy_packet || proxy_packet->broadcast) {
-        return false;
+    if (!proxy_packet || proxy_packet->broadcast || room_member_impl->lingering.load()) {
+        return false; // a member that left delivers nothing to the game while its departure vote is carried
     }
     room_member_impl->Invoke<ProxyPacket>(*proxy_packet);
     return true;
@@ -1554,8 +1660,15 @@ void RoomMember::Leave() {
     std::lock_guard lifecycle_lock(room_member_impl->lifecycle);
     room_member_impl->code_visit = nullptr;
     room_member_impl->DropShadow(); // a next room that was not committed is left too
+    if (room_member_impl->StartLinger()) {
+        return; // Idle now; the loop carries the departure vote alone, and the next lifecycle call finishes this
+    }
+    room_member_impl->linger_stop = true; // a carrier still running from an earlier Leave ends now
     room_member_impl->SetState(State::Idle);
     room_member_impl->loop_thread.reset();
+    room_member_impl->linger_stop = false;
+    room_member_impl->lingering = false;
+    room_member_impl->departure = {};
     // The loop has stopped: no callback can run, and no stale entry survives address reuse.
     RawInterceptRegistry::Remove(room_member_impl->client);
     room_member_impl->raw_intercept = {};
@@ -1586,9 +1699,13 @@ AdoptedSocket RoomMember::DetachSocket() {
     std::lock_guard lifecycle_lock(impl.lifecycle);
     impl.code_visit = nullptr;
     impl.detaching = true;
+    impl.linger_stop = true; // a departure carrier of an earlier Leave ends now
     impl.SetState(State::Idle);
     impl.loop_thread.reset(); // joins: the loop sent what was queued and dropped the connection
     impl.detaching = false;
+    impl.linger_stop = false;
+    impl.lingering = false;
+    impl.departure = {};
     if (impl.server != nullptr) {
         enet_peer_reset(impl.server); // a connection the loop never ran for
         impl.server = nullptr;
@@ -1791,6 +1908,7 @@ bool RoomMember::CommitNext(const std::function<void()>& rebind) {
     // The shadow was admitted (its queue drained at its Join result): control stays on channel 1.
     impl.early_control.Clear();
     impl.control_admitted = n.control_admitted.load();
+    impl.control_channel_open = n.control_channel_open.load();
     impl.control_wrong_channel += n.control_wrong_channel.exchange(0);
     impl.control_gap += n.control_gap.exchange(0);
     n.ResetControl();
@@ -1799,6 +1917,7 @@ bool RoomMember::CommitNext(const std::function<void()>& rebind) {
         impl.code_room_handler = std::move(n.code_room_handler);
         impl.code_room_router = std::move(n.code_room_router);
     }
+    impl.departure = std::move(n.departure); // both loops are stopped here (see above)
     {
         std::scoped_lock sends(impl.send_list_mutex, n.send_list_mutex);
         // Game traffic queued meanwhile goes to the new room, then what the shadow had queued itself.
@@ -1886,8 +2005,10 @@ RoomMember::ControlCounts RoomMember::CodeRoomControlCounts() const {
     ControlCounts counts;
     counts.wrong_channel = impl.control_wrong_channel.load();
     counts.control_gap = impl.control_gap.load();
-    counts.on_control_channel = impl.control_admitted.load() && impl.server != nullptr &&
-                                impl.server->channelCount > ControlChannel;
+    counts.on_control_channel = impl.control_admitted.load() && impl.control_channel_open.load();
+    counts.departures = impl.departures.load();
+    counts.departure_votes = impl.departure_votes.load();
+    counts.lingering = impl.lingering.load();
     return counts;
 }
 

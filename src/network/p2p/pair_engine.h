@@ -75,6 +75,16 @@ public:
     virtual bool VoterKeySent() const {
         return false;
     }
+    /// Graceful leave, on the member's network thread under its lock: true when this member carries its departure
+    /// vote on its current control (it certifies and no hand-over runs). From then on it answers only the
+    /// electorate proposal, as a leaver; nothing else it sends matters any more.
+    virtual bool BeginDeparture() {
+        return false;
+    }
+    /// Graceful leave: the departure vote is with the member's queue (same thread as BeginDeparture).
+    virtual bool DepartureVoted() const {
+        return false;
+    }
     /// A guest's part in a planned hand-over so far (all false in an ordinary room).
     struct HandOverView {
         bool cohort = false;   ///< The creator's live cohort (EDMI 6) is pinned.
@@ -171,6 +181,8 @@ void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::share
     member->SetNextCodeRoomHooks(
         [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
         [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); }, pairs.get());
+    member->SetNextCodeRoomDeparture({[pairs] { return pairs->BeginDeparture(); },
+                                      [pairs] { return pairs->DepartureVoted(); }});
     member->SetRawIntercept(pairs->MakeIntercept(room));
 }
 

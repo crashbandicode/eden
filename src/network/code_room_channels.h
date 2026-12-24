@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -62,6 +63,13 @@ constexpr ControlVerdict RoomControlVerdict(std::uint8_t channel, bool seated) {
     }
     return channel == RoomChannel ? ControlVerdict::Deliver : ControlVerdict::Drop;
 }
+
+/// A member's graceful leave (DESIGN "Graceful-leave carrier"): this exact control body on its own admitted
+/// connection's channel 1. It grants nothing beyond what a disconnect does (the sender gives up its own seat); EDMI
+/// frames are never this short, so it cannot be mistaken for one.
+inline constexpr std::array<std::uint8_t, 2> CodeRoomLeaveNotice{0x4C, 0x56};
+/// How long a departed member's old control may carry its one departure vote (the adapter's token lifetime).
+inline constexpr std::uint64_t DepartureCarrierMs = 5'000;
 
 /// A relayed pair frame is game data: channel 0 only.
 constexpr bool RelayChannelAllowed(std::uint8_t channel) {

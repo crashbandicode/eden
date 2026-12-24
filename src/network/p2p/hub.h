@@ -181,6 +181,7 @@ public:
                                             const Network::CodeRoomProof& proof) override;
     bool Commit(std::uint64_t seat) override;
     void Release(std::uint64_t seat) override;
+    bool Departing(std::uint64_t seat) override;
     void CreatorBound(const Network::CodeRoomTuple& tuple) override;
     // M2 (room service thread): each member's control channel, rosters with their address maps, introductions of
     // each new pair of guests, and the hub's forwarding of pair frames between members.

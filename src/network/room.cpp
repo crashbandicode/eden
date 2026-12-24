@@ -7,6 +7,7 @@
 module;
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -114,6 +115,9 @@ public:
         CodeRoomChallenge challenge{};
         u64 seat = 0;          ///< Nonzero once VerifyJoin accepted this connection's proof.
         std::vector<u8> join;  ///< The accepted Join packet, so an identical retransmission is ignored.
+        /// Set once the member left by its notice and the gate kept its old control as a vote carrier: no longer a
+        /// member, only that seat's control frames pass, and the connection ends at this time at the latest.
+        std::optional<std::chrono::steady_clock::time_point> carrier_until;
     };
     std::vector<CodeConnection> code_connections;
     /// Code rooms: the creator's exact loopback tuple once it joined by password; other creator connections are refused.
@@ -143,6 +147,18 @@ public:
             return c.peer == peer && c.connect_id == peer->connectID;
         });
     }
+    /// A departed member's vote carrier for this seat (see CodeRoomGate::Departing), or null.
+    const CodeConnection* CarrierConnection(u64 seat) const {
+        const auto it = std::find_if(code_connections.begin(), code_connections.end(), [seat](const auto& c) {
+            return c.seat == seat && c.carrier_until && c.connect_id == c.peer->connectID;
+        });
+        return it == code_connections.end() ? nullptr : &*it;
+    }
+    /// Takes the peer's member entry out of the list (address released per R748); its name and address for the
+    /// leave announcement, both empty when the peer held no entry.
+    void RemoveMember(const ENetPeer* peer, std::string& nickname, std::string& ip);
+    /// A seated member's own leave notice (CodeRoomLeaveNotice on channel 1).
+    void HandleLeaveNotice(ENetPeer* peer, CodeConnection& code);
     bool IsMember(const ENetPeer* peer) const {
         std::shared_lock lock(member_mutex);
         return std::any_of(members.begin(), members.end(),
@@ -593,6 +609,18 @@ void Room::RoomImpl::CloseCodeConnection(ENetPeer* peer) {
 }
 
 void Room::RoomImpl::SweepCodeConnections() {
+    // A vote carrier whose time is up ends now (forced, never a disconnect that could outlive it); Release follows.
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<ENetPeer*> expired;
+    for (const auto& connection : code_connections) {
+        if (connection.carrier_until && now >= *connection.carrier_until) {
+            expired.push_back(connection.peer);
+        }
+    }
+    for (ENetPeer* peer : expired) {
+        enet_peer_disconnect_now(peer, 0);
+        CloseCodeConnection(peer);
+    }
     for (std::size_t i = 0; i < code_connections.size();) {
         auto& connection = code_connections[i];
         if (connection.seat != 0 || code_gate->RouteAllowed(TupleOf(connection.peer->address))) {
@@ -610,6 +638,9 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     CodeConnection* code = code_gate ? FindCodeConnection(event->peer) : nullptr;
     if (code_gate && code == nullptr && IsMember(event->peer)) {
         return; // Never insert the creator twice on one connection.
+    }
+    if (code != nullptr && code->carrier_until) {
+        return; // a departed member's vote carrier never joins again
     }
     if (code_gate && code == nullptr &&
         (!IsLoopbackCreator(event->peer->address) || IsOtherCreator(event->peer->address))) {
@@ -1327,6 +1358,9 @@ const Room::RoomImpl::CodeConnection* Room::RoomImpl::SeatConnection(u64 seat) c
 
 bool Room::RoomImpl::SendControl(u64 seat, std::span<const u8> frame) {
     const auto* connection = SeatConnection(seat);
+    if (connection == nullptr) {
+        connection = CarrierConnection(seat); // a departed member's old control, for its departure vote only
+    }
     if (connection == nullptr || frame.empty() || frame.size() > CodeRoomRelayMax) {
         return false;
     }
@@ -1440,6 +1474,13 @@ void Room::RoomImpl::HandleCodeRoomControl(const ENetEvent* event) {
         return;
     }
     const std::span<const u8> frame{event->packet->data + 1, size - 1};
+    if (code->carrier_until) {
+        // A departed member's old control: the gate takes only its departure vote from it.
+        if (code->connect_id == event->peer->connectID) {
+            code_gate->ControlFrom(code->seat, frame);
+        }
+        return;
+    }
     if (code->seat == 0) {
         // Before its Join: only a connection still gated by its tuple (a returning member reporting itself).
         if (!IsMember(event->peer) && code->connect_id == event->peer->connectID) {
@@ -1451,7 +1492,42 @@ void Room::RoomImpl::HandleCodeRoomControl(const ENetEvent* event) {
     if (SeatConnection(code->seat) != code) {
         return;
     }
+    if (std::ranges::equal(frame, CodeRoomLeaveNotice)) {
+        HandleLeaveNotice(event->peer, *FindCodeConnection(event->peer));
+        return;
+    }
     code_gate->ControlFrom(code->seat, frame);
+}
+
+void Room::RoomImpl::HandleLeaveNotice(ENetPeer* peer, CodeConnection& code) {
+    if (!code_gate->Departing(code.seat)) {
+        enet_peer_disconnect(peer, 0); // an ordinary departure: Release follows its disconnect
+        return;
+    }
+    // The gate freed the seat: the member is gone for everyone now. Its connection stays only as the carrier of its
+    // departure vote, at most DepartureCarrierMs; the member itself closes it once the vote is delivered.
+    code.carrier_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(DepartureCarrierMs);
+    std::string nickname, ip;
+    RemoveMember(peer, nickname, ip);
+    if (!nickname.empty()) {
+        SendStatusMessage(IdMemberLeave, nickname, "", ip);
+    }
+    BroadcastRoomInformation();
+}
+
+void Room::RoomImpl::RemoveMember(const ENetPeer* peer, std::string& nickname, std::string& ip) {
+    std::lock_guard lock(member_mutex);
+    const auto member = std::find_if(members.begin(), members.end(),
+                                     [peer](const Member& member_entry) { return member_entry.peer == peer; });
+    if (member == members.end()) {
+        return;
+    }
+    nickname = member->nickname;
+    std::array<char, 256> ip_raw{};
+    enet_address_get_host_ip(&member->peer->address, ip_raw.data(), sizeof(ip_raw) - 1);
+    ip = ip_raw.data();
+    ReleaseAddress(member->fake_ip);
+    members.erase(member);
 }
 
 void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
@@ -1650,25 +1726,9 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
 }
 
 void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
-    // Remove the client from the members list.
+    // Remove the client from the members list (a vote carrier left it already).
     std::string nickname, ip;
-    {
-        std::lock_guard lock(member_mutex);
-        auto member =
-            std::find_if(members.begin(), members.end(), [client](const Member& member_entry) {
-                return member_entry.peer == client;
-            });
-        if (member != members.end()) {
-            nickname = member->nickname;
-
-            std::array<char, 256> ip_raw{};
-            enet_address_get_host_ip(&member->peer->address, ip_raw.data(), sizeof(ip_raw) - 1);
-            ip = ip_raw.data();
-
-            ReleaseAddress(member->fake_ip);
-            members.erase(member);
-        }
-    }
+    RemoveMember(client, nickname, ip);
 
     if (code_gate) {
         CloseCodeConnection(client); // frees the seat for a replacement

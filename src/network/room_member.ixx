@@ -228,8 +228,24 @@ public:
         u64 wrong_channel = 0; ///< control frames on the wrong channel, dropped
         u64 control_gap = 0;   ///< visits ended by an early burst over its bound or an oversize frame
         bool on_control_channel = false; ///< this member's control goes on channel 1
+        u64 departures = 0;      ///< Leaves that carried a departure vote (the front end saw Idle at once)
+        u64 departure_votes = 0; ///< of those, votes ENet acknowledged before the disconnect
+        bool lingering = false;  ///< a departure vote is being carried now
     };
     ControlCounts CodeRoomControlCounts() const;
+
+    /**
+     * Code rooms, graceful leave (DESIGN "Graceful-leave carrier"). `begin` is asked by Leave, on the leaving thread
+     * under the network lock: true when this visit carries its departure vote. Leave then sends the leave notice on
+     * channel 1, shows Idle at once and returns; the network thread keeps only that control alive until `voted`
+     * holds and ENet acknowledged everything, or for DepartureCarrierMs at most. A new Join, Leave, DetachSocket or
+     * destruction ends it at once. Staged for the next Join like SetNextCodeRoomHooks (set after it).
+     */
+    struct CodeRoomDeparture {
+        std::function<bool()> begin;
+        std::function<bool()> voted;
+    };
+    void SetNextCodeRoomDeparture(CodeRoomDeparture departure);
 
     /// Code rooms: a control (`IdCodeRoomControl`) or relay (`IdCodeRoomRelay`) frame from the room. The body
     /// excludes the type byte. Called on the network thread; it may call SendCodeRoomRelay, SendRawDatagram and

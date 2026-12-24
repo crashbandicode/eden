@@ -85,8 +85,18 @@ public:
     /// the seat cannot be committed; the room then removes the member again and ends the connection.
     virtual bool Commit(std::uint64_t seat) = 0;
 
-    /// The seat's member left, was removed, or failed after VerifyJoin.
+    /// The seat's member left, was removed, or failed after VerifyJoin. For a departure carrier (see Departing) it
+    /// ends the carrier: its connection closed, or its time ran out.
     virtual void Release(std::uint64_t seat) = 0;
+    /// A committed member's own leave notice (CodeRoomLeaveNotice on channel 1). True: the gate has already freed
+    /// the seat and keeps that member's old control only to carry its departure vote, for at most
+    /// DepartureCarrierMs. The room then removes the member at once and keeps its connection for control frames of
+    /// that seat alone (no game data, relay or Join) until it closes or the time is up, and calls Release then.
+    /// False: an ordinary departure (the room ends the connection; Release follows).
+    virtual bool Departing(std::uint64_t seat) {
+        (void)seat;
+        return false;
+    }
     /// The local creator joined by password from this exact loopback tuple; no other creator connection is
     /// admitted for the room's life.
     virtual void CreatorBound(const CodeRoomTuple& tuple) {

@@ -130,6 +130,28 @@ public:
         return voter_key_sent;
     }
 
+    bool BeginDeparture() override {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        std::lock_guard lock{mutex};
+        // Only an ordinary member of the live electorate, never in a hand-over (no such notice during retirement).
+        const bool handing_over = view.cohort || view.voted || view.snapshot || view.removal_voted || view.asked ||
+                                  view.leased || view.followed || view.voted_next || view.restored || returning;
+        if (voter == nullptr || control == nullptr || !voter_key_sent || handing_over) {
+            return false;
+        }
+        departing = true;
+        Trace("departure: leaving with the vote carried");
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    bool DepartureVoted() const override {
+        std::lock_guard lock{mutex};
+        return departure_voted && outbox.empty();
+    }
+
     HandOverView HandOver() const override {
         std::lock_guard lock{mutex};
         auto seen = view;
@@ -502,8 +524,10 @@ private:
                 return;
             }
         }
-        if (eden_room_m3b_certify_member_receive(control, certification, voter, 0, SteadyMs(), frame.data(),
-                                                 frame.size(), certification_work.get()) != EDEN_DHT_OK) {
+        // A departing member keeps its pre-departure view and answers only the proposal: its old-half vote.
+        if (eden_room_m3b_certify_member_receive(control, certification, voter, departing ? 1 : 0, SteadyMs(),
+                                                 frame.data(), frame.size(),
+                                                 certification_work.get()) != EDEN_DHT_OK) {
             ++certification_refused;
             return;
         }
@@ -511,6 +535,10 @@ private:
         if (eden_room_m3b_certify_member_send(control, certification, certification_work.get(), &QueueCertification,
                                               this) == EDEN_DHT_OK) {
             ++certification_sent;
+            if (departing) {
+                departure_voted = true;
+                Trace("departure: vote queued");
+            }
         }
         Flush();
 #else
@@ -1468,6 +1496,8 @@ private:
 #endif
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.
     bool voter_key_sent = false;
+    bool departing = false;       ///< Graceful leave: this member carries its departure vote (BeginDeparture).
+    bool departure_voted = false; ///< That vote went into the outbox.
     std::deque<std::vector<std::uint8_t>> outbox; ///< Sealed control replies, in order, until the queue takes them.
     HandOverView view;
     MemberId self_id{};

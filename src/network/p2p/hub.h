@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -125,6 +126,13 @@ public:
     bool Commit(std::uint64_t seat) override;
     void Release(std::uint64_t seat) override;
     void CreatorBound(const Network::CodeRoomTuple& tuple) override;
+    // M2 (room service thread): each member's control channel, rosters with their address maps, introductions of
+    // each new pair of guests, and the hub's forwarding of pair frames between members.
+    void Linked(Network::CodeRoomLink* link) override;
+    void Joined(std::uint64_t seat) override;
+    std::optional<std::uint64_t> RelayTarget(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
+                                             std::array<std::uint8_t, 16>& from) override;
+    void RelayFailed(std::uint64_t seat) override;
 
 private:
     struct Impl;

@@ -98,6 +98,13 @@ bool CodeRoomHub::Commit(std::uint64_t) {
     return false;
 }
 void CodeRoomHub::Release(std::uint64_t) {}
+void CodeRoomHub::Linked(Network::CodeRoomLink*) {}
+void CodeRoomHub::Joined(std::uint64_t) {}
+std::optional<std::uint64_t> CodeRoomHub::RelayTarget(std::uint64_t, std::span<const std::uint8_t, 16>,
+                                                      std::array<std::uint8_t, 16>&) {
+    return std::nullopt;
+}
+void CodeRoomHub::RelayFailed(std::uint64_t) {}
 bool CodeRoomHub::OnDatagram(void*, std::uint32_t, std::uint16_t, const std::uint8_t*, std::size_t,
                              const std::uint8_t**, std::size_t*) noexcept {
     return false;
@@ -109,6 +116,7 @@ void CodeRoomHub::OnIdle(void*) noexcept {}
 #else
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <map>
 #include <string>
@@ -139,6 +147,9 @@ void CodeRoomHub::OnIdle(void*) noexcept {}
 #include "network/p2p/routing_cache.h"
 
 static_assert(EDEN_ROOM_M1_NOT_MINE == 0 && EDEN_ROOM_M1_QUEUED == 1 && EDEN_ROOM_M1_CONSUMED == 2);
+#ifdef EDEN_P2P_ROOM_M2
+static_assert(EDEN_ROOM_M2_ROSTER_ADDRESSES_LEN == 72 && EDEN_ROOM_M2_PAIR_PAYLOAD_MAX == 1024);
+#endif
 
 namespace Network::P2P {
 
@@ -150,6 +161,8 @@ using RoomAbi::ToAbi;
 using RoomAbi::UtcSeconds;
 
 constexpr std::uint32_t LoopbackIpv4 = 0x7F000001u;
+/// How long a pair introduction stays valid for its guests (the adapter's limit is 12 s).
+constexpr std::uint32_t IntroLifetimeMs = 10'000;
 
 /// A creator tuple as one nonzero word (CodeRoomHub::creator_tuple).
 constexpr std::uint64_t CreatorKey(std::uint32_t ip, std::uint16_t port) {
@@ -254,6 +267,13 @@ struct CodeRoomHub::Impl {
         // The room has stopped servicing (it held the last references), and Room::Destroy has closed the socket:
         // nothing may be sent from here on.
         socket_closed = true;
+#ifdef EDEN_P2P_ROOM_M2
+        for (auto& [seat, member] : controls) {
+            eden_room_m2_control_stop(member.control);
+        }
+        controls.clear();
+        crypto_wipe(creator_id.data(), creator_id.size());
+#endif
         if (helper.joinable()) {
             helper.join();
         }
@@ -408,6 +428,167 @@ struct CodeRoomHub::Impl {
 
     std::map<std::uint64_t, Seat> seats;
 
+    /// The room's link while it runs (Linked); service thread only.
+    Network::CodeRoomLink* link = nullptr;
+    std::uint64_t relay_failures = 0;
+
+#ifdef EDEN_P2P_ROOM_M2
+    /// A committed seat's control channel (taken at Joined) and what the adapter granted it.
+    struct MemberControl {
+        eden_room_m2_control* control = nullptr;
+        eden_room_m2_member_info info{};
+    };
+    std::map<std::uint64_t, MemberControl> controls;
+    /// The creator's stable member ID for this room's rosters (random, nonzero).
+    std::array<std::uint8_t, 16> creator_id{};
+    std::uint64_t rosters_sent = 0;
+    std::uint64_t pairs_introduced = 0;
+
+    using MemberId = std::array<std::uint8_t, 16>;
+    static MemberId IdOf(const eden_room_m2_member_info& info) {
+        MemberId id{};
+        std::copy(std::begin(info.member), std::end(info.member), id.begin());
+        return id;
+    }
+
+    /// An introduction candidate: the tuple the hub sees for a member, if a peer elsewhere could use it.
+    static eden_dht_endpoint Candidate(const Endpoint& seen) {
+        const std::uint8_t first = static_cast<std::uint8_t>(seen.ip >> 24);
+        const bool usable = seen.port != 0 && seen.ip != 0 && first != 127 && first < 224 &&
+                            !(first == 169 && static_cast<std::uint8_t>(seen.ip >> 16) == 254);
+        return usable ? ToAbi(seen) : eden_dht_endpoint{};
+    }
+
+    bool Send(std::uint64_t seat, const std::uint8_t* frame, std::size_t size) {
+        if (link == nullptr || size == 0) {
+            return false;
+        }
+        if (!link->SendControl(seat, std::span<const std::uint8_t>{frame, size})) {
+            // A member that misses a roster, map or introduction could keep a departed peer or a one-sided pair:
+            // end its connection instead; its Release sends the others a corrected roster.
+            Trace("control frame not queued; retiring its member");
+            link->Retire(seat);
+            return false;
+        }
+        return true;
+    }
+
+    /// After each committed change: the roster (the creator plus exactly the active guests, sorted) and its address
+    /// map to every guest with a control channel.
+    void SendRosters() {
+        if (link == nullptr || controls.empty()) {
+            return;
+        }
+        std::uint64_t generation = 0;
+        if (eden_room_m2_roster_generation(handle, &generation) != EDEN_DHT_OK) {
+            Trace("roster generation unavailable");
+            return;
+        }
+        std::vector<std::pair<MemberId, std::optional<std::array<std::uint8_t, 4>>>> entries;
+        entries.emplace_back(creator_id, link->CreatorAddress());
+        for (const auto& [seat, member] : controls) {
+            entries.emplace_back(IdOf(member.info), link->SeatAddress(seat));
+        }
+        if (entries.size() > HubCapacity) {
+            return;
+        }
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        eden_room_m2_roster_info roster{};
+        roster.generation = generation;
+        std::copy(creator_id.begin(), creator_id.end(), roster.coordinator);
+        eden_room_m2_roster_addresses map{};
+        map.generation = generation;
+        bool mapped = true;
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            std::copy(entries[i].first.begin(), entries[i].first.end(), roster.members[i]);
+            if (entries[i].second) {
+                std::copy(entries[i].second->begin(), entries[i].second->end(), map.addrs[i]);
+            } else {
+                mapped = false;
+            }
+        }
+        std::uint8_t frame[512];
+        std::size_t sealed = 0;
+        for (auto& [seat, member] : controls) {
+            const auto n = eden_room_m2_seal_roster(member.control, &roster, frame, sizeof(frame));
+            if (n == 0 || !Send(seat, frame, n)) {
+                Trace("roster not sent");
+                continue;
+            }
+            ++sealed;
+            if (!mapped) {
+                continue;
+            }
+            const auto m = eden_room_m2_seal_addresses(member.control, &map, frame, sizeof(frame));
+            if (m == 0 || !Send(seat, frame, m)) {
+                Trace("address map not sent");
+            }
+        }
+        if (!mapped) {
+            Trace("address map incomplete");
+        }
+        rosters_sent += sealed;
+        Trace("roster generation=" + std::to_string(generation) + " members=" + std::to_string(entries.size()) +
+              " sent=" + std::to_string(sealed));
+    }
+
+    /// The new guest and each other guest form a new pair: one introduction, protected for each of the two on its
+    /// own control channel. Each copy names the other guest's tuple as the hub sees it. Existing pairs stay.
+    void Introduce(std::uint64_t seat) {
+        const auto joined = controls.find(seat);
+        if (link == nullptr || joined == controls.end()) {
+            return;
+        }
+        std::uint64_t generation = 0;
+        if (eden_room_m2_roster_generation(handle, &generation) != EDEN_DHT_OK) {
+            return;
+        }
+        const auto seen = [this](std::uint64_t s) {
+            const auto it = seats.find(s);
+            return it == seats.end() ? eden_dht_endpoint{} : Candidate(it->second.peer);
+        };
+        for (auto& [other, member] : controls) {
+            if (other == seat) {
+                continue;
+            }
+            eden_room_m2_intro_info intro{};
+            std::copy(std::begin(joined->second.info.room), std::end(joined->second.info.room), intro.room);
+            intro.coordinator_generation = joined->second.info.coordinator_generation;
+            intro.roster_generation = generation;
+            auto a = IdOf(joined->second.info);
+            auto b = IdOf(member.info);
+            if (b < a) {
+                std::swap(a, b);
+            }
+            std::copy(a.begin(), a.end(), intro.members[0]);
+            std::copy(b.begin(), b.end(), intro.members[1]);
+            intro.lifetime_ms = IntroLifetimeMs;
+            std::uint8_t secret[32]{};
+            if (!OsRandomBytes(intro.pair, sizeof(intro.pair)) || !OsRandomBytes(secret, sizeof(secret))) {
+                Trace("introduction: no randomness");
+                crypto_wipe(secret, sizeof(secret));
+                return;
+            }
+            std::uint8_t frame[512];
+            bool both = true;
+            // The joined guest learns where the other one is, and the other one learns where the joined guest is.
+            for (const auto& [to, about] : {std::pair{seat, other}, std::pair{other, seat}}) {
+                intro.candidates[0] = seen(about);
+                auto* control = controls[to].control;
+                const auto n = eden_room_m2_seal_intro(control, &intro, secret, frame, sizeof(frame));
+                both = n != 0 && Send(to, frame, n) && both;
+            }
+            crypto_wipe(secret, sizeof(secret));
+            crypto_wipe(frame, sizeof(frame));
+            if (both) {
+                ++pairs_introduced;
+            } else {
+                Trace("introduction not sent");
+            }
+        }
+    }
+#endif
+
     std::thread helper;
     bool work_running = false;
     std::atomic<bool> work_done{false};
@@ -427,6 +608,13 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
         failure = Failure::NoRandomness;
         return std::nullopt;
     }
+#ifdef EDEN_P2P_ROOM_M2
+    if (!OsRandomBytes(impl->creator_id.data(), impl->creator_id.size()) ||
+        impl->creator_id == std::array<std::uint8_t, 16>{}) {
+        failure = Failure::NoRandomness;
+        return std::nullopt;
+    }
+#endif
 
     eden_room_m1_host_config config{};
     config.version = EDEN_ROOM_M1;
@@ -633,6 +821,67 @@ bool CodeRoomHub::Commit(std::uint64_t seat) {
 void CodeRoomHub::Release(std::uint64_t seat) {
     (void)eden_room_m1_seat(impl->handle, seat, SeatRelease, impl->clock());
     impl->seats.erase(seat);
+#ifdef EDEN_P2P_ROOM_M2
+    // The adapter has committed the release: the remaining guests get the new roster, which revokes their pairs
+    // with the departed member. Pairs between the others stay.
+    if (const auto it = impl->controls.find(seat); it != impl->controls.end()) {
+        eden_room_m2_control_stop(it->second.control);
+        impl->controls.erase(it);
+        impl->SendRosters();
+    }
+#endif
+}
+
+void CodeRoomHub::Linked(Network::CodeRoomLink* link) {
+    impl->link = link;
+}
+
+void CodeRoomHub::Joined(std::uint64_t seat) {
+#ifdef EDEN_P2P_ROOM_M2
+    if (impl->link == nullptr || impl->controls.contains(seat)) {
+        return;
+    }
+    Impl::MemberControl member;
+    const auto rc = eden_room_m2_take_control(impl->handle, seat, impl->clock(), &member.control, &member.info);
+    if (rc != EDEN_DHT_OK || member.control == nullptr) {
+        // This member stays on the hub only; rosters cannot name it, so no pairs form until it leaves.
+        impl->Trace("control not taken rc=" + std::to_string(rc));
+        return;
+    }
+    impl->controls.emplace(seat, member);
+    impl->SendRosters();
+    impl->Introduce(seat);
+#else
+    (void)seat;
+#endif
+}
+
+std::optional<std::uint64_t> CodeRoomHub::RelayTarget(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
+                                                      std::array<std::uint8_t, 16>& from) {
+#ifdef EDEN_P2P_ROOM_M2
+    // Only between two guests that both hold a control channel (both are on the current roster).
+    const auto sender = impl->controls.find(from_seat);
+    if (sender == impl->controls.end()) {
+        return std::nullopt;
+    }
+    for (const auto& [seat, member] : impl->controls) {
+        if (seat != from_seat && std::equal(to.begin(), to.end(), std::begin(member.info.member))) {
+            from = Impl::IdOf(sender->second.info);
+            return seat;
+        }
+    }
+#else
+    (void)from_seat;
+    (void)to;
+    (void)from;
+#endif
+    return std::nullopt;
+}
+
+void CodeRoomHub::RelayFailed(std::uint64_t seat) {
+    (void)seat;
+    ++impl->relay_failures;
+    impl->Trace("relay not queued; disconnecting its destination (count=" + std::to_string(impl->relay_failures) + ")");
 }
 
 std::optional<Connection> Session::RunHub(Failure& failure) {

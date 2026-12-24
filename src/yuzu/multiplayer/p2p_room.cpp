@@ -83,10 +83,10 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     code_label->setFont(big);
     code_label->setAlignment(Qt::AlignCenter);
     code_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    // R577/R675: a copy button next to the code. It copies the shown "XXXX-XXXX" and never logs it.
+    // A copy button next to the code. It copies the shown "XXXX-XXXX" and never logs it.
     copy_button = new QPushButton(tr("Copy"), this);
     copy_button->setToolTip(tr("Copy the room code to the clipboard"));
-    // R635: the seconds left of a rotating code, under the code like an authenticator app.
+    // The seconds left of a rotating code, under the code like an authenticator app.
     countdown_label = new QLabel(this);
     countdown_label->setAlignment(Qt::AlignCenter);
     auto* code_column = new QVBoxLayout;
@@ -106,7 +106,7 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     auto* join_row = new QHBoxLayout;
     code_input = new QLineEdit(this);
     code_input->setPlaceholderText(tr("Room code (XXXX-XXXX)"));
-    // R675: the field keeps the whole edit as typed, with ASCII a-z upper-cased; nothing is stripped or truncated, so
+    // The field keeps the whole edit as typed, with ASCII a-z upper-cased; nothing is stripped or truncated, so
     // invalid text stays for the error on Join. When an edit that added text (typing, paste) makes the field an
     // accepted code, the adapter's display form "XXXX-XXXX" replaces it. A deletion never reformats, so backspace over
     // the hyphen works. The rule is P2P::RoomCodeEntryText (unit-tested); Qt holds no alphabet. textChanged covers
@@ -189,14 +189,14 @@ void P2PRoomWindow::UpdateCodeDisplay() {
     // One snapshot: what is drawn and what the copy button copies come from it together.
     const auto shown = session ? session->CodeDisplaySnapshot() : P2P::CodeDisplay{};
     if (shown.HasCode()) {
-        // R675: the adapter's display form "XXXX-XXXX" is drawn and copied as is.
+        // The adapter's display form "XXXX-XXXX" is drawn and copied as is.
         const auto code = QString::fromStdString(shown.shown);
         const bool fresh = code != shown_code;
         code_label->setText(code);
         shown_code = code;
         copy_button->setEnabled(true);
         if (fresh && session) {
-            session->Timeline()->Mark("code_shown", "ui"); // R636: a new code is on screen
+            session->Timeline()->Mark("code_shown", "ui"); // timing: a new code is on screen
         }
         if (shown.remaining_seconds) {
             countdown_label->setText(tr("New code in %1").arg(QString::fromStdString(
@@ -319,13 +319,13 @@ P2P::SessionOptions P2PRoomWindow::Options() {
     // Defaults: the public BitTorrent bootstrap routers, a local port chosen by the OS.
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
-    // R645 (D) persistent routing state: its own setting, default on (Ruling 655). The path is only computed here; the file is
+    // Persistent routing state: its own setting, default on. The path is only computed here; the file is
     // read and replaced on the P2P worker. EDEN_P2P_COLD=1 (ApplyTestEnvironment) always wins over the setting.
     if (UISettings::values.multiplayer_p2p_routing_cache.GetValue()) {
         options.routing_store = P2P::ProcessRoutingStore(
             Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / std::string{P2P::RoutingFileName});
     }
-    // R636 product-clock step marks: a step name and elapsed ms only.
+    // Product-clock step marks: a step name and elapsed ms only.
     options.on_mark = [](std::string_view step, std::uint64_t ms, std::string_view source) {
         LOG_INFO(Network, "P2P mark step={} ms={} src={}", step, ms, source);
     };
@@ -348,7 +348,7 @@ void P2PRoomWindow::StartHost() {
                 Qt::QueuedConnection);
         },
         [self, gen](std::optional<P2P::Connection> c, P2P::Failure f) {
-            // Shared: the queued call must stay copyable, and the connection is move-only (R644).
+            // Shared: the queued call must stay copyable, and the connection is move-only.
             auto held = std::make_shared<std::optional<P2P::Connection>>(std::move(c));
             QMetaObject::invokeMethod(
                 QCoreApplication::instance(),
@@ -366,7 +366,7 @@ void P2PRoomWindow::StartJoin() {
     if (session) {
         return;
     }
-    // R682: SSC's texts; an empty field asks for the code, anything else invalid asks for the 8-character code.
+    // SSC's texts; an empty field asks for the code, anything else invalid asks for the 8-character code.
     if (code_input->text().trimmed().isEmpty()) {
         status->setText(tr("Enter the room code"));
         return;
@@ -390,7 +390,7 @@ void P2PRoomWindow::StartJoin() {
                 Qt::QueuedConnection);
         },
         [self, gen](std::optional<P2P::Connection> c, P2P::Failure f) {
-            // Shared: the queued call must stay copyable, and the connection is move-only (R644).
+            // Shared: the queued call must stay copyable, and the connection is move-only.
             auto held = std::make_shared<std::optional<P2P::Connection>>(std::move(c));
             QMetaObject::invokeMethod(
                 QCoreApplication::instance(),
@@ -432,21 +432,21 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
     status->setText(tr("Direct path verified. Joining the room..."));
 
     const auto nick = nickname->text().toStdString();
-    // The room password is the session's own (the adapter's R636 exporter): never typed, shown or logged. Eden
+    // The room password is the session's own (the adapter's password exporter): never typed, shown or logged. Eden
     // passes it to Create and Join below and wipes its copies once they are handed over.
     // Shared, so the copyable task below can carry the move-only connection (it owns the adapter's socket until
-    // the room or the member adopts it; R644). Destroying the last copy closes a socket nobody adopted.
+    // the room or the member adopts it). Destroying the last copy closes a socket nobody adopted.
     const auto c = std::make_shared<P2P::Connection>(std::move(*connection));
     connection->WipeRoomPassword();
     if (c->role == P2P::Role::Host) {
         if (auto room = Network::GetRoom().lock()) {
-            // R576 event hand-off: answer the peer's late PROBEs on the punched port. The responder ends on its
+            // Event hand-off: answer the peer's late PROBEs on the punched port. The responder ends on its
             // own lifetime (10 s, wiped on the room's service loop) or at Destroy.
             if (c->responder) {
                 room->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c->responder));
             }
             // Admit only the verified peer's punched tuple and our own local member, before the password. The
-            // room adopts the adapter's socket (R644); a failed Create closes it.
+            // room adopts the adapter's socket; a failed Create closes it.
             if (!room->SetAllowedPeers({{DottedIp(c->peer.ip), c->peer.port}, {"127.0.0.1", 0}}) ||
                 !room->Create("Direct connection", "", "", c->local_port, c->room_password, 2, nick, {}, {},
                               std::move(c->socket))) {
@@ -470,7 +470,7 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
             member->Join(nick, "127.0.0.1", c->local_port, 0, Network::NoPreferredIP,
                          c->room_password);
         } else {
-            // From the punched port (the adapter's own socket, adopted: R644) to the peer's punched endpoint. ENet
+            // From the punched port (the adapter's own socket, adopted) to the peer's punched endpoint. ENet
             // retransmits its connect for several seconds, which covers the moment the host takes to create its
             // room.
             const auto ip = DottedIp(c->peer.ip);
@@ -481,7 +481,7 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
                          c->room_password, "", std::move(c->socket));
         }
         c->WipeRoomPassword();
-        // R636: the room admitted both players (timing mark only; the room UI follows its own signals).
+        // The room admitted both players (timing mark only; the room UI follows its own signals).
         if (c->timeline) {
             const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             while (std::chrono::steady_clock::now() < until && member->IsConnected()) {

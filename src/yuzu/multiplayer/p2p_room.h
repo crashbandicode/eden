@@ -46,7 +46,7 @@ private:
     bool StillClosing();
     void CopyCode();
     void ShowCode(bool visible);
-    /// R635: renders the session's current code snapshot (code, countdown, refreshing) and keeps its copy value.
+    /// Renders the session's current code snapshot (code, countdown, refreshing) and keeps its copy value.
     void UpdateCodeDisplay();
 
     Validation validation;
@@ -54,7 +54,7 @@ private:
     QLineEdit* code_input = nullptr;
     QLabel* code_label = nullptr;
     QLabel* countdown_label = nullptr;  ///< Seconds left of a rotating code; hidden when the code does not rotate.
-    QPushButton* copy_button = nullptr; ///< Copies the shown room code "XXXX-XXXX" to the clipboard (R577, R675).
+    QPushButton* copy_button = nullptr; ///< Copies the shown room code "XXXX-XXXX" to the clipboard.
     QTimer* code_timer = nullptr;       ///< Polls the code snapshot while a created room waits.
     /// The code of the snapshot on screen ("XXXX-XXXX"); the copy button copies exactly this (empty: nothing).
     QString shown_code;

@@ -26,6 +26,7 @@
 #include "common/logging.h"
 #include "core/internal_network/network_interface.h"
 #include "network/p2p/dht_backend.h"
+#include "network/p2p/hub.h"
 #include "qt_common/config/uisettings.h"
 #include "yuzu/multiplayer/message.h"
 #include "yuzu/multiplayer/p2p_room.h"
@@ -58,10 +59,12 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
 
     auto* layout = new QVBoxLayout(this);
 
+    // Multi-member builds admit up to HubCapacity players, the creator included.
+    const int others = P2P::HubAvailable() ? static_cast<int>(P2P::HubCapacity) - 1 : 1;
     auto* explain = new QLabel(
-        tr("Play with one other person without a room server. One player creates a room and "
-           "tells the other the 8-character code (like ABCD-1234); the other joins with it. The connection is "
-           "made directly between the two computers."),
+        tr("Play with up to %n other person(s) without a room server. One player creates a room and "
+           "tells the others the 8-character code (like ABCD-1234); they join with it. The connections are "
+           "made directly between the computers.", nullptr, others),
         this);
     explain->setWordWrap(true);
     layout->addWidget(explain);
@@ -142,8 +145,8 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
         tr("<small>Privacy: creating or joining a room publishes your public IP address and "
            "port on the BitTorrent DHT, where anyone who looks up the code can see them. The "
            "room code changes regularly; the previous code keeps working for a short time "
-           "after it changes, and the room admits one player. There is no relay: if both "
-           "networks use symmetric NAT, a direct connection is not possible.</small>"),
+           "after it changes, and the room admits up to %n player(s). There is no relay: if both "
+           "networks use symmetric NAT, a direct connection is not possible.</small>", nullptr, others),
         this);
     privacy->setWordWrap(true);
     layout->addWidget(privacy);
@@ -167,6 +170,19 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     connect(code_input, &QLineEdit::returnPressed, this, &P2PRoomWindow::StartJoin);
     connect(cancel_button, &QPushButton::clicked, this, &P2PRoomWindow::CancelSession);
     connect(copy_button, &QPushButton::clicked, this, &P2PRoomWindow::CopyCode);
+
+    if (P2P::ActiveHub()) {
+        ShowHosting(); // opened again while this process hosts a room
+    }
+}
+
+void P2PRoomWindow::ShowHosting() {
+    create_button->setEnabled(false);
+    join_button->setEnabled(false);
+    code_input->setEnabled(false);
+    nickname->setEnabled(false);
+    cancel_button->setEnabled(false);
+    ShowCode(true);
 }
 
 void P2PRoomWindow::ShowCode(bool visible) {
@@ -187,7 +203,30 @@ void P2PRoomWindow::ShowCode(bool visible) {
 
 void P2PRoomWindow::UpdateCodeDisplay() {
     // One snapshot: what is drawn and what the copy button copies come from it together.
-    const auto shown = session ? session->CodeDisplaySnapshot() : P2P::CodeDisplay{};
+    const auto hub = P2P::ActiveHub();
+    const auto shown = hub ? hub->Display() : session ? session->CodeDisplaySnapshot() : P2P::CodeDisplay{};
+    if (hub) {
+        // The host's line, as SSC words it: waiting for players, then players in the room out of the capacity.
+        const auto seats = hub->Seats();
+        if (hub->Admission() == P2P::HubAdmission::Ended) {
+            status->setText(tr("The code expired. Players in the room stay; create a new code to admit more."));
+            create_button->setText(tr("New Code"));
+            create_button->setEnabled(true);
+        } else {
+            create_button->setText(tr("Create Room"));
+            create_button->setEnabled(false);
+            if (seats.members <= 1) {
+                status->setText(tr("Waiting for players"));
+            } else {
+                status->setText(tr("%1/%2 players").arg(seats.members).arg(seats.capacity));
+            }
+        }
+    } else if (code_timer->isActive() && !session) {
+        ShowCode(false); // the hosted room has closed
+        create_button->setText(tr("Create Room"));
+        SetBusy(false);
+        return;
+    }
     if (shown.HasCode()) {
         // The adapter's display form "XXXX-XXXX" is drawn and copied as is.
         const auto code = QString::fromStdString(shown.shown);
@@ -333,6 +372,13 @@ P2P::SessionOptions P2PRoomWindow::Options() {
 }
 
 void P2PRoomWindow::StartHost() {
+    if (const auto hub = P2P::ActiveHub()) {
+        // "New Code": a present host asks the existing room for a fresh code; members stay.
+        hub->RequestReopen();
+        create_button->setEnabled(false);
+        status->setText(tr("Refreshing code..."));
+        return;
+    }
     if (session || StillClosing() || !PrepareMember()) {
         return;
     }
@@ -358,7 +404,8 @@ void P2PRoomWindow::StartHost() {
     // The code arrives through the snapshot (Refreshing until the secure room's first acknowledged code); a
     // failed start is reported by OnDone.
     ShowCode(true); // shows the session's code snapshot and follows it
-    status->setText(tr("Tell the other player this code."));
+    status->setText(P2P::HubAvailable() ? tr("Tell the other players this code.")
+                                         : tr("Tell the other player this code."));
     SetBusy(true);
 }
 
@@ -438,7 +485,29 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
     // the room or the member adopts it). Destroying the last copy closes a socket nobody adopted.
     const auto c = std::make_shared<P2P::Connection>(std::move(*connection));
     connection->WipeRoomPassword();
-    if (c->role == P2P::Role::Host) {
+    if (c->role == P2P::Role::Host && c->hub) {
+        // Multi-member room: the hub owns the socket's datagrams first and admits each member by its seat's proof.
+        // Only the local creator joins by password, over loopback.
+        auto room = Network::GetRoom().lock();
+        if (!room || !room->SetCodeRoomGate(c->hub) ||
+            !room->SetAllowedPeers({{"127.0.0.1", 0}})) {
+            NetworkMessage::ErrorManager::ShowError(NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);
+            c->hub.reset(); // the last reference closes the hub
+            c->WipeRoomPassword();
+            return;
+        }
+        room->SetRawIntercept(c->hub->MakeIntercept());
+        if (!room->Create("Room by code", "", "", c->local_port, c->room_password, c->capacity, nick, {}, {},
+                          std::move(c->socket))) {
+            room->ClearRawIntercept();
+            NetworkMessage::ErrorManager::ShowError(NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);
+            LOG_ERROR(Network, "P2P: could not create the room on the hub's port");
+            c->hub.reset(); // the last reference closes the hub
+            c->WipeRoomPassword();
+            return;
+        }
+        P2P::SetActiveHub(c->hub);
+    } else if (c->role == P2P::Role::Host) {
         if (auto room = Network::GetRoom().lock()) {
             // Event hand-off: answer the peer's late PROBEs on the punched port. The responder ends on its
             // own lifetime (10 s, wiped on the room's service loop) or at Destroy.
@@ -474,7 +543,12 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
             // retransmits its connect for several seconds, which covers the moment the host takes to create its
             // room.
             const auto ip = DottedIp(c->peer.ip);
-            if (c->responder) {
+            if (c->prover) {
+                // Multi-member room: answer the host's per-seat challenge; traffic from anyone but the host
+                // (late DHT or rendezvous datagrams) never reaches ENet.
+                member->SetCodeRoomProver(c->prover);
+                member->SetRawIntercept(P2P::MakeGuestDemux(c->peer));
+            } else if (c->responder) {
                 member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c->responder));
             }
             member->Join(nick, ip.c_str(), c->peer.port, c->local_port, Network::NoPreferredIP,
@@ -488,7 +562,7 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
                 const auto state = member->GetState();
                 if ((state == Network::RoomMember::State::Joined ||
                      state == Network::RoomMember::State::Moderator) &&
-                    member->GetMemberCount() == 2) {
+                    member->GetMemberCount() >= 2) {
                     c->timeline->MarkOnce("room_admitted", "room");
                     P2P::SetGameplayTimeline(c->timeline);
                     break;
@@ -501,5 +575,10 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
     // on the next open even after successful admission. Ignore late progress too.
     ++generation;
     status->clear();
+    if (c->hub) {
+        // The host keeps this window as the room's code panel: the code, its countdown and the player count.
+        ShowHosting();
+        return;
+    }
     QDialog::accept();
 }

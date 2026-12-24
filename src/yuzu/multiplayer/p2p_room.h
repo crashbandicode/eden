@@ -18,9 +18,11 @@ class QLineEdit;
 class QPushButton;
 class QTimer;
 
-/// Create or join a decentralized two-player room by an 8-character code (DHT rendezvous + UDP hole punching).
-/// On success the ordinary room transport takes over: the creator hosts a two-member room on the punched
-/// port and both sides join it, so the rest of the multiplayer UI works unchanged.
+/// Create or join a decentralized room by an 8-character code (DHT rendezvous + UDP hole punching). The ordinary
+/// room transport carries the game: with a multi-member adapter the creator's room is up at once on the shared
+/// socket and admits players while seats are free, and this window stays as the host's code panel (code, countdown,
+/// players); otherwise the creator hosts a two-member room on the punched port once the other player is verified.
+/// Either way the rest of the multiplayer UI works unchanged.
 class P2PRoomWindow : public QDialog {
     Q_OBJECT
 
@@ -46,8 +48,11 @@ private:
     bool StillClosing();
     void CopyCode();
     void ShowCode(bool visible);
-    /// Renders the session's current code snapshot (code, countdown, refreshing) and keeps its copy value.
+    /// Renders the current code snapshot (the hosted hub's, else the session's: code, countdown, refreshing), the
+    /// hub's player count, and keeps the copy value.
     void UpdateCodeDisplay();
+    /// Shows the panel of the hub this process hosts (also when the window is opened again later).
+    void ShowHosting();
 
     Validation validation;
     QLineEdit* nickname = nullptr;

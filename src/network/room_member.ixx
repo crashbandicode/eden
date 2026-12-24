@@ -175,9 +175,8 @@ public:
      * before. Called on the sending thread, which may be any thread.
      */
     using CodeRoomPairRouter = std::function<bool(std::span<const u8> message)>;
-    /// Installs or clears (empty function) the hooks. Any thread; Leave clears both.
-    void SetCodeRoomMessageHandler(CodeRoomMessageHandler handler);
-    void SetCodeRoomPairRouter(CodeRoomPairRouter router);
+    /// Stage both hooks for the next Join on the joining thread, like SetCodeRoomProver.
+    void SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router);
     /// Code rooms: `0x1b || member || frame` to the room, which forwards it to that member. Any thread. False when
     /// it was not queued (not a code-room member, or an empty or oversized frame).
     bool SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame);

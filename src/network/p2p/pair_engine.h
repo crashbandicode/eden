@@ -94,9 +94,9 @@ void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::share
         return m && m->DeliverCodeRoomMessage(message);
     };
     pairs->Bind(std::move(sink));
-    member->SetCodeRoomMessageHandler(
-        [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); });
-    member->SetCodeRoomPairRouter([pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); });
+    member->SetNextCodeRoomHooks(
+        [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
+        [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); });
     member->SetRawIntercept(pairs->MakeIntercept(room));
 }
 

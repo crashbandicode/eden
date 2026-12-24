@@ -91,6 +91,10 @@ public:
     void HandleJoinChallenge(const ENetEvent* event);
 
     /// Code rooms: the M2 hooks (see RoomMember). Snapshots are taken under the mutex and called outside it.
+    struct PendingHooks {
+        CodeRoomMessageHandler handler;
+        CodeRoomPairRouter router;
+    } next_hooks;
     std::mutex code_room_hooks_mutex;
     std::shared_ptr<const CodeRoomMessageHandler> code_room_handler;
     std::shared_ptr<const CodeRoomPairRouter> code_room_router;
@@ -797,6 +801,8 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     // bind must also release the pending context rather than leak it to a retry.
     auto next_intercept = std::move(room_member_impl->raw_intercept);
     room_member_impl->raw_intercept = {};
+    auto hooks = std::move(room_member_impl->next_hooks);
+    room_member_impl->next_hooks = {};
     auto next_prover = std::move(room_member_impl->next_prover);
     room_member_impl->next_prover = nullptr;
     room_member_impl->join_refusal = -1;
@@ -912,6 +918,15 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->prover = std::move(next_prover);
         room_member_impl->code_room_member = static_cast<bool>(room_member_impl->prover);
         const bool code_room = static_cast<bool>(room_member_impl->prover);
+        if (code_room) {
+            std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+            if (hooks.handler) {
+                room_member_impl->code_room_handler = std::make_shared<const CodeRoomMessageHandler>(std::move(hooks.handler));
+            }
+            if (hooks.router) {
+                room_member_impl->code_room_router = std::make_shared<const CodeRoomPairRouter>(std::move(hooks.router));
+            }
+        }
         room_member_impl->StartLoop();
         if (!code_room) {
             room_member_impl->SendJoinRequest(nick, preferred_fake_ip, password, token);
@@ -965,16 +980,8 @@ void RoomMember::SendProxyPacket(const ProxyPacket& proxy_packet) {
     room_member_impl->Send(std::move(packet));
 }
 
-void RoomMember::SetCodeRoomMessageHandler(CodeRoomMessageHandler handler) {
-    auto next = handler ? std::make_shared<const CodeRoomMessageHandler>(std::move(handler)) : nullptr;
-    std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
-    room_member_impl->code_room_handler = std::move(next);
-}
-
-void RoomMember::SetCodeRoomPairRouter(CodeRoomPairRouter router) {
-    auto next = router ? std::make_shared<const CodeRoomPairRouter>(std::move(router)) : nullptr;
-    std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
-    room_member_impl->code_room_router = std::move(next);
+void RoomMember::SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router) {
+    room_member_impl->next_hooks = {std::move(handler), std::move(router)};
 }
 
 bool RoomMember::SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame) {
@@ -1121,10 +1128,15 @@ void RoomMember::Leave() {
     room_member_impl->prover = nullptr;
     room_member_impl->code_room_member = false;
     room_member_impl->next_prover = nullptr;
-    SetCodeRoomMessageHandler({});
-    SetCodeRoomPairRouter({});
+    room_member_impl->next_hooks = {};
+    {
+        std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+        room_member_impl->code_room_handler.reset();
+        room_member_impl->code_room_router.reset();
+    }
     {
         std::lock_guard lock(room_member_impl->send_list_mutex);
+        room_member_impl->send_list.clear();
         room_member_impl->raw_datagrams.clear();
     }
     enet_host_destroy(room_member_impl->client);

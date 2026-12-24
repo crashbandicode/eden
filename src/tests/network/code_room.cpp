@@ -479,10 +479,10 @@ struct Received {
 class Inbox {
 public:
     void Install(Network::RoomMember& member) {
-        member.SetCodeRoomMessageHandler([this, &member](std::uint8_t type, std::span<const std::uint8_t> body) {
+        member.SetNextCodeRoomHooks([this, &member](std::uint8_t type, std::span<const std::uint8_t> body) {
             std::lock_guard lock{mutex};
             frames.push_back({type, {body.begin(), body.end()}, Admitted(member)});
-        });
+        }, {});
     }
     std::vector<Received> Frames() {
         std::lock_guard lock{mutex};
@@ -577,19 +577,19 @@ TEST_CASE("Code room pair router takes unicast messages and delivery reproduces 
     REQUIRE(port.has_value());
     f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
     REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    std::mutex mutex;
+    std::vector<std::vector<std::uint8_t>> routed;
+    std::vector<Network::ProxyPacket> received;
+    f.guests[0].SetNextCodeRoomHooks({}, [&](std::span<const std::uint8_t> message) {
+        std::lock_guard lock{mutex};
+        routed.emplace_back(message.begin(), message.end());
+        return true;
+    });
     for (std::size_t i = 0; i < 2; ++i) {
         f.JoinGuest(i, "Eden", ProverFor(f.gate->Grant(f.GuestPort(i))));
     }
     REQUIRE(WaitFor([&] { return Admitted(f.guests[0]) && Admitted(f.guests[1]); }, std::chrono::seconds(5)));
 
-    std::mutex mutex;
-    std::vector<std::vector<std::uint8_t>> routed;
-    std::vector<Network::ProxyPacket> received;
-    f.guests[0].SetCodeRoomPairRouter([&](std::span<const std::uint8_t> message) {
-        std::lock_guard lock{mutex};
-        routed.emplace_back(message.begin(), message.end());
-        return true;
-    });
     const auto handle = f.guests[1].BindOnProxyPacketReceived([&](const Network::ProxyPacket& packet) {
         std::lock_guard lock{mutex};
         received.push_back(packet);
@@ -660,5 +660,17 @@ TEST_CASE("Code room moderation publishes the surviving roster outside the membe
         REQUIRE(WaitFor([&] { return f.gate->ReleaseMaps() == 1; }, std::chrono::seconds(5)));
         CHECK(f.gate->Released() == std::vector<std::uint64_t>{seat});
         CHECK(Admitted(f.guests[1]));
+        if (action == Network::IdModKick) {
+            REQUIRE(WaitFor([&] { return !f.guests[0].IsConnected(); }, std::chrono::seconds(5)));
+            // Join tears down the previous loop internally. Its cleanup must not remove the next hooks.
+            Inbox replacement;
+            replacement.Install(f.guests[0]);
+            const auto next = f.gate->Grant(f.GuestPort(0));
+            f.JoinGuest(0, "Again", ProverFor(next));
+            REQUIRE(WaitFor([&] { return !replacement.Frames().empty(); }, std::chrono::seconds(5)));
+            CHECK(replacement.Frames().front().body ==
+                  std::vector<std::uint8_t>{0xEE, static_cast<std::uint8_t>(next)});
+            f.guests[0].Leave();
+        }
     }
 }

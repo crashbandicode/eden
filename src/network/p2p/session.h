@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "network/adopted_socket.h"
+#include "network/code_room_gate.h"
 #include "network/p2p/direct_path.h"
 #include "network/p2p/punch.h"
 #include "network/p2p/room_code.h"
@@ -41,6 +42,8 @@
 #include "network/p2p/types.h"
 
 namespace Network::P2P {
+
+class CodeRoomHub;
 
 struct SessionOptions {
     std::vector<std::string> bootstrap_nodes;     ///< Empty: DefaultBootstrapNodes().
@@ -155,6 +158,8 @@ enum class Failure : std::uint8_t {
     NoSecureAnswer,
     /// The other side speaks an incompatible direct-connection protocol revision.
     IncompatibleVersion,
+    /// The room answered, authenticated, that every seat is taken.
+    RoomFull,
 };
 
 /// Waiting ended with a reachable DHT. Public records are hints, not proof of a live peer.
@@ -275,6 +280,16 @@ struct Connection {
     std::shared_ptr<DirectPathResponder> responder;
     std::uint32_t send_failures = 0; ///< Handshake datagrams whose send failed (incl. the final ACK).
     std::shared_ptr<StepTimeline> timeline; ///< Mark "room_admitted" on it once both members are in.
+
+    /// Multi-member host only: the room's admission. Set it as the room's CodeRoomGate and its MakeIntercept() as
+    /// the raw intercept, allow only {"127.0.0.1", 0}, create the room on `socket` with HubCapacity slots and join
+    /// it locally with room_password (the hub's creator password). Null for a guest and a two-player host.
+    std::shared_ptr<CodeRoomHub> hub;
+    /// Multi-member guest only: answers the room's challenge for the next Join (RoomMember::SetCodeRoomProver);
+    /// room_password is then unused. Empty for a two-player connection.
+    Network::CodeRoomProver prover;
+    /// Multi-member guest only: the room's capacity from the host's authenticated Grant (host included).
+    std::uint32_t capacity = 0;
 };
 
 class Session {
@@ -322,6 +337,8 @@ private:
     std::optional<Connection> RunInner(Failure& failure);
     /// The secure room (room_v3.cpp): the adapter does discovery, punching and the handshake.
     std::optional<Connection> RunSecure(Failure& failure);
+    /// The multi-member host (hub.cpp): opens the hub; the room is created on its socket at once.
+    std::optional<Connection> RunHub(Failure& failure);
     /// The worker publishes each new snapshot here (the rotating backend: from eden_room_v3_display each tick).
     void PublishCodeDisplay(CodeDisplay snapshot);
 

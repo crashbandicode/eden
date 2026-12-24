@@ -140,6 +140,8 @@ const char* Describe(Failure failure) {
     case Failure::IncompatibleVersion:
         return "The other player's Eden uses an incompatible direct-connection version. Both players need a "
                "current version.";
+    case Failure::RoomFull:
+        return "Room full";
     }
     return "Unknown error.";
 }

@@ -3,6 +3,54 @@
 
 #include "network/p2p/hub.h"
 
+namespace Network::P2P {
+
+namespace {
+std::mutex g_active_mutex;
+std::weak_ptr<CodeRoomHub> g_active_hub;
+} // namespace
+
+std::shared_ptr<CodeRoomHub> ActiveHub() {
+    std::lock_guard lock{g_active_mutex};
+    return g_active_hub.lock();
+}
+
+void SetActiveHub(const std::shared_ptr<CodeRoomHub>& hub) {
+    std::lock_guard lock{g_active_mutex};
+    g_active_hub = hub;
+}
+
+namespace {
+
+struct GuestDemux {
+    Endpoint room;
+
+    static bool OnDatagram(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                           std::size_t size, const std::uint8_t**, std::size_t*) noexcept {
+        const auto* self = static_cast<const GuestDemux*>(context);
+        if (!(Endpoint{ip, port} == self->room)) {
+            return true;
+        }
+        const auto starts = [&](const char* magic) {
+            return size >= 4 && data[0] == magic[0] && data[1] == magic[1] && data[2] == magic[2] &&
+                   data[3] == magic[3];
+        };
+        // EDP3 and EDMC frames, and bencoded KRPC (a dictionary: 'd').
+        return starts("EDP3") || starts("EDMC") || (size > 0 && data[0] == 'd');
+    }
+};
+
+} // namespace
+
+Network::RawIntercept MakeGuestDemux(const Endpoint& room) {
+    Network::RawIntercept hook;
+    hook.on_datagram = &GuestDemux::OnDatagram;
+    hook.context = std::make_shared<GuestDemux>(GuestDemux{room});
+    return hook;
+}
+
+} // namespace Network::P2P
+
 #ifndef EDEN_P2P_ROOM_M1
 
 // Built with an adapter without the multi-member calls: hosts use the two-player secure room.
@@ -10,6 +58,11 @@ namespace Network::P2P {
 
 bool HubAvailable() {
     return false;
+}
+
+std::optional<Connection> Session::RunHub(Failure& failure) {
+    failure = Failure::BackendUnavailable;
+    return std::nullopt;
 }
 
 struct CodeRoomHub::Impl {};
@@ -554,6 +607,35 @@ bool CodeRoomHub::Commit(std::uint64_t seat) {
 void CodeRoomHub::Release(std::uint64_t seat) {
     (void)eden_room_m1_seat(impl->handle, seat, SeatRelease, impl->clock());
     impl->seats.erase(seat);
+}
+
+std::optional<Connection> Session::RunHub(Failure& failure) {
+    Progress progress;
+    progress.phase = Phase::DerivingKey;
+    if (on_progress) {
+        on_progress(progress);
+    }
+    auto opened = CodeRoomHub::Open(options, timeline, failure);
+    if (!opened) {
+        progress.phase = Phase::Failed;
+        if (on_progress) {
+            on_progress(progress);
+        }
+        return std::nullopt;
+    }
+    Connection connection;
+    connection.role = Role::Host;
+    connection.local_port = opened->local_port;
+    connection.socket = std::move(opened->socket);
+    connection.room_password = opened->hub->CreatorPassword();
+    connection.timeline = timeline;
+    connection.capacity = opened->hub->Capacity();
+    connection.hub = std::move(opened->hub);
+    progress.phase = Phase::Connected;
+    if (on_progress) {
+        on_progress(progress);
+    }
+    return connection;
 }
 
 } // namespace Network::P2P

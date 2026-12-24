@@ -35,6 +35,19 @@ namespace Network::P2P {
 /// True when this build links the multi-member code room (an adapter with the eden_room_m1 calls).
 bool HubAvailable();
 
+class CodeRoomHub;
+/// The hub of the room this process hosts, if any (the room keeps it alive; it expires when the room closes).
+/// Frontends read the code and seat counts from it after the create dialog is gone.
+std::shared_ptr<CodeRoomHub> ActiveHub();
+/// Records the hub of a room just created (any thread).
+void SetActiveHub(const std::shared_ptr<CodeRoomHub>& hub);
+
+/// A multi-member guest's raw intercept on its socket once the adapter has handed it over: late rendezvous
+/// traffic (EDP3 and EDMC frames, KRPC dictionaries) and every datagram not from the room's exact tuple are
+/// dropped before ENet parses them. Eden's ENet never sends a datagram starting with those bytes (its first byte
+/// would set the unused compression flag).
+Network::RawIntercept MakeGuestDemux(const Endpoint& room);
+
 /// The most members of an Eden hub, the host included (the adapter enforces it as the room's capacity).
 inline constexpr std::uint32_t HubCapacity = 8;
 

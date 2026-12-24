@@ -11,7 +11,9 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -218,6 +220,41 @@ struct HandleGuard {
     }
 };
 
+#ifdef EDEN_P2P_ROOM_M1
+/// A multi-member guest's answer to the room's challenge: the adapter handle that verified the Grant computes the
+/// attach proof over the challenge and the Join's fields. The last copy of the prover (the member drops it when the
+/// Join ends) stops the handle. Calls are serialised; the member's service thread makes them.
+Network::CodeRoomProver MakeGuestProver(eden_room_v3_handle* handle) {
+    struct Holder {
+        std::mutex mutex;
+        eden_room_v3_handle* handle = nullptr;
+        ~Holder() {
+            if (handle != nullptr) {
+                eden_room_v3_stop(&handle);
+            }
+        }
+    };
+    auto holder = std::make_shared<Holder>();
+    holder->handle = handle;
+    return [holder](const Network::CodeRoomChallenge& challenge,
+                    std::span<const std::uint8_t> fields) -> std::optional<Network::CodeRoomProof> {
+        std::lock_guard lock{holder->mutex};
+        if (holder->handle == nullptr) {
+            return std::nullopt;
+        }
+        using Challenge = const std::uint8_t[16];
+        using Proof = std::uint8_t[32];
+        Network::CodeRoomProof proof{};
+        const auto rc = eden_room_m1_attach_proof(holder->handle, reinterpret_cast<Challenge*>(challenge.data()),
+                                                  fields.data(), fields.size(),
+                                                  reinterpret_cast<Proof*>(proof.data()));
+        if (rc != EDEN_DHT_OK) {
+            return std::nullopt;
+        }
+        return proof;
+    };
+}
+#endif
 } // namespace
 
 bool RoomV3Available() {
@@ -253,6 +290,11 @@ void RoomV3Replay::Stop() noexcept {
 }
 
 std::optional<Connection> Session::RunSecure(Failure& failure) {
+#ifdef EDEN_P2P_ROOM_M1
+    if (role == Role::Host) {
+        return RunHub(failure); // a multi-member room: the hub owns the socket from the start
+    }
+#endif
     const std::function<std::uint64_t()> now_ms =
         options.clock_ms ? options.clock_ms : std::function<std::uint64_t()>{SteadyMs};
     const bool host = role == Role::Host;
@@ -429,6 +471,12 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             evidence.Observe(false, false, true, 0);
             set_phase(Phase::Punching);
         }
+#ifdef EDEN_P2P_ROOM_M1
+        if (!host && (flags & EDEN_ROOM_M1_GUEST_FULL) != 0) {
+            strace("room full");
+            return fail(Failure::RoomFull); // authenticated by the host's Full
+        }
+#endif
         if ((flags & EDEN_ROOM_V3_HANDOFF_READY) != 0) {
             break;
         }
@@ -477,6 +525,32 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     eden_room_v3_handoff handoff{};
     Connection connection;
     routing.Export(UtcSeconds()); // the single snapshot, while the room still owns its table
+#ifdef EDEN_P2P_ROOM_M1
+    if (!host) {
+        // After the host's Grant verified, the socket moves to the caller and the adapter neither reads nor ticks
+        // again. The handle stays with the prover: it answers the room's challenge for this Join only.
+        eden_room_m1_guest guest{};
+        std::uintptr_t native = Network::AdoptedSocket::Invalid;
+        rc = eden_room_m1_take_guest(handle, &guest, &native);
+        drain();
+        if (rc != EDEN_DHT_OK || native == Network::AdoptedSocket::Invalid) {
+            strace("take guest rc=" + std::to_string(rc));
+            return fail(Failure::SocketError);
+        }
+        connection.socket = Network::AdoptedSocket{native};
+        connection.role = role;
+        connection.local_port = FromAbi(guest.binding).port;
+        connection.peer = FromAbi(guest.peer);
+        connection.capacity = guest.capacity;
+        connection.punch_ms = timeline->Elapsed() - open_offset;
+        connection.timeline = timeline;
+        connection.prover = MakeGuestProver(guard.Release());
+        strace("handoff guest capacity=" + std::to_string(guest.capacity) +
+               " ms=" + std::to_string(connection.punch_ms));
+        set_phase(Phase::Connected);
+        return connection;
+    }
+#endif
     rc = TakeSocket(handle, handoff, connection.socket);
     drain();
     if (rc != EDEN_DHT_OK) {

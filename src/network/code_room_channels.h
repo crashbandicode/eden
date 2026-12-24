@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Network {
@@ -36,6 +37,17 @@ inline constexpr std::size_t EarlyControlFramesFor(std::size_t capacity) {
 inline constexpr std::size_t EarlyControlFrames = EarlyControlFramesFor(8);
 static_assert(EarlyControlFrames == 9);
 
+constexpr bool CodeRoomChannelsReady(std::size_t negotiated) {
+    return negotiated >= CodeRoomChannels;
+}
+
+// Only the restored roster and address map can greet a returning member.
+// This classification never authenticates a frame. The control owner does that.
+constexpr bool ReturnGreeting(std::span<const std::uint8_t> body) {
+    return body.size() >= 6 && body[0] == 'E' && body[1] == 'D' && body[2] == 'M' && body[3] == 'I' &&
+           body[4] == 1 && (body[5] == 2 || body[5] == 4);
+}
+
 /// What a receiver does with a code-room control frame, by channel and admission.
 enum class ControlVerdict : std::uint8_t {
     Deliver, ///< To the code-room handler now.
@@ -45,12 +57,12 @@ enum class ControlVerdict : std::uint8_t {
 
 /// A member receiving a control frame from its room. Before the Join result, channel 0 carries only admission (a
 /// successor's greeting) and channel 1 is held; once admitted, control is channel 1 only.
-constexpr ControlVerdict MemberControlVerdict(std::uint8_t channel, bool admitted) {
+constexpr ControlVerdict MemberControlVerdict(std::uint8_t channel, bool admitted, bool greeting = false) {
     if (channel == ControlChannel) {
         return admitted ? ControlVerdict::Deliver : ControlVerdict::Hold;
     }
     if (channel == RoomChannel) {
-        return admitted ? ControlVerdict::Drop : ControlVerdict::Deliver;
+        return !admitted && greeting ? ControlVerdict::Deliver : ControlVerdict::Drop;
     }
     return ControlVerdict::Drop;
 }
@@ -114,8 +126,7 @@ public:
 
     /// Frees every held frame (refusal, close, a new visit).
     void Clear() {
-        frames.clear();
-        frames.shrink_to_fit();
+        decltype(frames){}.swap(frames);
     }
 
     std::size_t Size() const {

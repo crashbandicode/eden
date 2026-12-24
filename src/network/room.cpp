@@ -431,6 +431,12 @@ void Room::RoomImpl::StartLoop() {
             if (enet_host_service(server, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
+                    if (code_gate && event.channelID != RoomChannel && event.packet->dataLength != 0 &&
+                        event.packet->data[0] != IdCodeRoomControl) {
+                        control_wrong_channel.fetch_add(1);
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
                     if (event.packet->dataLength == 0) {
                         enet_packet_destroy(event.packet);
                         break;
@@ -544,6 +550,12 @@ void Room::RoomImpl::OpenCodeConnection(ENetPeer* peer) {
         }
         return;
     }
+    // Reject only after the tuple gate and before issuing a challenge or a return greeting.
+    if (!CodeRoomChannelsReady(peer->channelCount)) {
+        SendVersionMismatch(peer);
+        enet_peer_disconnect_later(peer, 0);
+        return;
+    }
     CodeConnection connection;
     connection.peer = peer;
     connection.connect_id = peer->connectID;
@@ -645,6 +657,11 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     if (code_gate && code == nullptr &&
         (!IsLoopbackCreator(event->peer->address) || IsOtherCreator(event->peer->address))) {
         enet_peer_disconnect_now(event->peer, 0); // a remote Join without a challenge on this connection
+        return;
+    }
+    if (code_gate && !CodeRoomChannelsReady(event->peer->channelCount)) {
+        SendVersionMismatch(event->peer);
+        enet_peer_disconnect_later(event->peer, 0);
         return;
     }
     if (code != nullptr) {
@@ -1086,7 +1103,13 @@ void Room::RoomImpl::SendNameCollision(ENetPeer* client) {
 
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-    enet_peer_send(client, 0, enet_packet);
+    if (!enet_packet) {
+        return;
+    }
+    if (enet_peer_send(client, RoomChannel, enet_packet) != 0) {
+        enet_packet_destroy(enet_packet);
+        return;
+    }
     enet_host_flush(server);
 }
 

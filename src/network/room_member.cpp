@@ -101,10 +101,24 @@ public:
     EarlyControlQueue early_control;
     std::atomic<u64> control_wrong_channel{0};
     std::atomic<u64> control_gap{0};
+    /// What early_control holds now and held at most, published by its owner for any thread to read.
+    std::atomic<std::size_t> early_held{0};
+    std::atomic<std::size_t> early_held_max{0};
+    void NoteEarly() {
+        const auto size = early_control.Size();
+        early_held = size;
+        if (size > early_held_max.load()) {
+            early_held_max = size;
+        }
+    }
+    void ClearEarly() {
+        early_control.Clear();
+        NoteEarly();
+    }
     void ResetControl() {
         control_admitted = false;
         control_channel_open = false;
-        early_control.Clear();
+        ClearEarly();
     }
     /// The channel a queued packet goes out on: an admitted member's code-room control on channel 1 when the
     /// connection settled on two channels, everything else on channel 0.
@@ -404,6 +418,12 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             if (ServiceOnce(&event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
+                    if (code_room_member.load() && event.channelID != RoomChannel && event.packet->dataLength != 0 &&
+                        event.packet->data[0] != IdCodeRoomControl) {
+                        control_wrong_channel.fetch_add(1);
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
                     if (event.packet->dataLength == 0 ||
                         (lingering.load() && event.packet->data[0] != IdCodeRoomControl)) {
                         enet_packet_destroy(event.packet); // a member that left hears its control alone
@@ -493,6 +513,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     break;
                 case ENET_EVENT_TYPE_DISCONNECT:
                     if (OldRoomEndedDuringHandOver()) {
+                        control_admitted = false;
                         server = nullptr; // the peer is gone; nothing more is sent to it
                         break;
                     }
@@ -590,6 +611,8 @@ void RoomMember::RoomMemberImpl::StartLoop() {
         if (handing_off.load()) {
             return; // CommitNext moves this connection on; nothing is said to the room
         }
+        // Release pending frames even if the frontend never calls Leave on a failed join.
+        ClearEarly();
         if (retiring) {
             std::lock_guard lock(network_mutex);
             RetireNow(false);
@@ -944,7 +967,8 @@ void RoomMember::RoomMemberImpl::HandleCodeRoomFrame(const ENetEvent* event) {
     }
     // Control: channel 1 once admitted; before the Join result channel 0 is admission only and channel 1 waits.
     const bool admitted = state == State::Joined || state == State::Moderator || lingering.load();
-    switch (MemberControlVerdict(event->channelID, admitted)) {
+    const bool greeting = held_challenge && join_gate && ReturnGreeting(whole.subspan(1));
+    switch (MemberControlVerdict(event->channelID, admitted, greeting)) {
     case ControlVerdict::Deliver:
         (*handler)(whole[0], whole.subspan(1));
         return;
@@ -955,21 +979,22 @@ void RoomMember::RoomMemberImpl::HandleCodeRoomFrame(const ENetEvent* event) {
         break;
     }
     if (early_control.Push(whole) == EarlyControlQueue::Result::Held) {
+        NoteEarly();
         return;
     }
     // One frame over the burst, or an oversize one: a prerequisite could be missing, so the visit ends
     // (control_gap) with the could-not-join text, and nothing rejoins by itself.
     control_gap.fetch_add(1);
-    early_control.Clear();
+    ClearEarly();
     LOG_WARNING(Network, "Code room: early control over its bound before the Join result (control_gap)");
     EndWith(Error::CouldNotConnect);
 }
 
 void RoomMember::RoomMemberImpl::DrainEarlyControl() {
-    control_channel_open = server != nullptr && server->channelCount > ControlChannel;
-    control_admitted = true;
+    control_channel_open = server != nullptr && CodeRoomChannelsReady(server->channelCount);
+    control_admitted = code_room_member.load() && control_channel_open.load();
     if (early_control.Size() == 0) {
-        early_control.Clear();
+        ClearEarly();
         return;
     }
     std::shared_ptr<const CodeRoomMessageHandler> handler;
@@ -982,6 +1007,7 @@ void RoomMember::RoomMemberImpl::DrainEarlyControl() {
             (*handler)(frame[0], frame.subspan(1));
         }
     });
+    NoteEarly();
 }
 
 std::optional<ProxyPacket> RoomMember::RoomMemberImpl::ParseProxyPacket(std::span<const u8> message) {
@@ -1399,6 +1425,13 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
                                 static_cast<u32>(std::min<long long>(left, ConnectionSliceMs)));
     }
     if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
+        if (next_prover && !CodeRoomChannelsReady(room_member_impl->server->channelCount)) {
+            enet_peer_disconnect_now(room_member_impl->server, 0);
+            room_member_impl->server = nullptr;
+            RawInterceptRegistry::Remove(room_member_impl->client);
+            room_member_impl->EndWith(Error::WrongVersion);
+            return;
+        }
         room_member_impl->nickname = nick;
         room_member_impl->challenge_answered = false;
         room_member_impl->pending_fake_ip = preferred_fake_ip;
@@ -1906,7 +1939,7 @@ bool RoomMember::CommitNext(const std::function<void()>& rebind) {
     impl.code_room_member = n.code_room_member.load();
     impl.code_visit = n.code_visit.load();
     // The shadow was admitted (its queue drained at its Join result): control stays on channel 1.
-    impl.early_control.Clear();
+    impl.ClearEarly();
     impl.control_admitted = n.control_admitted.load();
     impl.control_channel_open = n.control_channel_open.load();
     impl.control_wrong_channel += n.control_wrong_channel.exchange(0);
@@ -2006,6 +2039,8 @@ RoomMember::ControlCounts RoomMember::CodeRoomControlCounts() const {
     counts.wrong_channel = impl.control_wrong_channel.load();
     counts.control_gap = impl.control_gap.load();
     counts.on_control_channel = impl.control_admitted.load() && impl.control_channel_open.load();
+    counts.early_held = impl.early_held.load();
+    counts.early_held_max = impl.early_held_max.load();
     counts.departures = impl.departures.load();
     counts.departure_votes = impl.departure_votes.load();
     counts.lingering = impl.lingering.load();

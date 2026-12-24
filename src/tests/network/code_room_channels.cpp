@@ -31,7 +31,17 @@ TEST_CASE("Code room control channels: verdicts by channel and admission", "[net
     // A member: channel 1 is held until admitted, then delivered; channel 0 is admission only.
     CHECK(Network::MemberControlVerdict(ControlChannel, false) == ControlVerdict::Hold);
     CHECK(Network::MemberControlVerdict(ControlChannel, true) == ControlVerdict::Deliver);
-    CHECK(Network::MemberControlVerdict(RoomChannel, false) == ControlVerdict::Deliver);
+    CHECK(Network::MemberControlVerdict(RoomChannel, false) == ControlVerdict::Drop);
+    CHECK(Network::MemberControlVerdict(RoomChannel, false, true) == ControlVerdict::Deliver);
+    CHECK(Network::MemberControlVerdict(RoomChannel, true, true) == ControlVerdict::Drop);
+    CHECK_FALSE(Network::CodeRoomChannelsReady(1));
+    CHECK(Network::CodeRoomChannelsReady(2));
+    auto greeting = std::vector<std::uint8_t>{'E', 'D', 'M', 'I', 1, 2};
+    CHECK(Network::ReturnGreeting(greeting));
+    greeting[5] = 4;
+    CHECK(Network::ReturnGreeting(greeting));
+    greeting[5] = 7;
+    CHECK_FALSE(Network::ReturnGreeting(greeting));
     CHECK(Network::MemberControlVerdict(RoomChannel, true) == ControlVerdict::Drop);
     CHECK(Network::MemberControlVerdict(2, false) == ControlVerdict::Drop);
     CHECK(Network::MemberControlVerdict(2, true) == ControlVerdict::Drop);

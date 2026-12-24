@@ -23,6 +23,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <enet/enet.h>
+
 #include "network/code_room_channels.h"
 #include "network/code_room_gate.h"
 
@@ -852,6 +854,117 @@ TEST_CASE("Code room grants a just released address to nobody else before the po
     CHECK_FALSE(f.guests[2].GetJoinRefusal().has_value());
 }
 
+namespace {
+
+ENetAddress LoopbackTo(std::uint16_t port) {
+    ENetAddress address{};
+    enet_address_set_host(&address, "127.0.0.1");
+    address.port = port;
+    return address;
+}
+
+void SendRaw(ENetPeer* peer, std::uint8_t channel, std::vector<std::uint8_t> bytes) {
+    ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
+    if (packet != nullptr && enet_peer_send(peer, channel, packet) != 0) {
+        enet_packet_destroy(packet);
+    }
+}
+
+} // namespace
+
+TEST_CASE("Code room refuses a one-channel peer at admission with the wrong-version reply (R763)",
+          "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    (void)f.gate->Grant(f.GuestPort(0)); // the tuple is authorized: only the channel count refuses it
+    const auto bind = LoopbackTo(f.GuestPort(0));
+    ENetHost* host = enet_host_create(&bind, 1, 1, 0, 0);
+    REQUIRE(host != nullptr);
+    const auto to = LoopbackTo(*port);
+    REQUIRE(enet_host_connect(host, &to, 1, 0) != nullptr);
+    bool connected = false, mismatch = false, challenged = false, disconnected = false;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!disconnected && std::chrono::steady_clock::now() < until) {
+        ENetEvent event{};
+        if (enet_host_service(host, &event, 20) <= 0) {
+            continue;
+        }
+        if (event.type == ENET_EVENT_TYPE_CONNECT) {
+            connected = true;
+        } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+            mismatch = mismatch || event.packet->data[0] == Network::IdVersionMismatch;
+            challenged = challenged || event.packet->data[0] == Network::IdJoinChallenge;
+            enet_packet_destroy(event.packet);
+        } else if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
+            disconnected = true;
+        }
+    }
+    enet_host_destroy(host);
+    CHECK(connected);
+    CHECK(mismatch);
+    CHECK_FALSE(challenged); // refused before any challenge or greeting
+    CHECK(disconnected);
+    CHECK(f.gate->VerifyCalls() == 0);
+}
+
+TEST_CASE("Code room member frees its held early control when its admission fails (R734 item 5)",
+          "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    // A stand-in room on two channels: three control frames on channel 1 before any Join result, then a refusal.
+    ENetHost* server = nullptr;
+    std::uint16_t port = 0;
+    for (std::uint16_t candidate = 48100; candidate < 48160 && server == nullptr; candidate += 3) {
+        const auto bind = LoopbackTo(candidate);
+        server = enet_host_create(&bind, 2, 2, 0, 0);
+        port = candidate;
+    }
+    REQUIRE(server != nullptr);
+    std::atomic<bool> refused_sent{false};
+    std::atomic<bool> stop{false};
+    std::thread room_thread([&] {
+        ENetPeer* member = nullptr;
+        std::optional<std::chrono::steady_clock::time_point> refuse_at;
+        while (!stop.load()) {
+            ENetEvent event{};
+            if (enet_host_service(server, &event, 10) > 0) {
+                if (event.type == ENET_EVENT_TYPE_CONNECT && member == nullptr) {
+                    member = event.peer;
+                    for (std::uint8_t i = 0; i < 3; ++i) {
+                        SendRaw(member, Network::ControlChannel,
+                                {static_cast<std::uint8_t>(Network::IdCodeRoomControl), 'E', 'D', 'M', 'I', 1, 9, i});
+                    }
+                    enet_host_flush(server);
+                    refuse_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+                } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+                    enet_packet_destroy(event.packet);
+                }
+            }
+            if (refuse_at && !refused_sent.load() && std::chrono::steady_clock::now() >= *refuse_at) {
+                SendRaw(member, Network::RoomChannel, {static_cast<std::uint8_t>(Network::IdWrongPassword)});
+                enet_host_flush(server);
+                refused_sent = true;
+            }
+        }
+    });
+    Inbox inbox;
+    Network::RoomMember member;
+    inbox.Install(member);
+    member.SetCodeRoomProver(ProverFor(1));
+    member.Join("Holder", Loopback, port, 0, Network::NoPreferredIP, "");
+    REQUIRE(WaitFor([&] { return member.CodeRoomControlCounts().early_held_max == 3; }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return member.GetJoinRefusal().has_value(); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return member.CodeRoomControlCounts().early_held == 0; }, std::chrono::seconds(5)));
+    CHECK(inbox.Frames().empty()); // nothing held was ever handed over without admission
+    CHECK(member.CodeRoomControlCounts().control_gap == 0);
+    member.Leave();
+    stop = true;
+    room_thread.join();
+    enet_host_destroy(server);
+}
+
 TEST_CASE("Code room address reuse: late traffic for a member that left reaches nobody, and datagrams are bound to "
           "their sender (R734)",
           "[network][room][p2p]") {
@@ -1029,7 +1142,7 @@ TEST_CASE("Code room greets a returning member, takes its report before the Join
     REQUIRE(port.has_value());
     const Network::IPv4Address held{192, 168, 1, 2};
     // Guest 0 returns from the predecessor: greeted with two frames, its address held for it alone.
-    f.gate->Greet(f.GuestPort(0), {{0xE1, 1}, {0xE2, 2, 2}});
+    f.gate->Greet(f.GuestPort(0), {{'E', 'D', 'M', 'I', 1, 2}, {'E', 'D', 'M', 'I', 1, 4}});
     f.gate->Reserve(held, f.GuestPort(0));
     f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
     REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
@@ -1069,7 +1182,7 @@ TEST_CASE("Code room greets a returning member, takes its report before the Join
     CHECK(guest.GetFakeIpAddress() == held);
     {
         std::lock_guard lock{frames_mutex};
-        CHECK(greeted == std::vector<std::vector<std::uint8_t>>{{0xE1, 1}, {0xE2, 2, 2}});
+        CHECK(greeted == std::vector<std::vector<std::uint8_t>>{{'E', 'D', 'M', 'I', 1, 2}, {'E', 'D', 'M', 'I', 1, 4}});
     }
     const auto events = f.gate->Events();
     const auto report = std::find(events.begin(), events.end(), "report " + std::to_string(f.GuestPort(0)) + " 3");

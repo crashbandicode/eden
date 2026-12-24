@@ -228,6 +228,8 @@ public:
         u64 wrong_channel = 0; ///< control frames on the wrong channel, dropped
         u64 control_gap = 0;   ///< visits ended by an early burst over its bound or an oversize frame
         bool on_control_channel = false; ///< this member's control goes on channel 1
+        std::size_t early_held = 0;     ///< channel-1 control held before the Join result, now
+        std::size_t early_held_max = 0; ///< the most ever held at once
         u64 departures = 0;      ///< Leaves that carried a departure vote (the front end saw Idle at once)
         u64 departure_votes = 0; ///< of those, votes ENet acknowledged before the disconnect
         bool lingering = false;  ///< a departure vote is being carried now

@@ -164,10 +164,10 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
         return std::to_string(duration_cast<milliseconds>(steady_clock::now() - begun).count());
     };
     // The service thread prechecks on its next pass.
-    while (hub->HandOver() == HubHandOver::None && steady_clock::now() - begun < seconds(2)) {
+    while (hub->HandOver() == HubHandOver::Checking && steady_clock::now() - begun < HandOverWindow) {
         std::this_thread::sleep_for(milliseconds(20));
     }
-    if (hub->HandOver() == HubHandOver::None || hub->HandOver() == HubHandOver::Refused) {
+    if (hub->HandOver() == HubHandOver::Refused) {
         status(HandOverText::NotReady);
         log("p2p handover state=refused ms=" + ms());
         return CreatorHandOver::NotReady;
@@ -176,7 +176,8 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
     status(HandOverText::Running);
     log("p2p handover state=running ms=" + ms());
     auto last = HubHandOver::Leasing;
-    while (steady_clock::now() - begun < HandOverWindow + seconds(1)) {
+    bool drained = false;
+    while (steady_clock::now() - begun < HandOverWindow) {
         const auto stage = hub->HandOver();
         if (stage == HubHandOver::Failed) {
             break;
@@ -184,11 +185,12 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
         last = stage;
         // Done once the staying guests left this room for the successor (its own member is the last one here).
         if (stage == HubHandOver::Attached && creator->GetMemberCount() <= 1) {
+            drained = true;
             break;
         }
         std::this_thread::sleep_for(milliseconds(50));
     }
-    if (last == HubHandOver::Attached) {
+    if (drained) {
         status(HandOverText::Done);
         log("p2p handover state=done ms=" + ms());
         return CreatorHandOver::Done;

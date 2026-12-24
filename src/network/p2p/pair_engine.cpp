@@ -500,8 +500,23 @@ private:
         }
     }
 
+    // EDAE 1 authenticates a candidate, not the carrier. Also bind the
+    // candidate and term to the particular channel and election in progress.
+    static bool RequestFrom(std::span<const std::uint8_t> request, const std::uint8_t* sender,
+                            std::uint64_t expected) {
+        if (request.size() != EDEN_ROOM_M3_LEASE_REQUEST_LEN ||
+            !std::equal(request.begin() + 72, request.begin() + 88, sender)) {
+            return false;
+        }
+        std::uint64_t term = 0;
+        for (const auto byte : request.subspan(88, 8)) {
+            term = (term << 8) | byte;
+        }
+        return term == expected;
+    }
+
     void VoteLease(std::span<const std::uint8_t> request) {
-        if (cohort == nullptr || request.size() != EDEN_ROOM_M3_LEASE_REQUEST_LEN) {
+        if (cohort == nullptr || !RequestFrom(request, roster.coordinator, grant.coordinator_generation)) {
             Trace("lease request ignored");
             return;
         }
@@ -525,7 +540,7 @@ private:
             prior = (prior << 8) | body[i];
         }
         const std::size_t count = body[8];
-        if (prior != cohort_generation || count == 0 || count > 8 || body.size() != 9 + 48 * count) {
+        if (prior != cohort_generation || count + 1 != roster_count || count == 0 || count > 8 || body.size() != 9 + 48 * count) {
             Trace("removal proposal refused");
             return;
         }
@@ -665,12 +680,15 @@ private:
             } else if (now >= ask_started + AskAgainMs) {
                 eden_room_m3_lease_attempt_stop(asking);
                 asking = nullptr;
-                Ask(now);
+                if (RoutesToAllStaying()) {
+                    Ask(now);
+                }
             }
             return;
         }
         // A member that voted for another asker stays quiet; the adapter would refuse it anyway.
-        if (voted_for || now < installed_ms + place * TurnMs || !RoutesToAllStaying()) {
+        if (voted_for || now < installed_ms + place * TurnMs ||
+            (view.asked && now < ask_started + AskAgainMs) || !RoutesToAllStaying()) {
             return;
         }
         Ask(now);
@@ -769,7 +787,7 @@ private:
     /// A staying guest asks for the next term: vote if the adapter lets us, and answer on the same pair.
     void VoteNext(const MemberId& from, std::span<const std::uint8_t> request) {
         std::array<std::uint8_t, 32 + EDEN_ROOM_M3_BALLOT_LEN> reply{};
-        if (request.size() != EDEN_ROOM_M3_LEASE_REQUEST_LEN ||
+        if (!RequestFrom(request, from.data(), next_term) ||
             eden_room_m3_lease_reference(request.data(), reply.data()) != EDEN_DHT_OK ||
             eden_room_m3_lease_vote(voter, next_cohort, SteadyMs(), request.data(), reply.data() + 32) !=
                 EDEN_DHT_OK) {
@@ -788,10 +806,13 @@ private:
         }
         const auto kind = eden_room_m3_authority_kind(message.data(), message.size());
         const auto body = message.subspan(EDEN_ROOM_M3_AUTHORITY_HEADER);
+        if (view.ended || view.leased || view.followed) {
+            return;
+        }
         if (!view.removal_committed) {
             // An asker whose removal committed first: keep its latest request until ours commits.
             if (kind == EDEN_ROOM_M3_REQUEST && next_cohort != nullptr &&
-                body.size() == EDEN_ROOM_M3_LEASE_REQUEST_LEN &&
+                RequestFrom(body, from.data(), grant.coordinator_generation + 1) &&
                 std::find(next_members.begin(), next_members.end(), from) != next_members.end()) {
                 auto& early = early_request.emplace();
                 early.first = from;

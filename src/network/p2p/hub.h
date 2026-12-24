@@ -95,6 +95,7 @@ enum class HubAdmission : std::uint8_t {
 /// The creator's planned hand-over (M3), as far as the hub has taken it.
 enum class HubHandOver : std::uint8_t {
     None,     ///< Ordinary room: unarmed, no cohort, no lease, nothing waits for a vote.
+    Checking, ///< The service thread owns the precheck.
     Refused,  ///< The precheck failed before anything froze; the room carries on as before.
     Leasing,  ///< Admission and attach commits are frozen, the cohort is sealed and the lease requested.
     Retired,  ///< Leased, the live snapshot is queued on every member's control, and this term is retired.
@@ -191,6 +192,10 @@ public:
     /// Any thread: asks for the planned hand-over (the creator is leaving). The service thread prechecks the voting
     /// keys and maps of every live seat on its next pass; only then does it freeze admission and arm the room.
     /// False when this build has no hand-over or one was already asked for.
+    bool CanHandOver() const {
+        const auto stage = hand_over.load();
+        return !successor_room && (stage == HubHandOver::None || stage == HubHandOver::Refused);
+    }
     bool BeginHandOver();
     /// Any thread: how far the hand-over has gone.
     HubHandOver HandOver() const {
@@ -223,7 +228,7 @@ private:
     /// The creator's exact loopback tuple once bound (1 << 48 | ip << 16 | port), 0 before (room service thread).
     std::atomic<std::uint64_t> creator_tuple{0};
     std::atomic<std::size_t> voter_keys{0};
-    std::atomic<bool> hand_over_requested{false};
+    bool successor_room = false; // immutable after construction
     std::atomic<HubHandOver> hand_over{HubHandOver::None};
     std::atomic<std::size_t> returning{0};
     mutable std::mutex snapshot_mutex;

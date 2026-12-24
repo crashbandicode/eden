@@ -637,6 +637,8 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         CHECK(successor.GetFakeIpAddress() == kept);
         REQUIRE(next->RestoredCreatorAddress().has_value());
         CHECK(*next->RestoredCreatorAddress() == kept);
+        CHECK_FALSE(next->CanHandOver());
+        CHECK_FALSE(next->BeginHandOver());
         CHECK(next->HandOver() == HubHandOver::None); // the new room is unarmed
         successor.Leave();
         successor_room.Destroy();

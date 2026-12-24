@@ -727,6 +727,8 @@ struct CodeRoomHub::Impl {
         switch (stage) {
         case HubHandOver::None:
             return "none";
+        case HubHandOver::Checking:
+            return "checking";
         case HubHandOver::Refused:
             return "refused";
         case HubHandOver::Leasing:
@@ -784,11 +786,8 @@ struct CodeRoomHub::Impl {
 
     void ServiceHandOver(CodeRoomHub& hub, std::uint64_t now) {
         switch (hub.hand_over.load()) {
-        case HubHandOver::None:
-        case HubHandOver::Refused: // nothing froze: the creator may try again
-            if (hub.hand_over_requested.exchange(false)) {
-                StartHandOver(hub, now);
-            }
+        case HubHandOver::Checking:
+            StartHandOver(hub, now);
             break;
         case HubHandOver::Leasing:
             FinishLease(hub, now);
@@ -1733,6 +1732,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     hub->creator_password = std::move(*password);
     hub->capacity = HubCapacity;
     hub->local_port = bound->port;
+    hub->successor_room = true;
     hub->returning.store(count);
     {
         std::lock_guard lock{hub->snapshot_mutex};
@@ -1751,8 +1751,9 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
 
 bool CodeRoomHub::BeginHandOver() {
 #ifdef EDEN_P2P_ROOM_M3
-    const auto stage = hand_over.load();
-    return (stage == HubHandOver::None || stage == HubHandOver::Refused) && !hand_over_requested.exchange(true);
+    auto stage = hand_over.load();
+    return !successor_room && (stage == HubHandOver::None || stage == HubHandOver::Refused) &&
+           hand_over.compare_exchange_strong(stage, HubHandOver::Checking);
 #else
     return false;
 #endif

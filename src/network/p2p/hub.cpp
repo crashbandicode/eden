@@ -1723,6 +1723,12 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
         failure = Failure::SocketError;
         return nullptr;
     }
+    // Returning members only (Ruling 710, as SSC's pause_admission): before the first tick, the adapter drops the
+    // installed lease and pauses admission, which disables publication and cancels provisional seats. The restored
+    // routes and their controls stay. The hub's own checks below refuse any new seat as well.
+    if (const auto paused = eden_room_m3_suspend(impl->handle, now); paused != EDEN_DHT_OK) {
+        impl->Trace("successor: admission not paused rc=" + std::to_string(paused));
+    }
     std::uint64_t generation = 0;
     (void)eden_room_m2_roster_generation(impl->handle, &generation);
     std::size_t count = 0;

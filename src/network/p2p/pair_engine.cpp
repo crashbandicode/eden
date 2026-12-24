@@ -310,7 +310,7 @@ private:
         if (rc == EDEN_ROOM_M2_RELAY_REQUIRED) {
             Fallback(other, pair, "window");
             if (pair.relay_blocked) {
-                ++counters.refused; // never around the unsent head: the message waits with it
+                ++counters.refused; // queue failure ends the visit, never bypass the unsent head
                 return;
             }
             rc = eden_room_m2_seal_data(pair.handle, message.data(), message.size(), frame.data(),

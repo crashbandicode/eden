@@ -161,7 +161,10 @@ public:
      * Sends data to the room. It will be send on channel 0 with flag RELIABLE
      * @param packet The data to send
      */
-    void Send(Packet&& packet);
+    bool Send(Packet&& packet, bool relay = false);
+    // Six guest pairs may each replay eight retained frames plus control in one pass.
+    static constexpr std::size_t CodeQueueLimit = 128;
+    std::atomic<bool> outbound_failed{false};
 
     /**
      * Sends a request to the server, asking for permission to join a room with the specified
@@ -353,6 +356,13 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 packets.swap(send_list);
                 datagrams.swap(raw_datagrams);
             }
+            if (!IsConnected()) {
+                break;
+            }
+            if (outbound_failed.load()) {
+                EndWith(Error::LostConnection);
+                break;
+            }
             for (const auto& datagram : datagrams) {
                 ENetBuffer buffer{};
                 buffer.data = const_cast<u8*>(datagram.bytes.data());
@@ -367,7 +377,17 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             for (auto const& packet : packets) {
                 ENetPacket* enetPacket = enet_packet_create(packet.GetData(), packet.GetDataSize(),
                                                             ENET_PACKET_FLAG_RELIABLE);
-                enet_peer_send(server, 0, enetPacket);
+                if (!enetPacket || enet_peer_send(server, 0, enetPacket) != 0) {
+                    if (enetPacket) {
+                        enet_packet_destroy(enetPacket);
+                    }
+                    // ENet never took ownership. Continuing would skip a sequence on the reliable stream.
+                    if (code_room_member.load()) {
+                        outbound_failed.store(true);
+                        EndWith(Error::LostConnection);
+                        break;
+                    }
+                }
             }
             enet_host_flush(client);
         }
@@ -375,9 +395,17 @@ void RoomMember::RoomMemberImpl::StartLoop() {
     });
 }
 
-void RoomMember::RoomMemberImpl::Send(Packet&& packet) {
+bool RoomMember::RoomMemberImpl::Send(Packet&& packet, bool relay) {
     std::lock_guard lock(send_list_mutex);
+    if (outbound_failed.load() || (relay && (!code_room_member.load() || !IsConnected()))) {
+        return false;
+    }
+    if (code_room_member.load() && send_list.size() >= CodeQueueLimit) {
+        outbound_failed.store(true);
+        return false;
+    }
     send_list.push_back(std::move(packet));
+    return true;
 }
 
 void RoomMember::RoomMemberImpl::SendJoinRequest(const std::string& nickname_,
@@ -992,8 +1020,7 @@ bool RoomMember::SendCodeRoomRelay(std::span<const u8, 16> member, std::span<con
     packet.Write(static_cast<u8>(IdCodeRoomRelay));
     packet.Append(member.data(), member.size());
     packet.Append(frame.data(), frame.size());
-    room_member_impl->Send(std::move(packet));
-    return true;
+    return room_member_impl->Send(std::move(packet), true);
 }
 
 void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
@@ -1004,7 +1031,18 @@ void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vec
     ENetAddress to{};
     std::memcpy(&to.host, ip.data(), ip.size()); // already network order
     to.port = port;
-    std::lock_guard lock(room_member_impl->send_list_mutex);
+    std::unique_lock lock(room_member_impl->send_list_mutex);
+    if (!room_member_impl->code_room_member.load() || room_member_impl->outbound_failed.load()) {
+        return;
+    }
+    if (room_member_impl->raw_datagrams.size() >= RoomMemberImpl::CodeQueueLimit) {
+        // The direct window owns the ciphertext. Signal fallback instead of admitting an unbounded queue.
+        lock.unlock();
+        if (failed) {
+            failed();
+        }
+        return;
+    }
     room_member_impl->raw_datagrams.push_back({to, std::move(bytes), std::move(failed)});
 }
 
@@ -1136,6 +1174,7 @@ void RoomMember::Leave() {
     }
     {
         std::lock_guard lock(room_member_impl->send_list_mutex);
+        room_member_impl->outbound_failed.store(false);
         room_member_impl->send_list.clear();
         room_member_impl->raw_datagrams.clear();
     }

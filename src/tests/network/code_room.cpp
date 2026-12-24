@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -673,4 +674,33 @@ TEST_CASE("Code room moderation publishes the surviving roster outside the membe
             f.guests[0].Leave();
         }
     }
+}
+
+TEST_CASE("A rejected code-room relay ends the visit before the next sequence", "[network][room][p2p]") {
+    std::atomic<bool> rejected{false};
+    std::atomic<bool> bypass{false};
+    Fixture f;
+    REQUIRE(f.initialised);
+    f.gate->SendControlOnJoin();
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    auto& guest = f.guests[0];
+    // The network thread cannot drain while it is in this callback.
+    guest.SetNextCodeRoomHooks([&](std::uint8_t, std::span<const std::uint8_t>) {
+        const auto target = MemberId(42);
+        const std::array<std::uint8_t, 1> frame{1};
+        for (int i = 0; i < 256; ++i) {
+            if (!guest.SendCodeRoomRelay(target, frame)) {
+                bypass = guest.SendCodeRoomRelay(target, frame);
+                rejected = true;
+                break;
+            }
+        }
+    }, {});
+    f.JoinGuest(0, "First", ProverFor(f.gate->Grant(f.GuestPort(0))));
+    REQUIRE(WaitFor([&] { return rejected.load() && !guest.IsConnected(); }, std::chrono::seconds(5)));
+    CHECK_FALSE(bypass.load());
+    CHECK(f.gate->RelayRequests() == 0);
 }

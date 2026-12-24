@@ -178,11 +178,11 @@ public:
     /// Stage both hooks for the next Join on the joining thread, like SetCodeRoomProver.
     void SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router);
     /// Code rooms: `0x1b || member || frame` to the room, which forwards it to that member. Any thread. False when
-    /// it was not queued (not a code-room member, or an empty or oversized frame).
+    /// it was not queued. Overflow terminates the connection so later frames cannot overtake a lost head.
     bool SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame);
     /// Code rooms: a raw datagram from the room connection's own socket (pair probes and data). Queued and sent
     /// by the network thread on its next pass. Any thread. ip is in network order as written.
-    /// failed, if set, runs on the network thread when the socket refuses the datagram (a hard send error).
+    /// failed, if set, runs on queue overflow or on a hard socket send error. It must be thread-safe.
     void SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
                          std::function<void()> failed = {});
     /**

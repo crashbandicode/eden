@@ -158,6 +158,11 @@ inline const char* SuccessionFailureReason(const CodeRoomPairs::HandOverView& vi
     return view.asked ? "votes" : "route";
 }
 
+/// A remote close can beat the guest timeout. Local Leave and reuse revoke the visit first.
+inline bool UnfinishedSuccession(const CodeRoomPairs::HandOverView& view, bool same_visit) {
+    return same_visit && view.cohort && !view.leased && !view.followed;
+}
+
 /// One log line (SSC's events.log wording; no identities) and one status text, on any thread.
 using HandOverLog = std::function<void(const std::string&)>;
 using HandOverStatus = std::function<void(HandOverText)>;
@@ -292,11 +297,16 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
             return;
         }
         if (view.ended) {
-            log("p2p succession state=failed reason=" + std::string{SuccessionFailureReason(view)} + " ms=" +
-                (began ? ms() : std::string{"0"}));
-            return;
+            break;
         }
         std::this_thread::sleep_for(milliseconds(50));
+    }
+    // The creator starts its deadline at freeze, before the guest installs the removal.
+    // Score either exit once, even if the retired creator closed before view.ended.
+    const auto final_view = pairs->HandOver();
+    if (UnfinishedSuccession(final_view, current())) {
+        log("p2p succession state=failed reason=" + std::string{SuccessionFailureReason(final_view)} + " ms=" +
+            (began ? ms() : std::string{"0"}));
     }
 }
 

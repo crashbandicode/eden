@@ -699,6 +699,18 @@ TEST_CASE("Hub: a guest's failed succession names SSC's reason", "[network][p2p]
     view.asked = false;
     view.voted_next = true; // held by its vote for another asker that never got a majority
     CHECK(std::string{SuccessionFailureReason(view)} == "split");
+    CHECK_FALSE(UnfinishedSuccession(view, true)); // no cohort
+    view.cohort = true;
+    CHECK_FALSE(view.ended);
+    CHECK(UnfinishedSuccession(view, true)); // remote close before timeout
+    CHECK_FALSE(UnfinishedSuccession(view, false)); // local leave or later visit
+    view.ended = true;
+    CHECK(UnfinishedSuccession(view, true));
+    view.followed = true;
+    CHECK_FALSE(UnfinishedSuccession(view, true));
+    view.followed = false;
+    view.leased = true;
+    CHECK_FALSE(UnfinishedSuccession(view, true));
 }
 
 // The direct path at run time: a creator and two guests, whose pair datagrams travel between two non-loopback test

@@ -159,7 +159,7 @@ if (_p2p_lib OR _p2p_inc)
     target_compile_definitions(network_p2p PRIVATE EDEN_P2P_MAINLINE)
     target_link_libraries(network_p2p PRIVATE eden_mainline_adapter)
     message(STATUS "P2P: mainline DHT backend (default) from ${_p2p_lib}")
-    # Secure room: an adapter from r628/room-code-hardening on ships eden_room_v3.h next to eden_dht.h, and
+    # Secure room: an adapter with the secure room protocol ships eden_room_v3.h next to eden_dht.h, and
     # every product build needs it (no fallback to the old protocol at run time). An older adapter builds only with
     # EDEN_P2P_ALLOW_LEGACY_ROOM=ON, for comparison baselines.
     if (EXISTS "${_p2p_inc}/eden_room_v3.h")
@@ -174,8 +174,8 @@ if (_p2p_lib OR _p2p_inc)
         string(FIND "${_p2p_v3_header}" "EDEN_ROOM_V3_MARK_HELLO_RETRY_ADVANCED" _p2p_v3_timing)
         string(FIND "${_p2p_v3_header}" "eden_room_v3_take_socket" _p2p_v3_take_socket)
         if (_p2p_v3_password EQUAL -1 OR _p2p_v3_marks EQUAL -1 OR _p2p_v3_timing EQUAL -1)
-            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R641 (no next_mark, room-password "
-                                "exporter or connect-timing marks). Stage the R644 socket hand-off adapter.")
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' is too old (no next_mark, room-password "
+                                "exporter or connect-timing marks). Stage an adapter with the socket hand-off.")
         endif()
         # The room-code grammar (Crockford Base32) is the adapter's only (pin d4d1fc4 or later); Eden has no
         # copy and no digit fallback.
@@ -183,8 +183,8 @@ if (_p2p_lib OR _p2p_inc)
         string(FIND "${_p2p_v3_header}" "eden_room_code_display" _p2p_v3_code_display)
         string(FIND "${_p2p_v3_header}" "eden_room_code_generate" _p2p_v3_code_generate)
         if (_p2p_v3_code_canon EQUAL -1 OR _p2p_v3_code_display EQUAL -1 OR _p2p_v3_code_generate EQUAL -1)
-            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates R675 (no eden_room_code_canonicalize, "
-                                "_display or _generate). Stage the R678 Base32 adapter (d4d1fc4) or later.")
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no room-code grammar (no eden_room_code_canonicalize, "
+                                "_display or _generate). Stage the Crockford Base32 adapter (d4d1fc4) or later.")
         endif()
         # The P2P tests register the room-code cases only for a build with the secure room.
         set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_V3 ON)
@@ -196,20 +196,20 @@ if (_p2p_lib OR _p2p_inc)
         if (NOT _p2p_v3_routing_start EQUAL -1 AND NOT _p2p_v3_routing_export EQUAL -1 AND
             NOT _p2p_v3_routing_bit EQUAL -1)
             target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROUTING)
-            message(STATUS "P2P: routing persistence calls available (R645, default off at run time)")
+            message(STATUS "P2P: routing persistence calls available (default off at run time)")
         else()
-            message(STATUS "P2P: adapter has no routing persistence calls (R645); persistence unavailable")
+            message(STATUS "P2P: adapter has no routing persistence calls; persistence unavailable")
         endif()
         if (_p2p_v3_take_socket EQUAL -1)
-            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' predates the R644 pin (no "
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no socket hand-off (no "
                                 "eden_room_v3_take_socket): its take closes the socket and Eden would rebind the "
-                                "port. Stage the R644 socket hand-off adapter (eden_room_v3_take_socket) or later.")
+                                "port. Stage an adapter with the socket hand-off (eden_room_v3_take_socket) or later.")
         endif()
     elseif (EDEN_P2P_ALLOW_LEGACY_ROOM)
         message(WARNING "P2P: the adapter has no eden_room_v3.h; built with the legacy EDP2 room protocol "
                         "(EDEN_P2P_ALLOW_LEGACY_ROOM=ON). It cannot connect to a secure room.")
     else()
-        message(FATAL_ERROR "P2P: '${_p2p_inc}' has no eden_room_v3.h. Stage an adapter from r628/room-code-hardening "
+        message(FATAL_ERROR "P2P: '${_p2p_inc}' has no eden_room_v3.h. Stage an adapter with the secure room protocol "
                             "or later, or configure with -DEDEN_P2P_ALLOW_LEGACY_ROOM=ON for a legacy baseline.")
     endif()
 elseif (EDEN_P2P_ALLOW_JECH_ONLY)

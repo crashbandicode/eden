@@ -472,9 +472,9 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         SUCCEED("built without the pair calls");
         return;
     }
-    enum class Case { Direct, LateConfirmed, LostConfirmed, Stall, SendError, Window };
+    enum class Case { Direct, LateConfirmed, LostConfirmed, Stall, SendError, Window, Replace };
     const Case which = GENERATE(Case::Direct, Case::LateConfirmed, Case::LostConfirmed, Case::Stall,
-                                Case::SendError, Case::Window);
+                                Case::SendError, Case::Window, Case::Replace);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -482,8 +482,9 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     LocalDht dht;
     REQUIRE(!dht.address.empty());
 
-    std::array<GuestLog, 2> logs;
-    const std::vector<Endpoint> ends{{0x0A4D0001u, 41001}, {0x0A4D0002u, 41002}}; // 10.77.0.1, 10.77.0.2
+    std::array<GuestLog, 3> logs;
+    // 10.77.0.1, 10.77.0.2 and, for a replacement guest, 10.77.0.3.
+    const std::vector<Endpoint> ends{{0x0A4D0001u, 41001}, {0x0A4D0002u, 41002}, {0x0A4D0003u, 41003}};
     PairWire wire{ends};
     using Fate = PairWire::Fate;
     using Verdict = PairWire::Verdict;
@@ -520,8 +521,25 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             return Verdict{};
         });
     }
+    // Replace: keep copies of the old pair's last direct data frame and last probe datagram from guest 0.
+    struct Captured {
+        std::vector<std::uint8_t> data, probe;
+    };
+    auto captured = std::make_shared<Captured>();
+    if (which == Case::Replace) {
+        wire.SetPolicy([captured](std::size_t from, std::size_t to, std::span<const std::uint8_t> bytes) {
+            if (from == 0 && to == 1) {
+                if (IsKind(bytes, "EDMT\x01")) {
+                    captured->data.assign(bytes.begin(), bytes.end());
+                } else if (IsKind(bytes, "EDMP\x01")) {
+                    captured->probe.assign(bytes.begin(), bytes.end());
+                }
+            }
+            return Verdict{};
+        });
+    }
 
-    auto by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    auto by_port =std::make_shared<std::map<std::uint16_t, Endpoint>>();
     auto by_port_mutex = std::make_shared<std::mutex>();
     auto host_options = Offline(dht);
     host_options.test_pair_candidate = [by_port, by_port_mutex](const Endpoint& seen) {
@@ -552,18 +570,19 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
     const std::string code = hub->Display().code;
 
+    // Slot i is wire end i and log i. Two guests join; Replace adds a third in slot 2 after guest 0 leaves.
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<std::unique_ptr<Session>> sessions;
     std::vector<decltype(guests[0]->BindOnProxyPacketReceived({}))> handles;
-    for (std::size_t i = 0; i < ends.size(); ++i) {
+    const auto join = [&](std::size_t i, const std::string& with_code) {
         auto options = Offline(dht);
         options.trace = [&log = logs[i]](const std::string& line) {
             std::lock_guard lock{log.mutex};
             log.traces.emplace_back(line, std::chrono::steady_clock::now());
         };
         Outcome done;
-        sessions.push_back(Session::Join(code, options, nullptr, done.Fn()));
+        sessions.push_back(Session::Join(with_code, options, nullptr, done.Fn()));
         REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
         auto [joined, failure] = done.future.get();
         REQUIRE(failure == Failure::None);
@@ -585,7 +604,9 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         engines.push_back(joined->pairs);
         guests.push_back(std::move(guest));
-    }
+    };
+    join(0, code);
+    join(1, code);
 
     // Both ends prove the route with probes, then each one's offer is accepted: both outgoing paths are direct.
     REQUIRE(WaitFor([&] { return engines[0]->Count().direct == 1 && engines[1]->Count().direct == 1; },
@@ -596,10 +617,12 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         CHECK(engine->Count().fallbacks == 0);
     }
 
-    const auto send = [&](std::size_t from, std::uint16_t first, std::uint16_t count, bool broadcast = false) {
+    // To the other of the first two guests unless `to` names a slot.
+    const auto send = [&](std::size_t from, std::uint16_t first, std::uint16_t count, bool broadcast = false,
+                          std::optional<std::size_t> to = std::nullopt) {
         Network::ProxyPacket packet{};
         packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
-        packet.remote_endpoint = {Network::Domain::INET, guests[1 - from]->GetFakeIpAddress(), 7001};
+        packet.remote_endpoint = {Network::Domain::INET, guests[to.value_or(1 - from)]->GetFakeIpAddress(), 7001};
         packet.protocol = Network::Protocol::UDP;
         packet.broadcast = broadcast;
         for (std::uint16_t n = first; n < first + count; ++n) {
@@ -711,6 +734,55 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         CHECK(engines[0]->Count().fallbacks == 1);
         CHECK(engines[0]->Count().sent_direct == 8);
         CHECK(engines[1]->Count().delivered == 9);
+        break;
+    }
+    case Case::Replace: {
+        // D6: guest 0 leaves and a new guest takes a seat. Guest 1 drops the old pair, proves a fresh one with the
+        // newcomer, and accepts none of the old pair's traffic, from the old end or from the newcomer's.
+        send(0, 0, 3);
+        expect_numbered(1, 3);
+        REQUIRE_FALSE(captured->data.empty());
+        REQUIRE_FALSE(captured->probe.empty());
+        guests[0]->Leave();
+        REQUIRE(WaitFor([&] { return engines[1]->Count().pairs == 0; }, std::chrono::seconds(10)));
+        REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+        join(2, hub->Display().code);
+        REQUIRE(WaitFor([&] { return engines[1]->Count().direct == 2 && engines[2]->Count().direct == 1; },
+                        std::chrono::seconds(10)));
+        CHECK(engines[1]->Count().pairs == 1);
+        CHECK(engines[1]->Count().proved == 2);
+        CHECK(engines[2]->Count().proved == 1);
+
+        const auto before = engines[1]->Count();
+        for (const std::size_t end : {std::size_t{0}, std::size_t{2}}) {
+            wire.Send(end, ends[1], captured->data, {});
+            wire.Send(end, ends[1], captured->probe, {});
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const auto after = engines[1]->Count();
+        CHECK(after.delivered == before.delivered);
+        CHECK(after.refused == before.refused); // never opened: no pair accepts the old keys
+        CHECK(after.proved == before.proved);
+        CHECK(after.pairs == 1);
+        CHECK(after.fallbacks == 0);
+        CHECK(logs[1].Received() == 3);
+
+        // The fresh pair carries numbered messages both ways, directly.
+        for (std::uint16_t first = 3; first < 7; first += 2) {
+            send(2, first, 2, false, 1);
+            send(1, static_cast<std::uint16_t>(first - 3), 2, false, 2);
+            const auto upto = static_cast<std::size_t>(first + 2);
+            REQUIRE(WaitFor([&] { return logs[1].Received() == upto && logs[2].Received() == upto - 3; },
+                            std::chrono::seconds(5)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        expect_numbered(1, 7);
+        expect_numbered(2, 4);
+        CHECK(engines[2]->Count().sent_direct == 4);
+        CHECK(engines[2]->Count().sent_hub == 0);
+        CHECK(engines[1]->Count().sent_direct == 4);
+        CHECK(engines[1]->Count().sent_hub == 0);
+        CHECK(engines[1]->Count().delivered == 7);
         break;
     }
     }

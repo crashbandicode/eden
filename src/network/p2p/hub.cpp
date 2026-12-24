@@ -433,10 +433,11 @@ struct CodeRoomHub::Impl {
     std::uint64_t relay_failures = 0;
 
 #ifdef EDEN_P2P_ROOM_M2
-    /// A committed seat's control channel (taken at Joined) and what the adapter granted it.
+    /// A committed seat's control channel (taken before JoinSuccess) and what the adapter granted it.
     struct MemberControl {
         eden_room_m2_control* control = nullptr;
         eden_room_m2_member_info info{};
+        bool mapped = false;
     };
     std::map<std::uint64_t, MemberControl> controls;
     /// The creator's stable member ID for this room's rosters (random, nonzero).
@@ -460,10 +461,10 @@ struct CodeRoomHub::Impl {
     }
 
     bool Send(std::uint64_t seat, const std::uint8_t* frame, std::size_t size) {
-        if (link == nullptr || size == 0) {
+        if (link == nullptr) {
             return false;
         }
-        if (!link->SendControl(seat, std::span<const std::uint8_t>{frame, size})) {
+        if (size == 0 || !link->SendControl(seat, std::span<const std::uint8_t>{frame, size})) {
             // A member that misses a roster, map or introduction could keep a departed peer or a one-sided pair:
             // end its connection instead; its Release sends the others a corrected roster.
             Trace("control frame not queued; retiring its member");
@@ -478,6 +479,9 @@ struct CodeRoomHub::Impl {
     void SendRosters() {
         if (link == nullptr || controls.empty()) {
             return;
+        }
+        for (auto& entry : controls) {
+            entry.second.mapped = false;
         }
         std::uint64_t generation = 0;
         if (eden_room_m2_roster_generation(handle, &generation) != EDEN_DHT_OK) {
@@ -511,7 +515,7 @@ struct CodeRoomHub::Impl {
         std::size_t sealed = 0;
         for (auto& [seat, member] : controls) {
             const auto n = eden_room_m2_seal_roster(member.control, &roster, frame, sizeof(frame));
-            if (n == 0 || !Send(seat, frame, n)) {
+            if (!Send(seat, frame, n)) {
                 Trace("roster not sent");
                 continue;
             }
@@ -520,7 +524,8 @@ struct CodeRoomHub::Impl {
                 continue;
             }
             const auto m = eden_room_m2_seal_addresses(member.control, &map, frame, sizeof(frame));
-            if (m == 0 || !Send(seat, frame, m)) {
+            member.mapped = Send(seat, frame, m);
+            if (!member.mapped) {
                 Trace("address map not sent");
             }
         }
@@ -536,7 +541,7 @@ struct CodeRoomHub::Impl {
     /// own control channel. Each copy names the other guest's tuple as the hub sees it. Existing pairs stay.
     void Introduce(std::uint64_t seat) {
         const auto joined = controls.find(seat);
-        if (link == nullptr || joined == controls.end()) {
+        if (link == nullptr || joined == controls.end() || !joined->second.mapped) {
             return;
         }
         std::uint64_t generation = 0;
@@ -548,7 +553,7 @@ struct CodeRoomHub::Impl {
             return it == seats.end() ? eden_dht_endpoint{} : Candidate(it->second.peer);
         };
         for (auto& [other, member] : controls) {
-            if (other == seat) {
+            if (other == seat || !member.mapped) {
                 continue;
             }
             eden_room_m2_intro_info intro{};
@@ -576,7 +581,7 @@ struct CodeRoomHub::Impl {
                 intro.candidates[0] = seen(about);
                 auto* control = controls[to].control;
                 const auto n = eden_room_m2_seal_intro(control, &intro, secret, frame, sizeof(frame));
-                both = n != 0 && Send(to, frame, n) && both;
+                both = Send(to, frame, n) && both;
             }
             crypto_wipe(secret, sizeof(secret));
             crypto_wipe(frame, sizeof(frame));
@@ -815,10 +820,25 @@ bool CodeRoomHub::Commit(std::uint64_t seat) {
         return false;
     }
     it->second.member = true;
+#ifdef EDEN_P2P_ROOM_M2
+    // Still inside the room's commit transaction. Failure removes this unannounced member and
+    // calls Release before the next service event, even if no control could be extracted.
+    Impl::MemberControl member;
+    const auto rc = eden_room_m2_take_control(impl->handle, seat, impl->clock(), &member.control, &member.info);
+    if (rc != EDEN_DHT_OK || member.control == nullptr) {
+        impl->Trace("control not taken; rejecting join");
+        return false;
+    }
+    impl->controls.emplace(seat, member);
+#endif
     return true;
 }
 
 void CodeRoomHub::Release(std::uint64_t seat) {
+#ifdef EDEN_P2P_ROOM_M2
+    const auto entry = impl->seats.find(seat);
+    const bool committed = entry != impl->seats.end() && entry->second.member;
+#endif
     (void)eden_room_m1_seat(impl->handle, seat, SeatRelease, impl->clock());
     impl->seats.erase(seat);
 #ifdef EDEN_P2P_ROOM_M2
@@ -827,6 +847,8 @@ void CodeRoomHub::Release(std::uint64_t seat) {
     if (const auto it = impl->controls.find(seat); it != impl->controls.end()) {
         eden_room_m2_control_stop(it->second.control);
         impl->controls.erase(it);
+    }
+    if (committed) {
         impl->SendRosters();
     }
 #endif
@@ -838,17 +860,9 @@ void CodeRoomHub::Linked(Network::CodeRoomLink* link) {
 
 void CodeRoomHub::Joined(std::uint64_t seat) {
 #ifdef EDEN_P2P_ROOM_M2
-    if (impl->link == nullptr || impl->controls.contains(seat)) {
+    if (impl->link == nullptr || !impl->controls.contains(seat)) {
         return;
     }
-    Impl::MemberControl member;
-    const auto rc = eden_room_m2_take_control(impl->handle, seat, impl->clock(), &member.control, &member.info);
-    if (rc != EDEN_DHT_OK || member.control == nullptr) {
-        // This member stays on the hub only; rosters cannot name it, so no pairs form until it leaves.
-        impl->Trace("control not taken rc=" + std::to_string(rc));
-        return;
-    }
-    impl->controls.emplace(seat, member);
     impl->SendRosters();
     impl->Introduce(seat);
 #else

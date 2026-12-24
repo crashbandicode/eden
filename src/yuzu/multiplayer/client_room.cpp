@@ -12,6 +12,7 @@
 #include <QTime>
 #include <QtConcurrentRun>
 #include "common/logging.h"
+#include "network/p2p/hub.h"
 
 #include "ui_client_room.h"
 #include "qt_common/game_list/game_list_p.h"
@@ -102,11 +103,18 @@ void ClientRoomWindow::UpdateView() {
             auto memberlist = member->GetMemberInformation();
             ui->chat->SetPlayerList(memberlist);
             const auto information = member->GetRoomInformation();
-            setWindowTitle(QString(tr("%1 - %2 (%3/%4 members) - connected"))
-                               .arg(QString::fromStdString(information.name))
-                               .arg(QString::fromStdString(information.preferred_game.name))
-                               .arg(memberlist.size())
-                               .arg(information.member_slots));
+            if (member->IsCodeRoomMember() || Network::P2P::ActiveHub()) {
+                // A room by code, worded as the console does.
+                setWindowTitle(tr("Room by code · connected · %1/%2")
+                                   .arg(memberlist.size())
+                                   .arg(information.member_slots));
+            } else {
+                setWindowTitle(QString(tr("%1 - %2 (%3/%4 members) - connected"))
+                                   .arg(QString::fromStdString(information.name))
+                                   .arg(QString::fromStdString(information.preferred_game.name))
+                                   .arg(memberlist.size())
+                                   .arg(information.member_slots));
+            }
             ui->description->setText(QString::fromStdString(information.description));
             return;
         }

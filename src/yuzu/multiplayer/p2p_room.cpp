@@ -215,10 +215,20 @@ void P2PRoomWindow::UpdateCodeDisplay() {
         } else {
             create_button->setText(tr("Create Room"));
             create_button->setEnabled(false);
-            if (seats.members <= 1) {
-                status->setText(tr("Waiting for players"));
+            // SSC's host line: "Room code: XXXX-XXXX · 4:59 · waiting for players", then "· n/8".
+            const QString tail = seats.members <= 1
+                                     ? tr("waiting for players")
+                                     : QStringLiteral("%1/%2").arg(seats.members).arg(seats.capacity);
+            if (shown.HasCode()) {
+                const QString code = QString::fromStdString(shown.shown);
+                status->setText(shown.remaining_seconds
+                                    ? tr("Room code: %1 · %2 · %3")
+                                          .arg(code, QString::fromStdString(
+                                                         P2P::CountdownText(*shown.remaining_seconds)),
+                                               tail)
+                                    : tr("Room code: %1 · %2").arg(code, tail));
             } else {
-                status->setText(tr("%1/%2 players").arg(seats.members).arg(seats.capacity));
+                status->setText(tr("Refreshing code... · %1").arg(tail));
             }
         }
     } else if (code_timer->isActive() && !session) {
@@ -241,7 +251,8 @@ void P2PRoomWindow::UpdateCodeDisplay() {
             countdown_label->setText(tr("New code in %1").arg(QString::fromStdString(
                 P2P::CountdownText(*shown.remaining_seconds))));
         }
-        countdown_label->setVisible(shown.remaining_seconds.has_value());
+        // A hosted room by code carries the countdown in its status line (SSC's single line).
+        countdown_label->setVisible(!hub && shown.remaining_seconds.has_value());
         return;
     }
     // Refreshing: the next code is not ready to be shared yet. Inactive: the room no longer takes a code.

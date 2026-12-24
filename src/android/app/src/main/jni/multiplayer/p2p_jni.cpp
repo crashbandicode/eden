@@ -534,6 +534,13 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
     return Common::Android::ToJString(env, text);
 }
 
+/// Whether the room this device is in is a room by code (hosted here, or joined with a seat proof).
+JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCodeRoom(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    const auto member = Network::GetRoomMember().lock();
+    return (P2P::ActiveHub() || (member && member->IsCodeRoomMember())) ? JNI_TRUE : JNI_FALSE;
+}
+
 /// The host's explicit request for a fresh code after the previous one expired; members stay.
 JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PNewCode(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {

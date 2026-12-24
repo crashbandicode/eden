@@ -69,6 +69,7 @@ class P2PRoomDialog(private val context: Context) {
 
     /** The code on screen ("XXXX-XXXX"), from the last code snapshot; the copy button copies exactly this. */
     private var roomCode = ""
+    private var roomSeconds = 0
 
     /** Set while the watcher edits the field itself, so its own edit does not re-enter it. */
     private var editingCode = false
@@ -333,7 +334,8 @@ class P2PRoomDialog(private val context: Context) {
             codeView.textSize = 28f
             codeView.text = code
             copyButton.isEnabled = true
-            if (seconds > 0) {
+            roomSeconds = seconds
+            if (seconds > 0 && NetPlayManager.netPlayP2PState() != HOSTING) {
                 countdownView.text = context.getString(R.string.multiplayer_p2p_countdown, seconds / 60, seconds % 60)
                 countdownView.visibility = View.VISIBLE
             } else {
@@ -357,11 +359,23 @@ class P2PRoomDialog(private val context: Context) {
         val ended = parts.getOrNull(2) == "1"
         createButton.setText(if (ended) R.string.multiplayer_p2p_new_code else R.string.multiplayer_p2p_create)
         createButton.isEnabled = ended
+        // SSC's host line: "Room code: XXXX-XXXX · 4:59 · waiting for players", then "· n/8".
+        val tail = if (members <= 1) {
+            context.getString(R.string.multiplayer_p2p_waiting_players)
+        } else {
+            context.getString(R.string.multiplayer_p2p_players, members, capacity)
+        }
         showStatus(
             when {
                 ended -> context.getString(R.string.multiplayer_p2p_code_expired)
-                members <= 1 -> context.getString(R.string.multiplayer_p2p_waiting_players)
-                else -> context.getString(R.string.multiplayer_p2p_players, members, capacity)
+                roomCode.isEmpty() -> context.getString(R.string.multiplayer_p2p_refreshing_line, tail)
+                roomSeconds > 0 -> context.getString(
+                    R.string.multiplayer_p2p_host_line,
+                    roomCode,
+                    String.format(java.util.Locale.ROOT, "%d:%02d", roomSeconds / 60, roomSeconds % 60),
+                    tail
+                )
+                else -> context.getString(R.string.multiplayer_p2p_host_line_no_clock, roomCode, tail)
             }
         )
     }
@@ -381,8 +395,8 @@ class P2PRoomDialog(private val context: Context) {
                 createButton.setText(R.string.multiplayer_p2p_create)
                 setBusy(false)
             }
-            showStatus(if (codeLine.isEmpty()) text else "$codeLine\n\n$text")
-            if (state == HOSTING) showHosting()
+            // A hosted room by code has one status line of its own (showHosting); no flicker between the two.
+            if (state == HOSTING) showHosting() else showStatus(if (codeLine.isEmpty()) text else "$codeLine\n\n$text")
             when (state) {
                 1, HOSTING -> poll(dialog, codeLine, if (delayMs == 0L) 250 else delayMs)
                 2 -> dialog.dismiss()

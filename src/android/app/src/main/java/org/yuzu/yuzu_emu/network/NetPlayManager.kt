@@ -83,6 +83,8 @@ object NetPlayManager {
     external fun netPlayP2PHubSeats(): String
     /** Asks the hosted room for a fresh code after the previous one expired; members stay. */
     external fun netPlayP2PNewCode()
+    /** True while this device is in a room by code (hosting it, or joined with a seat proof). */
+    external fun netPlayP2PCodeRoom(): Boolean
 
     data class RoomInfo(
         val name: String,

@@ -241,20 +241,35 @@ class NetPlayDialog(context: Context) : BottomSheetDialog(context) {
             val infos = NetPlayManager.netPlayRoomInfo()
             if (infos.isNotEmpty()) {
                 val roomInfo = infos[0].split("|")
-                netPlayItems.add(
-                    NetPlayItems(
-                        NetPlayItems.MULTIPLAYER_ROOM_TEXT,
-                        roomInfo[0],
-                        NetPlayItems.TYPE_TEXT
+                if (NetPlayManager.netPlayP2PCodeRoom()) {
+                    // A room by code, in one line worded as the console does.
+                    netPlayItems.add(
+                        NetPlayItems(
+                            NetPlayItems.MULTIPLAYER_ROOM_TEXT,
+                            context.getString(
+                                R.string.multiplayer_p2p_joined_line,
+                                infos.size - 1,
+                                roomInfo[1].toIntOrNull() ?: 0
+                            ),
+                            NetPlayItems.TYPE_TEXT
+                        )
                     )
-                )
-                netPlayItems.add(
-                    NetPlayItems(
-                        NetPlayItems.MULTIPLAYER_ROOM_COUNT,
-                        "${infos.size - 1}/${roomInfo[1]}",
-                        NetPlayItems.TYPE_TEXT
+                } else {
+                    netPlayItems.add(
+                        NetPlayItems(
+                            NetPlayItems.MULTIPLAYER_ROOM_TEXT,
+                            roomInfo[0],
+                            NetPlayItems.TYPE_TEXT
+                        )
                     )
-                )
+                    netPlayItems.add(
+                        NetPlayItems(
+                            NetPlayItems.MULTIPLAYER_ROOM_COUNT,
+                            "${infos.size - 1}/${roomInfo[1]}",
+                            NetPlayItems.TYPE_TEXT
+                        )
+                    )
+                }
                 netPlayItems.add(
                     NetPlayItems(
                         NetPlayItems.MULTIPLAYER_SEPARATOR,

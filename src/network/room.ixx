@@ -139,7 +139,7 @@ public:
      * Creates the socket for this room. Will bind to default address if
      * server is empty string.
      *
-     * R644 direct rooms: with a valid adopted_socket (the P2P adapter's bound UDP socket) the room's ENet host
+     * Direct rooms: with a valid adopted_socket (the P2P adapter's bound UDP socket) the room's ENet host
      * adopts that socket instead of binding server/server_port; server_port, when nonzero, must be its bound port.
      * ENet then owns the socket and Destroy closes it. When Create fails, the socket is closed once on return.
      */
@@ -159,7 +159,7 @@ public:
 
     /**
      * Direct (P2P) rooms: a raw-datagram hook installed on the room's socket at Create, before its first
-     * service (R576 event-driven hand-off). Must be called before Create; returns false otherwise. Removed by
+     * service (event-driven hand-off). Must be called before Create; returns false otherwise. Removed by
      * ClearRawIntercept (any thread) or Destroy. Ordinary rooms never call it.
      */
     bool SetRawIntercept(RawIntercept intercept);

@@ -147,7 +147,7 @@ public:
 
     /**
      * Direct (P2P) joins: a raw-datagram hook installed on the punched client socket by the next Join with a
-     * nonzero client_port, before its first service (R576). Removed by ClearRawIntercept (any thread), Leave or
+     * nonzero client_port, before its first service. Removed by ClearRawIntercept (any thread), Leave or
      * a failed Join. Ordinary joins never call it.
      */
     void SetRawIntercept(RawIntercept intercept);
@@ -186,7 +186,7 @@ public:
     /**
      * Attempts to join a room at the specified address and port, using the specified nickname.
      *
-     * R644 direct joins: with a valid adopted_socket (the P2P adapter's bound UDP socket) the member's ENet host
+     * Direct joins: with a valid adopted_socket (the P2P adapter's bound UDP socket) the member's ENet host
      * adopts that socket instead of binding client_port; client_port, when nonzero, must be its bound port. ENet
      * then owns the socket (Leave closes it). When the join fails, the socket is closed once before Join returns.
      */

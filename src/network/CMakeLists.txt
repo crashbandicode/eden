@@ -31,7 +31,7 @@ create_target_directory_groups(network)
 
 target_link_libraries(network PRIVATE common enet::enet Boost::headers)
 
-# R644: the owner of the P2P adapter's socket on its way into the room's ENet host (plain C++, no module), shared by
+# The owner of the P2P adapter's socket on its way into the room's ENet host (plain C++, no module), shared by
 # the room module and the p2p library.
 add_library(network_socket STATIC
     adopted_socket.cpp

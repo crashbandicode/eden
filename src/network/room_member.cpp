@@ -72,7 +72,7 @@ public:
 
     ENetHost* client = nullptr; ///< ENet network interface.
     ENetPeer* server = nullptr; ///< The server peer the client is connected to
-    /// Direct (P2P) joins only: raw hook for the punched client socket, installed by the next Join (R576).
+    /// Direct (P2P) joins only: raw hook for the punched client socket, installed by the next Join.
     RawIntercept raw_intercept;
 
     /// Information about the clients connected to the same room as us.
@@ -670,7 +670,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->client = nullptr;
     }
     if (adopting) {
-        // R644: the P2P adapter's bound socket, adopted as it is (no close and rebind of the punched port). On
+        // The P2P adapter's bound socket, adopted as it is (no close and rebind of the punched port). On
         // failure adopted_socket still owns it and closes it once when Join returns.
         room_member_impl->client = AdoptEnetHost(adopted_socket, client_port, 1, NumChannels, 0, 0);
         if (!room_member_impl->client) {

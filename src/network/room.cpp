@@ -56,7 +56,7 @@ public:
     /// Direct (P2P) rooms only: the transport tuples allowed in, set before Create and read-only after.
     /// Empty: anyone (ordinary rooms). A port of 0 allows any port of that address (the local creator).
     std::vector<ENetAddress> allowed_peers;
-    /// Direct (P2P) rooms only: raw hook for the punched socket, set before Create (R576).
+    /// Direct (P2P) rooms only: raw hook for the punched socket, set before Create.
     RawIntercept raw_intercept;
     bool PeerAllowed(const ENetAddress& a) const {
         if (allowed_peers.empty()) {
@@ -1137,7 +1137,7 @@ bool Room::Create(const std::string& name, const std::string& description,
     // In order to send the room is full message to the connecting client, we need to leave one
     // slot open so enet won't reject the incoming connection without telling us
     if (adopted_socket.Valid()) {
-        // R644: the P2P adapter's bound socket, adopted as it is (no close and rebind of the punched port). On
+        // The P2P adapter's bound socket, adopted as it is (no close and rebind of the punched port). On
         // failure adopted_socket still owns it and closes it once when Create returns.
         room_impl->server =
             AdoptEnetHost(adopted_socket, server_port, max_connections + 1, NumChannels, 0, 0);

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// A raw-datagram hook on a room's ENet socket (direct connections, R576). ENet calls ENetHost::intercept on its
+// A raw-datagram hook on a room's ENet socket (direct connections only). ENet calls ENetHost::intercept on its
 // service thread for every received datagram before parsing it; this lets the punched port keep answering the
 // peer's late handshake PROBEs after the hand-off to ENet. Ordinary rooms never set one.
 //

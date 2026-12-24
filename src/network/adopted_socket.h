@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// R644: the bound UDP socket the P2P adapter used for the DHT, the punch and the secure handshake, handed over to the
+// The bound UDP socket the P2P adapter used for the DHT, the punch and the secure handshake, handed over to the
 // room's ENet host as it is. The port is never closed and bound again, so no datagram that reaches it in between is
 // lost or answered with ICMP port unreachable.
 //

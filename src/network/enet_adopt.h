@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// R644: an ENet host on an existing bound UDP socket (the P2P adapter's socket), without patching ENet. ENetHost is a
+// An ENet host on an existing bound UDP socket (the P2P adapter's socket), without patching ENet. ENetHost is a
 // public struct: the host is created without an address, its own never-bound socket is destroyed, and the adopted
 // socket takes its place with the options enet_host_create applies (ENet 1.3.18 host.c: nonblocking, broadcast,
 // 256 KiB receive and send buffers) and its bound address as host->address. Nothing is bound again, so datagrams

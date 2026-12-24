@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// R636 timing: the LDN service reports that the game's local-wireless session in the current room is connected, so
+// Timing: the LDN service reports that the game's local-wireless session in the current room is connected, so
 // a direct-connection session can mark the first gameplay frame after it. Plain header (like raw_intercept.h) so core
 // can report without depending on the p2p library; nothing is installed outside a direct connection.
 

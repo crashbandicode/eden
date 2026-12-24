@@ -109,6 +109,8 @@ This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2
 
 - Both sides behind symmetric or port-restricted NAT: not tested, and not expected to connect, because there is no relay.
 - The phone carrier's NAT type was not measured.
-- Two seats on the same Wi-Fi machine did not connect to each other (4 of 4 attempts). The same builds connected between two machines. Both checks used the earlier Eden build†.
+- On one of our test machines, two windows running on that same machine did not connect to each other (4 of 4 attempts†). This is that one machine: players on the same network connect, as the table shows, and two windows on another machine did too.
+
+**Matches.** The counts above are connection attempts. Once a room is connected, games run as in any LAN room; the maintainer played matches by hand over rooms by code on the same network and on the hardware above.
 
 **Tested with upstream Eden.** SSC v0.2.6 was tested on stock upstream Eden v0.2.1 for Linux on 2026-12-23, with Skyline, ARCropolis and SSC only. Upstream on a VPN exit ↔ upstream on the home network, upstream ↔ Switch, and upstream ↔ phone on mobile data all connected (the operator's hand test). Upstream Eden's own room dialog has no room codes; there the codes come from SSC.

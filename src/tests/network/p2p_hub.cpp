@@ -270,6 +270,15 @@ struct GuestLog {
         }
         return std::nullopt;
     }
+    /// Every trace line so far, one per line (for a failure message; traces carry no ID, address or key).
+    std::string Dump() {
+        std::lock_guard lock{mutex};
+        std::string all;
+        for (const auto& [text, at] : traces) {
+            all += text + "\n";
+        }
+        return all;
+    }
 };
 
 std::vector<std::uint8_t> Numbered(std::uint16_t n) {
@@ -574,7 +583,13 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
     }
     REQUIRE(WaitFor([&] { return hub->Admission() == HubAdmission::Ended; }, std::chrono::seconds(3)));
     // After the 5 s hold: the creator signed its removal, every guest signed it and verified both halves.
-    REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Removed; }, std::chrono::seconds(12)));
+    // (A lone survivor may report its lease within the same millisecond: Removed then Attached.)
+    REQUIRE(WaitFor(
+        [&] {
+            const auto stage = hub->HandOver();
+            return stage == HubHandOver::Removed || stage == HubHandOver::Attached;
+        },
+        std::chrono::seconds(12)));
     for (const auto& engine : engines) {
         REQUIRE(WaitFor([&] { return engine->HandOver().removal_committed; }, std::chrono::seconds(3)));
         CHECK(engine->HandOver().removal_voted);
@@ -583,6 +598,21 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
     CHECK(creator.GetMemberCount() == 1 + Guests);
     for (const auto& guest : guests) {
         CHECK(Admitted(*guest));
+    }
+    if (Guests == 1) {
+        // Two to one: the lone survivor's lease needs only its own vote and no route; it reports to the creator.
+        REQUIRE(WaitFor([&] { return engines[0]->HandOver().leased; }, std::chrono::seconds(3)));
+        CHECK(engines[0]->HandOver().asked);
+        REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(3)));
+    } else {
+        // Over loopback the guests' pair has no proved direct route: neither is ever the successor (the creator's
+        // side gives up 20 s after the freeze; not waited for here).
+        std::this_thread::sleep_for(std::chrono::milliseconds(2'500));
+        for (const auto& engine : engines) {
+            CHECK_FALSE(engine->HandOver().asked);
+            CHECK_FALSE(engine->HandOver().followed);
+        }
+        CHECK(hub->HandOver() == HubHandOver::Removed);
     }
 
     for (auto& guest : guests) {
@@ -600,9 +630,9 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         SUCCEED("built without the pair calls");
         return;
     }
-    enum class Case { Direct, LateConfirmed, LostConfirmed, Stall, SendError, Window, Replace };
+    enum class Case { Direct, LateConfirmed, LostConfirmed, Stall, SendError, Window, Replace, HandOver };
     const Case which = GENERATE(Case::Direct, Case::LateConfirmed, Case::LostConfirmed, Case::Stall,
-                                Case::SendError, Case::Window, Case::Replace);
+                                Case::SendError, Case::Window, Case::Replace, Case::HandOver);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -670,6 +700,11 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     auto by_port =std::make_shared<std::map<std::uint16_t, Endpoint>>();
     auto by_port_mutex = std::make_shared<std::mutex>();
     auto host_options = Offline(dht);
+    auto hub_log = std::make_shared<GuestLog>();
+    host_options.trace = [hub_log](const std::string& line) {
+        std::lock_guard lock{hub_log->mutex};
+        hub_log->traces.emplace_back(line, std::chrono::steady_clock::now());
+    };
     host_options.test_pair_candidate = [by_port, by_port_mutex](const Endpoint& seen) {
         std::lock_guard lock{*by_port_mutex};
         const auto it = by_port->find(seen.port);
@@ -911,6 +946,64 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         CHECK(engines[1]->Count().sent_direct == 4);
         CHECK(engines[1]->Count().sent_hub == 0);
         CHECK(engines[1]->Count().delivered == 7);
+        break;
+    }
+    case Case::HandOver: {
+        // M3, three to two with proved routes: the creator hands over; after the removal the first guest in member
+        // order that has a route to the other asks for the next term on their pair (EDMT 6 on the proved direct
+        // route), the other votes, gets the certificate in the same pass and follows; the creator hears EDAE 7.
+        if (!HandOverAvailable()) {
+            CHECK_FALSE(hub->BeginHandOver());
+            break;
+        }
+        auto authority_frames = std::make_shared<std::atomic<int>>(0);
+        wire.SetPolicy([authority_frames](std::size_t, std::size_t, std::span<const std::uint8_t> bytes) {
+            if (IsKind(bytes, "EDMT\x01") && bytes.size() > 5 && bytes[5] == 6) {
+                ++*authority_frames;
+            }
+            return Verdict{};
+        });
+        REQUIRE(WaitFor([&] { return hub->VoterKeys() == 2; }, std::chrono::seconds(5)));
+        REQUIRE(hub->BeginHandOver());
+        // Failures here are reported with every trace and end the case normally (the room is torn down below).
+        const auto views = [&] {
+            std::string text = "hub stage " + std::to_string(static_cast<int>(hub->HandOver()));
+            for (std::size_t i = 0; i < 2; ++i) {
+                const auto v = engines[i]->HandOver();
+                text += "\nguest " + std::to_string(i) + " cohort=" + std::to_string(v.cohort) +
+                        " voted=" + std::to_string(v.voted) + " snapshot=" + std::to_string(v.snapshot) +
+                        " removal_voted=" + std::to_string(v.removal_voted) +
+                        " committed=" + std::to_string(v.removal_committed) + " asked=" + std::to_string(v.asked) +
+                        " leased=" + std::to_string(v.leased) + " followed=" + std::to_string(v.followed) +
+                        " ended=" + std::to_string(v.ended);
+            }
+            return text + "\n-- hub\n" + hub_log->Dump() + "-- guest 0\n" + logs[0].Dump() + "-- guest 1\n" +
+                   logs[1].Dump();
+        };
+        const bool attached =
+            WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(15)) &&
+            WaitFor(
+                [&] {
+                    const auto a = engines[0]->HandOver();
+                    const auto b = engines[1]->HandOver();
+                    return (a.leased && b.followed) || (b.leased && a.followed);
+                },
+                std::chrono::seconds(3));
+        if (!attached) {
+            FAIL_CHECK(views());
+            break;
+        }
+        const auto a = engines[0]->HandOver();
+        const auto b = engines[1]->HandOver();
+        CHECK(a.asked != b.asked); // one asker: the follower had voted before its own turn came
+        CHECK_FALSE(a.ended);
+        CHECK_FALSE(b.ended);
+        // Request, ballot and certificate, each on the proved direct route.
+        CHECK(authority_frames->load() >= 3);
+        const std::size_t successor = a.leased ? 0 : 1;
+        CHECK(logs[successor].Traced("asked for the next term sequence=1").has_value());
+        CHECK_FALSE(logs[successor].Traced("asked for the next term sequence=2").has_value());
+        CHECK(logs[1 - successor].Traced("follows the successor").has_value());
         break;
     }
     }

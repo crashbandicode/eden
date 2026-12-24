@@ -80,6 +80,10 @@ public:
         bool snapshot = false; ///< The live snapshot (EDMI 3) is held.
         bool removal_voted = false;     ///< This member's transition ballot (EDAE 5) is queued.
         bool removal_committed = false; ///< Both certificate halves verified: the cohort is the guests alone.
+        bool asked = false;    ///< This member asked for the next term's lease (its turn, with every route).
+        bool leased = false;   ///< This member holds the next term's lease and sent its certificate.
+        bool followed = false; ///< This member verified a successor's certificate and follows it on their pair.
+        bool ended = false;    ///< No successor within 20 s of the removal: the room ends.
     };
     virtual HandOverView HandOver() const {
         return {};

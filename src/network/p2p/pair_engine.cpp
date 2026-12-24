@@ -61,6 +61,12 @@ constexpr std::uint8_t VoterRosterKind = 6; ///< The creator's live cohort, sent
 constexpr std::uint8_t AuthorityKind = 7;   ///< An EDAE message on the control.
 /// A guest signs the creator's removal once its lease vote is no longer held (5 s), within this long.
 constexpr std::uint64_t RemovalWaitMs = 8'000;
+/// The successor turn rule (both products): a guest with a proved route to every other staying guest asks at
+/// installed + place x 1 s, asks again with the next sequence after 2 s without a majority, and the room ends when
+/// nobody has a lease 20 s after the removal.
+constexpr std::uint64_t TurnMs = 1'000;
+constexpr std::uint64_t AskAgainMs = 2'000;
+constexpr std::uint64_t SuccessionMs = 20'000;
 #endif
 
 constexpr std::size_t PayloadMax = EDEN_ROOM_M2_PAIR_PAYLOAD_MAX;
@@ -97,6 +103,11 @@ public:
         }
         pairs.clear();
 #ifdef EDEN_P2P_ROOM_M3
+        eden_room_m3_lease_attempt_stop(asking);
+        eden_room_m3_lease_stop(successor_lease);
+        if (follow_control != nullptr) {
+            eden_room_m2_control_stop(follow_control);
+        }
         eden_room_m3_snapshot_stop(snapshot);
         eden_room_m3_roster_stop(next_cohort);
         eden_room_m3_roster_stop(cohort);
@@ -401,7 +412,8 @@ private:
     }
 
     void OnRemovalProposal(std::span<const std::uint8_t> body) {
-        if (cohort == nullptr || next_cohort != nullptr || body.size() < 9) {
+        // Only from a creator that was leased: this member pinned its cohort and holds its live snapshot.
+        if (cohort == nullptr || snapshot == nullptr || next_cohort != nullptr || body.size() < 9) {
             Trace("removal proposal ignored");
             return;
         }
@@ -428,10 +440,13 @@ private:
                 return;
             }
             self_listed = self_listed || id == self_id;
+            next_members.push_back(id);
         }
+        std::sort(next_members.begin(), next_members.end());
         if (!self_listed || eden_room_m3_roster_open(grant.room, prior + 1, next.data(), next.size(), &next_cohort) !=
                                 EDEN_DHT_OK) {
             next_cohort = nullptr;
+            next_members.clear();
             Trace("removal proposal refused");
             return;
         }
@@ -486,8 +501,245 @@ private:
                                            removal_old.size(), reinterpret_cast<Ballots>(removal_new.data()),
                                            removal_new.size()) == EDEN_DHT_OK) {
             view.removal_committed = true;
+            StartSuccession(SteadyMs());
         } else {
             Trace("removal certificate refused");
+        }
+    }
+
+    // --- succession: the next term among the guests that stay ----------------------------------------------------
+    //
+    // The turn rule both products share: place = this member's index in the new cohort's ascending order; with a
+    // proved direct route to every other staying guest it asks (EDAE 1 on EDMT 6, each pair's proved route or the
+    // hub relay) at installed + place x 1 s; a voter answers the first valid request (EDAE 2) and the adapter then
+    // holds it; without a majority after 2 s the asker asks again with the next sequence of the same term; the
+    // certificate (EDAE 3) goes to every staying guest in the pass that closes the vote, and each follower follows on
+    // its pair within its 5 s hold. A lone survivor's lease needs only its own vote and passes no routes.
+
+    void StartSuccession(std::uint64_t now) {
+        installed_ms = now;
+        next_term = grant.coordinator_generation + 1;
+        place = static_cast<std::size_t>(std::find(next_members.begin(), next_members.end(), self_id) -
+                                         next_members.begin());
+        staying.clear();
+        for (const auto& id : next_members) {
+            if (id != self_id) {
+                staying.push_back(id);
+            }
+        }
+        if (early_request) {
+            const auto early = *early_request;
+            early_request.reset();
+            VoteNext(early.first, early.second);
+        }
+    }
+
+    std::size_t SuccessionQuorum() const {
+        return (staying.size() + 1) / 2 + 1;
+    }
+
+    bool RoutesToAllStaying() const {
+        return std::all_of(staying.begin(), staying.end(), [this](const MemberId& id) {
+            const auto it = pairs.find(id);
+            return it != pairs.end() && it->second.route && !it->second.ended;
+        });
+    }
+
+    void Succession(std::uint64_t now) {
+        if (!view.removal_committed || view.leased || view.followed || view.ended) {
+            return;
+        }
+        if (now >= installed_ms + SuccessionMs) {
+            view.ended = true;
+            eden_room_m3_lease_attempt_stop(asking);
+            asking = nullptr;
+            Trace("no successor: the room ends");
+            return;
+        }
+        if (asking != nullptr) {
+            if (ask_ballots.size() >= SuccessionQuorum()) {
+                CloseAsk(now);
+            } else if (now >= ask_started + AskAgainMs) {
+                eden_room_m3_lease_attempt_stop(asking);
+                asking = nullptr;
+                Ask(now);
+            }
+            return;
+        }
+        // A member that voted for another asker stays quiet; the adapter would refuse it anyway.
+        if (voted_for || now < installed_ms + place * TurnMs || !RoutesToAllStaying()) {
+            return;
+        }
+        Ask(now);
+    }
+
+    void Ask(std::uint64_t now) {
+        const auto sequence = ask_sequence + 1;
+        std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN> own{};
+        if (eden_room_m3_lease_begin(voter, next_cohort, next_term, sequence, now, &RoomAbi::OsEntropy, nullptr,
+                                     &asking, ask_request.data()) != EDEN_DHT_OK ||
+            asking == nullptr) {
+            asking = nullptr; // still held by an earlier vote: eligible again on a later pass
+            return;
+        }
+        if (eden_room_m3_lease_reference(ask_request.data(), ask_digest.data()) != EDEN_DHT_OK ||
+            eden_room_m3_lease_vote(voter, next_cohort, now, ask_request.data(), own.data()) != EDEN_DHT_OK) {
+            eden_room_m3_lease_attempt_stop(asking);
+            asking = nullptr;
+            return;
+        }
+        ask_sequence = sequence;
+        ask_started = now;
+        ask_ballots.clear();
+        ask_ballots[self_id] = own;
+        view.asked = true;
+        for (const auto& id : staying) {
+            SendPairAuthority(id, EDEN_ROOM_M3_REQUEST, ask_request);
+        }
+        Trace("asked for the next term sequence=" + std::to_string(sequence));
+        if (ask_ballots.size() >= SuccessionQuorum()) {
+            CloseAsk(now); // a lone survivor
+        }
+    }
+
+    void CloseAsk(std::uint64_t now) {
+        std::vector<std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN>> ballots;
+        for (const auto& [id, ballot] : ask_ballots) {
+            ballots.push_back(ballot);
+        }
+        if (eden_room_m3_lease_finish(&asking, next_cohort, now, reinterpret_cast<Ballots>(ballots.data()),
+                                      ballots.size(), &successor_lease) != EDEN_DHT_OK ||
+            successor_lease == nullptr) {
+            asking = nullptr; // consumed; asked again with the next sequence after the re-ask delay
+            successor_lease = nullptr;
+            ask_started = now;
+            Trace("next term lease refused");
+            return;
+        }
+        // EDAE 3: the request digest, the count, then a majority of ballots in member order.
+        const std::size_t count = std::min<std::size_t>(SuccessionQuorum(), 5);
+        std::vector<std::uint8_t> certificate(ask_digest.begin(), ask_digest.end());
+        certificate.push_back(static_cast<std::uint8_t>(count));
+        for (std::size_t i = 0; i < count; ++i) {
+            certificate.insert(certificate.end(), ballots[i].begin(), ballots[i].end());
+        }
+        for (const auto& id : staying) {
+            SendPairAuthority(id, EDEN_ROOM_M3_LEASE_CERTIFICATE, certificate);
+        }
+        view.leased = true;
+        Trace("holds the next term");
+        // The old creator learns the next term's request digest on the old control (EDAE 7, no authority there).
+        Queue(EDEN_ROOM_M3_SUCCESSOR_ATTACHED, ask_digest);
+    }
+
+    /// One EDAE message to a staying guest on their pair: the proved direct route, or the hub relay.
+    bool SendPairAuthority(const MemberId& to, std::uint8_t kind, std::span<const std::uint8_t> body) {
+        const auto it = pairs.find(to);
+        if (it == pairs.end()) {
+            return false;
+        }
+        std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX];
+        std::array<std::uint8_t, FrameMax> frame{};
+        std::size_t length = 0;
+        eden_room_m2_result result{};
+        const bool sealed =
+            eden_room_m3_authority_encode(kind, body.data(), body.size(), message, &length) == EDEN_DHT_OK &&
+            // The adapter takes a capacity of at most the overhead plus 512: give it exactly this message's.
+            eden_room_m3_pair_seal(it->second.handle, message, length, frame.data(),
+                                   length + EDEN_ROOM_M2_PAIR_OVERHEAD, &result) == EDEN_DHT_OK;
+        crypto_wipe(message, sizeof(message));
+        if (!sealed) {
+            Trace("pair authority not sealed");
+            return false;
+        }
+        if (result.kind == 1) {
+            Datagram(FromAbi(result.endpoint), frame.data(), result.bytes, &it->second);
+            return true;
+        }
+        if (!Relay(to, frame.data(), result.bytes)) {
+            Trace("pair authority not queued");
+            return false;
+        }
+        return true;
+    }
+
+    /// An EDAE message from a staying guest on our pair (EDMT 6, authenticated by the pair).
+    /// A staying guest asks for the next term: vote if the adapter lets us, and answer on the same pair.
+    void VoteNext(const MemberId& from, std::span<const std::uint8_t> request) {
+        std::array<std::uint8_t, 32 + EDEN_ROOM_M3_BALLOT_LEN> reply{};
+        if (request.size() != EDEN_ROOM_M3_LEASE_REQUEST_LEN ||
+            eden_room_m3_lease_reference(request.data(), reply.data()) != EDEN_DHT_OK ||
+            eden_room_m3_lease_vote(voter, next_cohort, SteadyMs(), request.data(), reply.data() + 32) !=
+                EDEN_DHT_OK) {
+            Trace("next term vote refused");
+            return;
+        }
+        auto& voted = voted_for.emplace();
+        voted.first = from;
+        std::copy(request.begin(), request.end(), voted.second.begin());
+        SendPairAuthority(from, EDEN_ROOM_M3_LEASE_VOTE, reply);
+    }
+
+    void OnPairAuthority(const MemberId& from, Pair& pair, std::span<const std::uint8_t> message) {
+        if (message.size() < EDEN_ROOM_M3_AUTHORITY_HEADER) {
+            return;
+        }
+        const auto kind = eden_room_m3_authority_kind(message.data(), message.size());
+        const auto body = message.subspan(EDEN_ROOM_M3_AUTHORITY_HEADER);
+        if (!view.removal_committed) {
+            // An asker whose removal committed first: keep its latest request until ours commits.
+            if (kind == EDEN_ROOM_M3_REQUEST && next_cohort != nullptr &&
+                body.size() == EDEN_ROOM_M3_LEASE_REQUEST_LEN &&
+                std::find(next_members.begin(), next_members.end(), from) != next_members.end()) {
+                auto& early = early_request.emplace();
+                early.first = from;
+                std::copy(body.begin(), body.end(), early.second.begin());
+            } else {
+                Trace("pair authority ignored");
+            }
+            return;
+        }
+        if (std::find(staying.begin(), staying.end(), from) == staying.end()) {
+            Trace("pair authority ignored");
+            return;
+        }
+        const auto now = SteadyMs();
+        switch (kind) {
+        case EDEN_ROOM_M3_REQUEST:
+            VoteNext(from, body);
+            break;
+        case EDEN_ROOM_M3_LEASE_VOTE: // a ballot for our open request, signed by the guest that sent it
+            if (asking != nullptr && body.size() == 32 + EDEN_ROOM_M3_BALLOT_LEN &&
+                std::equal(ask_digest.begin(), ask_digest.end(), body.begin()) &&
+                std::equal(from.begin(), from.end(), body.begin() + 32) && !ask_ballots.contains(from)) {
+                std::copy(body.begin() + 32, body.end(), ask_ballots[from].begin());
+            }
+            break;
+        case EDEN_ROOM_M3_LEASE_CERTIFICATE: { // the successor we voted for has its majority: follow it here
+            std::array<std::uint8_t, 32> digest{};
+            const std::size_t count = body.size() > 32 ? body[32] : 0;
+            if (!voted_for || voted_for->first != from || count == 0 || count > 5 ||
+                body.size() != 33 + EDEN_ROOM_M3_BALLOT_LEN * count ||
+                eden_room_m3_lease_reference(voted_for->second.data(), digest.data()) != EDEN_DHT_OK ||
+                !std::equal(digest.begin(), digest.end(), body.begin()) || follow_control != nullptr) {
+                Trace("next term certificate ignored");
+                return;
+            }
+            if (eden_room_m3_follow(snapshot, voter, next_cohort, pair.handle, now, voted_for->second.data(),
+                                    reinterpret_cast<Ballots>(body.data() + 33), count,
+                                    &follow_control) != EDEN_DHT_OK ||
+                follow_control == nullptr) {
+                follow_control = nullptr;
+                Trace("next term certificate refused");
+                return;
+            }
+            view.followed = true;
+            Trace("follows the successor");
+            break;
+        }
+        default:
+            Trace("pair authority ignored kind=" + std::to_string(kind));
+            break;
         }
     }
 #endif
@@ -747,6 +999,11 @@ private:
                 pair.stall_seen = false;
             }
             break;
+#ifdef EDEN_P2P_ROOM_M3
+        case 6: // authority data between the guests that stay after a hand-over
+            OnPairAuthority(from, pair, std::span<const std::uint8_t>{plain.data(), result.bytes});
+            break;
+#endif
         default:
             break;
         }
@@ -843,6 +1100,7 @@ private:
         OfferVoterKey();
 #ifdef EDEN_P2P_ROOM_M3
         TrySignRemoval(now);
+        Succession(now);
 #endif
         Flush();
         for (auto& [id, pair] : pairs) {
@@ -909,6 +1167,24 @@ private:
     std::array<std::uint8_t, 32> removal_digest{};
     std::vector<std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN>> removal_old;
     std::vector<std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN>> removal_new;
+    std::vector<MemberId> next_members; ///< The proposed cohort, ascending.
+    // Succession, once the removal is committed.
+    std::uint64_t installed_ms = 0;
+    std::size_t place = 0;
+    std::vector<MemberId> staying; ///< The other members of the new cohort.
+    std::uint64_t next_term = 0;
+    std::uint64_t ask_sequence = 0;
+    eden_room_m3_lease_attempt* asking = nullptr;
+    std::array<std::uint8_t, EDEN_ROOM_M3_LEASE_REQUEST_LEN> ask_request{};
+    std::array<std::uint8_t, 32> ask_digest{};
+    std::uint64_t ask_started = 0;
+    std::map<MemberId, std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN>> ask_ballots;
+    eden_room_m3_lease* successor_lease = nullptr; ///< Kept for the successor's room.
+    /// The successor request this member voted for, and its sender.
+    std::optional<std::pair<MemberId, std::array<std::uint8_t, EDEN_ROOM_M3_LEASE_REQUEST_LEN>>> voted_for;
+    eden_room_m2_control* follow_control = nullptr; ///< The follower control on the pair with the successor.
+    /// A request that arrived before this member's own removal commit (voted on at the commit).
+    std::optional<std::pair<MemberId, std::array<std::uint8_t, EDEN_ROOM_M3_LEASE_REQUEST_LEN>>> early_request;
 #endif
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.
     bool voter_key_sent = false;

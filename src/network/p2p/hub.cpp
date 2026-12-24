@@ -125,6 +125,7 @@ void CodeRoomHub::OnIdle(void*) noexcept {}
 #include <cstring>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -457,6 +458,11 @@ struct CodeRoomHub::Impl {
     std::array<std::uint8_t, 16> creator_id{};
     std::uint64_t rosters_sent = 0;
     std::uint64_t pairs_introduced = 0;
+    /// Guest pairs whose introduction reached both guests, by (lower, higher) member; gone with either member.
+    std::set<std::pair<std::array<std::uint8_t, 16>, std::array<std::uint8_t, 16>>> introduced;
+    bool Introduced(const std::array<std::uint8_t, 16>& a, const std::array<std::uint8_t, 16>& b) const {
+        return introduced.contains(a < b ? std::pair{a, b} : std::pair{b, a});
+    }
     /// Set at the start of a hand-over: no new seat is verified or committed from then on.
     bool frozen = false;
 
@@ -608,6 +614,7 @@ struct CodeRoomHub::Impl {
             crypto_wipe(frame, sizeof(frame));
             if (both) {
                 ++pairs_introduced;
+                introduced.emplace(a, b);
             } else {
                 Trace("introduction not sent");
             }
@@ -632,6 +639,8 @@ struct CodeRoomHub::Impl {
     static constexpr std::uint64_t LeaseWaitMs = 3'500;
     /// Waiting for a removal step; a vote is held for 5 s, so the removal can be signed only after that.
     static constexpr std::uint64_t RemovalWaitMs = 8'000;
+    /// The whole hand-over, from the freeze to a staying guest's report of the successor (both products).
+    static constexpr std::uint64_t HandOverWindowMs = 20'000;
 
     struct HandOver {
         eden_room_m3_voter* voter = nullptr;   ///< The creator's own, opened at the hand-over only.
@@ -648,7 +657,9 @@ struct CodeRoomHub::Impl {
         std::map<MemberId, Ballot> lease_ballots;      ///< By member, the creator's own included.
         std::map<MemberId, Ballot> transition_ballots; ///< By member, the creator's own included.
         std::vector<eden_room_m3_voter_info> guests;   ///< The next cohort, by member.
+        std::array<std::uint8_t, 32> successor_digest{}; ///< The next term's request, as a staying guest reported it.
         std::uint64_t deadline = 0;
+        std::uint64_t started = 0; ///< The freeze; the whole hand-over has 20 s from here.
     } hand_over;
 
     static bool Before(const eden_room_m3_voter_info& a, const eden_room_m3_voter_info& b) {
@@ -669,6 +680,8 @@ struct CodeRoomHub::Impl {
             return "removing";
         case HubHandOver::Removed:
             return "removed";
+        case HubHandOver::Attached:
+            return "attached";
         case HubHandOver::Failed:
             return "failed";
         }
@@ -729,6 +742,11 @@ struct CodeRoomHub::Impl {
         case HubHandOver::Removing:
             FinishRemoval(hub, now);
             break;
+        case HubHandOver::Removed:
+            if (now >= hand_over.started + HandOverWindowMs) {
+                Stage(hub, HubHandOver::Failed, "no successor attached");
+            }
+            break;
         default:
             break;
         }
@@ -755,9 +773,16 @@ struct CodeRoomHub::Impl {
                 Stage(hub, HubHandOver::Refused, "seats disagree on the room");
                 return;
             }
+            for (const auto& [other_seat, other] : controls) {
+                if (other_seat != seat && !Introduced(IdOf(member.info), IdOf(other.info))) {
+                    Stage(hub, HubHandOver::Refused, "two guests were never introduced");
+                    return;
+                }
+            }
         }
         frozen = true;
         auto& h = hand_over;
+        h.started = now;
         std::copy(std::begin(first.room), std::end(first.room), h.room.begin());
         h.term = first.coordinator_generation;
         h.generation = generation;
@@ -971,6 +996,14 @@ struct CodeRoomHub::Impl {
             taken = take(hand_over.request_digest, hand_over.lease_ballots);
         } else if (kind == EDEN_ROOM_M3_TRANSITION_VOTE && stage == HubHandOver::Removing) {
             taken = take(hand_over.transition_digest, hand_over.transition_ballots);
+        } else if (kind == EDEN_ROOM_M3_SUCCESSOR_ATTACHED && stage == HubHandOver::Removed && body.size() == 32 &&
+                   std::any_of(hand_over.guests.begin(), hand_over.guests.end(), [&](const auto& guest) {
+                       return std::equal(id.begin(), id.end(), std::begin(guest.member));
+                   })) {
+            // Only a member that stays reports it: the next term's request digest, which grants nothing here.
+            std::copy(body.begin(), body.end(), hand_over.successor_digest.begin());
+            taken = true;
+            Stage(hub, HubHandOver::Attached);
         }
         if (!taken) {
             Trace("authority message ignored kind=" + std::to_string(kind));
@@ -1250,6 +1283,9 @@ void CodeRoomHub::Release(std::uint64_t seat) {
             voter_keys.fetch_sub(1);
         }
 #endif
+        const auto departed = Impl::IdOf(it->second.info);
+        std::erase_if(impl->introduced,
+                      [&](const auto& pair) { return pair.first == departed || pair.second == departed; });
         eden_room_m2_control_stop(it->second.control);
         impl->controls.erase(it);
     }

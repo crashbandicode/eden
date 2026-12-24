@@ -75,7 +75,8 @@ enum class HubHandOver : std::uint8_t {
     Retired,  ///< Leased, the live snapshot is queued on every member's control, and this term is retired.
     Removing, ///< The creator signed its removal; the guests' transition votes are awaited.
     Removed,  ///< Both halves of the removal certificate are queued for every guest.
-    Failed,   ///< Stopped after the freeze (the room stays fenced: no admission).
+    Attached, ///< A staying guest reported the successor's lease (EDAE 7): the old connections may go.
+    Failed,   ///< Stopped after the freeze, or no successor within 20 s (fenced: no admission).
 };
 
 class CodeRoomHub final : public Network::CodeRoomGate, public std::enable_shared_from_this<CodeRoomHub> {

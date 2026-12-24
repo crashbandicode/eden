@@ -257,6 +257,13 @@ struct CodeRoomHub::Impl {
             completed = nullptr;
         }
         if (handle != nullptr) {
+            // Counts only: what the adapter refused at ingress over the room's life.
+            eden_room_m1_drops drops{};
+            if (eden_room_m1_ingress_drops(handle, &drops) == EDEN_DHT_OK) {
+                Trace("ingress drops control_full=" + std::to_string(drops.control_full) +
+                      " dht_full=" + std::to_string(drops.dht_full) + " malformed=" + std::to_string(drops.malformed) +
+                      " allocation=" + std::to_string(drops.allocation));
+            }
             routing.Export(UtcSeconds());
             eden_room_v3_stop(&handle);
         }

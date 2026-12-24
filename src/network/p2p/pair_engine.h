@@ -86,7 +86,7 @@ public:
         bool leased = false;   ///< This member holds the next term's lease and sent its certificate.
         bool followed = false; ///< This member verified a successor's certificate and follows it on their pair.
         bool ended = false;    ///< No successor within 20 s of the removal: the room ends.
-        bool restored = false; ///< Successor: its own room is restored and the old creator told (EDAE 7).
+        bool restored = false; ///< Successor: its adapter is restored. Transport installation follows.
         bool reported = false; ///< Follower: greeted by the successor; its key and EDAE 7 are queued.
     };
     virtual HandOverView HandOver() const {
@@ -96,8 +96,7 @@ public:
     // The swap after a hand-over (M3). Call these off the member's network thread.
 
     /// Successor (HandOver().leased): restores the room from the live snapshot on this member's socket, still held
-    /// by its member, and then tells the old creator (EDAE 7 on the old control, queued on the member). The caller
-    /// detaches the socket from the member and creates the room on it with the returned hub. Null on failure.
+    /// by its member. No progress report until the transport has been installed. Null on failure.
     virtual std::shared_ptr<CodeRoomHub> OpenSuccessor(const SessionOptions& options,
                                                        std::shared_ptr<StepTimeline> timeline,
                                                        AdoptedSocket::Native socket, Failure& failure) {
@@ -106,6 +105,10 @@ public:
         (void)socket;
         failure = Failure::BackendUnavailable;
         return nullptr;
+    }
+    /// Called once inside Room::Create after ENet installation, before the old connection drains.
+    virtual bool ReportInstalled() {
+        return false;
     }
     /// Follower (HandOver().followed): the successor's proved tuple, where this member returns from its own.
     virtual std::optional<Endpoint> SuccessorRoute() const {

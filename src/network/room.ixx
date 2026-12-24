@@ -7,6 +7,7 @@
 module;
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -153,13 +154,18 @@ public:
      * Direct rooms: with a valid adopted_socket (the P2P adapter's bound UDP socket) the room's ENet host
      * adopts that socket instead of binding server/server_port; server_port, when nonzero, must be its bound port.
      * ENet then owns the socket and Destroy closes it. When Create fails, the socket is closed once on return.
+     * For a successor, loan names the previous member's socket instead. After server setup and before
+     * the new reader runs, take_installed reports progress, drains the old member and transfers that
+     * same socket. Returning an empty owner aborts setup without closing the borrowed socket.
      */
     bool Create(const std::string& name, const std::string& description = "",
                 const std::string& server = "", u16 server_port = DefaultRoomPort,
                 const std::string& password = "",
                 const u32 max_connections = MaxConcurrentConnections,
                 const std::string& host_username = "", const GameInfo = {},
-                const BanList& ban_list = {}, AdoptedSocket adopted_socket = {});
+                const BanList& ban_list = {}, AdoptedSocket adopted_socket = {},
+                AdoptedSocket::Native loan = AdoptedSocket::Invalid,
+                std::function<AdoptedSocket()> take_installed = {});
 
     /**
      * Direct (P2P) rooms: admit only these transport tuples ("a.b.c.d", port; port 0 = any port of that

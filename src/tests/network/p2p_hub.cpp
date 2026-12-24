@@ -619,17 +619,44 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         CHECK(next->Returning() == 0);
         Failure again = Failure::None;
         CHECK(engines[0]->OpenSuccessor(Offline(dht), timelines[0], guests[0]->NativeSocket(), again) == nullptr);
-        REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(3)));
-        // The socket moves to the successor's room, which its member joins as the creator at its kept address.
-        auto socket = guests[0]->DetachSocket();
-        REQUIRE(socket.Valid());
-        REQUIRE(WaitFor([&] { return creator.GetMemberCount() == 1; }, std::chrono::seconds(3)));
+        const auto loan = guests[0]->NativeSocket();
         Network::Room successor_room;
-        REQUIRE(successor_room.SetCodeRoomGate(next));
-        REQUIRE(successor_room.SetAllowedPeers({{"127.0.0.1", 0}}));
-        successor_room.SetRawIntercept(next->MakeIntercept());
+        auto prepare = [&] {
+            return successor_room.SetCodeRoomGate(next) &&
+                   successor_room.SetAllowedPeers({{"127.0.0.1", 0}}) &&
+                   successor_room.SetRawIntercept(next->MakeIntercept());
+        };
+        bool reached = false;
+        auto transfer = [&]() -> Network::AdoptedSocket {
+            reached = true;
+            if (!engines[0]->ReportInstalled()) {
+                return {};
+            }
+            return guests[0]->DetachSocket();
+        };
+        // Reject a mismatched bound port before reporting or consuming the loan.
+        REQUIRE(prepare());
+        const auto wrong_port = static_cast<std::uint16_t>(ports[0] == 1 ? 2 : 1);
+        CHECK_FALSE(successor_room.Create("Room by code", "", "", wrong_port, next->CreatorPassword(),
+                                          next->Capacity(), "Guest", {}, {}, {}, loan, transfer));
+        CHECK_FALSE(reached);
+        CHECK(guests[0]->NativeSocket() == loan);
+        CHECK(Admitted(*guests[0]));
+        CHECK(hub->HandOver() == HubHandOver::Removed);
+        // Roll back a declined transfer after thread creation without closing the old socket.
+        REQUIRE(prepare());
+        CHECK_FALSE(successor_room.Create("Room by code", "", "", ports[0], next->CreatorPassword(),
+                                          next->Capacity(), "Guest", {}, {}, {}, loan,
+                                          [] { return Network::AdoptedSocket{}; }));
+        CHECK(guests[0]->NativeSocket() == loan);
+        CHECK(hub->HandOver() == HubHandOver::Removed);
+        REQUIRE(prepare());
         REQUIRE(successor_room.Create("Room by code", "", "", ports[0], next->CreatorPassword(), next->Capacity(),
-                                      "Guest", {}, {}, std::move(socket)));
+                                      "Guest", {}, {}, {}, loan, transfer));
+        CHECK(reached);
+        CHECK_FALSE(engines[0]->ReportInstalled());
+        REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(3)));
+        REQUIRE(WaitFor([&] { return creator.GetMemberCount() == 1; }, std::chrono::seconds(3)));
         Network::RoomMember successor;
         successor.Join("Guest", "127.0.0.1", ports[0], 0, kept, next->CreatorPassword(), "", {},
                        [next](std::uint16_t port) { return next->BindCreator(port); });

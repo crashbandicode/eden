@@ -171,10 +171,22 @@ public:
             return nullptr;
         }
         view.restored = true;
-        // The old creator learns the next term's request digest on the old control (EDAE 7, no authority there).
-        Queue(EDEN_ROOM_M3_SUCCESSOR_ATTACHED, ask_digest);
         Trace("successor room restored");
         return hub;
+    }
+
+    bool ReportInstalled() override {
+        std::lock_guard lock{mutex};
+        if (!view.restored || install_reported || !outbox.empty() || voter_key) {
+            return false;
+        }
+        install_reported = true;
+        // Do not leave a delayed success in the retry queue if the old connection cannot take it.
+        if (!Queue(EDEN_ROOM_M3_SUCCESSOR_ATTACHED, ask_digest) || !outbox.empty()) {
+            outbox.clear();
+            return false;
+        }
+        return true;
     }
 
     std::optional<Endpoint> SuccessorRoute() const override {
@@ -1313,6 +1325,7 @@ private:
     // The swap: a follower's way back to the successor.
     std::optional<Endpoint> successor_route;   ///< The successor's proved tuple.
     std::array<std::uint8_t, 32> followed_digest{}; ///< Of the request this member followed.
+    bool install_reported = false;
     bool returning = false;                    ///< On the follower control, back at the successor.
     bool report_queued = false;                ///< Its key and EDAE 7 are sealed for the successor.
 #endif

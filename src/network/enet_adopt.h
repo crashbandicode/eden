@@ -57,22 +57,21 @@ inline bool BoundUdp4(ENetSocket s, ENetAddress& out) {
 
 } // namespace EnetAdoptDetail
 
-/// Creates an ENet host on the socket `owner` holds, a bound IPv4 UDP socket. On success ENet owns it (`owner` is
-/// released; enet_host_destroy closes it once) and host->address is its bound endpoint. On failure returns nullptr
-/// and `owner` still holds the socket and closes it. `expected_port`, when nonzero, must be the bound port.
-inline ENetHost* AdoptEnetHost(AdoptedSocket& owner, std::uint16_t expected_port, std::size_t peer_count,
+/// Prepare without taking ownership. Until the previous owner releases the socket, do not
+/// service this host and clear its socket before destroying it on any failure.
+inline ENetHost* PrepareEnetHost(AdoptedSocket::Native socket_value, std::uint16_t expected_port, std::size_t peer_count,
                                std::size_t channel_limit, enet_uint32 incoming_bandwidth,
                                enet_uint32 outgoing_bandwidth) {
-    if (!owner.Valid()) {
+    if (socket_value == AdoptedSocket::Invalid) {
         return nullptr;
     }
 #ifndef _WIN32
-    if (owner.Get() > static_cast<AdoptedSocket::Native>(INT_MAX)) {
+    if (socket_value > static_cast<AdoptedSocket::Native>(INT_MAX)) {
         return nullptr; // not a file descriptor
     }
 #endif
     // ENetSocket is SOCKET (UINT_PTR) on Windows and int elsewhere: the ABI's uintptr_t holds either exactly.
-    const auto native = static_cast<ENetSocket>(owner.Get());
+    const auto native = static_cast<ENetSocket>(socket_value);
     ENetAddress bound{};
     if (!EnetAdoptDetail::BoundUdp4(native, bound) || (expected_port != 0 && bound.port != expected_port)) {
         return nullptr;
@@ -88,11 +87,22 @@ inline ENetHost* AdoptEnetHost(AdoptedSocket& owner, std::uint16_t expected_port
     // ENet's own socket was created but never bound or used.
     enet_socket_destroy(host->socket);
     host->socket = native;
-    (void)owner.Release(); // from here on enet_host_destroy closes it
     enet_socket_set_option(host->socket, ENET_SOCKOPT_BROADCAST, 1);
     enet_socket_set_option(host->socket, ENET_SOCKOPT_RCVBUF, ENET_HOST_RECEIVE_BUFFER_SIZE);
     enet_socket_set_option(host->socket, ENET_SOCKOPT_SNDBUF, ENET_HOST_SEND_BUFFER_SIZE);
     host->address = bound;
+    return host;
+}
+
+/// Commit ownership immediately for ordinary adoption.
+inline ENetHost* AdoptEnetHost(AdoptedSocket& owner, std::uint16_t expected_port, std::size_t peer_count,
+                               std::size_t channel_limit, enet_uint32 incoming_bandwidth,
+                               enet_uint32 outgoing_bandwidth) {
+    auto* host = PrepareEnetHost(owner.Get(), expected_port, peer_count, channel_limit,
+                                 incoming_bandwidth, outgoing_bandwidth);
+    if (host) {
+        (void)owner.Release();
+    }
     return host;
 }
 

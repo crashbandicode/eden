@@ -11,6 +11,8 @@ module;
 #include <atomic>
 #include <cstring>
 #include <iomanip>
+#include <functional>
+#include <system_error>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -48,6 +50,7 @@ namespace Network {
 
 class Room::RoomImpl final : public CodeRoomLink {
 public:
+    std::mutex start_barrier;
     ENetHost* server = nullptr; ///< Network interface.
 
     std::atomic<State> state{State::Closed}; ///< Current state of the room.
@@ -359,6 +362,13 @@ public:
 // RoomImpl
 void Room::RoomImpl::StartLoop() {
     room_thread.emplace([&](std::stop_token stoken) {
+        {
+            // On succession the old member alone still services the socket until its final drain.
+            std::lock_guard ready(start_barrier);
+            if (state == State::Closed) {
+                return;
+            }
+        }
         while (state != State::Closed) {
             ENetEvent event;
             RawInterceptRegistry::Idle(server);
@@ -1584,10 +1594,18 @@ bool Room::Create(const std::string& name, const std::string& description,
                   const std::string& server_address, u16 server_port, const std::string& password,
                   const u32 max_connections, const std::string& host_username,
                   const GameInfo preferred_game,
-                  const Room::BanList& ban_list, AdoptedSocket adopted_socket) {
+                  const Room::BanList& ban_list, AdoptedSocket adopted_socket,
+                  AdoptedSocket::Native loan, std::function<AdoptedSocket()> take_installed) {
+    const bool staged = loan != AdoptedSocket::Invalid;
+    if (staged != static_cast<bool>(take_installed) ||
+        (staged && (adopted_socket.Valid() || !room_impl->code_gate || !room_impl->raw_intercept))) {
+        return false;
+    }
     // In order to send the room is full message to the connecting client, we need to leave one
     // slot open so enet won't reject the incoming connection without telling us
-    if (adopted_socket.Valid()) {
+    if (staged) {
+        room_impl->server = PrepareEnetHost(loan, server_port, max_connections + 1, NumChannels, 0, 0);
+    } else if (adopted_socket.Valid()) {
         // The P2P adapter's bound socket, adopted as it is (no close and rebind of the punched port). On
         // failure adopted_socket still owns it and closes it once when Create returns.
         room_impl->server =
@@ -1616,6 +1634,9 @@ bool Room::Create(const std::string& name, const std::string& description,
             RawInterceptRegistry::Install(room_impl->server, std::move(room_impl->raw_intercept));
         room_impl->raw_intercept = {};
         if (!installed) {
+            if (staged) {
+                room_impl->server->socket = ENET_SOCKET_NULL;
+            }
             enet_host_destroy(room_impl->server);
             room_impl->server = nullptr;
             room_impl->allowed_peers.clear();
@@ -1628,7 +1649,6 @@ bool Room::Create(const std::string& name, const std::string& description,
         room_impl->server->receiveLimit = CodeRoomReceiveBudget;
         room_impl->code_creator.reset();
     }
-    room_impl->state = State::Open;
 
     room_impl->room_information.name = name;
     room_impl->room_information.description = description;
@@ -1643,7 +1663,30 @@ bool Room::Create(const std::string& name, const std::string& description,
     if (room_impl->code_gate) {
         room_impl->code_gate->Linked(room_impl.get()); // before the service thread starts
     }
-    room_impl->StartLoop();
+    std::unique_lock barrier(room_impl->start_barrier);
+    try {
+        room_impl->StartLoop();
+    } catch (const std::system_error&) {
+        if (staged) {
+            room_impl->server->socket = ENET_SOCKET_NULL;
+        }
+        barrier.unlock();
+        Destroy();
+        return false;
+    }
+    if (staged) {
+        // All fallible server setup is complete. Report on the still-live old control,
+        // then detach it before releasing the new reader. Never close a borrowed socket.
+        auto transferred = take_installed();
+        if (transferred.Get() != loan) {
+            room_impl->server->socket = ENET_SOCKET_NULL;
+            barrier.unlock();
+            Destroy();
+            return false;
+        }
+        (void)transferred.Release();
+    }
+    room_impl->state = State::Open;
     return true;
 }
 

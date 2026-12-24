@@ -54,14 +54,19 @@ std::shared_ptr<CodeRoomHub> TakeOverRoom(Room& room, const std::shared_ptr<Memb
     if (!hub) {
         return nullptr;
     }
-    auto socket = member->DetachSocket(); // the report to the old creator leaves first
-    if (!socket.Valid() || !room.SetCodeRoomGate(hub) || !room.SetAllowedPeers({{"127.0.0.1", 0}})) {
+    const auto loan = member->NativeSocket();
+    if (loan == AdoptedSocket::Invalid || !room.SetAllowedPeers({{"127.0.0.1", 0}}) ||
+        !room.SetCodeRoomGate(hub) || !room.SetRawIntercept(hub->MakeIntercept())) {
         failure = Failure::SocketError;
         return nullptr;
     }
-    room.SetRawIntercept(hub->MakeIntercept());
     if (!room.Create("Room by code", "", "", hub->LocalPort(), hub->CreatorPassword(), hub->Capacity(), nickname, {},
-                     {}, std::move(socket))) {
+                     {}, {}, loan, [&] {
+                         if (!pairs->ReportInstalled()) {
+                             return AdoptedSocket{};
+                         }
+                         return member->DetachSocket();
+                     })) {
         failure = Failure::SocketError;
         return nullptr;
     }
@@ -145,7 +150,7 @@ inline constexpr auto HandOverWindow = std::chrono::seconds(20);
 enum class CreatorHandOver : std::uint8_t {
     NotStarted, ///< Nothing to hand over (no hand-over in this build, a creator alone, or a second time).
     NotReady,   ///< The precheck refused; nothing froze and the room carries on.
-    Done,       ///< The successor attached and the staying guests left for it.
+    Done,       ///< The successor reported installation. Follower joins are scored separately.
     Failed,     ///< Fenced since the freeze, without a successor in time: the room should close.
 };
 
@@ -176,23 +181,27 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
     status(HandOverText::Running);
     log("p2p handover state=running ms=" + ms());
     auto last = HubHandOver::Leasing;
-    bool drained = false;
+    bool reported = false;
     while (steady_clock::now() - begun < HandOverWindow) {
         const auto stage = hub->HandOver();
         if (stage == HubHandOver::Failed) {
             break;
         }
         last = stage;
-        // Done once the staying guests left this room for the successor (its own member is the last one here).
-        if (stage == HubHandOver::Attached && creator->GetMemberCount() <= 1) {
-            drained = true;
-            break;
+        // Progress is the taker's install report alone. Keep the old paths alive for the bounded drain.
+        if (stage == HubHandOver::Attached) {
+            if (!reported) {
+                reported = true;
+                status(HandOverText::Done);
+                log("p2p handover state=done ms=" + ms());
+            }
+            if (creator->GetMemberCount() <= 1) {
+                break;
+            }
         }
         std::this_thread::sleep_for(milliseconds(50));
     }
-    if (drained) {
-        status(HandOverText::Done);
-        log("p2p handover state=done ms=" + ms());
+    if (reported) {
         return CreatorHandOver::Done;
     }
     const char* at = last == HubHandOver::Leasing ? "lease" : last == HubHandOver::Removed ? "taker" : "change";

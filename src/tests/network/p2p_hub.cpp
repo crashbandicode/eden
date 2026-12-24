@@ -821,7 +821,7 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     if (which == Case::Replace) {
         wire.SetPolicy([captured](std::size_t from, std::size_t to, std::span<const std::uint8_t> bytes) {
             if (from == 0 && to == 1) {
-                if (IsKind(bytes, "EDMT\x01")) {
+                if (IsKind(bytes, "EDMT\x02")) {
                     captured->data.assign(bytes.begin(), bytes.end());
                 } else if (IsKind(bytes, "EDMP\x01")) {
                     captured->probe.assign(bytes.begin(), bytes.end());
@@ -944,7 +944,7 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     };
     const auto data_from = [](std::size_t from) {
         return [from](std::size_t sender, std::size_t, std::span<const std::uint8_t> bytes) {
-            return sender == from && IsKind(bytes, "EDMT\x01");
+            return sender == from && IsKind(bytes, "EDMT\x02");
         };
     };
 
@@ -1113,7 +1113,7 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         }
         auto authority_frames = std::make_shared<std::atomic<int>>(0);
         wire.SetPolicy([authority_frames](std::size_t, std::size_t, std::span<const std::uint8_t> bytes) {
-            if (IsKind(bytes, "EDMT\x01") && bytes.size() > 5 && bytes[5] == 6) {
+            if (IsKind(bytes, "EDMT\x02") && bytes.size() > 5 && bytes[5] == 6) {
                 ++*authority_frames;
             }
             return Verdict{};

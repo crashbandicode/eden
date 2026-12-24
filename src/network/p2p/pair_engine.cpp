@@ -1106,7 +1106,7 @@ private:
     void OnPairFrame(const MemberId& from, const Endpoint* direct, std::span<const std::uint8_t> frame,
                      std::vector<std::vector<std::uint8_t>>& deliveries) {
         const auto it = pairs.find(from);
-        if (it == pairs.end() || frame.size() > FrameMax || !StartsWith(frame, "EDMT\x01")) {
+        if (it == pairs.end() || frame.size() > FrameMax || !StartsWith(frame, "EDMT\x02")) { // pair frame v2 (M3b adapter 4ba9a9e)
             return;
         }
         auto& pair = it->second;
@@ -1226,7 +1226,7 @@ private:
                            (size > 0 && data[0] == 'd');
             } else if (size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x01")) {
                 self->OnProbe(from, data, deliveries);
-            } else if (StartsWith(bytes, "EDMT\x01")) {
+            } else if (StartsWith(bytes, "EDMT\x02")) {
                 for (auto& [id, pair] : self->pairs) {
                     if (pair.route && *pair.route == from) {
                         const MemberId other = id;

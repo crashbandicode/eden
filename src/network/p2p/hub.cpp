@@ -1041,6 +1041,14 @@ struct CodeRoomHub::Impl {
     }
 
     void StartHandOver(CodeRoomHub& hub, std::uint64_t now) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        // If creation failed to pin the chair, never turn the present guests
+        // into a fresh electorate. Keep the live room and decline before freeze.
+        if (!certifying) {
+            Stage(hub, HubHandOver::Refused, "creator certification unavailable");
+            return;
+        }
+#endif
         // Precheck, before anything freezes: every live seat is on the current roster with its map and has its
         // voting key. Routes between guests are proved guest to guest; the successor checks its own before it
         // asks for the next term.

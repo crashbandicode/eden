@@ -809,6 +809,7 @@ private:
         auto& voted = voted_for.emplace();
         voted.first = from;
         std::copy(request.begin(), request.end(), voted.second.begin());
+        view.voted_next = true;
         SendPairAuthority(from, EDEN_ROOM_M3_LEASE_VOTE, reply);
     }
 

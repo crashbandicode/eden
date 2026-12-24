@@ -687,6 +687,20 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
     room.Destroy();
 }
 
+TEST_CASE("Hub: a guest's failed succession names SSC's reason", "[network][p2p][hub]") {
+    CodeRoomPairs::HandOverView view;
+    CHECK(std::string{SuccessionFailureReason(view)} == "state");
+    view.snapshot = true;
+    CHECK(std::string{SuccessionFailureReason(view)} == "change");
+    view.removal_committed = true;
+    CHECK(std::string{SuccessionFailureReason(view)} == "route");
+    view.asked = true;
+    CHECK(std::string{SuccessionFailureReason(view)} == "votes");
+    view.asked = false;
+    view.voted_next = true; // held by its vote for another asker that never got a majority
+    CHECK(std::string{SuccessionFailureReason(view)} == "split");
+}
+
 // The direct path at run time: a creator and two guests, whose pair datagrams travel between two non-loopback test
 // endpoints on an in-memory wire (the hub introduces each guest by its end; all room traffic is real, on loopback).
 // Each case is a fresh room and a fresh pair.

@@ -141,6 +141,23 @@ inline const char* HandOverTextOf(HandOverText text) {
     return "";
 }
 
+/// Why a guest's hand-over ended without a successor, in SSC's words for its `p2p succession` line:
+/// state (the creator's live snapshot never arrived), change (the removal never committed), split (this member voted
+/// for another asker that got no majority; its vote holds it), votes (it asked itself and got no majority), route
+/// (nobody it could follow asked: no proved route to every staying guest).
+inline const char* SuccessionFailureReason(const CodeRoomPairs::HandOverView& view) {
+    if (!view.snapshot) {
+        return "state";
+    }
+    if (!view.removal_committed) {
+        return "change";
+    }
+    if (view.voted_next) {
+        return "split";
+    }
+    return view.asked ? "votes" : "route";
+}
+
 /// One log line (SSC's events.log wording; no identities) and one status text, on any thread.
 using HandOverLog = std::function<void(const std::string&)>;
 using HandOverStatus = std::function<void(HandOverText)>;
@@ -275,7 +292,7 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
             return;
         }
         if (view.ended) {
-            log("p2p succession state=failed reason=" + std::string{view.asked ? "votes" : "route"} + " ms=" +
+            log("p2p succession state=failed reason=" + std::string{SuccessionFailureReason(view)} + " ms=" +
                 (began ? ms() : std::string{"0"}));
             return;
         }

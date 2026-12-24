@@ -220,6 +220,17 @@ public:
     IPv4Address fake_ip; ///< The fake ip of this member.
 
     std::mutex network_mutex; ///< Mutex that controls access to the `client` variable.
+    /// Callers off the network thread that wait for network_mutex (see OutsideLock); the loop lets them in first.
+    std::atomic<int> outside_waiters{0};
+    struct OutsideLock {
+        explicit OutsideLock(RoomMemberImpl& impl_) : impl{impl_} {
+            impl.outside_waiters.fetch_add(1, std::memory_order_acq_rel);
+            lock = std::unique_lock{impl.network_mutex};
+            impl.outside_waiters.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        RoomMemberImpl& impl;
+        std::unique_lock<std::mutex> lock;
+    };
     /// Thread that receives and dispatches network packets
     std::optional<std::jthread> loop_thread;
     std::mutex send_list_mutex;  ///< Mutex that controls access to the `send_list` variable.
@@ -331,6 +342,11 @@ void RoomMember::RoomMemberImpl::StartLoop() {
     loop_thread.emplace([&](std::stop_token stoken) {
         // Receive packets while the connection is open
         while (IsConnected() && !handing_off.load()) {
+            // The loop re-locks at once after each pass and std::mutex is not fair: step aside for callers that
+            // wait for it (YieldReads and friends), or they can starve for seconds.
+            while (outside_waiters.load(std::memory_order_acquire) > 0) {
+                std::this_thread::yield();
+            }
             std::lock_guard lock(network_mutex);
             ENetEvent event;
             if (prover && state == State::Joining && std::chrono::steady_clock::now() >= join_deadline) {
@@ -1558,7 +1574,7 @@ AdoptedSocket::Native RoomMember::NativeSocket() const {
 std::shared_ptr<DatagramInbox> RoomMember::YieldReads() {
     auto& impl = *room_member_impl;
     std::lock_guard lifecycle_lock(impl.lifecycle);
-    std::lock_guard lock(impl.network_mutex);
+    RoomMemberImpl::OutsideLock lock(impl);
     if (!impl.IsConnected() || impl.client == nullptr || impl.server == nullptr || impl.inbox) {
         return nullptr;
     }
@@ -1572,7 +1588,7 @@ std::shared_ptr<DatagramInbox> RoomMember::YieldReads() {
 void RoomMember::ResumeReads() {
     auto& impl = *room_member_impl;
     std::lock_guard lifecycle_lock(impl.lifecycle);
-    std::lock_guard lock(impl.network_mutex);
+    RoomMemberImpl::OutsideLock lock(impl);
     if (!impl.inbox || impl.client == nullptr || impl.socket_borrowed) {
         return; // never yielded, or the socket is another host's now
     }
@@ -1587,7 +1603,7 @@ void RoomMember::ResumeReads() {
 AdoptedSocket RoomMember::ReleaseSocket() {
     auto& impl = *room_member_impl;
     std::lock_guard lifecycle_lock(impl.lifecycle);
-    std::lock_guard lock(impl.network_mutex);
+    RoomMemberImpl::OutsideLock lock(impl);
     if (impl.client == nullptr || impl.socket_borrowed || impl.client->socket == ENET_SOCKET_NULL) {
         return AdoptedSocket{AdoptedSocket::Invalid};
     }
@@ -1608,7 +1624,7 @@ std::shared_ptr<RoomMember> RoomMember::PrepareNext(bool share_socket) {
         if (!inbox) {
             return nullptr;
         }
-        std::lock_guard lock(impl.network_mutex);
+        RoomMemberImpl::OutsideLock lock(impl);
         n.borrow = static_cast<AdoptedSocket::Native>(impl.client->socket);
         n.borrow_divert = std::move(inbox);
         // The engine now belongs to the next room: the old room's late control and relay frames reach nobody.
@@ -1770,7 +1786,7 @@ void RoomMember::AbortNext() {
     ResumeReads();
     bool lost = false;
     {
-        std::lock_guard lock(impl.network_mutex);
+        RoomMemberImpl::OutsideLock lock(impl);
         lost = std::exchange(impl.old_gone, false);
     }
     if (lost && impl.IsConnected()) {

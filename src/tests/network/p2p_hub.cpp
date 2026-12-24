@@ -242,7 +242,7 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
     pairs->Bind(std::move(sink));
     member->SetNextCodeRoomHooks(
         [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
-        [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); });
+        [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); }, pairs.get());
     auto hook = pairs->MakeIntercept(room);
     wire.Install(end, hook);
     member->SetRawIntercept(std::move(hook));
@@ -1076,6 +1076,8 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             break;
         }
         CHECK(next_hub->Returning() == 1);
+        REQUIRE(WaitFor([&] { return next_hub->Seats().members == 1 && next_hub->Seats().attaching == 1; },
+                        std::chrono::seconds(2)));
         if (!WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(3))) {
             FAIL_CHECK("creator not told: " + views());
             break;

@@ -1091,6 +1091,13 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             break;
         }
         CHECK(guests[follower]->GetFakeIpAddress() == follower_kept);
+        CHECK(guests[follower]->OwnsCodeVisit(engines[follower].get()));
+        bool stale_ran = false;
+        CHECK_FALSE(guests[follower]->SwapCodeVisit(engines[successor].get(), [&] {
+            stale_ran = true;
+            return true;
+        }));
+        CHECK_FALSE(stale_ran);
         CHECK(next_hub->Returning() == 0);
         CHECK(engines[follower]->HandOver().reported);
         CHECK(logs[follower].Traced("reported the followed lease to the successor").has_value());

@@ -159,7 +159,7 @@ void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::share
     pairs->Bind(std::move(sink));
     member->SetNextCodeRoomHooks(
         [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
-        [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); });
+        [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); }, pairs.get());
     member->SetRawIntercept(pairs->MakeIntercept(room));
 }
 

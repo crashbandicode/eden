@@ -103,8 +103,12 @@ public:
     struct PendingHooks {
         CodeRoomMessageHandler handler;
         CodeRoomPairRouter router;
+        const void* visit = nullptr;
     } next_hooks;
     std::mutex code_room_hooks_mutex;
+    std::atomic<const void*> code_visit{nullptr};
+    // Swap re-enters Join, which may itself retire the previous visit. Never taken by the ENet thread.
+    std::recursive_mutex lifecycle;
     std::shared_ptr<const CodeRoomMessageHandler> code_room_handler;
     std::shared_ptr<const CodeRoomPairRouter> code_room_router;
     struct RawDatagram {
@@ -908,6 +912,8 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
                       u16 client_port, const IPv4Address& preferred_fake_ip,
                       const std::string& password, const std::string& token,
                       AdoptedSocket adopted_socket, std::function<bool(u16)> bind_creator) {
+    std::lock_guard lifecycle_lock(room_member_impl->lifecycle);
+    room_member_impl->code_visit = nullptr;
     // Take the next hook before Leave clears the previous join. A failed
     // bind must also release the pending context rather than leak it to a retry.
     auto next_intercept = std::move(room_member_impl->raw_intercept);
@@ -1035,6 +1041,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->held_challenge.reset();
         if (code_room) {
             std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+            room_member_impl->code_visit = hooks.visit;
             if (hooks.handler) {
                 room_member_impl->code_room_handler = std::make_shared<const CodeRoomMessageHandler>(std::move(hooks.handler));
             }
@@ -1095,8 +1102,17 @@ void RoomMember::SendProxyPacket(const ProxyPacket& proxy_packet) {
     room_member_impl->Send(std::move(packet));
 }
 
-void RoomMember::SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router) {
-    room_member_impl->next_hooks = {std::move(handler), std::move(router)};
+bool RoomMember::OwnsCodeVisit(const void* visit) const {
+    return visit && room_member_impl->code_visit.load() == visit;
+}
+
+bool RoomMember::SwapCodeVisit(const void* visit, const std::function<bool()>& swap) {
+    std::lock_guard lifecycle_lock(room_member_impl->lifecycle);
+    return OwnsCodeVisit(visit) && IsConnected() && swap();
+}
+
+void RoomMember::SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router, const void* visit) {
+    room_member_impl->next_hooks = {std::move(handler), std::move(router), visit};
 }
 
 bool RoomMember::SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame) {
@@ -1255,6 +1271,8 @@ void RoomMember::Unbind(CallbackHandle<T> handle) {
 }
 
 void RoomMember::Leave() {
+    std::lock_guard lifecycle_lock(room_member_impl->lifecycle);
+    room_member_impl->code_visit = nullptr;
     room_member_impl->SetState(State::Idle);
     room_member_impl->loop_thread.reset();
     // The loop has stopped: no callback can run, and no stale entry survives address reuse.
@@ -1284,6 +1302,8 @@ void RoomMember::Leave() {
 
 AdoptedSocket RoomMember::DetachSocket() {
     auto& impl = *room_member_impl;
+    std::lock_guard lifecycle_lock(impl.lifecycle);
+    impl.code_visit = nullptr;
     impl.detaching = true;
     impl.SetState(State::Idle);
     impl.loop_thread.reset(); // joins: the loop sent what was queued and dropped the connection

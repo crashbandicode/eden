@@ -191,7 +191,11 @@ public:
      */
     using CodeRoomPairRouter = std::function<bool(std::span<const u8> message)>;
     /// Stage both hooks for the next Join on the joining thread, like SetCodeRoomProver.
-    void SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router);
+    void SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router,
+                              const void* visit = nullptr);
+    /// A watcher holds the pair engine alive. Only the visit that installed it may move the socket.
+    bool OwnsCodeVisit(const void* visit) const;
+    bool SwapCodeVisit(const void* visit, const std::function<bool()>& swap);
     /// Code rooms: `0x1b || member || frame` to the room, which forwards it to that member. Any thread. False when
     /// it was not queued. Overflow terminates the connection so later frames cannot overtake a lost head.
     bool SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame);

@@ -220,22 +220,25 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
         }
         return done();
     };
-    if (!pairs || !wait(in_room, seconds(60))) {
+    const auto current = [&] { return member->OwnsCodeVisit(pairs.get()); };
+    if (!pairs || !wait([&] { return current() && in_room(); }, seconds(60))) {
         return;
     }
     std::optional<steady_clock::time_point> began; // when this member first saw the creator's cohort
     const auto ms = [&] {
         return std::to_string(duration_cast<milliseconds>(steady_clock::now() - *began).count());
     };
-    while (member->IsConnected()) {
+    while (current() && member->IsConnected()) {
         const auto view = pairs->HandOver();
         if (view.cohort && !began) {
             began = steady_clock::now();
         }
         if (view.leased) {
             Failure failure = Failure::None;
-            if (TakeOverRoom(room, member, pairs, options, timeline, nickname, failure) &&
-                wait(in_room, seconds(5))) {
+            const bool moved = member->SwapCodeVisit(pairs.get(), [&] {
+                return TakeOverRoom(room, member, pairs, options, timeline, nickname, failure) != nullptr;
+            });
+            if (moved && wait(in_room, seconds(5))) {
                 status(HandOverText::YouHost);
                 log("p2p succession role=host ms=" + ms());
             } else {
@@ -250,7 +253,10 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
             const auto here = member->GetMemberCount();
             wait([&] { return member->GetMemberCount() < here || !member->IsConnected(); }, seconds(3));
             Failure failure = Failure::None;
-            if (ReturnToSuccessor(member, pairs, options, nickname, failure) && wait(in_room, seconds(10))) {
+            const bool moved = member->SwapCodeVisit(pairs.get(), [&] {
+                return ReturnToSuccessor(member, pairs, options, nickname, failure);
+            });
+            if (moved && wait(in_room, seconds(10)) && current()) {
                 status(HandOverText::NewHost);
                 log("p2p succession role=guest ms=" + ms());
             } else {

@@ -29,6 +29,7 @@
 
 #include "network/code_room_gate.h"
 #include "network/p2p/dht_node.h"
+#include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"
 #include "network/p2p/pair_engine.h"
 #include "network/p2p/session.h"
@@ -767,8 +768,11 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     const std::string code = hub->Display().code;
 
     // Slot i is wire end i and log i. Two guests join; Replace adds a third in slot 2 after guest 0 leaves.
+    Network::Room next_room; // HandOver: the successor's room (destroyed after every member left)
+    std::shared_ptr<CodeRoomHub> next_hub;
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::shared_ptr<StepTimeline>> timelines;
     std::vector<std::unique_ptr<Session>> sessions;
     std::vector<decltype(guests[0]->BindOnProxyPacketReceived({}))> handles;
     const auto join = [&](std::size_t i, const std::string& with_code) {
@@ -800,6 +804,7 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         engines.push_back(joined->pairs);
         guests.push_back(std::move(guest));
+        timelines.push_back(joined->timeline);
     };
     join(0, code);
     join(1, code);
@@ -1035,8 +1040,55 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         CHECK(logs[successor].Traced("asked for the next term sequence=1").has_value());
         CHECK_FALSE(logs[successor].Traced("asked for the next term sequence=2").has_value());
         CHECK(logs[1 - successor].Traced("follows the successor").has_value());
-        // The creator hears EDAE 7 only once the successor's room is up (the swap; not run in this case).
+        // The creator hears EDAE 7 only once the successor's room is up.
         CHECK(hub->HandOver() == HubHandOver::Removed);
+
+        // The swap. The successor restores the room on its own socket, tells the creator, and moves there; the
+        // follower leaves the old room from the same tuple, is greeted, reports, and joins at its kept address.
+        const std::size_t follower = 1 - successor;
+        auto swap_options = Offline(dht);
+        swap_options.trace = [hub_log](const std::string& line) {
+            std::lock_guard lock{hub_log->mutex};
+            hub_log->traces.emplace_back("next " + line, std::chrono::steady_clock::now());
+        };
+        swap_options.test_room_tuple = [by_port, by_port_mutex](const Endpoint& proved) {
+            std::lock_guard lock{*by_port_mutex};
+            for (const auto& [port, end] : *by_port) {
+                if (end == proved) {
+                    return Endpoint{0x7F000001u, port};
+                }
+            }
+            return proved;
+        };
+        const auto successor_kept = guests[successor]->GetFakeIpAddress();
+        const auto follower_kept = guests[follower]->GetFakeIpAddress();
+        Failure failure = Failure::None;
+        next_hub = TakeOverRoom(next_room, guests[successor], engines[successor], swap_options,
+                                timelines[successor], "Guest", failure);
+        if (next_hub == nullptr) {
+            FAIL_CHECK("successor room not taken over: failure " + std::to_string(static_cast<int>(failure)) +
+                       "\n" + views());
+            break;
+        }
+        CHECK(next_hub->Returning() == 1);
+        REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(3)));
+        REQUIRE(WaitFor([&] { return Admitted(*guests[successor]); }, std::chrono::seconds(5)));
+        CHECK(guests[successor]->GetFakeIpAddress() == successor_kept);
+        REQUIRE(ReturnToSuccessor(guests[follower], engines[follower], swap_options, "Guest", failure));
+        if (!WaitFor([&] { return Admitted(*guests[follower]); }, std::chrono::seconds(10))) {
+            FAIL_CHECK("follower not back: " + views());
+            break;
+        }
+        CHECK(guests[follower]->GetFakeIpAddress() == follower_kept);
+        CHECK(next_hub->Returning() == 0);
+        CHECK(engines[follower]->HandOver().reported);
+        CHECK(logs[follower].Traced("reported the followed lease to the successor").has_value());
+        CHECK(guests[successor]->GetMemberCount() == 2);
+        // The new room carries room messages both ways.
+        send(follower, 0, 3, false, successor);
+        REQUIRE(WaitFor([&] { return logs[successor].Received() == 3; }, std::chrono::seconds(5)));
+        send(successor, 10, 2, false, follower);
+        REQUIRE(WaitFor([&] { return logs[follower].Received() == 2; }, std::chrono::seconds(5)));
         break;
     }
     }
@@ -1048,5 +1100,6 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         guest->Leave();
     }
     creator.Leave();
+    next_room.Destroy();
     room.Destroy();
 }

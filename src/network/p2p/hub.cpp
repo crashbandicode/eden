@@ -1260,6 +1260,7 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
     std::shared_ptr<CodeRoomHub> hub{new CodeRoomHub(std::move(impl))};
     hub->creator_password = std::move(*password);
     hub->capacity = HubCapacity;
+    hub->local_port = bound;
     {
         std::lock_guard lock{hub->snapshot_mutex};
         hub->display.state = CodeDisplay::State::Refreshing;
@@ -1700,6 +1701,9 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
         member.info.capacity = HubCapacity;
         std::copy(std::begin(route.virtual_ip), std::end(route.virtual_ip), member.address.begin());
         member.peer = FromAbi(route.peer);
+        if (options.allow_loopback && options.test_room_tuple) {
+            member.peer = options.test_room_tuple(member.peer); // a fixture's test endpoint names a loopback socket
+        }
         impl->seats[route.seat] = Impl::Seat{member.peer, false};
         impl->returning_members.emplace(route.seat, member);
         ++count;
@@ -1713,6 +1717,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     std::shared_ptr<CodeRoomHub> hub{new CodeRoomHub(std::move(impl))};
     hub->creator_password = std::move(*password);
     hub->capacity = HubCapacity;
+    hub->local_port = bound->port;
     hub->returning.store(count);
     {
         std::lock_guard lock{hub->snapshot_mutex};

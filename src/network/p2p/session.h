@@ -84,6 +84,10 @@ struct SessionOptions {
     /// loopback (no direct candidate otherwise). Lets a fixture carry the guests' pair datagrams itself between two
     /// non-loopback test endpoints. Empty: loopback guests get no candidate.
     std::function<Endpoint(const Endpoint& seen)> test_pair_candidate;
+    /// Tests only, with allow_loopback (M3): the inverse of test_pair_candidate for the swap after a hand-over. A
+    /// pair route proved between two test endpoints names the member's room socket on loopback: where a follower
+    /// returns, and the tuple a successor's restored seat expects. Empty: the proved tuple as it is.
+    std::function<Endpoint(const Endpoint& proved)> test_room_tuple;
 
     /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
     /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.

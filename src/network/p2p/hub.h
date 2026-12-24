@@ -139,6 +139,10 @@ public:
     std::uint32_t Capacity() const {
         return capacity;
     }
+    /// The room socket's bound port (a successor's: its member socket's).
+    std::uint16_t LocalPort() const {
+        return local_port;
+    }
 
     /// Any thread: the code as the host screen shows it now (Inactive once admission has ended).
     CodeDisplay Display() const;
@@ -212,6 +216,7 @@ private:
     std::unique_ptr<Impl> impl;
     std::string creator_password;
     std::uint32_t capacity = HubCapacity;
+    std::uint16_t local_port = 0;
     std::atomic<HubAdmission> admission{HubAdmission::Open};
     std::atomic<bool> reopen_requested{false};
     /// The creator's exact loopback tuple once bound (1 << 48 | ip << 16 | port), 0 before (room service thread).

@@ -10,6 +10,7 @@
 
 #include <thread>
 #include <chrono>
+#include <functional>
 
 import web_service;
 
@@ -19,6 +20,11 @@ import common.android;
 import network;
 
 namespace IDCache = Common::Android;
+
+namespace AndroidP2P {
+// p2p_jni.cpp: hands a room by code over before the leave, then runs `close` (Ruling 704).
+bool HandOverOnLeave(std::function<void()> close);
+} // namespace AndroidP2P
 
 AndroidMultiplayer::AndroidMultiplayer(Core::System &system_,
                                        std::shared_ptr<Core::AnnounceMultiplayerSession> session)
@@ -336,6 +342,19 @@ bool AndroidMultiplayer::NetPlayIsHostedRoom() {
 }
 
 void AndroidMultiplayer::NetPlayLeaveRoom() {
+    // The creator of a room by code with guests hands it over first, then leaves and closes it on a helper thread
+    // (Ruling 704); the chat is cleared here, on the caller's thread.
+    if (AndroidP2P::HandOverOnLeave([] {
+            if (auto member = Network::GetRoomMember().lock()) {
+                member->Leave();
+            }
+            if (auto room = Network::GetRoom().lock(); room && room->GetState() == Network::Room::State::Open) {
+                room->Destroy();
+            }
+        })) {
+        ClearChat();
+        return;
+    }
     if (auto room = Network::GetRoom().lock()) {
         // if you are in a room, leave it
         if (auto member = Network::GetRoomMember().lock()) {

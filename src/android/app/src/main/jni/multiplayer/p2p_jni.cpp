@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -24,6 +25,7 @@
 
 #include "common/logging.h"
 #include "network/p2p/dht_backend.h"
+#include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"
 #include "network/p2p/pair_engine.h"
 #include "network/p2p/session.h"
@@ -112,6 +114,60 @@ bool IsCurrent(std::uint64_t gen) {
 std::string DottedIp(std::uint32_t ip) {
     return std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 0xff) + "." +
            std::to_string((ip >> 8) & 0xff) + "." + std::to_string(ip & 0xff);
+}
+
+// --- planned hand-over (Ruling 704) ---------------------------------------------------------------------------------
+
+/// The latest hand-over text (SSC's wording) and until when it applies (texts 4 and 6 for three seconds).
+std::mutex g_hand_over_mutex;
+std::string g_hand_over_text;
+std::optional<std::chrono::steady_clock::time_point> g_hand_over_until;
+/// A creator's hand-over runs on a helper thread (the control or a leave); the control is offered once.
+std::atomic<bool> g_handing_over{false};
+
+void HandOverLogLine(const std::string& line) {
+    LOG_INFO(Network, "{}", line);
+}
+
+void ShowHandOverText(P2P::HandOverText text) {
+    std::scoped_lock lock{g_hand_over_mutex};
+    g_hand_over_text = P2P::HandOverTextOf(text);
+    g_hand_over_until.reset();
+    if (text == P2P::HandOverText::NotReady || text == P2P::HandOverText::NewHost) {
+        g_hand_over_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    }
+}
+
+void ClearHandOverText() {
+    std::scoped_lock lock{g_hand_over_mutex};
+    g_hand_over_text.clear();
+    g_hand_over_until.reset();
+}
+
+void SetStatus(std::uint64_t gen, P2PState state, std::string text);
+
+/// A guest of a room by code: takes the room over, or follows whoever does, for the member's whole stay.
+void FollowRoomHandOver(std::uint64_t gen, std::shared_ptr<P2P::CodeRoomPairs> pairs, P2P::SessionOptions options,
+                        std::shared_ptr<P2P::StepTimeline> timeline, std::string nickname) {
+    try {
+        std::thread([gen, engine = std::move(pairs), follow = std::move(options), marks = std::move(timeline),
+                     name = std::move(nickname)] {
+            auto room = Network::GetRoom().lock();
+            auto member = Network::GetRoomMember().lock();
+            if (!room || !member) {
+                return;
+            }
+            P2P::FollowHandOver(*room, member, engine, follow, marks, name, HandOverLogLine,
+                                [gen](P2P::HandOverText text) {
+                                    ShowHandOverText(text);
+                                    if (text == P2P::HandOverText::YouHost) {
+                                        SetStatus(gen, P2PState::Hosting, ""); // its code panel, as a creator's
+                                    }
+                                });
+        }).detach();
+    } catch (const std::system_error&) {
+        LOG_WARNING(Network, "P2P: no thread to follow a hand-over");
+    }
 }
 
 void SetStatus(std::uint64_t gen, P2PState state, std::string text) {
@@ -216,6 +272,13 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         // From the adapter's own socket, adopted by the member's ENet host.
         member->Join(nickname, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
                      c.room_password, "", std::move(c.socket));
+        if (c.pairs) {
+            // A guest of a room by code takes the room over, or follows whoever does, if its creator hands it over.
+            P2P::SessionOptions follow;
+            follow.ApplyTestEnvironment();
+            EnableTrace(follow);
+            FollowRoomHandOver(gen, c.pairs, std::move(follow), c.timeline, nickname);
+        }
     }
     c.WipeRoomPassword();
     // Join returns on ENet connect. Admission and room information arrive separately. A hub's creator is done once
@@ -360,7 +423,95 @@ std::optional<std::string> CanonicalFromBytes(JNIEnv* env, jbyteArray code) {
 
 } // namespace
 
+namespace AndroidP2P {
+
+/// Leave (AndroidMultiplayer::NetPlayLeaveRoom): when this device hosts a room by code with guests and has not handed
+/// it over yet, hands it over first (Ruling 704) and then calls `close` (leave and destroy, as before) on a helper
+/// thread; true when it took over the leave.
+bool HandOverOnLeave(std::function<void()> close) {
+    const auto hub = P2P::ActiveHub();
+    auto member = Network::GetRoomMember().lock();
+    if (!hub || !member || member->GetMemberCount() < 2) {
+        return false;
+    }
+    const auto stage = hub->HandOver();
+    const bool startable = stage == P2P::HubHandOver::None || stage == P2P::HubHandOver::Refused;
+    if (!startable && !g_handing_over.load()) {
+        return false; // handed over, failed, or nothing left to wait for: leave as before
+    }
+    ++g_closing; // a new room waits until this one is closed
+    try {
+        std::thread([hub, member, startable, finish = std::move(close)] {
+            if (startable && !g_handing_over.exchange(true)) {
+                (void)P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText);
+                g_handing_over.store(false);
+            } else {
+                // The control's hand-over is under way: the leave waits for it, at most the window.
+                const auto until = std::chrono::steady_clock::now() + P2P::HandOverWindow + std::chrono::seconds(1);
+                while (g_handing_over.load() && std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+            finish();
+            ClearHandOverText();
+            --g_closing;
+        }).detach();
+    } catch (const std::system_error&) {
+        --g_closing;
+        return false;
+    }
+    return true;
+}
+
+} // namespace AndroidP2P
+
 extern "C" {
+
+/// The explicit "Hand over room" control: the creator of a room by code with guests, once. Never blocks.
+JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PHandOver(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    const auto hub = P2P::ActiveHub();
+    auto member = Network::GetRoomMember().lock();
+    if (!hub || !member || g_handing_over.exchange(true)) {
+        return JNI_FALSE;
+    }
+    try {
+        std::thread([hub, member] {
+            (void)P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText);
+            g_handing_over.store(false);
+        }).detach();
+    } catch (const std::system_error&) {
+        g_handing_over.store(false);
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+/// Whether the hosted room offers the "Hand over room" control now (creator with guests, not handed over yet).
+JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PHandOverOffered(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    const auto hub = P2P::ActiveHub();
+    if (!hub || g_handing_over.load() || hub->Seats().members < 2) {
+        return JNI_FALSE;
+    }
+    const auto stage = hub->HandOver();
+    return (stage == P2P::HubHandOver::None || stage == P2P::HubHandOver::Refused) ? JNI_TRUE : JNI_FALSE;
+}
+
+/// The hand-over's line (SSC's wording), in place of the room-code line while it applies; "" when none.
+JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PHandOverText(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    std::string text;
+    {
+        std::scoped_lock lock{g_hand_over_mutex};
+        if (g_hand_over_until && std::chrono::steady_clock::now() >= *g_hand_over_until) {
+            g_hand_over_text.clear();
+            g_hand_over_until.reset();
+        }
+        text = g_hand_over_text;
+    }
+    return Common::Android::ToJString(env, text);
+}
 
 /// Records the app's private files directory (Context.filesDir) for the routing cache file.
 JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PSetPrivateDir(
@@ -519,6 +670,7 @@ JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2P
     std::scoped_lock lock{c.mutex};
     if (c.state == P2PState::Hosting && !P2P::ActiveHub()) {
         c.state = P2PState::Idle; // the hosted room has closed
+        ClearHandOverText();
     }
     return static_cast<jint>(c.state);
 }

@@ -83,6 +83,15 @@ object NetPlayManager {
     external fun netPlayP2PHubSeats(): String
     /** Asks the hosted room for a fresh code after the previous one expired; members stay. */
     external fun netPlayP2PNewCode()
+
+    /** The creator's "Hand over room" control (a room by code with guests; once). Never blocks. */
+    external fun netPlayP2PHandOver(): Boolean
+
+    /** Whether the hosted room offers the "Hand over room" control now. */
+    external fun netPlayP2PHandOverOffered(): Boolean
+
+    /** The hand-over's status line (SSC's wording) in place of the room-code line, or "" when none applies. */
+    external fun netPlayP2PHandOverText(): String
     /** True while this device is in a room by code (hosting it, or joined with a seat proof). */
     external fun netPlayP2PCodeRoom(): Boolean
 

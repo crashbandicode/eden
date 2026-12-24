@@ -19,11 +19,14 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 
 #include "network/p2p/hub.h"
 #include "network/p2p/pair_engine.h"
@@ -95,6 +98,172 @@ bool ReturnToSuccessor(const std::shared_ptr<Member>& member, const std::shared_
     AttachCodeRoomPairs(member, pairs, *route);
     member->Join(nickname, HandOverDottedIp(route->ip).c_str(), route->port, 0, kept, "", "", std::move(socket));
     return true;
+}
+
+// --- the frontends' side (Ruling 704) ---------------------------------------------------------------------------
+//
+// The creator hands the room over from an explicit control ("Hand over room") and, with no scene gate in Eden, also
+// automatically when it leaves or closes the room from the frontend. Either way the room service and the creator's
+// own member stay up until the successor attached and the staying guests left for it, or 20 s passed; then the room
+// closes as before. Guests follow on their own: the successor takes the room over, a follower returns to it.
+
+/// SSC's status texts (its 08:11Z set), the same in every Eden frontend. Each replaces the room-code line while it
+/// applies; SSC's hint (7) is in the docs, as Eden shows a button.
+enum class HandOverText : std::uint8_t {
+    Running,     ///< 1, creator
+    Done,        ///< 2, creator
+    NotFinished, ///< 3, creator
+    NotReady,    ///< 4, creator
+    YouHost,     ///< 5, the guest that took the room
+    NewHost,     ///< 6, a follower, for three seconds
+};
+
+inline const char* HandOverTextOf(HandOverText text) {
+    switch (text) {
+    case HandOverText::Running:
+        return "Handing the room over\u2026 stay in the room";
+    case HandOverText::Done:
+        return "Room handed over \u00b7 you can leave";
+    case HandOverText::NotFinished:
+        return "Hand-over did not finish \u00b7 the room closes when you leave";
+    case HandOverText::NotReady:
+        return "Not ready to hand over \u00b7 try again in a moment";
+    case HandOverText::YouHost:
+        return "You host this room now";
+    case HandOverText::NewHost:
+        return "Room has a new host";
+    }
+    return "";
+}
+
+/// One log line (SSC's events.log wording; no identities) and one status text, on any thread.
+using HandOverLog = std::function<void(const std::string&)>;
+using HandOverStatus = std::function<void(HandOverText)>;
+
+inline constexpr auto HandOverWindow = std::chrono::seconds(20);
+
+enum class CreatorHandOver : std::uint8_t {
+    NotStarted, ///< Nothing to hand over (no hand-over in this build, a creator alone, or a second time).
+    NotReady,   ///< The precheck refused; nothing froze and the room carries on.
+    Done,       ///< The successor attached and the staying guests left for it.
+    Failed,     ///< Fenced since the freeze, without a successor in time: the room should close.
+};
+
+/// Creator: asks for the hand-over and waits until it is done or failed, at most the window. Blocks; call it off the
+/// GUI and network threads. The caller then leaves and closes the room as before (after NotReady it may stay).
+template <typename Member>
+CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std::shared_ptr<Member>& creator,
+                             const HandOverLog& log, const HandOverStatus& status) {
+    using namespace std::chrono;
+    const auto begun = steady_clock::now();
+    const auto members = creator ? creator->GetMemberCount() : 0;
+    if (!hub || members < 2 || !hub->BeginHandOver()) {
+        return CreatorHandOver::NotStarted;
+    }
+    const auto ms = [&] {
+        return std::to_string(duration_cast<milliseconds>(steady_clock::now() - begun).count());
+    };
+    // The service thread prechecks on its next pass.
+    while (hub->HandOver() == HubHandOver::None && steady_clock::now() - begun < seconds(2)) {
+        std::this_thread::sleep_for(milliseconds(20));
+    }
+    if (hub->HandOver() == HubHandOver::None || hub->HandOver() == HubHandOver::Refused) {
+        status(HandOverText::NotReady);
+        log("p2p handover state=refused ms=" + ms());
+        return CreatorHandOver::NotReady;
+    }
+    log("p2p handover begun=1 members=" + std::to_string(members));
+    status(HandOverText::Running);
+    log("p2p handover state=running ms=" + ms());
+    auto last = HubHandOver::Leasing;
+    while (steady_clock::now() - begun < HandOverWindow + seconds(1)) {
+        const auto stage = hub->HandOver();
+        if (stage == HubHandOver::Failed) {
+            break;
+        }
+        last = stage;
+        // Done once the staying guests left this room for the successor (its own member is the last one here).
+        if (stage == HubHandOver::Attached && creator->GetMemberCount() <= 1) {
+            break;
+        }
+        std::this_thread::sleep_for(milliseconds(50));
+    }
+    if (last == HubHandOver::Attached) {
+        status(HandOverText::Done);
+        log("p2p handover state=done ms=" + ms());
+        return CreatorHandOver::Done;
+    }
+    const char* at = last == HubHandOver::Leasing ? "lease" : last == HubHandOver::Removed ? "taker" : "change";
+    status(HandOverText::NotFinished);
+    log(std::string{"p2p handover state=failed at="} + at + " ms=" + ms());
+    return CreatorHandOver::Failed;
+}
+
+/// Guest: carries the member through a planned hand-over of its room by code, as the successor or a follower, and
+/// returns once it is in the successor's room, the room ended, or the member left. Blocks for the member's whole stay;
+/// run it on a thread of its own after the Join (the room and the member outlive it).
+template <typename Room, typename Member>
+void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
+                    const SessionOptions& options, std::shared_ptr<StepTimeline> timeline, const std::string& nickname,
+                    const HandOverLog& log, const HandOverStatus& status) {
+    using namespace std::chrono;
+    const auto in_room = [&] {
+        const auto state = member->GetState();
+        return state == Member::State::Joined || state == Member::State::Moderator;
+    };
+    const auto wait = [&](auto done, seconds limit) {
+        const auto until = steady_clock::now() + limit;
+        while (!done() && steady_clock::now() < until) {
+            std::this_thread::sleep_for(milliseconds(50));
+        }
+        return done();
+    };
+    if (!pairs || !wait(in_room, seconds(60))) {
+        return;
+    }
+    std::optional<steady_clock::time_point> began; // when this member first saw the creator's cohort
+    const auto ms = [&] {
+        return std::to_string(duration_cast<milliseconds>(steady_clock::now() - *began).count());
+    };
+    while (member->IsConnected()) {
+        const auto view = pairs->HandOver();
+        if (view.cohort && !began) {
+            began = steady_clock::now();
+        }
+        if (view.leased) {
+            Failure failure = Failure::None;
+            if (TakeOverRoom(room, member, pairs, options, timeline, nickname, failure) &&
+                wait(in_room, seconds(5))) {
+                status(HandOverText::YouHost);
+                log("p2p succession role=host ms=" + ms());
+            } else {
+                log("p2p succession role=host state=failed reason=room failure=" +
+                    std::to_string(static_cast<int>(failure)));
+            }
+            return;
+        }
+        if (view.followed) {
+            // As the successor leaves this room for its own (the old creator sees it go once it attached), this
+            // member leaves from the same tuple; ENet's connect retries cover a successor still creating its room.
+            const auto here = member->GetMemberCount();
+            wait([&] { return member->GetMemberCount() < here || !member->IsConnected(); }, seconds(3));
+            Failure failure = Failure::None;
+            if (ReturnToSuccessor(member, pairs, options, nickname, failure) && wait(in_room, seconds(10))) {
+                status(HandOverText::NewHost);
+                log("p2p succession role=guest ms=" + ms());
+            } else {
+                log("p2p succession role=guest state=failed reason=return failure=" +
+                    std::to_string(static_cast<int>(failure)));
+            }
+            return;
+        }
+        if (view.ended) {
+            log("p2p succession state=failed reason=" + std::string{view.asked ? "votes" : "route"} + " ms=" +
+                (began ? ms() : std::string{"0"}));
+            return;
+        }
+        std::this_thread::sleep_for(milliseconds(50));
+    }
 }
 
 } // namespace Network::P2P

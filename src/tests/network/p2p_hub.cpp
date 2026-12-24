@@ -664,9 +664,9 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         SUCCEED("built without the pair calls");
         return;
     }
-    enum class Case { Direct, LateConfirmed, LostConfirmed, Stall, SendError, Window, Replace, HandOver };
+    enum class Case { Direct, LateConfirmed, LostConfirmed, Stall, SendError, Window, Replace, HandOver, HandOverRun };
     const Case which = GENERATE(Case::Direct, Case::LateConfirmed, Case::LostConfirmed, Case::Stall,
-                                Case::SendError, Case::Window, Case::Replace, Case::HandOver);
+                                Case::SendError, Case::Window, Case::Replace, Case::HandOver, Case::HandOverRun);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -768,7 +768,8 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     const std::string code = hub->Display().code;
 
     // Slot i is wire end i and log i. Two guests join; Replace adds a third in slot 2 after guest 0 leaves.
-    Network::Room next_room; // HandOver: the successor's room (destroyed after every member left)
+    Network::Room next_room;  // HandOver: the successor's room (destroyed after every member left)
+    Network::Room other_room; // HandOverRun: the second guest's (used only if it is the one that takes over)
     std::shared_ptr<CodeRoomHub> next_hub;
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
@@ -1097,6 +1098,88 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         REQUIRE(WaitFor([&] { return logs[follower].Received() == 2; }, std::chrono::seconds(5)));
         break;
     }
+    case Case::HandOverRun: {
+        // The frontends' path (Ruling 704): the creator's HandOverRoom (the control, or a leave) and each guest's
+        // FollowHandOver, with nothing else driving the hand-over; the creator returns once the successor attached
+        // and the follower left for it.
+        if (!HandOverAvailable()) {
+            break;
+        }
+        REQUIRE(WaitFor([&] { return hub->VoterKeys() == 2; }, std::chrono::seconds(5)));
+        auto run_options = Offline(dht);
+        run_options.test_room_tuple = [by_port, by_port_mutex](const Endpoint& proved) {
+            std::lock_guard lock{*by_port_mutex};
+            for (const auto& [port, end] : *by_port) {
+                if (end == proved) {
+                    return Endpoint{0x7F000001u, port};
+                }
+            }
+            return proved;
+        };
+        struct Said {
+            std::mutex mutex;
+            std::vector<std::string> lines;
+            std::vector<HandOverText> texts;
+        };
+        std::array<Said, 3> said; // guest 0, guest 1, the creator
+        const auto logger = [&said](std::size_t who) {
+            return [&said, who](const std::string& line) {
+                std::lock_guard lock{said[who].mutex};
+                said[who].lines.push_back(line);
+            };
+        };
+        const auto shower = [&said](std::size_t who) {
+            return [&said, who](HandOverText text) {
+                std::lock_guard lock{said[who].mutex};
+                said[who].texts.push_back(text);
+            };
+        };
+        const std::array<Network::Room*, 2> rooms{&next_room, &other_room};
+        std::vector<std::thread> followers;
+        for (std::size_t i = 0; i < 2; ++i) {
+            followers.emplace_back([&, i] {
+                FollowHandOver(*rooms[i], guests[i], engines[i], run_options, timelines[i], "Guest", logger(i),
+                               shower(i));
+            });
+        }
+        const std::shared_ptr<Network::RoomMember> creator_ref{std::shared_ptr<void>{}, &creator};
+        const auto result = HandOverRoom(hub, creator_ref, logger(2), shower(2));
+        for (auto& thread : followers) {
+            thread.join();
+        }
+        const auto lines = [&said](std::size_t who) {
+            std::lock_guard lock{said[who].mutex};
+            std::string text;
+            for (const auto& line : said[who].lines) {
+                text += line + "\n";
+            }
+            return text;
+        };
+        INFO("creator:\n" << lines(2) << "guest 0:\n" << lines(0) << "guest 1:\n" << lines(1) << "-- hub\n"
+                          << hub_log->Dump() << "-- guest 0\n" << logs[0].Dump() << "-- guest 1\n" << logs[1].Dump());
+        CHECK(result == CreatorHandOver::Done);
+        CHECK(said[2].texts == std::vector<HandOverText>{HandOverText::Running, HandOverText::Done});
+        REQUIRE(said[2].lines.size() == 3);
+        CHECK(said[2].lines[0] == "p2p handover begun=1 members=3");
+        CHECK(said[2].lines[1].starts_with("p2p handover state=running ms="));
+        CHECK(said[2].lines[2].starts_with("p2p handover state=done ms="));
+        const std::size_t successor = engines[0]->HandOver().leased ? 0 : 1;
+        const std::size_t follower = 1 - successor;
+        CHECK(said[successor].texts == std::vector<HandOverText>{HandOverText::YouHost});
+        CHECK(said[follower].texts == std::vector<HandOverText>{HandOverText::NewHost});
+        REQUIRE(said[successor].lines.size() == 1);
+        CHECK(said[successor].lines[0].starts_with("p2p succession role=host ms="));
+        REQUIRE(said[follower].lines.size() == 1);
+        CHECK(said[follower].lines[0].starts_with("p2p succession role=guest ms="));
+        CHECK(hub->HandOver() == HubHandOver::Attached);
+        CHECK(creator.GetMemberCount() == 1);
+        REQUIRE(Admitted(*guests[successor]));
+        REQUIRE(Admitted(*guests[follower]));
+        CHECK(guests[successor]->GetMemberCount() == 2);
+        send(follower, 0, 3, false, successor);
+        REQUIRE(WaitFor([&] { return logs[successor].Received() == 3; }, std::chrono::seconds(5)));
+        break;
+    }
     }
 
     for (std::size_t i = 0; i < guests.size(); ++i) {
@@ -1107,5 +1190,6 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     }
     creator.Leave();
     next_room.Destroy();
+    other_room.Destroy();
     room.Destroy();
 }

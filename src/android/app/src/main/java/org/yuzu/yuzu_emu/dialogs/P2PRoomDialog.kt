@@ -59,6 +59,7 @@ class P2PRoomDialog(private val context: Context) {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
     private lateinit var createButton: Button
+    private lateinit var handOverButton: Button
     private lateinit var joinButton: Button
     private lateinit var codeInput: EditText
     private lateinit var codeRow: LinearLayout
@@ -122,6 +123,16 @@ class P2PRoomDialog(private val context: Context) {
         })
         createButton = Button(context).apply { setText(R.string.multiplayer_p2p_create) }
         layout.addView(createButton)
+        // The creator of a room by code with guests may hand the room over before leaving (leaving does the same on
+        // its own); SSC's wording.
+        handOverButton = Button(context).apply {
+            setText(R.string.multiplayer_p2p_hand_over)
+            visibility = View.GONE
+            setOnClickListener {
+                if (NetPlayManager.netPlayP2PHandOver()) visibility = View.GONE
+            }
+        }
+        layout.addView(handOverButton)
         // The room code with a copy button beside it, shown while a created room waits for its guest.
         codeView = TextView(context).apply {
             textSize = 28f
@@ -359,6 +370,14 @@ class P2PRoomDialog(private val context: Context) {
         val ended = parts.getOrNull(2) == "1"
         createButton.setText(if (ended) R.string.multiplayer_p2p_new_code else R.string.multiplayer_p2p_create)
         createButton.isEnabled = ended
+        handOverButton.visibility =
+            if (NetPlayManager.netPlayP2PHandOverOffered()) View.VISIBLE else View.GONE
+        // A hand-over's line replaces the code line while it applies.
+        val handOver = NetPlayManager.netPlayP2PHandOverText()
+        if (handOver.isNotEmpty()) {
+            showStatus(handOver)
+            return
+        }
         // SSC's host line: "Room code: XXXX-XXXX · 4:59 · waiting for players", then "· n/8".
         val tail = if (members <= 1) {
             context.getString(R.string.multiplayer_p2p_waiting_players)
@@ -393,6 +412,7 @@ class P2PRoomDialog(private val context: Context) {
                 countdownView.visibility = View.GONE
                 roomCode = ""
                 createButton.setText(R.string.multiplayer_p2p_create)
+                handOverButton.visibility = View.GONE
                 setBusy(false)
             }
             // A hosted room by code has one status line of its own (showHosting); no flicker between the two.

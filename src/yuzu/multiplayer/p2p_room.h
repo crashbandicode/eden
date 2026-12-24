@@ -30,6 +30,11 @@ public:
     explicit P2PRoomWindow(QWidget* parent = nullptr);
     ~P2PRoomWindow() override;
 
+    /// Leave or close (MultiplayerState::OnCloseRoom), GUI thread: when this process hosts a room by code with guests
+    /// and has not handed it over yet, hands it over first (Ruling 704) and then leaves and closes it as before, on
+    /// its own; true when it took over the close. `state` shows the status texts and is the MultiplayerState.
+    static bool HandOverOnClose(QWidget* state);
+
 signals:
     void SaveConfig();
 
@@ -53,6 +58,8 @@ private:
     void UpdateCodeDisplay();
     /// Shows the panel of the hub this process hosts (also when the window is opened again later).
     void ShowHosting();
+    /// The explicit "Hand over room" control (creator with guests; once).
+    void StartHandOver();
 
     Validation validation;
     QLineEdit* nickname = nullptr;
@@ -67,6 +74,7 @@ private:
     QPushButton* create_button = nullptr;
     QPushButton* join_button = nullptr;
     QPushButton* cancel_button = nullptr;
+    QPushButton* hand_over_button = nullptr; ///< "Hand over room": the creator of a room by code, with guests.
     std::unique_ptr<Network::P2P::Session> session;
     /// Bumped on every start and cancel; queued callbacks of an older attempt are ignored.
     std::uint64_t generation = 0;

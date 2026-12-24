@@ -26,12 +26,14 @@
 #include "common/logging.h"
 #include "core/internal_network/network_interface.h"
 #include "network/p2p/dht_backend.h"
+#include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"
 #include "network/p2p/pair_engine.h"
 #include "qt_common/config/uisettings.h"
 #include "yuzu/multiplayer/message.h"
 #include "yuzu/multiplayer/p2p_room.h"
 #include "yuzu/multiplayer/state.h"
+#include "yuzu/util/clickable_label.h"
 
 import common.fs;
 import network;
@@ -49,6 +51,69 @@ std::string_view BackendLabel(const P2P::SessionOptions& options) {
 std::string DottedIp(std::uint32_t ip) {
     return std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 0xff) + "." +
            std::to_string((ip >> 8) & 0xff) + "." + std::to_string(ip & 0xff);
+}
+
+// --- planned hand-over (Ruling 704) ---------------------------------------------------------------------------------
+
+/// The creator's hand-over text, in place of the room-code line while it applies (GUI thread only).
+QString g_hand_over_text;
+/// A creator's hand-over runs on a helper thread (the control or a close); the control is offered once.
+std::atomic<bool> g_handing_over{false};
+
+void HandOverLogLine(const std::string& line) {
+    LOG_INFO(Network, "{}", line);
+}
+
+/// Shows a hand-over text: the creator's in the room window's status line, every text in the status bar. Texts 4 and
+/// 6 give way to the usual line after three seconds. Any thread.
+void ShowHandOverText(QPointer<QWidget> owner, P2P::HandOverText text) {
+    QMetaObject::invokeMethod(
+        QCoreApplication::instance(),
+        [owner, text] {
+            const auto line = QString::fromUtf8(P2P::HandOverTextOf(text));
+            const bool brief = text == P2P::HandOverText::NotReady || text == P2P::HandOverText::NewHost;
+            if (text != P2P::HandOverText::YouHost && text != P2P::HandOverText::NewHost) {
+                g_hand_over_text = line;
+                if (brief) {
+                    QTimer::singleShot(3000, QCoreApplication::instance(), [line] {
+                        if (g_hand_over_text == line) {
+                            g_hand_over_text.clear();
+                        }
+                    });
+                }
+            }
+            if (auto* state = qobject_cast<MultiplayerState*>(owner.data())) {
+                state->GetStatusText()->setText(line);
+                if (brief) {
+                    QPointer<MultiplayerState> later{state};
+                    QTimer::singleShot(3000, state, [later] {
+                        if (later) {
+                            later->UpdateNotificationStatus();
+                        }
+                    });
+                }
+            }
+        },
+        Qt::QueuedConnection);
+}
+
+/// A guest of a room by code: follows a planned hand-over for the member's whole stay (Ruling 704).
+void FollowRoomHandOver(std::shared_ptr<P2P::CodeRoomPairs> pairs, P2P::SessionOptions options,
+                        std::shared_ptr<P2P::StepTimeline> timeline, std::string nick, QPointer<QWidget> owner) {
+    try {
+        std::thread([engine = std::move(pairs), follow = std::move(options), marks = std::move(timeline),
+                     name = std::move(nick), owner] {
+            auto room = Network::GetRoom().lock();
+            auto member = Network::GetRoomMember().lock();
+            if (!room || !member) {
+                return;
+            }
+            P2P::FollowHandOver(*room, member, engine, follow, marks, name, HandOverLogLine,
+                                [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
+        }).detach();
+    } catch (const std::system_error&) {
+        LOG_WARNING(Network, "P2P: no thread to follow a hand-over");
+    }
 }
 
 } // namespace
@@ -162,9 +227,19 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
         layout->addWidget(fallback);
     }
 
+    // The creator of a room by code with guests may hand the room over to them before leaving (leaving or closing
+    // the room does the same on its own); SSC's wording.
+    hand_over_button = new QPushButton(tr("Hand over room"), this);
+    hand_over_button->setVisible(false);
+    connect(hand_over_button, &QPushButton::clicked, this, &P2PRoomWindow::StartHandOver);
+
     cancel_button = new QPushButton(tr("Cancel"), this);
     cancel_button->setEnabled(false);
-    layout->addWidget(cancel_button, 0, Qt::AlignRight);
+    auto* buttons = new QHBoxLayout;
+    buttons->addWidget(hand_over_button);
+    buttons->addStretch(1);
+    buttons->addWidget(cancel_button);
+    layout->addLayout(buttons);
 
     connect(create_button, &QPushButton::clicked, this, &P2PRoomWindow::StartHost);
     connect(join_button, &QPushButton::clicked, this, &P2PRoomWindow::StartJoin);
@@ -209,7 +284,12 @@ void P2PRoomWindow::UpdateCodeDisplay() {
     if (hub) {
         // The host's line, as SSC words it: waiting for players, then players in the room out of the capacity.
         const auto seats = hub->Seats();
-        if (hub->Admission() == P2P::HubAdmission::Ended) {
+        const auto stage = hub->HandOver();
+        hand_over_button->setVisible(seats.members >= 2 && !g_handing_over.load() &&
+                                     (stage == P2P::HubHandOver::None || stage == P2P::HubHandOver::Refused));
+        if (!g_hand_over_text.isEmpty()) {
+            status->setText(g_hand_over_text); // the hand-over's line replaces the code line while it applies
+        } else if (hub->Admission() == P2P::HubAdmission::Ended) {
             status->setText(tr("The code expired. Players in the room stay; create a new code to admit more."));
             create_button->setText(tr("New Code"));
             create_button->setEnabled(true);
@@ -234,6 +314,8 @@ void P2PRoomWindow::UpdateCodeDisplay() {
         }
     } else if (code_timer->isActive() && !session) {
         ShowCode(false); // the hosted room has closed
+        hand_over_button->setVisible(false);
+        g_hand_over_text.clear();
         create_button->setText(tr("Create Room"));
         SetBusy(false);
         return;
@@ -308,6 +390,75 @@ bool P2PRoomWindow::StillClosing() {
         return false;
     }
     status->setText(tr("Closing the previous attempt. Try again in a moment."));
+    return true;
+}
+
+void P2PRoomWindow::StartHandOver() {
+    const auto hub = P2P::ActiveHub();
+    auto member = Network::GetRoomMember().lock();
+    if (!hub || !member || g_handing_over.exchange(true)) {
+        return;
+    }
+    hand_over_button->setVisible(false);
+    QPointer<QWidget> owner{parentWidget()};
+    try {
+        std::thread([hub, member, owner] {
+            (void)P2P::HandOverRoom(hub, member, HandOverLogLine,
+                                    [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
+            g_handing_over.store(false);
+        }).detach();
+    } catch (const std::system_error&) {
+        g_handing_over.store(false);
+    }
+}
+
+bool P2PRoomWindow::HandOverOnClose(QWidget* state) {
+    const auto hub = P2P::ActiveHub();
+    auto member = Network::GetRoomMember().lock();
+    auto room = Network::GetRoom().lock();
+    if (!hub || !member || !room || member->GetMemberCount() < 2) {
+        return false;
+    }
+    const auto stage = hub->HandOver();
+    const bool startable = stage == P2P::HubHandOver::None || stage == P2P::HubHandOver::Refused;
+    if (!startable && !g_handing_over.load()) {
+        return false; // handed over, failed, or nothing left to wait for: close as before
+    }
+    ++g_closing; // a new room waits until this one is closed
+    QPointer<QWidget> owner{state};
+    try {
+        std::thread([hub, member, room, owner, startable] {
+            if (startable && !g_handing_over.exchange(true)) {
+                (void)P2P::HandOverRoom(hub, member, HandOverLogLine,
+                                        [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
+                g_handing_over.store(false);
+            } else {
+                // The control's hand-over is under way: the close waits for it, at most the window.
+                const auto until = std::chrono::steady_clock::now() + P2P::HandOverWindow + std::chrono::seconds(1);
+                while (g_handing_over.load() && std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+            QMetaObject::invokeMethod(
+                QCoreApplication::instance(),
+                [member, room, owner] {
+                    member->Leave();
+                    if (room->GetState() == Network::Room::State::Open) {
+                        room->Destroy();
+                    }
+                    g_hand_over_text.clear();
+                    --g_closing;
+                    LOG_DEBUG(Frontend, "Closed the room by code after its hand-over");
+                    if (auto* multiplayer = qobject_cast<MultiplayerState*>(owner.data())) {
+                        multiplayer->UpdateNotificationStatus();
+                    }
+                },
+                Qt::QueuedConnection);
+        }).detach();
+    } catch (const std::system_error&) {
+        --g_closing;
+        return false;
+    }
     return true;
 }
 
@@ -595,6 +746,10 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
             }
         }
     });
+    if (c->role != P2P::Role::Host && c->pairs) {
+        // A guest of a room by code takes the room over, or follows whoever does, if its creator hands it over.
+        FollowRoomHandOver(c->pairs, Options(), c->timeline, nick, QPointer<QWidget>{parentWidget()});
+    }
     // The room now owns the join. Closing via reject() would display a cancellation
     // on the next open even after successful admission. Ignore late progress too.
     ++generation;

@@ -109,6 +109,13 @@ public:
         reopen_requested.store(true);
     }
 
+    // Only the creator's bound socket can enter ENet before password Join.
+    bool BindCreator(std::uint16_t port) {
+        std::uint64_t empty = 0;
+        const auto tuple = (std::uint64_t{1} << 48) | (std::uint64_t{0x7F000001u} << 16) | port;
+        return port != 0 && creator_tuple.compare_exchange_strong(empty, tuple);
+    }
+
     // CodeRoomGate (room service thread).
     bool RouteAllowed(const Network::CodeRoomTuple& tuple) override;
     std::optional<std::uint64_t> VerifyJoin(const Network::CodeRoomTuple& tuple,

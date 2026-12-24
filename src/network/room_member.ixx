@@ -204,7 +204,7 @@ public:
               u16 server_port = DefaultRoomPort, u16 client_port = 0,
               const IPv4Address& preferred_fake_ip = NoPreferredIP,
               const std::string& password = "", const std::string& token = "",
-              AdoptedSocket adopted_socket = {});
+              AdoptedSocket adopted_socket = {}, std::function<bool(u16)> bind_creator = {});
 
     /**
      * Sends a Proxy packet to the room.

@@ -268,7 +268,9 @@ TEST_CASE("Code room refuses a tuple without a seat before any proof", "[network
     REQUIRE(port.has_value());
 
     f.JoinGuest(0, "Eden", ProverFor(1)); // no seat was granted to this port
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    // This loopback connection completes CONNECT but gets no challenge.
+    // Its original connect deadline must still end the Join.
+    CHECK(WaitFor([&] { return !f.guests[0].IsConnected(); }, std::chrono::seconds(7)));
     CHECK_FALSE(Admitted(f.guests[0]));
     CHECK(f.room.GetRoomMemberList().empty());
     CHECK(f.gate->VerifyCalls() == 0);

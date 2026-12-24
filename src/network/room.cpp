@@ -510,6 +510,9 @@ void Room::RoomImpl::SweepCodeConnections() {
 void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     // Code rooms: a remote Join answers this connection's challenge with a seat proof.
     CodeConnection* code = code_gate ? FindCodeConnection(event->peer) : nullptr;
+    if (code_gate && code == nullptr && IsMember(event->peer)) {
+        return; // Never insert the creator twice on one connection.
+    }
     if (code_gate && code == nullptr &&
         (!IsLoopbackCreator(event->peer->address) || IsOtherCreator(event->peer->address))) {
         enet_peer_disconnect_now(event->peer, 0); // a remote Join without a challenge on this connection

@@ -547,8 +547,15 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
             return;
         }
         if (c->role == P2P::Role::Host) {
-            member->Join(nick, "127.0.0.1", c->local_port, 0, Network::NoPreferredIP,
+            if (c->hub) {
+                member->Join(nick, "127.0.0.1", c->local_port, 0, Network::NoPreferredIP,
+                             c->room_password, "", {}, [hub = c->hub](u16 port) {
+                                 return hub->BindCreator(port);
+                             });
+            } else {
+                member->Join(nick, "127.0.0.1", c->local_port, 0, Network::NoPreferredIP,
                          c->room_password);
+            }
         } else {
             // From the punched port (the adapter's own socket, adopted) to the peer's punched endpoint. ENet
             // retransmits its connect for several seconds, which covers the moment the host takes to create its

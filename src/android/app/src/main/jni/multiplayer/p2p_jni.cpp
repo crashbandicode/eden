@@ -175,7 +175,8 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
             return;
         }
         P2P::SetActiveHub(c.hub);
-        member->Join(nickname, "127.0.0.1", c.local_port, 0, Network::NoPreferredIP, c.room_password);
+        member->Join(nickname, "127.0.0.1", c.local_port, 0, Network::NoPreferredIP, c.room_password,
+                     "", {}, [hub = c.hub](u16 port) { return hub->BindCreator(port); });
     } else if (c.role == P2P::Role::Host) {
         auto room = Network::GetRoom().lock();
         // Event hand-off: answer the peer's late PROBEs on the punched port until admission.

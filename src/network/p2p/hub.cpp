@@ -521,13 +521,13 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
         return true;
     }
     // Transport traffic: only an attaching or active seat's exact tuple, or the creator over loopback (its exact
-    // tuple once it has joined).
+    // tuple is registered before CONNECT).
     if (impl.FindRoute(from) != nullptr) {
         return false;
     }
     if (ip == LoopbackIpv4) {
         const std::uint64_t bound = self->creator_tuple.load();
-        return bound != 0 && bound != CreatorKey(ip, port);
+        return bound == 0 || bound != CreatorKey(ip, port);
     }
     return true;
 }

@@ -78,6 +78,7 @@ public:
     /// Direct (P2P) joins only: raw hook for the punched client socket, installed by the next Join.
     RawIntercept raw_intercept;
     /// Code rooms: the prover for the next Join (set before it) and for the current one (taken by Join).
+    std::chrono::steady_clock::time_point join_deadline{};
     CodeRoomProver next_prover;
     CodeRoomProver prover;
     /// Code rooms: the Join fields kept until the room's challenge arrives; answered once per connection.
@@ -217,6 +218,11 @@ void RoomMember::RoomMemberImpl::StartLoop() {
         while (IsConnected()) {
             std::lock_guard lock(network_mutex);
             ENetEvent event;
+            if (prover && state == State::Joining && std::chrono::steady_clock::now() >= join_deadline) {
+                prover = nullptr;
+                EndWith(Error::CouldNotConnect);
+                break;
+            }
             RawInterceptRegistry::Idle(client);
             if (enet_host_service(client, &event, 5) > 0) {
                 switch (event.type) {
@@ -250,6 +256,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         // If we joined successfully, there must be at least one client in the room: us.
                         ASSERT_MSG(member_information.size() > 0,
                                 "We have not yet received member information.");
+                        prover = nullptr;
                         HandleJoinPacket(&event); // Get the MAC Address for the client
                         if (client->intercept && member_count.load() == 2) {
                             RawInterceptRegistry::Admitted(client);
@@ -299,7 +306,10 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     enet_packet_destroy(event.packet);
                     break;
                 case ENET_EVENT_TYPE_DISCONNECT:
-                    if (state == State::Joined || state == State::Moderator) {
+                    if (prover && state == State::Joining) {
+                        prover = nullptr;
+                        EndWith(Error::CouldNotConnect);
+                    } else if (state == State::Joined || state == State::Moderator) {
                         SetState(State::Idle);
                         SetError(Error::LostConnection);
                     }
@@ -705,7 +715,7 @@ RoomInformation RoomMember::GetRoomInformation() const {
 void RoomMember::Join(const std::string& nick, const char* server_addr, u16 server_port,
                       u16 client_port, const IPv4Address& preferred_fake_ip,
                       const std::string& password, const std::string& token,
-                      AdoptedSocket adopted_socket) {
+                      AdoptedSocket adopted_socket, std::function<bool(u16)> bind_creator) {
     // Take the next hook before Leave clears the previous join. A failed
     // bind must also release the pending context rather than leak it to a retry.
     auto next_intercept = std::move(room_member_impl->raw_intercept);
@@ -726,7 +736,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     // client when the wanted binding differs from the existing one, and always for an adopted socket.
     const bool adopting = adopted_socket.Valid();
     if (room_member_impl->client &&
-        (adopting || room_member_impl->client->address.port != client_port)) {
+        (adopting || bind_creator || room_member_impl->client->address.port != client_port)) {
         RawInterceptRegistry::Remove(room_member_impl->client);
         enet_host_destroy(room_member_impl->client);
         room_member_impl->client = nullptr;
@@ -743,16 +753,23 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         client_port = room_member_impl->client->address.port;
     } else if (!room_member_impl->client) {
         ENetAddress local{};
-        local.host = ENET_HOST_ANY;
+        local.host = bind_creator ? ENET_HOST_TO_NET_32(0x7F000001u) : ENET_HOST_ANY;
         local.port = client_port;
         room_member_impl->client =
-            enet_host_create(client_port != 0 ? &local : nullptr, 1, NumChannels, 0, 0);
-        if (!room_member_impl->client && client_port != 0) {
+            enet_host_create((bind_creator || client_port != 0) ? &local : nullptr, 1, NumChannels, 0, 0);
+        if (!room_member_impl->client && (bind_creator || client_port != 0)) {
             room_member_impl->SetState(State::Idle);
             room_member_impl->SetError(Error::UnknownError);
             return;
         }
         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
+    }
+    if (bind_creator && !bind_creator(room_member_impl->client->address.port)) {
+        enet_host_destroy(room_member_impl->client);
+        room_member_impl->client = nullptr;
+        room_member_impl->SetState(State::Idle);
+        room_member_impl->SetError(Error::CouldNotConnect);
+        return;
     }
     // Direct joins: answer the peer's late handshake PROBEs on the punched port from the first service on
     // (also when the client is reused). Ordinary joins never set a hook.
@@ -766,7 +783,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     }
 
     // A code-room member's socket is the one rendezvous used: budget its reads like the room's (0: ENet default).
-    room_member_impl->client->receiveLimit = next_prover ? CodeRoomReceiveBudget : 0;
+    room_member_impl->client->receiveLimit = (next_prover || bind_creator) ? CodeRoomReceiveBudget : 0;
 
     room_member_impl->member_count = 0;
     room_member_impl->SetState(State::Joining);
@@ -814,6 +831,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->nickname = nick;
         room_member_impl->challenge_answered = false;
         room_member_impl->pending_fake_ip = preferred_fake_ip;
+        room_member_impl->join_deadline = deadline;
         room_member_impl->prover = std::move(next_prover);
         room_member_impl->code_room_member = static_cast<bool>(room_member_impl->prover);
         const bool code_room = static_cast<bool>(room_member_impl->prover);

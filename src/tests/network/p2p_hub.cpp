@@ -134,7 +134,9 @@ TEST_CASE("Hub: a room by code admits several guests by their seats' proofs", "[
     REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
                         "Host", {}, {}, std::move(opened->socket)));
     Network::RoomMember creator;
-    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password);
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password,
+                 "", {}, [hub](u16 port) { return hub->BindCreator(port); });
+    CHECK_FALSE(hub->BindCreator(1));
     REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
 
     REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));

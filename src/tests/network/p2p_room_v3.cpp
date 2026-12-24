@@ -31,12 +31,18 @@
 #include "network/adopted_socket.h"
 #include "network/ldn_session_hook.h"
 #include "network/p2p/dht_node.h"
+#include "network/p2p/hub.h"
 #include "network/p2p/room_v3.h"
 #include "network/p2p/session.h"
 
 using namespace Network::P2P;
 
 namespace {
+
+/// A two-party host session (a hub build hands the host the multi-member room at once; see p2p_hub.cpp).
+bool TwoPartyHost() {
+    return RoomV3Available() && !HubAvailable();
+}
 
 // The adapter's code timing under test (see the header comment), on the host's injected clock.
 constexpr std::uint32_t kDisplaySeconds = 300;
@@ -168,8 +174,8 @@ std::optional<CodeDisplay> WaitForCode(const Session& host, const std::string& n
 } // namespace
 
 TEST_CASE("P2P secure room: connect on loopback, same room password, marks in order", "[network][p2p][v3]") {
-    if (!RoomV3Available()) {
-        SUCCEED("built without the secure room");
+    if (!TwoPartyHost()) {
+        SUCCEED("built without the two-party secure room host (the hub replaces it)");
         return;
     }
     LocalDht dht;
@@ -265,8 +271,8 @@ TEST_CASE("P2P secure room: connect on loopback, same room password, marks in or
 }
 
 TEST_CASE("P2P secure room: a wrong code is refused as invalid or expired", "[network][p2p][v3]") {
-    if (!RoomV3Available()) {
-        SUCCEED("built without the secure room");
+    if (!TwoPartyHost()) {
+        SUCCEED("built without the two-party secure room host (the hub replaces it)");
         return;
     }
     LocalDht dht;
@@ -300,8 +306,8 @@ TEST_CASE("P2P secure room: a wrong code is refused as invalid or expired", "[ne
 
 TEST_CASE("P2P secure room: the code rotates after its window and the old one ends after its grace",
           "[network][p2p][v3]") {
-    if (!RoomV3Available()) {
-        SUCCEED("built without the secure room");
+    if (!TwoPartyHost()) {
+        SUCCEED("built without the two-party secure room host (the hub replaces it)");
         return;
     }
     LocalDht dht;
@@ -353,8 +359,8 @@ TEST_CASE("P2P secure room: the code rotates after its window and the old one en
 }
 
 TEST_CASE("P2P secure room: a guest with the previous code inside the grace still gets in", "[network][p2p][v3]") {
-    if (!RoomV3Available()) {
-        SUCCEED("built without the secure room");
+    if (!TwoPartyHost()) {
+        SUCCEED("built without the two-party secure room host (the hub replaces it)");
         return;
     }
     LocalDht dht;
@@ -395,8 +401,8 @@ TEST_CASE("P2P secure room: a guest with the previous code inside the grace stil
 }
 
 TEST_CASE("P2P secure room: cancel stops a waiting host at once", "[network][p2p][v3]") {
-    if (!RoomV3Available()) {
-        SUCCEED("built without the secure room");
+    if (!TwoPartyHost()) {
+        SUCCEED("built without the two-party secure room host (the hub replaces it)");
         return;
     }
     LocalDht dht;

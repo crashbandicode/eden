@@ -24,6 +24,7 @@
 #endif
 
 #include "network/p2p/dht_node.h"
+#include "network/p2p/hub.h"
 #include "network/p2p/room_v3.h"
 #include "network/p2p/routing_cache.h"
 #include "network/p2p/session.h"
@@ -31,6 +32,11 @@
 using namespace Network::P2P;
 
 namespace {
+
+/// A two-party host session (a hub build hands the host the multi-member room at once; see p2p_hub.cpp).
+bool TwoPartyHost() {
+    return RoomV3Available() && !HubAvailable();
+}
 
 using Bytes = std::vector<std::uint8_t>;
 
@@ -701,8 +707,8 @@ std::optional<CodeDisplay> WaitForCode(const Session& host) {
 
 TEST_CASE("Routing cache: the session exports once before the hand-off, and the file is written after",
           "[network][p2p][routing][v3]") {
-    if (!RoomV3Available()) {
-        SUCCEED("built without the secure room");
+    if (!TwoPartyHost()) {
+        SUCCEED("built without the two-party secure room host (the hub replaces it)");
         return;
     }
     LocalDht dht;
@@ -765,8 +771,8 @@ TEST_CASE("Routing cache: the session exports once before the hand-off, and the 
 
 TEST_CASE("Routing cache: a cancelled attempt exports once before stop; a cold one never does",
           "[network][p2p][routing][v3]") {
-    if (!RoomV3Available()) {
-        SUCCEED("built without the secure room");
+    if (!TwoPartyHost()) {
+        SUCCEED("built without the two-party secure room host (the hub replaces it)");
         return;
     }
     LocalDht dht;
@@ -891,8 +897,8 @@ TEST_CASE("Routing cache: empty bootstrap DNS ends an attempt only when the cach
 
 TEST_CASE("Routing cache: the real adapter accepts the startup call, a garbage file is a cold start",
           "[network][p2p][routing][v3]") {
-    if (!RoomV3Available() || ProductionRoutingAdapter() == nullptr) {
-        SUCCEED("built without the adapter's routing calls");
+    if (!TwoPartyHost() || ProductionRoutingAdapter() == nullptr) {
+        SUCCEED("built without the two-party secure room host (the hub replaces it)");
         return;
     }
     LocalDht dht;

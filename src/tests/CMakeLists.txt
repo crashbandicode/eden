@@ -53,6 +53,13 @@ if (WIN32)
     target_link_libraries(network-room-tests PRIVATE winmm) # ENet's timer calls
 endif()
 add_test(NAME network-room-tests COMMAND network-room-tests)
+# A multi-member room by code end to end on loopback (hub, room, guest sessions); skips without the adapter.
+add_executable(network-hub-tests network/p2p_hub.cpp)
+target_link_libraries(network-hub-tests PRIVATE network_p2p network common enet::enet Catch2::Catch2WithMain)
+if (WIN32)
+    target_link_libraries(network-hub-tests PRIVATE winmm) # ENet's timer calls
+endif()
+add_test(NAME network-hub-tests COMMAND network-hub-tests)
 add_test(NAME bsd_automatic_bind COMMAND tests "[bsd-automatic-bind]")
 set_tests_properties(bsd_automatic_bind PROPERTIES ENVIRONMENT_MODIFICATION "EDEN_NSO_LAN_CONFIG=unset:")
 

@@ -148,6 +148,9 @@ private:
         eden_room_m2_pair* handle = nullptr;
         std::array<eden_dht_endpoint, 4> candidates{};
         std::optional<Endpoint> route; ///< The proved direct tuple.
+        // A reliable OFFER may arrive before the last raw EDMP flight. Hold only one
+        // opaque switch envelope and authenticate it through the adapter after proof.
+        std::optional<std::array<std::uint8_t, EDEN_ROOM_M2_PAIR_OVERHEAD + 16>> early_offer;
         bool direct = false;           ///< Our outgoing direct path is active.
         bool ended = false;            ///< Fell back to the hub for good.
         bool ack_due = false;
@@ -375,6 +378,12 @@ private:
             return;
         }
         auto& pair = it->second;
+        if (!direct && !pair.route && !pair.ended && frame.size() == EDEN_ROOM_M2_PAIR_OVERHEAD + 16 &&
+            frame[5] == 2) {
+            auto& pending = pair.early_offer.emplace();
+            std::copy(frame.begin(), frame.end(), pending.begin());
+            return;
+        }
         pair.ack_due = true; // also after a duplicate or a gap, which the adapter acknowledges without data
         std::array<std::uint8_t, PayloadMax> plain{};
         eden_room_m2_result result{};
@@ -467,7 +476,7 @@ private:
                 consumed = (size >= 4 && (std::memcmp(data, "EDP3", 4) == 0 || std::memcmp(data, "EDMC", 4) == 0)) ||
                            (size > 0 && data[0] == 'd');
             } else if (size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x01")) {
-                self->OnProbe(from, data);
+                self->OnProbe(from, data, deliveries);
             } else if (StartsWith(bytes, "EDMT\x01")) {
                 for (auto& [id, pair] : self->pairs) {
                     if (pair.route && *pair.route == from) {
@@ -482,7 +491,13 @@ private:
         return consumed;
     }
 
-    void OnProbe(const Endpoint& from, const std::uint8_t* data) {
+    void OnProbe(const Endpoint& from, const std::uint8_t* data,
+                 std::vector<std::vector<std::uint8_t>>& deliveries) {
+        // Match introduction scope, but permit a different authenticated NAT mapping.
+        const auto first = from.ip >> 24;
+        if (from.port == 0 || first == 0 || first == 127 || first >= 224 || (from.ip >> 16) == 0xA9FEu) {
+            return;
+        }
         const auto now = SteadyMs();
         std::uint8_t reply[EDEN_ROOM_M2_PROBE_BYTES];
         for (auto& [id, pair] : pairs) {
@@ -499,6 +514,11 @@ private:
                 std::uint8_t offer[512];
                 const auto n = eden_room_m2_switch(pair.handle, 0, 0, 0, offer, sizeof(offer));
                 Relay(id, offer, n);
+                if (pair.early_offer) {
+                    const auto pending = *pair.early_offer;
+                    pair.early_offer.reset();
+                    OnPairFrame(id, nullptr, pending, deliveries);
+                }
             }
             return; // a probe authenticates for one pair only
         }

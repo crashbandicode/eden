@@ -145,6 +145,8 @@ public:
     using MemberList = std::vector<Member>;
     MemberList members;                     ///< Information about the members of this room
     mutable std::shared_mutex member_mutex; ///< Mutex for locking the members list
+    /// The last address the pool handed out (GenerateFakeIPAddress, under member_mutex); unset until the first.
+    std::optional<IPv4Address> pool_cursor;
 
     UsernameBanList username_ban_list; ///< List of banned usernames
     IPBanList ip_ban_list;             ///< List of banned IP addresses
@@ -1214,20 +1216,39 @@ void Room::RoomImpl::BroadcastRoomInformation() {
     enet_host_flush(server);
 }
 
-IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
-    // An IP address is valid if it is not already taken by anybody else in the room.
-    const auto kept = code_gate ? code_gate->RestoredCreatorAddress() : std::nullopt;
-    std::lock_guard lock(member_mutex);
-    if (kept) {
-        // Continue allocating in the predecessor's range, including after an SSC handover.
-        for (unsigned suffix = 1; suffix < 255; ++suffix) {
-            IPv4Address addr{(*kept)[0], (*kept)[1], (*kept)[2], static_cast<u8>(suffix)};
-            if (addr != *kept && !code_gate->AddressReserved(addr, {}) &&
-                std::none_of(members.begin(), members.end(), [&addr](const auto& m) { return m.fake_ip == addr; })) {
-                return addr;
-            }
+std::optional<IPv4Address> NextPoolAddress(const IPv4Address& cursor,
+                                           const std::function<bool(const IPv4Address&)>& taken) {
+    // Hosts 1-254 of cursor's /24, starting after cursor's host (host 0 or 255 start at host 1).
+    const unsigned start = cursor[3] >= 1 && cursor[3] <= 254 ? cursor[3] : 0;
+    for (unsigned step = 1; step <= 254; ++step) {
+        const auto host = static_cast<u8>((start + step - 1) % 254 + 1);
+        const IPv4Address addr{cursor[0], cursor[1], cursor[2], host};
+        if (!taken(addr)) {
+            return addr;
         }
     }
+    return std::nullopt;
+}
+
+IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
+    // An IP address is valid if it is not already taken by anybody else in the room, nor the successor's own address,
+    // nor held for a staying guest of a handed-over room that has not come back yet.
+    const auto kept = code_gate ? code_gate->RestoredCreatorAddress() : std::nullopt;
+    std::lock_guard lock(member_mutex);
+    const auto taken = [&](const IPv4Address& addr) {
+        return (kept && addr == *kept) || (code_gate && code_gate->AddressReserved(addr, CodeRoomTuple{})) ||
+               std::any_of(members.begin(), members.end(), [&addr](const auto& m) { return m.fake_ip == addr; });
+    };
+    // Round-robin in the room's /24 (Ruling 721): continue after the last address the pool handed out; a restored
+    // room continues after the successor's own address (in the predecessor's range, also after an SSC handover).
+    if (!pool_cursor) {
+        pool_cursor = kept ? *kept : IPv4Address{192, 168, 1, 0};
+    }
+    if (const auto next = NextPoolAddress(*pool_cursor, taken)) {
+        pool_cursor = *next;
+        return *next;
+    }
+    // The room's /24 is full (not reachable at hub capacity): the first free address of the other ranges.
     for (u8 i = 0x01; i < 0xFF; ++i)
         for (u8 j = 0x01; j < 0xFF; ++j) {
             IPv4Address addr{192, 168, i, j};

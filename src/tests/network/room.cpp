@@ -9,7 +9,11 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <optional>
+#include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -203,4 +207,129 @@ TEST_CASE("Ordinary room still refuses a used nickname, and says so at once", "[
     REQUIRE(WaitFor([&] { return Admitted(b) && a.GetMemberCount() == 2; }, std::chrono::seconds(5)));
     CHECK_FALSE(b.GetJoinRefusal().has_value());
     CHECK(f.Nicknames() == std::vector<std::string>{"Eden", "Eden2"});
+}
+
+namespace {
+
+Network::IPv4Address Host(unsigned host) {
+    return {192, 168, 1, static_cast<std::uint8_t>(host)};
+}
+
+} // namespace
+
+TEST_CASE("Room address pool hands out round-robin in the room's /24", "[network][room]") {
+    using Network::NextPoolAddress;
+    std::set<unsigned> taken_hosts;
+    const auto taken = [&](const Network::IPv4Address& addr) {
+        REQUIRE(addr[0] == 192);
+        REQUIRE(addr[1] == 168);
+        REQUIRE(addr[2] == 1);
+        return taken_hosts.contains(addr[3]);
+    };
+    // A fresh room starts at host 1 and continues after the last address it handed out, never back at the lowest
+    // free one.
+    auto cursor = Host(0);
+    for (unsigned host = 1; host <= 5; ++host) {
+        const auto next = NextPoolAddress(cursor, taken);
+        REQUIRE(next == Host(host));
+        taken_hosts.insert(host);
+        cursor = *next;
+    }
+    taken_hosts.erase(2);
+    CHECK(NextPoolAddress(cursor, taken) == Host(6));
+    // It wraps within the /24 (host 254, then 1) and skips what is taken; a restored room continues after the
+    // successor's own address.
+    taken_hosts = {1};
+    CHECK(NextPoolAddress(Host(254), taken) == Host(2));
+    CHECK(NextPoolAddress(Host(253), taken) == Host(254));
+    taken_hosts = {41, 42};
+    CHECK(NextPoolAddress(Host(40), taken) == Host(43));
+    // Every host taken: no address (the room then falls back to its other ranges).
+    for (unsigned host = 1; host <= 254; ++host) {
+        taken_hosts.insert(host);
+    }
+    CHECK_FALSE(NextPoolAddress(Host(7), taken).has_value());
+    taken_hosts.erase(7);
+    CHECK(NextPoolAddress(Host(7), taken) == Host(7)); // the only free one, after a full cycle
+}
+
+TEST_CASE("Room address pool survives many hand-overs and turnover at capacity", "[network][room]") {
+    // Ruling 721 fixture: 70,000 pool joins at hub capacity 8 with a hand-over every 97 joins. Staying guests are held
+    // for the successor and come back (preferred address, the cursor stays) or time out. No admission may fail for want
+    // of an address, no live, held or successor address may be issued, every address stays in the room's /24, and an
+    // address is reissued only after the cursor has passed all 254 positions since it was last issued.
+    constexpr unsigned Capacity = 8;
+    constexpr unsigned Joins = 70'000;
+    std::mt19937 random{721};
+    std::set<unsigned> live;      // members' hosts
+    std::set<unsigned> returning; // staying guests held after a hand-over
+    std::optional<unsigned> kept; // the successor's own host
+    unsigned returning_until = 0;
+    auto cursor = Host(0);
+    std::uint64_t advanced = 0; // cursor positions moved since the last hand-over
+    std::map<unsigned, std::uint64_t> issued_at;
+    unsigned handovers = 0;
+    unsigned reissued = 0;
+    const auto pick = [&](const std::set<unsigned>& from) {
+        auto it = from.begin();
+        std::advance(it, std::uniform_int_distribution<std::size_t>{0, from.size() - 1}(random));
+        return *it;
+    };
+    const auto taken = [&](const Network::IPv4Address& addr) {
+        return live.contains(addr[3]) || returning.contains(addr[3]) || (kept && *kept == addr[3]);
+    };
+    for (unsigned join = 1; join <= Joins; ++join) {
+        // Hand-overs through the first half; the second half is one long room life, so the cursor wraps many times.
+        if (join <= Joins / 2 && join % 97 == 0 && live.size() >= 2) {
+            // Hand-over: a random member succeeds; the creator departs; the others are held until they come back.
+            std::set<unsigned> others = live;
+            const auto successor = pick(others);
+            others.erase(successor);
+            others.erase(pick(others)); // the departing creator (any other member)
+            kept = successor;
+            live = {successor};
+            returning = std::move(others);
+            returning_until = join + 3;
+            cursor = Host(successor);
+            advanced = 0;
+            issued_at.clear();
+            ++handovers;
+        }
+        if (!returning.empty() && join >= returning_until) {
+            // Half come back on their own address (no pool join); the rest time out and are released.
+            for (const auto host : returning) {
+                if (random() % 2 == 0 && live.size() < Capacity) {
+                    live.insert(host);
+                }
+            }
+            returning.clear();
+        }
+        while (live.size() + returning.size() >= Capacity) {
+            std::set<unsigned> leavers = live;
+            if (kept) {
+                leavers.erase(*kept);
+            }
+            live.erase(pick(leavers));
+        }
+        const auto next = Network::NextPoolAddress(cursor, taken);
+        REQUIRE(next.has_value());
+        REQUIRE((*next)[0] == 192);
+        REQUIRE((*next)[1] == 168);
+        REQUIRE((*next)[2] == 1);
+        const unsigned host = (*next)[3];
+        REQUIRE(host >= 1);
+        REQUIRE(host <= 254);
+        REQUIRE_FALSE(taken(*next));
+        const unsigned step = (host + 254 - cursor[3]) % 254;
+        advanced += step == 0 ? 254 : step;
+        if (const auto last = issued_at.find(host); last != issued_at.end()) {
+            REQUIRE(advanced - last->second >= 254);
+            ++reissued;
+        }
+        issued_at[host] = advanced;
+        live.insert(host);
+        cursor = *next;
+    }
+    CHECK(handovers > 300);
+    CHECK(reissued > 30'000); // the cursor wrapped over 100 times in the long room life
 }

@@ -9,6 +9,7 @@ module;
 #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,14 @@ constexpr IPv4Address RoomGateway(const IPv4Address& member_ip) {
             static_cast<u8>(member_ip[1] & RoomSubnetMask[1]),
             static_cast<u8>(member_ip[2] & RoomSubnetMask[2]), 1};
 }
+
+/// Round-robin address allocation (Ruling 721): the first address after `cursor` in cursor's /24 (hosts 1-254,
+/// wrapping) that `taken` does not refuse; nullopt when all 254 are taken. Every member stays in the room's one /24
+/// (RoomSubnetMask). The cursor is the last address the pool handed out; a fresh room starts at host 0 of its /24
+/// (first address host 1) and a restored room at the successor's own address. A released address is reissued only
+/// after the cursor has passed every other address of the /24 once since that address was last issued.
+std::optional<IPv4Address> NextPoolAddress(const IPv4Address& cursor,
+                                           const std::function<bool(const IPv4Address&)>& taken);
 
 // The different types of messages that can be sent. The first byte of each packet defines the type
 enum RoomMessageTypes : u8 {

@@ -1374,6 +1374,7 @@ bool Room::Create(const std::string& name, const std::string& description,
     if (!room_impl->server) {
         room_impl->allowed_peers.clear();
         room_impl->raw_intercept = {};
+        room_impl->code_gate.reset(); // never left set for a later ordinary room
         return false;
     }
     if (room_impl->raw_intercept) {
@@ -1385,6 +1386,7 @@ bool Room::Create(const std::string& name, const std::string& description,
             enet_host_destroy(room_impl->server);
             room_impl->server = nullptr;
             room_impl->allowed_peers.clear();
+            room_impl->code_gate.reset();
             return false;
         }
     }

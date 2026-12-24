@@ -418,6 +418,10 @@ TEST_CASE("Hub: two guests carry their room messages on their pair", "[network][
         CHECK(engines[0]->VoterKeySent());
         CHECK(engines[1]->VoterKeySent());
         CHECK(hub->Admission() == HubAdmission::Open);
+        // Unarmed: no cohort was sealed to anybody and no hand-over is under way.
+        CHECK(hub->HandOver() == HubHandOver::None);
+        CHECK_FALSE(engines[0]->HandOver().cohort);
+        CHECK_FALSE(engines[1]->HandOver().cohort);
     } else {
         CHECK(hub->VoterKeys() == 0);
     }
@@ -472,6 +476,115 @@ TEST_CASE("Hub: two guests carry their room messages on their pair", "[network][
     REQUIRE(WaitFor([&] { return hub->VoterKeys() == (HandOverAvailable() ? 1u : 0u); }, std::chrono::seconds(5)));
 
     guests[1]->Unbind(handle);
+    for (auto& guest : guests) {
+        guest->Leave();
+    }
+    creator.Leave();
+    room.Destroy();
+}
+
+// M3, planned hand-over on the creator's side, in the contract's order: freeze, the live cohort to every guest, the
+// lease with the guests' ballots, the live snapshot while leased, retirement, and (after the vote holds) the joint
+// removal of the creator, signed by the old cohort and by the guests alone. Two members need both old votes.
+TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the creator", "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    const std::size_t Guests = GENERATE(1, 2);
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+
+    Outcome host_done;
+    auto host = Session::Host(Offline(dht), nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                        "Host", {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password,
+                 "", {}, [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    const std::string code = hub->Display().code;
+
+    if (!HandOverAvailable()) {
+        CHECK_FALSE(hub->BeginHandOver());
+        creator.Leave();
+        room.Destroy();
+        return;
+    }
+    // Nobody to hand over to: refused by the precheck, nothing froze, and the creator may ask again.
+    REQUIRE(hub->BeginHandOver());
+    REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Refused; }, std::chrono::seconds(5)));
+    CHECK(hub->Admission() == HubAdmission::Open);
+
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::unique_ptr<Session>> sessions;
+    for (std::size_t i = 0; i < Guests; ++i) {
+        Outcome done;
+        sessions.push_back(Session::Join(code, Offline(dht), nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        AttachCodeRoomPairs(guest, joined->pairs, joined->peer);
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        engines.push_back(joined->pairs);
+        guests.push_back(std::move(guest));
+    }
+    REQUIRE(WaitFor([&] { return hub->VoterKeys() == Guests; }, std::chrono::seconds(5)));
+    for (const auto& engine : engines) {
+        CHECK_FALSE(engine->HandOver().cohort); // unarmed until the creator leaves
+    }
+
+    REQUIRE(hub->BeginHandOver());
+    CHECK_FALSE(hub->BeginHandOver()); // one at a time
+    // Leased with every ballot, snapshot queued, term retired: each guest pinned the cohort, voted and holds the
+    // snapshot, and admission is over.
+    REQUIRE(WaitFor(
+        [&] {
+            const auto stage = hub->HandOver();
+            return stage == HubHandOver::Retired || stage == HubHandOver::Removing || stage == HubHandOver::Removed;
+        },
+        std::chrono::seconds(5)));
+    for (const auto& engine : engines) {
+        REQUIRE(WaitFor([&] { return engine->HandOver().snapshot; }, std::chrono::seconds(2)));
+        const auto view = engine->HandOver();
+        CHECK(view.cohort);
+        CHECK(view.voted);
+        CHECK_FALSE(view.removal_committed); // the lease vote is still held
+    }
+    REQUIRE(WaitFor([&] { return hub->Admission() == HubAdmission::Ended; }, std::chrono::seconds(3)));
+    // After the 5 s hold: the creator signed its removal, every guest signed it and verified both halves.
+    REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Removed; }, std::chrono::seconds(12)));
+    for (const auto& engine : engines) {
+        REQUIRE(WaitFor([&] { return engine->HandOver().removal_committed; }, std::chrono::seconds(3)));
+        CHECK(engine->HandOver().removal_voted);
+    }
+    // The retired room keeps its members and their links until a successor takes over.
+    CHECK(creator.GetMemberCount() == 1 + Guests);
+    for (const auto& guest : guests) {
+        CHECK(Admitted(*guest));
+    }
+
     for (auto& guest : guests) {
         guest->Leave();
     }

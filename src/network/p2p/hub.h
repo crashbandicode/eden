@@ -67,6 +67,17 @@ enum class HubAdmission : std::uint8_t {
     Stopped, ///< The hub is gone (the room closed).
 };
 
+/// The creator's planned hand-over (M3), as far as the hub has taken it.
+enum class HubHandOver : std::uint8_t {
+    None,     ///< Ordinary room: unarmed, no cohort, no lease, nothing waits for a vote.
+    Refused,  ///< The precheck failed before anything froze; the room carries on as before.
+    Leasing,  ///< Admission and attach commits are frozen, the cohort is sealed and the lease requested.
+    Retired,  ///< Leased, the live snapshot is queued on every member's control, and this term is retired.
+    Removing, ///< The creator signed its removal; the guests' transition votes are awaited.
+    Removed,  ///< Both halves of the removal certificate are queued for every guest.
+    Failed,   ///< Stopped after the freeze (the room stays fenced: no admission).
+};
+
 class CodeRoomHub final : public Network::CodeRoomGate, public std::enable_shared_from_this<CodeRoomHub> {
 public:
     /// What Open hands the frontend for Room::Create.
@@ -140,6 +151,14 @@ public:
     std::size_t VoterKeys() const {
         return voter_keys.load();
     }
+    /// Any thread: asks for the planned hand-over (the creator is leaving). The service thread prechecks the voting
+    /// keys and maps of every live seat on its next pass; only then does it freeze admission and arm the room.
+    /// False when this build has no hand-over or one was already asked for.
+    bool BeginHandOver();
+    /// Any thread: how far the hand-over has gone.
+    HubHandOver HandOver() const {
+        return hand_over.load();
+    }
 
 private:
     struct Impl;
@@ -157,6 +176,8 @@ private:
     /// The creator's exact loopback tuple once bound (1 << 48 | ip << 16 | port), 0 before (room service thread).
     std::atomic<std::uint64_t> creator_tuple{0};
     std::atomic<std::size_t> voter_keys{0};
+    std::atomic<bool> hand_over_requested{false};
+    std::atomic<HubHandOver> hand_over{HubHandOver::None};
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.
     HubSeats seats;       ///< Guarded by snapshot_mutex.

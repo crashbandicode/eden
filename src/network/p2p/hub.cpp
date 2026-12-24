@@ -105,6 +105,10 @@ std::optional<std::uint64_t> CodeRoomHub::RelayTarget(std::uint64_t, std::span<c
     return std::nullopt;
 }
 void CodeRoomHub::RelayFailed(std::uint64_t) {}
+void CodeRoomHub::ControlFrom(std::uint64_t, std::span<const std::uint8_t>) {}
+bool CodeRoomHub::BeginHandOver() {
+    return false;
+}
 bool CodeRoomHub::OnDatagram(void*, std::uint32_t, std::uint16_t, const std::uint8_t*, std::size_t,
                              const std::uint8_t**, std::size_t*) noexcept {
     return false;
@@ -117,6 +121,8 @@ void CodeRoomHub::OnIdle(void*) noexcept {}
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <string>
@@ -267,6 +273,9 @@ struct CodeRoomHub::Impl {
         // The room has stopped servicing (it held the last references), and Room::Destroy has closed the socket:
         // nothing may be sent from here on.
         socket_closed = true;
+#ifdef EDEN_P2P_ROOM_M3
+        StopHandOver();
+#endif
 #ifdef EDEN_P2P_ROOM_M2
         for (auto& [seat, member] : controls) {
             eden_room_m2_control_stop(member.control);
@@ -448,6 +457,8 @@ struct CodeRoomHub::Impl {
     std::array<std::uint8_t, 16> creator_id{};
     std::uint64_t rosters_sent = 0;
     std::uint64_t pairs_introduced = 0;
+    /// Set at the start of a hand-over: no new seat is verified or committed from then on.
+    bool frozen = false;
 
     using MemberId = std::array<std::uint8_t, 16>;
     static MemberId IdOf(const eden_room_m2_member_info& info) {
@@ -601,6 +612,370 @@ struct CodeRoomHub::Impl {
                 Trace("introduction not sent");
             }
         }
+    }
+#endif
+
+#ifdef EDEN_P2P_ROOM_M3
+    // --- planned hand-over (the creator leaves) -------------------------------------------------------------------
+    //
+    // An ordinary room stays unarmed: it seals no cohort, takes no lease and waits for no vote. Only BeginHandOver
+    // starts this, in the contract's order: precheck keys and maps; freeze verification and commits; seal the exact
+    // live cohort to every guest (EDMI 6, which arms the room); request the lease (EDAE 1) and finish it with the
+    // guests' ballots (EDAE 2); queue the live snapshot (EDMI 3) on every control while leased; retire the term. Then,
+    // once the vote holds have passed, the creator signs its own removal and proposes the guests' cohort (EDAE 4),
+    // collects the transition ballots (EDAE 5) and sends both halves of the certificate (EDAE 6). All on 0x1a.
+
+    using Ballot = std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN>;
+    static constexpr std::uint8_t VoterKeyKind = 5;
+    static constexpr std::uint8_t AuthorityKind = 7;
+    /// Waiting for lease ballots; the adapter's own limit is 4 s from the request.
+    static constexpr std::uint64_t LeaseWaitMs = 3'500;
+    /// Waiting for a removal step; a vote is held for 5 s, so the removal can be signed only after that.
+    static constexpr std::uint64_t RemovalWaitMs = 8'000;
+
+    struct HandOver {
+        eden_room_m3_voter* voter = nullptr;   ///< The creator's own, opened at the hand-over only.
+        eden_room_m3_roster* cohort = nullptr; ///< The live cohort: the creator and every guest.
+        eden_room_m3_roster* next = nullptr;   ///< The guests alone, one generation on.
+        eden_room_m3_lease_attempt* attempt = nullptr;
+        std::array<std::uint8_t, 16> room{};
+        std::uint64_t term = 0;
+        std::uint64_t generation = 0;
+        std::size_t voters = 0;
+        std::array<std::uint8_t, EDEN_ROOM_M3_LEASE_REQUEST_LEN> request{};
+        std::array<std::uint8_t, 32> request_digest{};
+        std::array<std::uint8_t, 32> transition_digest{};
+        std::map<MemberId, Ballot> lease_ballots;      ///< By member, the creator's own included.
+        std::map<MemberId, Ballot> transition_ballots; ///< By member, the creator's own included.
+        std::vector<eden_room_m3_voter_info> guests;   ///< The next cohort, by member.
+        std::uint64_t deadline = 0;
+    } hand_over;
+
+    static bool Before(const eden_room_m3_voter_info& a, const eden_room_m3_voter_info& b) {
+        return std::memcmp(a.member, b.member, sizeof(a.member)) < 0;
+    }
+
+    static const char* StageName(HubHandOver stage) {
+        switch (stage) {
+        case HubHandOver::None:
+            return "none";
+        case HubHandOver::Refused:
+            return "refused";
+        case HubHandOver::Leasing:
+            return "leasing";
+        case HubHandOver::Retired:
+            return "retired";
+        case HubHandOver::Removing:
+            return "removing";
+        case HubHandOver::Removed:
+            return "removed";
+        case HubHandOver::Failed:
+            return "failed";
+        }
+        return "?";
+    }
+
+    void Stage(CodeRoomHub& hub, HubHandOver stage, const char* why = nullptr) {
+        hub.hand_over.store(stage);
+        Trace(std::string{"hand-over "} + StageName(stage) + (why != nullptr ? std::string{": "} + why : ""));
+    }
+
+    /// After the freeze nothing is undone: the room stays fenced (no admission) and its members stay.
+    void Fail(CodeRoomHub& hub, const char* why) {
+        eden_room_m3_lease_attempt_stop(hand_over.attempt);
+        hand_over.attempt = nullptr;
+        Stage(hub, HubHandOver::Failed, why);
+    }
+
+    void StopHandOver() {
+        eden_room_m3_lease_attempt_stop(hand_over.attempt);
+        eden_room_m3_roster_stop(hand_over.next);
+        eden_room_m3_roster_stop(hand_over.cohort);
+        if (hand_over.voter != nullptr) {
+            eden_room_m3_voter_stop(hand_over.voter);
+        }
+        hand_over = HandOver{};
+    }
+
+    /// One EDAE message on a member's control (EDMI 7, sent as 0x1a).
+    bool SendAuthority(std::uint64_t seat, eden_room_m2_control* control, std::uint8_t kind,
+                       std::span<const std::uint8_t> body) {
+        std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX];
+        std::uint8_t frame[EDEN_ROOM_M3_AUTHORITY_MAX + 32];
+        std::size_t length = 0;
+        std::size_t sealed = 0;
+        const bool ok =
+            eden_room_m3_authority_encode(kind, body.data(), body.size(), message, &length) == EDEN_DHT_OK &&
+            eden_room_m3_control_seal(control, message, length, frame, &sealed) == EDEN_DHT_OK &&
+            Send(seat, frame, sealed);
+        crypto_wipe(message, sizeof(message));
+        return ok;
+    }
+
+    void ServiceHandOver(CodeRoomHub& hub, std::uint64_t now) {
+        switch (hub.hand_over.load()) {
+        case HubHandOver::None:
+        case HubHandOver::Refused: // nothing froze: the creator may try again
+            if (hub.hand_over_requested.exchange(false)) {
+                StartHandOver(hub, now);
+            }
+            break;
+        case HubHandOver::Leasing:
+            FinishLease(hub, now);
+            break;
+        case HubHandOver::Retired:
+            ProposeRemoval(hub, now);
+            break;
+        case HubHandOver::Removing:
+            FinishRemoval(hub, now);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void StartHandOver(CodeRoomHub& hub, std::uint64_t now) {
+        // Precheck, before anything freezes: every live seat is on the current roster with its map and has its
+        // voting key. Routes between guests are proved guest to guest; the successor checks its own before it
+        // asks for the next term.
+        std::uint64_t generation = 0;
+        if (link == nullptr || controls.empty() ||
+            eden_room_m2_roster_generation(handle, &generation) != EDEN_DHT_OK) {
+            Stage(hub, HubHandOver::Refused, "no guest");
+            return;
+        }
+        const auto& first = controls.begin()->second.info;
+        for (const auto& [seat, member] : controls) {
+            if (!member.voter || !member.mapped) {
+                Stage(hub, HubHandOver::Refused, "a seat has no voting key or map");
+                return;
+            }
+            if (member.info.coordinator_generation != first.coordinator_generation ||
+                !std::equal(std::begin(member.info.room), std::end(member.info.room), std::begin(first.room))) {
+                Stage(hub, HubHandOver::Refused, "seats disagree on the room");
+                return;
+            }
+        }
+        frozen = true;
+        auto& h = hand_over;
+        std::copy(std::begin(first.room), std::end(first.room), h.room.begin());
+        h.term = first.coordinator_generation;
+        h.generation = generation;
+
+        eden_room_m3_voter_info own{};
+        if (eden_room_m3_voter_open(h.room.data(), creator_id.data(), &RoomAbi::OsEntropy, nullptr, &h.voter,
+                                    &own) != EDEN_DHT_OK ||
+            h.voter == nullptr) {
+            h.voter = nullptr;
+            Fail(hub, "no voter");
+            return;
+        }
+        std::vector<eden_room_m3_voter_info> cohort{own};
+        for (const auto& [seat, member] : controls) {
+            cohort.push_back(*member.voter);
+            h.guests.push_back(*member.voter);
+        }
+        std::sort(cohort.begin(), cohort.end(), Before);
+        std::sort(h.guests.begin(), h.guests.end(), Before);
+        h.voters = cohort.size();
+        if (eden_room_m3_roster_open(h.room.data(), generation, cohort.data(), cohort.size(), &h.cohort) !=
+                EDEN_DHT_OK ||
+            eden_room_m3_voter_register(h.voter, h.cohort) != EDEN_DHT_OK) {
+            Fail(hub, "cohort not opened");
+            return;
+        }
+        std::uint8_t frame[EDEN_ROOM_M3_VOTER_ROSTER_LEN];
+        for (auto& [seat, member] : controls) {
+            if (eden_room_m3_seal_voter_roster(member.control, h.cohort, h.voter, frame) != EDEN_DHT_OK ||
+                !Send(seat, frame, sizeof(frame))) {
+                Fail(hub, "cohort not sent");
+                return;
+            }
+        }
+        Ballot ballot{};
+        if (eden_room_m3_lease_begin(h.voter, h.cohort, h.term, 1, now, &RoomAbi::OsEntropy, nullptr, &h.attempt,
+                                     h.request.data()) != EDEN_DHT_OK ||
+            eden_room_m3_lease_reference(h.request.data(), h.request_digest.data()) != EDEN_DHT_OK ||
+            eden_room_m3_lease_vote(h.voter, h.cohort, now, h.request.data(), ballot.data()) != EDEN_DHT_OK) {
+            Fail(hub, "lease not begun");
+            return;
+        }
+        h.lease_ballots[creator_id] = ballot;
+        for (auto& [seat, member] : controls) {
+            if (!SendAuthority(seat, member.control, EDEN_ROOM_M3_REQUEST, h.request)) {
+                Fail(hub, "lease request not sent");
+                return;
+            }
+        }
+        h.deadline = now + LeaseWaitMs;
+        Stage(hub, HubHandOver::Leasing);
+    }
+
+    void FinishLease(CodeRoomHub& hub, std::uint64_t now) {
+        auto& h = hand_over;
+        const bool all = h.lease_ballots.size() == h.voters;
+        if (!all && !(now >= h.deadline && h.lease_ballots.size() >= h.voters / 2 + 1)) {
+            if (now >= h.deadline) {
+                Fail(hub, "lease ballots missing");
+            }
+            return;
+        }
+        std::vector<Ballot> ballots;
+        for (const auto& [id, ballot] : h.lease_ballots) {
+            ballots.push_back(ballot);
+        }
+        using Ballots = const std::uint8_t (*)[EDEN_ROOM_M3_BALLOT_LEN];
+        eden_room_m3_lease* lease = nullptr;
+        if (eden_room_m3_lease_finish(&h.attempt, h.cohort, now, reinterpret_cast<Ballots>(ballots.data()),
+                                      ballots.size(), &lease) != EDEN_DHT_OK ||
+            lease == nullptr) {
+            Fail(hub, "lease refused");
+            return;
+        }
+        const auto installed = eden_room_m3_room_lease(handle, &lease, now);
+        eden_room_m3_lease_stop(lease); // null once the room took it
+        if (installed != EDEN_DHT_OK) {
+            Fail(hub, "lease not installed");
+            return;
+        }
+        // The live snapshot on every member's control, while this term is leased; then the term retires.
+        const auto utc_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::system_clock::now().time_since_epoch())
+                                                           .count());
+        std::uint8_t frame[EDEN_ROOM_M3_SNAPSHOT_LEN];
+        for (auto& [seat, member] : controls) {
+            const bool sent = eden_room_m3_seal_snapshot(handle, member.control, utc_ms, now, frame) == EDEN_DHT_OK &&
+                              Send(seat, frame, sizeof(frame));
+            crypto_wipe(frame, sizeof(frame));
+            if (!sent) {
+                Fail(hub, "snapshot not sent");
+                return;
+            }
+        }
+        if (eden_room_m3_retire(handle, h.term, now) != EDEN_DHT_OK) {
+            Fail(hub, "term not retired");
+            return;
+        }
+        h.deadline = now + RemovalWaitMs;
+        Stage(hub, HubHandOver::Retired);
+    }
+
+    void ProposeRemoval(CodeRoomHub& hub, std::uint64_t now) {
+        auto& h = hand_over;
+        if (h.next == nullptr && eden_room_m3_roster_open(h.room.data(), h.generation + 1, h.guests.data(),
+                                                          h.guests.size(), &h.next) != EDEN_DHT_OK) {
+            Fail(hub, "next cohort not opened");
+            return;
+        }
+        Ballot ballot{};
+        if (eden_room_m3_transition_vote(h.voter, h.cohort, h.next, now, ballot.data()) != EDEN_DHT_OK) {
+            if (now >= h.deadline) {
+                Fail(hub, "removal not signed");
+            }
+            return; // the lease vote is still held
+        }
+        if (eden_room_m3_transition_reference(h.cohort, h.next, h.transition_digest.data()) != EDEN_DHT_OK) {
+            Fail(hub, "removal has no reference");
+            return;
+        }
+        h.transition_ballots[creator_id] = ballot;
+        // EDAE 4: the prior generation (BE64), the count, then member[16] and key[32] per guest, ascending.
+        std::vector<std::uint8_t> body(9 + h.guests.size() * 48);
+        for (int i = 0; i < 8; ++i) {
+            body[i] = static_cast<std::uint8_t>(h.generation >> (56 - 8 * i));
+        }
+        body[8] = static_cast<std::uint8_t>(h.guests.size());
+        for (std::size_t i = 0; i < h.guests.size(); ++i) {
+            std::copy(std::begin(h.guests[i].member), std::end(h.guests[i].member), body.begin() + 9 + 48 * i);
+            std::copy(std::begin(h.guests[i].verification_key), std::end(h.guests[i].verification_key),
+                      body.begin() + 9 + 48 * i + 16);
+        }
+        for (auto& [seat, member] : controls) {
+            if (!SendAuthority(seat, member.control, EDEN_ROOM_M3_TRANSITION_PROPOSAL, body)) {
+                Fail(hub, "removal not proposed");
+                return;
+            }
+        }
+        h.deadline = now + RemovalWaitMs;
+        Stage(hub, HubHandOver::Removing);
+    }
+
+    void FinishRemoval(CodeRoomHub& hub, std::uint64_t now) {
+        auto& h = hand_over;
+        const std::size_t old_quorum = h.voters / 2 + 1;
+        const std::size_t new_quorum = h.guests.size() / 2 + 1;
+        const std::size_t from_guests = h.transition_ballots.size() - (h.transition_ballots.contains(creator_id) ? 1 : 0);
+        const bool all = h.transition_ballots.size() == h.voters;
+        if (!all && !(now >= h.deadline && h.transition_ballots.size() >= old_quorum && from_guests >= new_quorum)) {
+            if (now >= h.deadline) {
+                Fail(hub, "removal ballots missing");
+            }
+            return;
+        }
+        // EDAE 6: digest, cohort (0 old, 1 new), count, then that many ballots in member order: a majority each.
+        const auto half = [&](std::uint8_t which, std::size_t quorum) {
+            std::vector<std::uint8_t> body(h.transition_digest.begin(), h.transition_digest.end());
+            body.push_back(which);
+            body.push_back(static_cast<std::uint8_t>(quorum));
+            std::size_t taken = 0;
+            for (const auto& [id, ballot] : h.transition_ballots) {
+                if (taken == quorum) {
+                    break;
+                }
+                if (which == 1 && id == creator_id) {
+                    continue;
+                }
+                body.insert(body.end(), ballot.begin(), ballot.end());
+                ++taken;
+            }
+            return body;
+        };
+        const auto old_half = half(0, old_quorum);
+        const auto new_half = half(1, new_quorum);
+        for (auto& [seat, member] : controls) {
+            if (!SendAuthority(seat, member.control, EDEN_ROOM_M3_TRANSITION_CERTIFICATE, old_half) ||
+                !SendAuthority(seat, member.control, EDEN_ROOM_M3_TRANSITION_CERTIFICATE, new_half)) {
+                Fail(hub, "removal certificate not sent");
+                return;
+            }
+        }
+        Stage(hub, HubHandOver::Removed);
+    }
+
+    /// A guest's EDAE message on its own control: a ballot counts only from the member that signed it, for the
+    /// open request or transition, and once.
+    void OnAuthority(CodeRoomHub& hub, MemberControl& member, std::span<const std::uint8_t> frame) {
+        std::uint8_t plain[EDEN_ROOM_M3_AUTHORITY_MAX];
+        std::size_t length = 0;
+        if (eden_room_m3_control_open(member.control, frame.data(), frame.size(), plain, &length) != EDEN_DHT_OK ||
+            length < EDEN_ROOM_M3_AUTHORITY_HEADER) {
+            Trace("authority frame refused");
+            return;
+        }
+        const auto kind = eden_room_m3_authority_kind(plain, length);
+        const std::span<const std::uint8_t> body{plain + EDEN_ROOM_M3_AUTHORITY_HEADER,
+                                                 length - EDEN_ROOM_M3_AUTHORITY_HEADER};
+        const auto id = IdOf(member.info);
+        const bool signed_by_sender = body.size() == 32 + EDEN_ROOM_M3_BALLOT_LEN &&
+                                      std::equal(id.begin(), id.end(), body.begin() + 32);
+        const auto stage = hub.hand_over.load();
+        const auto take = [&](const std::array<std::uint8_t, 32>& digest, std::map<MemberId, Ballot>& into) {
+            if (!signed_by_sender || !std::equal(digest.begin(), digest.end(), body.begin()) || into.contains(id)) {
+                return false;
+            }
+            std::copy(body.begin() + 32, body.end(), into[id].begin());
+            return true;
+        };
+        bool taken = false;
+        if (kind == EDEN_ROOM_M3_LEASE_VOTE && stage == HubHandOver::Leasing) {
+            taken = take(hand_over.request_digest, hand_over.lease_ballots);
+        } else if (kind == EDEN_ROOM_M3_TRANSITION_VOTE && stage == HubHandOver::Removing) {
+            taken = take(hand_over.transition_digest, hand_over.transition_ballots);
+        }
+        if (!taken) {
+            Trace("authority message ignored kind=" + std::to_string(kind));
+        }
+        crypto_wipe(plain, sizeof(plain));
     }
 #endif
 
@@ -774,9 +1149,14 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
                    " availability=" + std::to_string(polled.availability));
         self->admission = open ? HubAdmission::Open : HubAdmission::Ended;
     }
-    const bool reopen = self->reopen_requested.exchange(false) && rc == EDEN_DHT_OK &&
-                        polled.availability == 2;
+    bool reopen = self->reopen_requested.exchange(false) && rc == EDEN_DHT_OK && polled.availability == 2;
+#ifdef EDEN_P2P_ROOM_M2
+    reopen = reopen && !impl.frozen;
+#endif
     impl.ServiceHostWork(reopen, utc, now);
+#ifdef EDEN_P2P_ROOM_M3
+    impl.ServiceHandOver(*self, now);
+#endif
 
     CodeDisplay shown_now;
     if (open) {
@@ -805,6 +1185,11 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoin(const Network::CodeRoomTupl
                                                      std::span<const std::uint8_t> join_fields,
                                                      const Network::CodeRoomProof& proof) {
     const Endpoint peer{tuple.ipv4, tuple.port};
+#ifdef EDEN_P2P_ROOM_M2
+    if (impl->frozen) {
+        return std::nullopt; // a hand-over has begun
+    }
+#endif
     for (const auto& [seat, entry] : impl->seats) {
         if (entry.member || !(entry.peer == peer)) {
             continue;
@@ -824,6 +1209,11 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoin(const Network::CodeRoomTupl
 }
 
 bool CodeRoomHub::Commit(std::uint64_t seat) {
+#ifdef EDEN_P2P_ROOM_M2
+    if (impl->frozen) {
+        return false; // a hand-over has begun: the live cohort is fixed
+    }
+#endif
     const auto it = impl->seats.find(seat);
     if (it == impl->seats.end() ||
         eden_room_m1_seat(impl->handle, seat, SeatCommit, impl->clock()) != EDEN_DHT_OK) {
@@ -909,10 +1299,16 @@ std::optional<std::uint64_t> CodeRoomHub::RelayTarget(std::uint64_t from_seat, s
 
 void CodeRoomHub::ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) {
 #ifdef EDEN_P2P_ROOM_M3
-    constexpr std::uint8_t VoterKeyKind = 5;
     const auto it = impl->controls.find(seat);
-    if (it == impl->controls.end() || frame.size() != EDEN_ROOM_M3_VOTER_KEY_LEN || frame[5] != VoterKeyKind) {
-        return; // only a live member's own key, by size and kind; other member frames come with the hand-over
+    if (it == impl->controls.end() || frame.size() < 6) {
+        return;
+    }
+    if (frame[5] == Impl::AuthorityKind) {
+        impl->OnAuthority(*this, it->second, frame); // a ballot for the hand-over in progress, if any
+        return;
+    }
+    if (frame.size() != EDEN_ROOM_M3_VOTER_KEY_LEN || frame[5] != Impl::VoterKeyKind) {
+        return; // otherwise only a live member's own key, by size and kind
     }
     if (it->second.voter) {
         impl->Trace("voting key refused: this seat has one");
@@ -929,6 +1325,15 @@ void CodeRoomHub::ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> 
 #else
     (void)seat;
     (void)frame;
+#endif
+}
+
+bool CodeRoomHub::BeginHandOver() {
+#ifdef EDEN_P2P_ROOM_M3
+    const auto stage = hand_over.load();
+    return (stage == HubHandOver::None || stage == HubHandOver::Refused) && !hand_over_requested.exchange(true);
+#else
+    return false;
 #endif
 }
 

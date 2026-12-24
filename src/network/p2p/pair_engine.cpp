@@ -19,6 +19,7 @@ bool HandOverAvailable() {
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -54,6 +55,13 @@ constexpr std::uint8_t RelayType = 0x1b;
 constexpr std::uint8_t IntroKind = 1;
 constexpr std::uint8_t RosterKind = 2;
 constexpr std::uint8_t AddressesKind = 4;
+#ifdef EDEN_P2P_ROOM_M3
+constexpr std::uint8_t SnapshotKind = 3;    ///< The live snapshot, sealed while the creator is leased.
+constexpr std::uint8_t VoterRosterKind = 6; ///< The creator's live cohort, sent only at a hand-over.
+constexpr std::uint8_t AuthorityKind = 7;   ///< An EDAE message on the control.
+/// A guest signs the creator's removal once its lease vote is no longer held (5 s), within this long.
+constexpr std::uint64_t RemovalWaitMs = 8'000;
+#endif
 
 constexpr std::size_t PayloadMax = EDEN_ROOM_M2_PAIR_PAYLOAD_MAX;
 constexpr std::size_t FrameMax = PayloadMax + EDEN_ROOM_M2_PAIR_OVERHEAD;
@@ -89,6 +97,9 @@ public:
         }
         pairs.clear();
 #ifdef EDEN_P2P_ROOM_M3
+        eden_room_m3_snapshot_stop(snapshot);
+        eden_room_m3_roster_stop(next_cohort);
+        eden_room_m3_roster_stop(cohort);
         if (voter != nullptr) {
             eden_room_m3_voter_stop(voter);
         }
@@ -101,6 +112,11 @@ public:
     bool VoterKeySent() const override {
         std::lock_guard lock{mutex};
         return voter_key_sent;
+    }
+
+    HandOverView HandOver() const override {
+        std::lock_guard lock{mutex};
+        return view;
     }
 
     void Bind(Sink sink_) override {
@@ -265,8 +281,226 @@ private:
         case IntroKind:
             OnIntroduction(frame);
             break;
+#ifdef EDEN_P2P_ROOM_M3
+        case VoterRosterKind:
+            OnCohort(frame);
+            break;
+        case SnapshotKind:
+            OnSnapshot(frame);
+            break;
+        case AuthorityKind:
+            OnAuthority(frame);
+            break;
+#endif
         default:
             break;
+        }
+    }
+
+#ifdef EDEN_P2P_ROOM_M3
+    // --- planned hand-over, the guest's part ---------------------------------------------------------------------
+    //
+    // Everything here arrives on this member's own control from the creator and only after it began a hand-over:
+    // the live cohort (EDMI 6), the lease request (EDAE 1, answered with this member's ballot, EDAE 2), the live
+    // snapshot (EDMI 3), the proposed cohort without the creator (EDAE 4, answered with a transition ballot, EDAE 5,
+    // once the lease vote is no longer held) and the two halves of the removal certificate (EDAE 6). The adapter
+    // verifies every signature; framing alone grants nothing.
+
+    using Ballot = std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN>;
+    using Ballots = const std::uint8_t (*)[EDEN_ROOM_M3_BALLOT_LEN];
+
+    void OnCohort(std::span<const std::uint8_t> frame) {
+        if (voter == nullptr || cohort != nullptr || frame.size() != EDEN_ROOM_M3_VOTER_ROSTER_LEN) {
+            Trace("cohort ignored");
+            return;
+        }
+        eden_room_m3_roster* opened = nullptr;
+        if (eden_room_m3_open_voter_roster(control, voter, frame.data(), &opened) != EDEN_DHT_OK ||
+            eden_room_m3_voter_register(voter, opened) != EDEN_DHT_OK) {
+            eden_room_m3_roster_stop(opened);
+            Trace("cohort refused");
+            return;
+        }
+        cohort = opened;
+        cohort_generation = roster.generation;
+        view.cohort = true;
+    }
+
+    void OnSnapshot(std::span<const std::uint8_t> frame) {
+        eden_room_m3_snapshot* opened = nullptr;
+        if (frame.size() != EDEN_ROOM_M3_SNAPSHOT_LEN ||
+            eden_room_m3_open_snapshot(control, frame.data(), &opened) != EDEN_DHT_OK) {
+            Trace("snapshot refused");
+            return;
+        }
+        eden_room_m3_snapshot_stop(snapshot); // a later snapshot supersedes an earlier one
+        snapshot = opened;
+        view.snapshot = true;
+    }
+
+    void OnAuthority(std::span<const std::uint8_t> frame) {
+        std::uint8_t plain[EDEN_ROOM_M3_AUTHORITY_MAX];
+        std::size_t length = 0;
+        if (eden_room_m3_control_open(control, frame.data(), frame.size(), plain, &length) != EDEN_DHT_OK ||
+            length < EDEN_ROOM_M3_AUTHORITY_HEADER) {
+            Trace("authority frame refused");
+            return;
+        }
+        const auto kind = eden_room_m3_authority_kind(plain, length);
+        const std::span<const std::uint8_t> body{plain + EDEN_ROOM_M3_AUTHORITY_HEADER,
+                                                 length - EDEN_ROOM_M3_AUTHORITY_HEADER};
+        switch (kind) {
+        case EDEN_ROOM_M3_REQUEST:
+            VoteLease(body);
+            break;
+        case EDEN_ROOM_M3_TRANSITION_PROPOSAL:
+            OnRemovalProposal(body);
+            break;
+        case EDEN_ROOM_M3_TRANSITION_CERTIFICATE:
+            OnRemovalHalf(body);
+            break;
+        default:
+            Trace("authority message ignored kind=" + std::to_string(kind));
+            break;
+        }
+        crypto_wipe(plain, sizeof(plain));
+    }
+
+    /// One EDAE reply on this member's control, queued in order behind any earlier one.
+    bool Queue(std::uint8_t kind, std::span<const std::uint8_t> body) {
+        std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX];
+        std::vector<std::uint8_t> frame(EDEN_ROOM_M3_AUTHORITY_MAX + 32);
+        std::size_t length = 0;
+        std::size_t sealed = 0;
+        const bool ok =
+            eden_room_m3_authority_encode(kind, body.data(), body.size(), message, &length) == EDEN_DHT_OK &&
+            eden_room_m3_control_seal(control, message, length, frame.data(), &sealed) == EDEN_DHT_OK;
+        crypto_wipe(message, sizeof(message));
+        if (!ok) {
+            Trace("authority reply not sealed");
+            return false;
+        }
+        frame.resize(sealed);
+        outbox.push_back(std::move(frame));
+        Flush();
+        return true;
+    }
+
+    void VoteLease(std::span<const std::uint8_t> request) {
+        if (cohort == nullptr || request.size() != EDEN_ROOM_M3_LEASE_REQUEST_LEN) {
+            Trace("lease request ignored");
+            return;
+        }
+        std::array<std::uint8_t, 32 + EDEN_ROOM_M3_BALLOT_LEN> reply{};
+        if (eden_room_m3_lease_reference(request.data(), reply.data()) != EDEN_DHT_OK ||
+            eden_room_m3_lease_vote(voter, cohort, SteadyMs(), request.data(), reply.data() + 32) != EDEN_DHT_OK) {
+            Trace("lease vote refused");
+            return;
+        }
+        view.voted = Queue(EDEN_ROOM_M3_LEASE_VOTE, reply) || view.voted;
+    }
+
+    void OnRemovalProposal(std::span<const std::uint8_t> body) {
+        if (cohort == nullptr || next_cohort != nullptr || body.size() < 9) {
+            Trace("removal proposal ignored");
+            return;
+        }
+        std::uint64_t prior = 0;
+        for (int i = 0; i < 8; ++i) {
+            prior = (prior << 8) | body[i];
+        }
+        const std::size_t count = body[8];
+        if (prior != cohort_generation || count == 0 || count > 8 || body.size() != 9 + 48 * count) {
+            Trace("removal proposal refused");
+            return;
+        }
+        // The proposed cohort: members of the current roster other than the creator, this member among them.
+        std::vector<eden_room_m3_voter_info> next(count);
+        bool self_listed = false;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto* entry = body.data() + 9 + 48 * i;
+            std::copy_n(entry, 16, next[i].member);
+            std::copy_n(entry + 16, 32, next[i].verification_key);
+            MemberId id{};
+            std::copy_n(entry, 16, id.begin());
+            if (!Listed(id) || std::equal(id.begin(), id.end(), roster.coordinator)) {
+                Trace("removal proposal refused");
+                return;
+            }
+            self_listed = self_listed || id == self_id;
+        }
+        if (!self_listed || eden_room_m3_roster_open(grant.room, prior + 1, next.data(), next.size(), &next_cohort) !=
+                                EDEN_DHT_OK) {
+            next_cohort = nullptr;
+            Trace("removal proposal refused");
+            return;
+        }
+        removal_pending = true;
+        removal_until = SteadyMs() + RemovalWaitMs;
+        TrySignRemoval(SteadyMs());
+    }
+
+    /// The adapter refuses while this member's lease vote is held; retried on each pass until it signs.
+    void TrySignRemoval(std::uint64_t now) {
+        if (!removal_pending) {
+            return;
+        }
+        std::array<std::uint8_t, 32 + EDEN_ROOM_M3_BALLOT_LEN> reply{};
+        if (eden_room_m3_transition_vote(voter, cohort, next_cohort, now, reply.data() + 32) != EDEN_DHT_OK) {
+            if (now >= removal_until) {
+                removal_pending = false;
+                Trace("removal not signed");
+            }
+            return;
+        }
+        removal_pending = false;
+        if (eden_room_m3_transition_reference(cohort, next_cohort, removal_digest.data()) != EDEN_DHT_OK) {
+            Trace("removal has no reference");
+            return;
+        }
+        std::copy(removal_digest.begin(), removal_digest.end(), reply.begin());
+        view.removal_voted = Queue(EDEN_ROOM_M3_TRANSITION_VOTE, reply);
+    }
+
+    void OnRemovalHalf(std::span<const std::uint8_t> body) {
+        if (!view.removal_voted || view.removal_committed || body.size() < 34 ||
+            !std::equal(removal_digest.begin(), removal_digest.end(), body.begin())) {
+            Trace("removal certificate ignored");
+            return;
+        }
+        const std::uint8_t which = body[32];
+        const std::size_t count = body[33];
+        if (which > 1 || count == 0 || count > 5 || body.size() != 34 + EDEN_ROOM_M3_BALLOT_LEN * count) {
+            Trace("removal certificate refused");
+            return;
+        }
+        auto& half = which == 0 ? removal_old : removal_new;
+        half.assign(count, Ballot{});
+        for (std::size_t i = 0; i < count; ++i) {
+            std::copy_n(body.data() + 34 + EDEN_ROOM_M3_BALLOT_LEN * i, EDEN_ROOM_M3_BALLOT_LEN, half[i].begin());
+        }
+        if (removal_old.empty() || removal_new.empty()) {
+            return;
+        }
+        if (eden_room_m3_transition_commit(voter, cohort, next_cohort, reinterpret_cast<Ballots>(removal_old.data()),
+                                           removal_old.size(), reinterpret_cast<Ballots>(removal_new.data()),
+                                           removal_new.size()) == EDEN_DHT_OK) {
+            view.removal_committed = true;
+        } else {
+            Trace("removal certificate refused");
+        }
+    }
+#endif
+
+    void Flush() {
+        if (voter_key) {
+            return; // the voting key goes first
+        }
+        while (!outbox.empty() && sink.control) {
+            if (!sink.control(outbox.front())) {
+                return; // offered again on the next pass
+            }
+            outbox.pop_front();
         }
     }
 
@@ -607,6 +841,10 @@ private:
 
     void Tick(std::uint64_t now) {
         OfferVoterKey();
+#ifdef EDEN_P2P_ROOM_M3
+        TrySignRemoval(now);
+#endif
+        Flush();
         for (auto& [id, pair] : pairs) {
             if (!pair.route && !pair.ended && now >= pair.next_probe_ms) {
                 pair.next_probe_ms = now + ProbeEveryMs;
@@ -662,9 +900,20 @@ private:
     bool failed = false;
 #ifdef EDEN_P2P_ROOM_M3
     eden_room_m3_voter* voter = nullptr;
+    eden_room_m3_roster* cohort = nullptr;      ///< The creator's live cohort, pinned at a hand-over.
+    eden_room_m3_roster* next_cohort = nullptr; ///< The proposed cohort without the creator.
+    eden_room_m3_snapshot* snapshot = nullptr;  ///< The latest live snapshot.
+    std::uint64_t cohort_generation = 0;
+    bool removal_pending = false; ///< A proposal awaits this member's signature.
+    std::uint64_t removal_until = 0;
+    std::array<std::uint8_t, 32> removal_digest{};
+    std::vector<std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN>> removal_old;
+    std::vector<std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN>> removal_new;
 #endif
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.
     bool voter_key_sent = false;
+    std::deque<std::vector<std::uint8_t>> outbox; ///< Sealed control replies, in order, until the queue takes them.
+    HandOverView view;
     MemberId self_id{};
     eden_room_m2_roster_info roster{};
     std::size_t roster_count = 0;

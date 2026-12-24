@@ -73,6 +73,17 @@ public:
     virtual bool VoterKeySent() const {
         return false;
     }
+    /// A guest's part in a planned hand-over so far (all false in an ordinary room).
+    struct HandOverView {
+        bool cohort = false;   ///< The creator's live cohort (EDMI 6) is pinned.
+        bool voted = false;    ///< This member's lease ballot (EDAE 2) is queued.
+        bool snapshot = false; ///< The live snapshot (EDMI 3) is held.
+        bool removal_voted = false;     ///< This member's transition ballot (EDAE 5) is queued.
+        bool removal_committed = false; ///< Both certificate halves verified: the cohort is the guests alone.
+    };
+    virtual HandOverView HandOver() const {
+        return {};
+    }
 };
 
 /// True when this build links the planned hand-over calls (an adapter with eden_room_m3).

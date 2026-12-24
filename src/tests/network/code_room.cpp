@@ -127,6 +127,15 @@ public:
         std::erase_if(routes, [seat](const auto& entry) { return entry.second == seat; });
     }
 
+    void CreatorBound(const Network::CodeRoomTuple& tuple) override {
+        std::lock_guard lock{mutex};
+        creators.push_back(tuple);
+    }
+    std::vector<Network::CodeRoomTuple> Creators() {
+        std::lock_guard lock{mutex};
+        return creators;
+    }
+
     std::vector<std::uint64_t> Committed() {
         std::lock_guard lock{mutex};
         return committed;
@@ -152,6 +161,7 @@ private:
     std::vector<std::uint64_t> committed;
     std::vector<std::uint64_t> released;
     std::vector<std::uint8_t> last_fields;
+    std::vector<Network::CodeRoomTuple> creators;
     int verify_calls = 0;
     bool refuse_commit = false;
 };
@@ -344,4 +354,28 @@ TEST_CASE("Code room removes a member whose seat cannot be committed", "[network
     CHECK(f.Nicknames() == std::vector<std::string>{"Eden"});
     CHECK(f.gate->Released() == std::vector<std::uint64_t>{seat}); // the verified seat is given back
     CHECK(f.creator.GetMemberCount() == 1);                          // nobody was told about it
+}
+
+TEST_CASE("Code room binds the creator's exact tuple and refuses another creator connection",
+          "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    const auto creators = f.gate->Creators();
+    REQUIRE(creators.size() == 1);
+    CHECK(creators[0].ipv4 == LoopbackIpv4);
+
+    // Another loopback connection, even with the password, is no second creator.
+    Network::RoomMember second;
+    second.Join("Other", Loopback, *port, f.GuestPort(2), Network::NoPreferredIP, CreatorPassword);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    CHECK_FALSE(Admitted(second));
+    CHECK(f.Nicknames() == std::vector<std::string>{"Eden"});
+    CHECK(f.gate->Creators().size() == 1);
+    CHECK(f.gate->VerifyCalls() == 0);
+    second.Leave();
 }

@@ -67,6 +67,11 @@ public:
 
     /// The seat's member left, was removed, or failed after VerifyJoin.
     virtual void Release(std::uint64_t seat) = 0;
+    /// The local creator joined by password from this exact loopback tuple; no other creator connection is
+    /// admitted for the room's life.
+    virtual void CreatorBound(const CodeRoomTuple& tuple) {
+        (void)tuple;
+    }
 };
 
 /**

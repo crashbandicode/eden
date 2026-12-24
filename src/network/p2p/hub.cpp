@@ -151,6 +151,11 @@ using RoomAbi::UtcSeconds;
 
 constexpr std::uint32_t LoopbackIpv4 = 0x7F000001u;
 
+/// A creator tuple as one nonzero word (CodeRoomHub::creator_tuple).
+constexpr std::uint64_t CreatorKey(std::uint32_t ip, std::uint16_t port) {
+    return (std::uint64_t{1} << 48) | (std::uint64_t{ip} << 16) | port;
+}
+
 /// eden_room_m1_seat actions.
 constexpr std::uint32_t SeatCheck = 0;
 constexpr std::uint32_t SeatCommit = 1;
@@ -511,12 +516,24 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
     // Every datagram goes to the adapter first: rendezvous, DHT and Grant traffic never reach ENet, and a full
     // inbox reports CONSUMED, never NOT_MINE.
     std::uint32_t disposition = EDEN_ROOM_M1_NOT_MINE;
-    if (eden_room_m1_ingest(impl.handle, ToAbi(from), data, size, &disposition) == EDEN_DHT_OK &&
+    if (eden_room_m1_ingest(impl.handle, ToAbi(from), data, size, &disposition) != EDEN_DHT_OK ||
         disposition != EDEN_ROOM_M1_NOT_MINE) {
         return true;
     }
-    // Transport traffic: only an attaching or active seat's exact tuple, or the creator over loopback.
-    return !(ip == LoopbackIpv4 || impl.FindRoute(from) != nullptr);
+    // Transport traffic: only an attaching or active seat's exact tuple, or the creator over loopback (its exact
+    // tuple once it has joined).
+    if (impl.FindRoute(from) != nullptr) {
+        return false;
+    }
+    if (ip == LoopbackIpv4) {
+        const std::uint64_t bound = self->creator_tuple.load();
+        return bound != 0 && bound != CreatorKey(ip, port);
+    }
+    return true;
+}
+
+void CodeRoomHub::CreatorBound(const Network::CodeRoomTuple& tuple) {
+    creator_tuple.store(CreatorKey(tuple.ipv4, tuple.port));
 }
 
 void CodeRoomHub::OnIdle(void* context) noexcept {
@@ -546,14 +563,16 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
     }
 
     // Admission ends with the code's lifetime or a close; the room and its members carry on.
-    const bool open = rc == EDEN_DHT_OK && polled.availability == 0;
+    // Full (including reservations) is transient. Only actual expiry permits a new code.
+    const bool open = rc == EDEN_DHT_OK && polled.availability <= 1;
     if (open != impl.admission_open) {
         impl.admission_open = open;
         impl.Trace(std::string{"admission "} + (open ? "open" : "ended") +
                    " availability=" + std::to_string(polled.availability));
         self->admission = open ? HubAdmission::Open : HubAdmission::Ended;
     }
-    const bool reopen = !open && self->reopen_requested.exchange(false);
+    const bool reopen = self->reopen_requested.exchange(false) && rc == EDEN_DHT_OK &&
+                        polled.availability == 2;
     impl.ServiceHostWork(reopen, utc, now);
 
     CodeDisplay shown_now;

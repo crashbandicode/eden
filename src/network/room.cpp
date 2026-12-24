@@ -91,6 +91,11 @@ public:
         std::vector<u8> join;  ///< The accepted Join packet, so an identical retransmission is ignored.
     };
     std::vector<CodeConnection> code_connections;
+    /// Code rooms: the creator's exact loopback tuple once it joined by password; other creator connections are refused.
+    std::optional<ENetAddress> code_creator;
+    bool IsOtherCreator(const ENetAddress& a) const {
+        return code_creator && (code_creator->host != a.host || code_creator->port != a.port);
+    }
 
     /// Code rooms: the local creator's loopback entry (port 0) in allowed_peers.
     bool IsLoopbackCreator(const ENetAddress& a) const {
@@ -347,6 +352,10 @@ void Room::RoomImpl::StartLoop() {
             if (enet_host_service(server, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
+                    if (event.packet->dataLength == 0) {
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
                     // A code room serves nothing but the Join to a connection that is not a member yet.
                     if (code_gate && event.packet->data[0] != IdJoinRequest && !IsMember(event.peer)) {
                         enet_packet_destroy(event.packet);
@@ -440,8 +449,9 @@ std::optional<CodeRoomProof> ParseCodeRoomProof(std::string_view text) {
 void Room::RoomImpl::OpenCodeConnection(ENetPeer* peer) {
     CloseCodeConnection(peer); // a reused slot: whatever an earlier connection on it left behind is gone
     if (!code_gate->RouteAllowed(TupleOf(peer->address))) {
-        // Without a seat only the creator's loopback tuple may stay; it joins with the in-process password.
-        if (!IsLoopbackCreator(peer->address)) {
+        // Without a seat only the creator's loopback tuple may stay; it joins with the in-process password. Once
+        // the creator is in, its exact tuple is the only one.
+        if (!IsLoopbackCreator(peer->address) || IsOtherCreator(peer->address)) {
             enet_peer_disconnect_now(peer, 0);
         }
         return;
@@ -500,7 +510,8 @@ void Room::RoomImpl::SweepCodeConnections() {
 void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     // Code rooms: a remote Join answers this connection's challenge with a seat proof.
     CodeConnection* code = code_gate ? FindCodeConnection(event->peer) : nullptr;
-    if (code_gate && code == nullptr && !IsLoopbackCreator(event->peer->address)) {
+    if (code_gate && code == nullptr &&
+        (!IsLoopbackCreator(event->peer->address) || IsOtherCreator(event->peer->address))) {
         enet_peer_disconnect_now(event->peer, 0); // a remote Join without a challenge on this connection
         return;
     }
@@ -550,7 +561,9 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     if (code != nullptr) {
         proof = ParseCodeRoomProof(pass);
         if (!proof || join_fields_size > CodeRoomMaxJoinFields ||
-            sizeof(u8) + join_fields_size > event->packet->dataLength) {
+            !token.empty() || event->channelID != 0 ||
+            event->packet->dataLength != sizeof(u8) + join_fields_size + sizeof(u32) +
+                                             CodeRoomProofSize * 2 + sizeof(u32)) {
             SendWrongPassword(event->peer);
             return;
         }
@@ -637,6 +650,11 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     }
 
     const std::string joined_nickname = member.nickname;
+    if (code_gate && code == nullptr && !code_creator) {
+        // The creator, by the in-process password: bind its exact tuple for the room's life.
+        code_creator = event->peer->address;
+        code_gate->CreatorBound(TupleOf(event->peer->address));
+    }
     if (code == nullptr) {
         // Notify everyone that the user has joined.
         SendStatusMessage(IdMemberJoin, joined_nickname, "", ip);
@@ -1398,6 +1416,7 @@ bool Room::Create(const std::string& name, const std::string& description,
     if (room_impl->code_gate) {
         // A shared code-room socket also carries DHT and rendezvous traffic, so its reads are budgeted.
         room_impl->server->receiveLimit = CodeRoomReceiveBudget;
+        room_impl->code_creator.reset();
     }
     room_impl->state = State::Open;
 
@@ -1517,6 +1536,7 @@ void Room::Destroy() {
     room_impl->room_information.name.clear();
     room_impl->allowed_peers.clear(); // the thread is gone; a later ordinary room admits anyone again
     room_impl->code_connections.clear();
+    room_impl->code_creator.reset();
     room_impl->code_gate.reset(); // its owner stops admission; no seat outlives the room
 }
 

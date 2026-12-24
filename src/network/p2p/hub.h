@@ -117,6 +117,7 @@ public:
                                             const Network::CodeRoomProof& proof) override;
     bool Commit(std::uint64_t seat) override;
     void Release(std::uint64_t seat) override;
+    void CreatorBound(const Network::CodeRoomTuple& tuple) override;
 
 private:
     struct Impl;
@@ -131,6 +132,8 @@ private:
     std::uint32_t capacity = HubCapacity;
     std::atomic<HubAdmission> admission{HubAdmission::Open};
     std::atomic<bool> reopen_requested{false};
+    /// The creator's exact loopback tuple once bound (1 << 48 | ip << 16 | port), 0 before (room service thread).
+    std::atomic<std::uint64_t> creator_tuple{0};
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.
     HubSeats seats;       ///< Guarded by snapshot_mutex.

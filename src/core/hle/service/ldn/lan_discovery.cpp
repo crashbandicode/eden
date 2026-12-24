@@ -627,7 +627,7 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
         }
 
         UpdateNodes();
-        // R636: a station joined this access point over the room (direct-connection timing only).
+        // Direct-room timing mark: a station joined this access point over the room.
         Network::LdnSessionHook::NotifyConnected();
 
         break;
@@ -665,7 +665,7 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
 
             OnSyncNetwork(info);
             if (state == State::StationConnected) {
-                // R636: connected to the host's LDN network over the room (direct-connection timing only).
+                // Direct-room timing mark: connected to the host's LDN network over the room.
                 Network::LdnSessionHook::NotifyConnected();
             }
         } else {

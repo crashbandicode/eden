@@ -38,13 +38,13 @@ add_test(NAME tests COMMAND tests)
 # Decentralized rooms: fast, offline, no Eden core needed.
 add_executable(network-p2p-tests network/p2p.cpp network/p2p_room_v3.cpp network/p2p_routing.cpp)
 target_link_libraries(network-p2p-tests PRIVATE network_p2p Catch2::Catch2WithMain)
-# R675: the room-code cases need the adapter's grammar; a build without the secure room tests the refusals instead.
+# The room-code cases need the adapter's grammar; a build without the secure room tests the refusals instead.
 get_property(_p2p_tests_room_v3 GLOBAL PROPERTY EDEN_P2P_ROOM_V3)
 if (_p2p_tests_room_v3)
     target_compile_definitions(network-p2p-tests PRIVATE EDEN_P2P_ROOM_V3)
 endif()
 add_test(NAME network-p2p-tests COMMAND network-p2p-tests)
-# Room admission (direct-room nicknames) and the R644 socket adoption on 127.0.0.1: the room module and ENet only.
+# Room admission (direct-room nicknames) and adoption of a bound socket on 127.0.0.1: the room module and ENet only.
 add_executable(network-room-tests network/room.cpp network/socket_adopt.cpp)
 target_link_libraries(network-room-tests PRIVATE network common enet::enet Catch2::Catch2WithMain)
 if (WIN32)

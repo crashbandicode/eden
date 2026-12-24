@@ -29,18 +29,18 @@ import org.yuzu.yuzu_emu.features.settings.model.StringSetting
 import org.yuzu.yuzu_emu.network.NetDataValidators
 import org.yuzu.yuzu_emu.network.NetPlayManager
 
-/** R675: upper-cases ASCII a-z only; every other character (including non-ASCII, which Char.uppercase would expand) stays. */
+/** Upper-cases ASCII a-z only; every other character (including non-ASCII, which Char.uppercase would expand) stays. */
 internal fun asciiUpperCase(text: String): String {
     val out = StringBuilder(text.length)
     for (ch in text) out.append(if (ch in 'a'..'z') (ch.code - 32).toChar() else ch)
     return out.toString()
 }
 
-/** R675: how many characters of [text] before [cursor] are not a separator (space or hyphen). */
+/** How many characters of [text] before [cursor] are not a separator (space or hyphen). */
 internal fun symbolsBefore(text: String, cursor: Int): Int =
     text.take(cursor.coerceIn(0, text.length)).count { it != ' ' && it != '-' }
 
-/** R675: the cursor offset in [shown] ("XXXX-XXXX") after [symbols] symbols, past the hyphen once beyond the fourth. */
+/** The cursor offset in [shown] ("XXXX-XXXX") after [symbols] symbols, past the hyphen once beyond the fourth. */
 internal fun cursorAfterSymbols(shown: String, symbols: Int): Int {
     var seen = 0
     for ((i, ch) in shown.withIndex()) {
@@ -74,7 +74,7 @@ class P2PRoomDialog(private val context: Context) {
     private var editingCode = false
 
     /**
-     * R675: the entry field keeps whatever was typed or pasted (nothing is stripped, truncated or whitelisted);
+     * The entry field keeps whatever was typed or pasted (nothing is stripped, truncated or whitelisted);
      * only ASCII a-z become upper case. When the whole text is a complete valid code (the adapter decides) it is
      * rewritten as "XXXX-XXXX" with the cursor kept after the same number of symbols. Otherwise the text is left
      * exactly as typed; Join rejects it with the format error.
@@ -116,7 +116,7 @@ class P2PRoomDialog(private val context: Context) {
         layout.addView(TextView(context).apply { setText(R.string.multiplayer_p2p_explain) })
         createButton = Button(context).apply { setText(R.string.multiplayer_p2p_create) }
         layout.addView(createButton)
-        // R577: the room code with a copy button beside it, shown while a created room waits for its guest.
+        // The room code with a copy button beside it, shown while a created room waits for its guest.
         codeView = TextView(context).apply {
             textSize = 28f
             setTypeface(typeface, Typeface.BOLD)
@@ -127,7 +127,7 @@ class P2PRoomDialog(private val context: Context) {
             setText(R.string.multiplayer_p2p_copy)
             contentDescription = context.getString(R.string.multiplayer_p2p_copy_description)
         }
-        // R635: the seconds left of a rotating code, under the code like an authenticator app (hidden when the
+        // The seconds left of a rotating code, under the code like an authenticator app (hidden when the
         // code does not rotate).
         countdownView = TextView(context).apply {
             textSize = 16f
@@ -153,7 +153,7 @@ class P2PRoomDialog(private val context: Context) {
         layout.addView(codeRow)
         codeInput = EditText(context).apply {
             setHint(R.string.multiplayer_p2p_code_hint)
-            // R675: a text keyboard in capitals with no suggestions. These flags only request IME behaviour (no
+            // A text keyboard in capitals with no suggestions. These flags only request IME behaviour (no
             // personalized learning, no autofill); a keyboard may ignore them. No input filter and no length cap:
             // the full edit stays in the field and the adapter judges it.
             inputType = InputType.TYPE_CLASS_TEXT or
@@ -186,7 +186,7 @@ class P2PRoomDialog(private val context: Context) {
             })
         }
 
-        // R604: in landscape (the in-game menu forces it) the content is taller than the dialog, so it scrolls,
+        // In landscape (the in-game menu forces it) the content is taller than the dialog, so it scrolls,
         // and every status change brings the status line into view. The default top/bottom background insets
         // are also trimmed there; they cost a fifth of a landscape phone's height.
         scroll = ScrollView(context).apply {
@@ -244,12 +244,12 @@ class P2PRoomDialog(private val context: Context) {
         }
         joinButton.setOnClickListener {
             if (!checkReady(username)) return@setOnClickListener
-            // R682: SSC's texts; an empty field asks for the code.
+            // The same texts as SSC; an empty field asks for the code.
             if (codeInput.text.isBlank()) {
                 showStatus(context.getString(R.string.multiplayer_p2p_empty_code))
                 return@setOnClickListener
             }
-            // R675: the intact text goes to the adapter as bytes; invalid or incomplete text gets the format
+            // The intact text goes to the adapter as bytes; invalid or incomplete text gets the format
             // error before any network work or key derivation.
             val code = codeInput.text.toString().toByteArray(Charsets.UTF_8)
             try {
@@ -279,7 +279,7 @@ class P2PRoomDialog(private val context: Context) {
         return true
     }
 
-    /** Sets the status line; a changed text is scrolled into view (R604: landscape hid failures). */
+    /** Sets the status line; a changed text is scrolled into view (in landscape a new status could be off screen). */
     private fun showStatus(text: CharSequence) {
         if (status.text.toString() == text.toString()) return
         status.text = text
@@ -287,7 +287,7 @@ class P2PRoomDialog(private val context: Context) {
             // Show the whole status when it fits; otherwise its first line.
             val visible = scroll.height - scroll.paddingTop - scroll.paddingBottom
             var target = if (status.height <= visible) status.bottom - visible else status.top
-            // R635: while a created room waits, its code and countdown stay in view above the status.
+            // While a created room waits, its code and countdown stay in view above the status.
             if (codeRow.visibility == View.VISIBLE) target = minOf(target, codeRow.top)
             scroll.smoothScrollTo(0, target.coerceAtLeast(0))
         }
@@ -300,7 +300,7 @@ class P2PRoomDialog(private val context: Context) {
     }
 
     /**
-     * R635: renders one code snapshot ("state,seconds,XXXX-XXXX"). The code shown and the code the copy button
+     * Renders one code snapshot ("state,seconds,XXXX-XXXX"). The code shown and the code the copy button
      * copies come from the same snapshot; refreshing or no code shows no code and disables copying.
      */
     private fun showCode() {
@@ -308,7 +308,7 @@ class P2PRoomDialog(private val context: Context) {
         val state = parts.getOrNull(0)?.toIntOrNull() ?: 0
         val seconds = parts.getOrNull(1)?.toIntOrNull() ?: 0
         val code = parts.getOrNull(2).orEmpty()
-        // R675: the native side sends the adapter's display form "XXXX-XXXX"; it is shown and copied as is.
+        // The native side sends the adapter's display form "XXXX-XXXX"; it is shown and copied as is.
         if (state == 2 && code.isNotEmpty()) {
             val fresh = code != roomCode
             roomCode = code
@@ -321,7 +321,7 @@ class P2PRoomDialog(private val context: Context) {
             } else {
                 countdownView.visibility = View.GONE
             }
-            if (fresh) NetPlayManager.netPlayP2PMarkCodeShown() // R636: a new code is on screen
+            if (fresh) NetPlayManager.netPlayP2PMarkCodeShown() // timing mark: a new code is on screen
             return
         }
         roomCode = ""

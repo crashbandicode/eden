@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The secure room on the session worker (adapter pin r628/room-code-hardening). One adapter handle per
+// The secure room on the session worker (adapter with eden_room_v3.h). One adapter handle per
 // attempt, ticked only from this worker; the host's handle moves to the room's ENet thread after the hand-off for
 // the bounded final-reply repair. Logs and marks never carry a code, address, port, key or id.
 

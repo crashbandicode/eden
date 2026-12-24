@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
 
-    <!-- R645: the P2P routing cache holds DHT node addresses: never backed up or transferred. -->
+    <!-- The P2P routing cache holds DHT node addresses: never backed up or transferred. -->
 
     <exclude domain="file" path="p2p_routing.bin" />
 

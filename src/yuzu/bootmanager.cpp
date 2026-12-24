@@ -163,7 +163,7 @@ GRenderWindow::~GRenderWindow() {
 }
 
 void GRenderWindow::OnFrameDisplayed() {
-    Network::P2P::MarkFirstGameplayFrame(); // R636 timing: one atomic load unless armed
+    Network::P2P::MarkFirstGameplayFrame(); // connect timing: one atomic load unless armed
     {
         std::scoped_lock lock{macro_callback_mutex};
         if (macro_frame_callback) macro_frame_callback();

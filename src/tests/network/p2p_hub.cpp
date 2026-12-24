@@ -974,6 +974,17 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         REQUIRE(WaitFor([&] { return logs[1].Received() == count + 1u; }, std::chrono::seconds(5)));
         CHECK(engines[1]->Count().delivered == count);
         CHECK(engines[0]->Count().sent_direct == count);
+        if (which == Case::Direct) {
+            // The log line for a pair that ends carries its own counts (an ordinal, no id).
+            guests[1]->Leave();
+            REQUIRE(WaitFor([&] { return engines[0]->Count().pairs == 0; }, std::chrono::seconds(10)));
+            const auto n = std::to_string(count);
+            INFO(logs[0].Dump());
+            CHECK(logs[0]
+                      .Traced("pairs counts pair=1 at=left proved=1 direct=1 fallbacks=0 sent_direct=" + n +
+                              " sent_hub=0 delivered=" + n + " delivered_direct=" + n)
+                      .has_value());
+        }
         break;
     }
     case Case::Stall: {

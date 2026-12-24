@@ -109,6 +109,18 @@ void CodeRoomHub::ControlFrom(std::uint64_t, std::span<const std::uint8_t>) {}
 bool CodeRoomHub::BeginHandOver() {
     return false;
 }
+std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions&, std::shared_ptr<StepTimeline>, SuccessorSeed&,
+                                                  Failure& failure) {
+    failure = Failure::BackendUnavailable;
+    return nullptr;
+}
+std::vector<std::vector<std::uint8_t>> CodeRoomHub::Greeting(const Network::CodeRoomTuple&) {
+    return {};
+}
+void CodeRoomHub::ControlBefore(const Network::CodeRoomTuple&, std::span<const std::uint8_t>) {}
+bool CodeRoomHub::AddressReserved(const std::array<std::uint8_t, 4>&, const Network::CodeRoomTuple&) {
+    return false;
+}
 bool CodeRoomHub::OnDatagram(void*, std::uint32_t, std::uint16_t, const std::uint8_t*, std::size_t,
                              const std::uint8_t**, std::size_t*) noexcept {
     return false;
@@ -235,6 +247,23 @@ Native BindUdp(std::uint32_t ip, std::uint16_t port, std::uint16_t& bound) {
     return s;
 }
 
+#ifdef EDEN_P2P_ROOM_M3
+/// The bound IPv4 endpoint of an existing socket (a successor's member socket), or nothing.
+std::optional<Endpoint> BoundEndpoint(Native s) {
+    sockaddr_in sin{};
+#ifdef _WIN32
+    int length = sizeof(sin);
+#else
+    socklen_t length = sizeof(sin);
+#endif
+    if (getsockname(s, reinterpret_cast<sockaddr*>(&sin), &length) != 0 || sin.sin_family != AF_INET ||
+        sin.sin_port == 0) {
+        return std::nullopt;
+    }
+    return Endpoint{ntohl(sin.sin_addr.s_addr), ntohs(sin.sin_port)};
+}
+#endif
+
 /// The in-process creator password: 32 lowercase hex characters from OS entropy.
 std::optional<std::string> MakeCreatorPassword() {
     std::uint8_t raw[16]{};
@@ -276,6 +305,7 @@ struct CodeRoomHub::Impl {
         socket_closed = true;
 #ifdef EDEN_P2P_ROOM_M3
         StopHandOver();
+        StopReturning();
 #endif
 #ifdef EDEN_P2P_ROOM_M2
         for (auto& [seat, member] : controls) {
@@ -497,33 +527,39 @@ struct CodeRoomHub::Impl {
 
     /// After each committed change: the roster (the creator plus exactly the active guests, sorted) and its address
     /// map to every guest with a control channel.
-    void SendRosters() {
-        if (link == nullptr || controls.empty()) {
-            return;
-        }
-        for (auto& entry : controls) {
-            entry.second.mapped = false;
-        }
+    /// The roster (the creator plus every member, sorted) and its address map at the adapter's committed generation.
+    /// A successor's room lists the staying guests still expected back, at their kept addresses. Returns the entry
+    /// count (0: none can be built) and whether every address is known.
+    std::size_t BuildRoster(eden_room_m2_roster_info& roster, eden_room_m2_roster_addresses& map, bool& mapped) {
         std::uint64_t generation = 0;
-        if (eden_room_m2_roster_generation(handle, &generation) != EDEN_DHT_OK) {
+        if (link == nullptr || eden_room_m2_roster_generation(handle, &generation) != EDEN_DHT_OK) {
             Trace("roster generation unavailable");
-            return;
+            return 0;
         }
         std::vector<std::pair<MemberId, std::optional<std::array<std::uint8_t, 4>>>> entries;
-        entries.emplace_back(creator_id, link->CreatorAddress());
+        auto creator = link->CreatorAddress();
+#ifdef EDEN_P2P_ROOM_M3
+        if (!creator && restored) {
+            creator = creator_address; // a successor's own address, kept, before its local member joined
+        }
+        for (const auto& [seat, member] : returning_members) {
+            entries.emplace_back(IdOf(member.info), member.address);
+        }
+#endif
+        entries.emplace_back(creator_id, creator);
         for (const auto& [seat, member] : controls) {
             entries.emplace_back(IdOf(member.info), link->SeatAddress(seat));
         }
         if (entries.size() > HubCapacity) {
-            return;
+            return 0;
         }
         std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        eden_room_m2_roster_info roster{};
+        roster = {};
         roster.generation = generation;
         std::copy(creator_id.begin(), creator_id.end(), roster.coordinator);
-        eden_room_m2_roster_addresses map{};
+        map = {};
         map.generation = generation;
-        bool mapped = true;
+        mapped = true;
         for (std::size_t i = 0; i < entries.size(); ++i) {
             std::copy(entries[i].first.begin(), entries[i].first.end(), roster.members[i]);
             if (entries[i].second) {
@@ -532,6 +568,24 @@ struct CodeRoomHub::Impl {
                 mapped = false;
             }
         }
+        return entries.size();
+    }
+
+    void SendRosters() {
+        if (link == nullptr || controls.empty()) {
+            return;
+        }
+        for (auto& entry : controls) {
+            entry.second.mapped = false;
+        }
+        eden_room_m2_roster_info roster{};
+        eden_room_m2_roster_addresses map{};
+        bool mapped = false;
+        const std::size_t members = BuildRoster(roster, map, mapped);
+        if (members == 0) {
+            return;
+        }
+        const std::uint64_t generation = roster.generation;
         std::uint8_t frame[512];
         std::size_t sealed = 0;
         for (auto& [seat, member] : controls) {
@@ -554,7 +608,7 @@ struct CodeRoomHub::Impl {
             Trace("address map incomplete");
         }
         rosters_sent += sealed;
-        Trace("roster generation=" + std::to_string(generation) + " members=" + std::to_string(entries.size()) +
+        Trace("roster generation=" + std::to_string(generation) + " members=" + std::to_string(members) +
               " sent=" + std::to_string(sealed));
     }
 
@@ -1010,6 +1064,124 @@ struct CodeRoomHub::Impl {
         }
         crypto_wipe(plain, sizeof(plain));
     }
+
+    // --- a successor's room: the staying guests come back --------------------------------------------------------
+    //
+    // The adapter restored a seat per staying guest at its proved tuple, with a control rekeyed for the new term and
+    // the guest's snapshot address. On a connection from that tuple the room greets it right behind the challenge
+    // (EDMI 1, then EDMI 4, sealed for that seat only); the guest answers with its voting key and EDAE 7 naming the
+    // lease request it followed (ControlBefore), and only then may it join, at its kept address and no other. Its
+    // seat is already active in the adapter, so the commit takes the restored control instead of a granted one. A
+    // seat nobody returns to within 20 s is released and the others get the corrected roster.
+
+    struct ReturningMember {
+        eden_room_m2_control* control = nullptr;
+        eden_room_m2_member_info info{};
+        std::array<std::uint8_t, 4> address{};
+        Endpoint peer;
+        std::optional<eden_room_m3_voter_info> voter;
+        bool reported = false;
+    };
+    bool restored = false;
+    std::map<std::uint64_t, ReturningMember> returning_members;
+    std::set<std::uint64_t> returned; ///< Committed back, its Joined not yet seen.
+    std::array<std::uint8_t, 4> creator_address{};
+    std::array<std::uint8_t, 32> followed_digest{};
+    std::uint64_t return_deadline = 0;
+
+    std::pair<std::uint64_t, ReturningMember*> ReturningAt(const Endpoint& peer) {
+        for (auto& [seat, member] : returning_members) {
+            if (member.peer == peer) {
+                return {seat, &member};
+            }
+        }
+        return {0, nullptr};
+    }
+
+    /// The roster and map for one returning member, sealed on its restored control (empty when either fails).
+    std::vector<std::vector<std::uint8_t>> Greet(ReturningMember& member) {
+        eden_room_m2_roster_info roster{};
+        eden_room_m2_roster_addresses map{};
+        bool mapped = false;
+        if (BuildRoster(roster, map, mapped) == 0 || !mapped) {
+            Trace("returning member not greeted: no complete roster");
+            return {};
+        }
+        std::vector<std::vector<std::uint8_t>> frames;
+        std::uint8_t frame[512];
+        const auto n = eden_room_m2_seal_roster(member.control, &roster, frame, sizeof(frame));
+        if (n != 0) {
+            frames.emplace_back(frame, frame + n);
+            const auto m = eden_room_m2_seal_addresses(member.control, &map, frame, sizeof(frame));
+            if (m != 0) {
+                frames.emplace_back(frame, frame + m);
+                return frames;
+            }
+        }
+        Trace("returning member not greeted: not sealed");
+        return {};
+    }
+
+    void OnReturningControl(ReturningMember& member, std::span<const std::uint8_t> frame) {
+        if (frame.size() == EDEN_ROOM_M3_VOTER_KEY_LEN && frame[5] == VoterKeyKind) {
+            eden_room_m3_voter_info info{};
+            if (!member.voter && eden_room_m3_open_voter_key(member.control, frame.data(), &info) == EDEN_DHT_OK &&
+                std::equal(std::begin(info.member), std::end(info.member), std::begin(member.info.member))) {
+                member.voter = info;
+            }
+            return;
+        }
+        if (frame[5] != AuthorityKind || member.reported) {
+            return;
+        }
+        std::uint8_t plain[EDEN_ROOM_M3_AUTHORITY_MAX];
+        std::size_t length = 0;
+        if (eden_room_m3_control_open(member.control, frame.data(), frame.size(), plain, &length) == EDEN_DHT_OK &&
+            length == EDEN_ROOM_M3_AUTHORITY_HEADER + followed_digest.size() &&
+            eden_room_m3_authority_kind(plain, length) == EDEN_ROOM_M3_SUCCESSOR_ATTACHED &&
+            std::equal(followed_digest.begin(), followed_digest.end(), plain + EDEN_ROOM_M3_AUTHORITY_HEADER)) {
+            member.reported = true;
+            Trace("a staying guest reported the lease it followed");
+        } else {
+            Trace("returning report refused");
+        }
+        crypto_wipe(plain, sizeof(plain));
+    }
+
+    /// The preferred room address in a Join's authenticated fields (nickname length and bytes, address, version).
+    static std::optional<std::array<std::uint8_t, 4>> JoinAddress(std::span<const std::uint8_t> fields) {
+        if (fields.size() < 4) {
+            return std::nullopt;
+        }
+        const std::size_t name = (std::size_t{fields[0]} << 24) | (std::size_t{fields[1]} << 16) |
+                                 (std::size_t{fields[2]} << 8) | fields[3];
+        if (fields.size() != 4 + name + 4 + 4) {
+            return std::nullopt;
+        }
+        return std::array<std::uint8_t, 4>{fields[4 + name], fields[5 + name], fields[6 + name], fields[7 + name]};
+    }
+
+    void SweepReturning(CodeRoomHub& hub, std::uint64_t now) {
+        if (returning_members.empty() || now < return_deadline) {
+            return;
+        }
+        for (auto& [seat, member] : returning_members) {
+            (void)eden_room_m1_seat(handle, seat, SeatRelease, now);
+            seats.erase(seat);
+            eden_room_m2_control_stop(member.control);
+        }
+        Trace("staying guests not back within 20 s: " + std::to_string(returning_members.size()) + " released");
+        returning_members.clear();
+        hub.returning.store(0);
+        SendRosters();
+    }
+
+    void StopReturning() {
+        for (auto& [seat, member] : returning_members) {
+            eden_room_m2_control_stop(member.control);
+        }
+        returning_members.clear();
+    }
 #endif
 
     std::thread helper;
@@ -1189,6 +1361,7 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
     impl.ServiceHostWork(reopen, utc, now);
 #ifdef EDEN_P2P_ROOM_M3
     impl.ServiceHandOver(*self, now);
+    impl.SweepReturning(*self, now);
 #endif
 
     CodeDisplay shown_now;
@@ -1218,6 +1391,19 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoin(const Network::CodeRoomTupl
                                                      std::span<const std::uint8_t> join_fields,
                                                      const Network::CodeRoomProof& proof) {
     const Endpoint peer{tuple.ipv4, tuple.port};
+#ifdef EDEN_P2P_ROOM_M3
+    // A staying guest back from the predecessor: its seat is the adapter's restored one, proved by its report on
+    // that seat's own control (the room's proof field carries nothing it needs), and it keeps its address.
+    if (const auto [seat, back] = impl->ReturningAt(peer); back != nullptr) {
+        const auto address = Impl::JoinAddress(join_fields);
+        if (!back->reported || !address || *address != back->address) {
+            impl->Trace(back->reported ? "returning join refused: not its address"
+                                       : "returning join refused: no report");
+            return std::nullopt;
+        }
+        return seat;
+    }
+#endif
 #ifdef EDEN_P2P_ROOM_M2
     if (impl->frozen) {
         return std::nullopt; // a hand-over has begun
@@ -1242,6 +1428,27 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoin(const Network::CodeRoomTupl
 }
 
 bool CodeRoomHub::Commit(std::uint64_t seat) {
+#ifdef EDEN_P2P_ROOM_M3
+    if (const auto back = impl->returning_members.find(seat); back != impl->returning_members.end()) {
+        // Active in the adapter since the restore: the member takes its restored control, already greeted with
+        // this generation's roster and map.
+        Impl::MemberControl member;
+        member.control = back->second.control;
+        member.info = back->second.info;
+        member.mapped = true;
+        member.voter = back->second.voter;
+        if (member.voter) {
+            voter_keys.fetch_add(1);
+        }
+        impl->controls.emplace(seat, member);
+        impl->seats[seat].member = true;
+        impl->returning_members.erase(back);
+        impl->returned.insert(seat);
+        returning.fetch_sub(1);
+        impl->Trace("a staying guest is back");
+        return true;
+    }
+#endif
 #ifdef EDEN_P2P_ROOM_M2
     if (impl->frozen) {
         return false; // a hand-over has begun: the live cohort is fixed
@@ -1270,7 +1477,17 @@ bool CodeRoomHub::Commit(std::uint64_t seat) {
 void CodeRoomHub::Release(std::uint64_t seat) {
 #ifdef EDEN_P2P_ROOM_M2
     const auto entry = impl->seats.find(seat);
-    const bool committed = entry != impl->seats.end() && entry->second.member;
+    bool committed = entry != impl->seats.end() && entry->second.member;
+#endif
+#ifdef EDEN_P2P_ROOM_M3
+    impl->returned.erase(seat);
+    if (const auto back = impl->returning_members.find(seat); back != impl->returning_members.end()) {
+        // Verified but gone before its commit: the seat was on the roster all along, so the others learn it left.
+        eden_room_m2_control_stop(back->second.control);
+        impl->returning_members.erase(back);
+        returning.fetch_sub(1);
+        committed = true;
+    }
 #endif
     (void)eden_room_m1_seat(impl->handle, seat, SeatRelease, impl->clock());
     impl->seats.erase(seat);
@@ -1304,6 +1521,14 @@ void CodeRoomHub::Joined(std::uint64_t seat) {
     if (impl->link == nullptr || !impl->controls.contains(seat)) {
         return;
     }
+#ifdef EDEN_P2P_ROOM_M3
+    if (impl->returned.erase(seat) != 0) {
+        // The roster did not change (it listed this member all along) and its greeting carried it: only its pairs
+        // with the members already back are introduced again, under the new term.
+        impl->Introduce(seat);
+        return;
+    }
+#endif
     impl->SendRosters();
     impl->Introduce(seat);
 #else
@@ -1361,6 +1586,146 @@ void CodeRoomHub::ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> 
 #else
     (void)seat;
     (void)frame;
+#endif
+}
+
+std::vector<std::vector<std::uint8_t>> CodeRoomHub::Greeting(const Network::CodeRoomTuple& tuple) {
+#ifdef EDEN_P2P_ROOM_M3
+    if (const auto [seat, returning_member] = impl->ReturningAt(Endpoint{tuple.ipv4, tuple.port});
+        returning_member != nullptr && !returning_member->reported) {
+        return impl->Greet(*returning_member);
+    }
+#else
+    (void)tuple;
+#endif
+    return {};
+}
+
+void CodeRoomHub::ControlBefore(const Network::CodeRoomTuple& tuple, std::span<const std::uint8_t> frame) {
+#ifdef EDEN_P2P_ROOM_M3
+    if (frame.size() < 6) {
+        return;
+    }
+    if (const auto [seat, returning_member] = impl->ReturningAt(Endpoint{tuple.ipv4, tuple.port});
+        returning_member != nullptr) {
+        impl->OnReturningControl(*returning_member, frame);
+    }
+#else
+    (void)tuple;
+    (void)frame;
+#endif
+}
+
+bool CodeRoomHub::AddressReserved(const std::array<std::uint8_t, 4>& address, const Network::CodeRoomTuple& joining) {
+#ifdef EDEN_P2P_ROOM_M3
+    const Endpoint asking{joining.ipv4, joining.port};
+    return std::any_of(impl->returning_members.begin(), impl->returning_members.end(), [&](const auto& entry) {
+        return entry.second.address == address && !(entry.second.peer == asking);
+    });
+#else
+    (void)address;
+    (void)joining;
+    return false;
+#endif
+}
+
+std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
+                                                  std::shared_ptr<StepTimeline> timeline, SuccessorSeed& seed,
+                                                  Failure& failure) {
+#ifdef EDEN_P2P_ROOM_M3
+    auto impl = std::make_unique<Impl>(options, timeline);
+    auto password = MakeCreatorPassword();
+    if (!password) {
+        failure = Failure::NoRandomness;
+        return nullptr;
+    }
+    const auto native = static_cast<Native>(seed.socket);
+    const auto bound = seed.socket == AdoptedSocket::Invalid ? std::nullopt : BoundEndpoint(native);
+    if (!bound || seed.lease == nullptr || *seed.lease == nullptr || seed.snapshot == nullptr ||
+        seed.voter == nullptr || seed.roster == nullptr) {
+        failure = Failure::SocketError;
+        return nullptr;
+    }
+    impl->restored = true;
+    impl->creator_id = seed.self;
+    impl->creator_address = seed.self_address;
+    impl->followed_digest = seed.request_digest;
+
+    eden_room_m1_host_config config{};
+    config.version = EDEN_ROOM_M1;
+    config.size = sizeof(config);
+    config.common.version = EDEN_ROOM_V3;
+    config.common.size = sizeof(config.common);
+    config.common.host = 1;
+    config.common.entropy = &RoomAbi::OsEntropy;
+    config.common.entropy_context = nullptr;
+    (void)RoomAbi::ConfigureLan(config.common, options, true); // the socket is bound already: its port stays
+    config.common.bind = ToAbi(*bound);
+    config.capacity = HubCapacity;
+    config.send = &Impl::Send;
+    config.send_context = impl.get();
+    // Lent: the adapter sends on the guest's socket; the room adopts it later and closes it with the room.
+    impl->native = native;
+
+    impl->resolver.Start(options.bootstrap_nodes, options.bootstrap_dns_timeout_ms);
+    impl->open_offset = timeline->Elapsed();
+    const auto now = impl->clock();
+    const auto utc_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    std::array<eden_room_m3_restored_route, 7> routes{};
+    const auto rc = eden_room_m3_open_successor(&config, nullptr, 0, seed.snapshot, seed.voter, seed.roster,
+                                                seed.lease, seed.term, utc_ms, now, seed.pairs.data(),
+                                                seed.pairs.size(), routes.data(), &impl->handle);
+    if (rc != EDEN_DHT_OK || impl->handle == nullptr) {
+        impl->Trace("successor not restored rc=" + std::to_string(rc));
+        impl->handle = nullptr;
+        impl->native = InvalidNative; // still the guest's
+        failure = Failure::SocketError;
+        return nullptr;
+    }
+    std::uint64_t generation = 0;
+    (void)eden_room_m2_roster_generation(impl->handle, &generation);
+    std::size_t count = 0;
+    for (const auto& route : routes) {
+        if (route.seat == 0) {
+            continue;
+        }
+        Impl::ReturningMember member;
+        member.control = route.control;
+        std::copy(seed.room.begin(), seed.room.end(), member.info.room);
+        std::copy(std::begin(route.member), std::end(route.member), member.info.member);
+        member.info.coordinator_generation = seed.term;
+        member.info.roster_generation = generation;
+        member.info.capacity = HubCapacity;
+        std::copy(std::begin(route.virtual_ip), std::end(route.virtual_ip), member.address.begin());
+        member.peer = FromAbi(route.peer);
+        impl->seats[route.seat] = Impl::Seat{member.peer, false};
+        impl->returning_members.emplace(route.seat, member);
+        ++count;
+    }
+    impl->return_deadline = now + Impl::HandOverWindowMs;
+    timeline->MarkAt("successor_open", impl->open_offset, "caller");
+    impl->DrainMarks();
+    impl->routing.Begin(impl->handle, UtcSeconds()); // before the first tick
+    impl->Trace("successor restored term=" + std::to_string(seed.term) + " returning=" + std::to_string(count));
+
+    std::shared_ptr<CodeRoomHub> hub{new CodeRoomHub(std::move(impl))};
+    hub->creator_password = std::move(*password);
+    hub->capacity = HubCapacity;
+    hub->returning.store(count);
+    {
+        std::lock_guard lock{hub->snapshot_mutex};
+        hub->display.state = CodeDisplay::State::Refreshing;
+        hub->seats.capacity = HubCapacity;
+    }
+    return hub;
+#else
+    (void)options;
+    (void)timeline;
+    (void)seed;
+    failure = Failure::BackendUnavailable;
+    return nullptr;
 #endif
 }
 

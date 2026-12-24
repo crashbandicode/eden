@@ -20,10 +20,12 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "network/p2p/hub.h"
 #include "network/p2p/types.h"
 #include "network/raw_intercept.h"
 
@@ -84,11 +86,44 @@ public:
         bool leased = false;   ///< This member holds the next term's lease and sent its certificate.
         bool followed = false; ///< This member verified a successor's certificate and follows it on their pair.
         bool ended = false;    ///< No successor within 20 s of the removal: the room ends.
+        bool restored = false; ///< Successor: its own room is restored and the old creator told (EDAE 7).
+        bool reported = false; ///< Follower: greeted by the successor; its key and EDAE 7 are queued.
     };
     virtual HandOverView HandOver() const {
         return {};
     }
+
+    // The swap after a hand-over (M3). Call these off the member's network thread.
+
+    /// Successor (HandOver().leased): restores the room from the live snapshot on this member's socket, still held
+    /// by its member, and then tells the old creator (EDAE 7 on the old control, queued on the member). The caller
+    /// detaches the socket from the member and creates the room on it with the returned hub. Null on failure.
+    virtual std::shared_ptr<CodeRoomHub> OpenSuccessor(const SessionOptions& options,
+                                                       std::shared_ptr<StepTimeline> timeline,
+                                                       AdoptedSocket::Native socket, Failure& failure) {
+        (void)options;
+        (void)timeline;
+        (void)socket;
+        failure = Failure::BackendUnavailable;
+        return nullptr;
+    }
+    /// Follower (HandOver().followed): the successor's proved tuple, where this member returns from its own.
+    virtual std::optional<Endpoint> SuccessorRoute() const {
+        return std::nullopt;
+    }
+    /// Follower, after its member detached from the old room: switches to the follower control (the old one and
+    /// every pair end here) for the return. Re-attach the engine and join the successor with ReturnGate as the gate.
+    virtual bool PrepareReturn() {
+        return false;
+    }
 };
+
+/// A follower's join gate for its return: the Join may go once the successor's roster and map are open and this
+/// member's voting key and its report of the followed lease (EDAE 7) are with the member's queue, ahead of the Join
+/// on the same channel.
+inline std::function<bool()> ReturnGate(const std::shared_ptr<CodeRoomPairs>& pairs) {
+    return [pairs] { return pairs->HandOver().reported; };
+}
 
 /// True when this build links the planned hand-over calls (an adapter with eden_room_m3).
 bool HandOverAvailable();

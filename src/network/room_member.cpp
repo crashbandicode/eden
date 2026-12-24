@@ -1306,6 +1306,14 @@ AdoptedSocket RoomMember::DetachSocket() {
     return AdoptedSocket{static_cast<AdoptedSocket::Native>(native)};
 }
 
+AdoptedSocket::Native RoomMember::NativeSocket() const {
+    const auto* client = room_member_impl->client;
+    if (client == nullptr || client->socket == ENET_SOCKET_NULL) {
+        return AdoptedSocket::Invalid;
+    }
+    return static_cast<AdoptedSocket::Native>(client->socket);
+}
+
 void RoomMember::SetCodeRoomJoinGate(std::function<bool()> ready) {
     room_member_impl->next_join_gate = std::move(ready);
 }

@@ -127,8 +127,89 @@ public:
 
     HandOverView HandOver() const override {
         std::lock_guard lock{mutex};
-        return view;
+        auto seen = view;
+#ifdef EDEN_P2P_ROOM_M3
+        // Reported once the key and EDAE 7 left this engine for the member's queue, ahead of the Join.
+        seen.reported = returning && report_queued && !voter_key && outbox.empty();
+#endif
+        return seen;
     }
+
+#ifdef EDEN_P2P_ROOM_M3
+    std::shared_ptr<CodeRoomHub> OpenSuccessor(const SessionOptions& options, std::shared_ptr<StepTimeline> timeline,
+                                               AdoptedSocket::Native socket, Failure& failure) override {
+        std::lock_guard lock{mutex};
+        failure = Failure::None;
+        const auto own = addresses.find(self_id);
+        if (!view.leased || view.restored || successor_lease == nullptr || snapshot == nullptr ||
+            own == addresses.end()) {
+            failure = Failure::Busy;
+            return nullptr;
+        }
+        SuccessorSeed seed;
+        seed.snapshot = snapshot;
+        seed.voter = voter;
+        seed.roster = next_cohort;
+        seed.lease = &successor_lease;
+        seed.term = next_term;
+        for (const auto& id : staying) {
+            const auto it = pairs.find(id);
+            if (it == pairs.end()) {
+                failure = Failure::NoDirectRoute;
+                return nullptr;
+            }
+            seed.pairs.push_back(it->second.handle);
+        }
+        std::copy(std::begin(grant.room), std::end(grant.room), seed.room.begin());
+        seed.self = self_id;
+        seed.self_address = own->second;
+        seed.request_digest = ask_digest;
+        seed.socket = socket;
+        auto hub = CodeRoomHub::Restore(options, std::move(timeline), seed, failure);
+        if (!hub) {
+            Trace("successor room not restored");
+            return nullptr;
+        }
+        view.restored = true;
+        // The old creator learns the next term's request digest on the old control (EDAE 7, no authority there).
+        Queue(EDEN_ROOM_M3_SUCCESSOR_ATTACHED, ask_digest);
+        Trace("successor room restored");
+        return hub;
+    }
+
+    std::optional<Endpoint> SuccessorRoute() const override {
+        std::lock_guard lock{mutex};
+        return view.followed ? successor_route : std::nullopt;
+    }
+
+    bool PrepareReturn() override {
+        std::lock_guard lock{mutex};
+        if (!view.followed || follow_control == nullptr || !successor_route || returning) {
+            return false;
+        }
+        // The links lived by the old creator's channels: they end with them. The successor introduces every two
+        // members again under the new term once both are back.
+        for (auto& [id, pair] : pairs) {
+            eden_room_m2_pair_stop(pair.handle);
+        }
+        pairs.clear();
+        if (control != nullptr) {
+            eden_room_m2_control_stop(control);
+        }
+        control = follow_control;
+        follow_control = nullptr;
+        grant.coordinator_generation = next_term;
+        roster = {};
+        roster_count = 0;
+        addresses.clear();
+        outbox.clear();
+        voter_key.reset();
+        returning = true;
+        report_queued = false;
+        Trace("returns to the successor");
+        return true;
+    }
+#endif
 
     void Bind(Sink sink_) override {
         std::lock_guard lock{mutex};
@@ -284,6 +365,9 @@ private:
                     std::copy(std::begin(roster.members[i]), std::end(roster.members[i]), id.begin());
                     addresses[id] = {opened.addrs[i][0], opened.addrs[i][1], opened.addrs[i][2], opened.addrs[i][3]};
                 }
+#ifdef EDEN_P2P_ROOM_M3
+                ReportReturn();
+#endif
             } else {
                 Trace("address map refused");
             }
@@ -395,6 +479,25 @@ private:
         outbox.push_back(std::move(frame));
         Flush();
         return true;
+    }
+
+    /// A follower back at the successor, greeted with its roster and map on the follower control: its voting key (the
+    /// ordinary answer to a first roster), then EDAE 7 with the request it followed, both before its Join.
+    void ReportReturn() {
+        if (!returning || report_queued || voter == nullptr || roster_count == 0) {
+            return;
+        }
+        std::array<std::uint8_t, EDEN_ROOM_M3_VOTER_KEY_LEN> key{};
+        if (eden_room_m3_seal_voter_key(control, voter, key.data()) != EDEN_DHT_OK) {
+            Trace("voting key not sealed for the successor");
+            return;
+        }
+        voter_key = key;
+        OfferVoterKey();
+        report_queued = Queue(EDEN_ROOM_M3_SUCCESSOR_ATTACHED, followed_digest);
+        if (report_queued) {
+            Trace("reported the followed lease to the successor");
+        }
     }
 
     void VoteLease(std::span<const std::uint8_t> request) {
@@ -628,8 +731,7 @@ private:
         }
         view.leased = true;
         Trace("holds the next term");
-        // The old creator learns the next term's request digest on the old control (EDAE 7, no authority there).
-        Queue(EDEN_ROOM_M3_SUCCESSOR_ATTACHED, ask_digest);
+        // The old creator learns the next term's request digest (EDAE 7) once this member's room is up.
     }
 
     /// One EDAE message to a staying guest on their pair: the proved direct route, or the hub relay.
@@ -734,6 +836,8 @@ private:
                 return;
             }
             view.followed = true;
+            successor_route = pair.route; // proved: follow refuses a pair without one
+            followed_digest = digest;
             Trace("follows the successor");
             break;
         }
@@ -1185,6 +1289,11 @@ private:
     eden_room_m2_control* follow_control = nullptr; ///< The follower control on the pair with the successor.
     /// A request that arrived before this member's own removal commit (voted on at the commit).
     std::optional<std::pair<MemberId, std::array<std::uint8_t, EDEN_ROOM_M3_LEASE_REQUEST_LEN>>> early_request;
+    // The swap: a follower's way back to the successor.
+    std::optional<Endpoint> successor_route;   ///< The successor's proved tuple.
+    std::array<std::uint8_t, 32> followed_digest{}; ///< Of the request this member followed.
+    bool returning = false;                    ///< On the follower control, back at the successor.
+    bool report_queued = false;                ///< Its key and EDAE 7 are sealed for the successor.
 #endif
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.
     bool voter_key_sent = false;

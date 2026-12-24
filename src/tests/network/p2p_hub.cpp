@@ -542,6 +542,8 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<std::shared_ptr<StepTimeline>> timelines;
+    std::vector<std::uint16_t> ports;
     for (std::size_t i = 0; i < Guests; ++i) {
         Outcome done;
         sessions.push_back(Session::Join(code, Offline(dht), nullptr, done.Fn()));
@@ -558,6 +560,8 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         engines.push_back(joined->pairs);
         guests.push_back(std::move(guest));
+        timelines.push_back(joined->timeline);
+        ports.push_back(joined->local_port);
     }
     REQUIRE(WaitFor([&] { return hub->VoterKeys() == Guests; }, std::chrono::seconds(5)));
     for (const auto& engine : engines) {
@@ -600,10 +604,39 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         CHECK(Admitted(*guest));
     }
     if (Guests == 1) {
-        // Two to one: the lone survivor's lease needs only its own vote and no route; it reports to the creator.
+        // Two to one: the lone survivor's lease needs only its own vote and no route.
         REQUIRE(WaitFor([&] { return engines[0]->HandOver().leased; }, std::chrono::seconds(3)));
         CHECK(engines[0]->HandOver().asked);
+        // Its room is restored on its own socket first; only then does it report to the creator (EDAE 7).
+        CHECK(hub->HandOver() == HubHandOver::Removed);
+        const auto kept = guests[0]->GetFakeIpAddress();
+        Failure failure = Failure::None;
+        auto next = engines[0]->OpenSuccessor(Offline(dht), timelines[0], guests[0]->NativeSocket(), failure);
+        REQUIRE(failure == Failure::None);
+        REQUIRE(next != nullptr);
+        CHECK(engines[0]->HandOver().restored);
+        CHECK(next->Returning() == 0);
+        Failure again = Failure::None;
+        CHECK(engines[0]->OpenSuccessor(Offline(dht), timelines[0], guests[0]->NativeSocket(), again) == nullptr);
         REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(3)));
+        // The socket moves to the successor's room, which its member joins as the creator at its kept address.
+        auto socket = guests[0]->DetachSocket();
+        REQUIRE(socket.Valid());
+        REQUIRE(WaitFor([&] { return creator.GetMemberCount() == 1; }, std::chrono::seconds(3)));
+        Network::Room successor_room;
+        REQUIRE(successor_room.SetCodeRoomGate(next));
+        REQUIRE(successor_room.SetAllowedPeers({{"127.0.0.1", 0}}));
+        successor_room.SetRawIntercept(next->MakeIntercept());
+        REQUIRE(successor_room.Create("Room by code", "", "", ports[0], next->CreatorPassword(), next->Capacity(),
+                                      "Guest", {}, {}, std::move(socket)));
+        Network::RoomMember successor;
+        successor.Join("Guest", "127.0.0.1", ports[0], 0, kept, next->CreatorPassword(), "", {},
+                       [next](std::uint16_t port) { return next->BindCreator(port); });
+        REQUIRE(WaitFor([&] { return Admitted(successor); }, std::chrono::seconds(5)));
+        CHECK(successor.GetFakeIpAddress() == kept);
+        CHECK(next->HandOver() == HubHandOver::None); // the new room is unarmed
+        successor.Leave();
+        successor_room.Destroy();
     } else {
         // Over loopback the guests' pair has no proved direct route: neither is ever the successor (the creator's
         // side gives up 20 s after the freeze; not waited for here).
@@ -980,15 +1013,13 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             return text + "\n-- hub\n" + hub_log->Dump() + "-- guest 0\n" + logs[0].Dump() + "-- guest 1\n" +
                    logs[1].Dump();
         };
-        const bool attached =
-            WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(15)) &&
-            WaitFor(
-                [&] {
-                    const auto a = engines[0]->HandOver();
-                    const auto b = engines[1]->HandOver();
-                    return (a.leased && b.followed) || (b.leased && a.followed);
-                },
-                std::chrono::seconds(3));
+        const bool attached = WaitFor(
+            [&] {
+                const auto a = engines[0]->HandOver();
+                const auto b = engines[1]->HandOver();
+                return (a.leased && b.followed) || (b.leased && a.followed);
+            },
+            std::chrono::seconds(15));
         if (!attached) {
             FAIL_CHECK(views());
             break;
@@ -1004,6 +1035,8 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         CHECK(logs[successor].Traced("asked for the next term sequence=1").has_value());
         CHECK_FALSE(logs[successor].Traced("asked for the next term sequence=2").has_value());
         CHECK(logs[1 - successor].Traced("follows the successor").has_value());
+        // The creator hears EDAE 7 only once the successor's room is up (the swap; not run in this case).
+        CHECK(hub->HandOver() == HubHandOver::Removed);
         break;
     }
     }

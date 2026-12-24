@@ -25,13 +25,38 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "network/adopted_socket.h"
 #include "network/code_room_gate.h"
 #include "network/p2p/session.h"
 #include "network/raw_intercept.h"
 
+// Adapter types a successor's seed borrows (network_p2p only; opaque everywhere else).
+struct eden_room_m2_pair;
+struct eden_room_m3_lease;
+struct eden_room_m3_roster;
+struct eden_room_m3_snapshot;
+struct eden_room_m3_voter;
+
 namespace Network::P2P {
+
+/// What a guest that holds the next term hands to its own room (M3). The snapshot, voter, roster and pairs stay the
+/// guest's and must outlive Restore; the lease is consumed. The socket is the guest's bound member socket, which the
+/// room only sends on until the room adopts it.
+struct SuccessorSeed {
+    const eden_room_m3_snapshot* snapshot = nullptr;
+    const eden_room_m3_voter* voter = nullptr;
+    const eden_room_m3_roster* roster = nullptr; ///< The cohort without the old creator.
+    eden_room_m3_lease** lease = nullptr;
+    std::uint64_t term = 0;
+    std::vector<eden_room_m2_pair*> pairs; ///< This guest's pair with each staying guest.
+    std::array<std::uint8_t, 16> room{};
+    std::array<std::uint8_t, 16> self{};          ///< This guest's member ID: the new coordinator.
+    std::array<std::uint8_t, 4> self_address{};   ///< This guest's room address, kept.
+    std::array<std::uint8_t, 32> request_digest{}; ///< Of the lease request the followers voted for.
+    AdoptedSocket::Native socket = AdoptedSocket::Invalid;
+};
 
 /// True when this build links the multi-member code room (an adapter with the eden_room_m1 calls).
 bool HubAvailable();
@@ -92,6 +117,13 @@ public:
     /// bootstrap name resolution. On failure `failure` says why.
     static std::optional<Opened> Open(const SessionOptions& options, std::shared_ptr<StepTimeline> timeline,
                                       Failure& failure);
+    /// The successor of a planned hand-over (M3): restores the room from the live snapshot on the guest's own socket
+    /// (eden_room_m3_open_successor), with a held seat and address for each staying guest. The caller then creates
+    /// the room on that socket with this hub as its gate and joins it locally with CreatorPassword() and
+    /// seed.self_address. Each staying guest is greeted, reports the lease it followed, and only then joins; a seat
+    /// nobody returns to within 20 s is released.
+    static std::shared_ptr<CodeRoomHub> Restore(const SessionOptions& options, std::shared_ptr<StepTimeline> timeline,
+                                                SuccessorSeed& seed, Failure& failure);
 
     ~CodeRoomHub() override;
     CodeRoomHub(const CodeRoomHub&) = delete;
@@ -160,6 +192,14 @@ public:
     HubHandOver HandOver() const {
         return hand_over.load();
     }
+    // M3, a successor's room (room service thread): returning members are greeted, report, then join.
+    std::vector<std::vector<std::uint8_t>> Greeting(const Network::CodeRoomTuple& tuple) override;
+    void ControlBefore(const Network::CodeRoomTuple& tuple, std::span<const std::uint8_t> frame) override;
+    bool AddressReserved(const std::array<std::uint8_t, 4>& address, const Network::CodeRoomTuple& joining) override;
+    /// Any thread: staying guests of the predecessor this successor still waits for (zero in an ordinary room).
+    std::size_t Returning() const {
+        return returning.load();
+    }
 
 private:
     struct Impl;
@@ -179,6 +219,7 @@ private:
     std::atomic<std::size_t> voter_keys{0};
     std::atomic<bool> hand_over_requested{false};
     std::atomic<HubHandOver> hand_over{HubHandOver::None};
+    std::atomic<std::size_t> returning{0};
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.
     HubSeats seats;       ///< Guarded by snapshot_mutex.

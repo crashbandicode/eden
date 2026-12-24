@@ -176,6 +176,9 @@ public:
      * waited for. Clears the hooks like Leave. Not from the network thread. Empty when there is no socket.
      */
     AdoptedSocket DetachSocket();
+    /// Code rooms: the member's bound socket as the adapter ABI carries it, still owned by the member (a successor
+    /// lends it to its room's adapter before it detaches), or AdoptedSocket::Invalid. The joining thread only.
+    AdoptedSocket::Native NativeSocket() const;
 
     /// Code rooms: a control (`IdCodeRoomControl`) or relay (`IdCodeRoomRelay`) frame from the room. The body
     /// excludes the type byte. Called on the network thread; it may call SendCodeRoomRelay, SendRawDatagram and

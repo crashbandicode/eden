@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -132,6 +131,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
 #include "network/p2p/lan.h"
 #include "network/p2p/os_random.h"
 #include "network/p2p/room_code.h"
+#include "network/p2p/room_v3_abi.h"
 
 static_assert(EDEN_ROOM_V3_PACKET_LEN == Network::P2P::RoomV3PacketLen);
 // RoomV3MarkName's table (compiled in every build) follows these step numbers.
@@ -152,55 +152,15 @@ namespace Network::P2P {
 
 namespace {
 
-/// The adapter's LAN ports (secure/driver.rs HOST_LAN_PORT / GUEST_LAN_PORT): the host's LAN Ready broadcast goes
-/// to the guest's port, so a same-LAN guest must bind it. Taken ports fall back to an OS-chosen one.
-constexpr std::uint16_t HostLanPort = 52'362;
-constexpr std::uint16_t GuestLanPort = 52'363;
 /// Worker tick period. The adapter's own timers (punch, retransmit, rotation) run off the clock passed to tick.
 constexpr auto TickPeriod = std::chrono::milliseconds(10);
 constexpr std::uint64_t ContactsEveryMs = 500;
 
-std::uint64_t SteadyMs() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          std::chrono::steady_clock::now().time_since_epoch())
-                                          .count());
-}
-
-std::uint64_t UtcSeconds() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-                                          std::chrono::system_clock::now().time_since_epoch())
-                                          .count());
-}
-
-/// OS entropy for the adapter (codes, nonces, PAKE scalars): getrandom, BCryptGenRandom or arc4random_buf through
-/// OsRandomBytes. Zero is success.
-std::uint32_t OsEntropy(void* /*context*/, std::uint8_t* out, std::size_t size) {
-    return OsRandomBytes(out, size) ? 0 : 1;
-}
-
-eden_dht_endpoint ToAbi(const Endpoint& e) {
-    eden_dht_endpoint out{};
-    out.ip[0] = static_cast<std::uint8_t>(e.ip >> 24);
-    out.ip[1] = static_cast<std::uint8_t>(e.ip >> 16);
-    out.ip[2] = static_cast<std::uint8_t>(e.ip >> 8);
-    out.ip[3] = static_cast<std::uint8_t>(e.ip);
-    out.port_be[0] = static_cast<std::uint8_t>(e.port >> 8);
-    out.port_be[1] = static_cast<std::uint8_t>(e.port);
-    return out;
-}
-
-Endpoint FromAbi(const eden_dht_endpoint& e) {
-    return Endpoint{(std::uint32_t{e.ip[0]} << 24) | (std::uint32_t{e.ip[1]} << 16) |
-                        (std::uint32_t{e.ip[2]} << 8) | std::uint32_t{e.ip[3]},
-                    static_cast<std::uint16_t>((e.port_be[0] << 8) | e.port_be[1])};
-}
-
-void PutIpv4(std::uint8_t (&out)[4], std::uint32_t ip) {
-    out[0] = static_cast<std::uint8_t>(ip >> 24);
-    out[1] = static_cast<std::uint8_t>(ip >> 16);
-    out[2] = static_cast<std::uint8_t>(ip >> 8);
-    out[3] = static_cast<std::uint8_t>(ip);
-}
+using RoomAbi::FromAbi;
+using RoomAbi::OsEntropy;
+using RoomAbi::SteadyMs;
+using RoomAbi::ToAbi;
+using RoomAbi::UtcSeconds;
 
 /// The Eden room password (the adapter's exporter, the derivation SSC shares): 32 lowercase hex characters from the
 /// confirmed session key. Eden passes it to Room::Create and RoomMember::Join itself; it is never shown or logged.
@@ -212,12 +172,6 @@ bool RoomPassword(const eden_room_v3_handoff& handoff, std::string& out) {
     }
     crypto_wipe(hex, sizeof(hex));
     return rc == EDEN_DHT_OK;
-}
-
-/// A contiguous prefix of /16 to /30, as the adapter's LanConfig requires.
-bool AdapterLanMask(std::uint32_t mask) {
-    const auto ones = std::popcount(mask);
-    return ones >= 16 && ones <= 30 && mask == (0xFFFFFFFFu << (32 - ones));
 }
 
 /// Why a guest's join window ended without a hand-off, from what the adapter reports.
@@ -354,33 +308,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     config.host = host ? 1 : 0;
     config.entropy = &OsEntropy;
     config.entropy_context = nullptr;
-    std::uint16_t port = options.local_port;
-    if (options.allow_loopback) {
-        // Offline tests only: a loopback-bound transport. The adapter lets only such a handle use loopback seeds
-        // and peers, and accepts loopback seeds only in LAN mode, so a synthetic private LAN stands in.
-        config.bind = ToAbi(Endpoint{0x7F000001u, 0});
-        config.use_lan = 1;
-        PutIpv4(config.lan_ipv4, 0x0AFFFF01u);
-        PutIpv4(config.lan_mask, 0xFFFFFF00u);
-    } else if (options.same_nat_path) {
-        // Same-NAT path: the on-link interface the internet route uses, when it qualifies (lan.h) and its prefix
-        // is one the adapter accepts.
-        const std::uint32_t route_source = LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
-        const auto interfaces = ListInterfaces();
-        if (PickBroadcast(interfaces, route_source)) {
-            for (const auto& i : interfaces) {
-                if (i.ip == route_source && AdapterLanMask(i.mask)) {
-                    config.use_lan = 1;
-                    PutIpv4(config.lan_ipv4, i.ip);
-                    PutIpv4(config.lan_mask, i.mask);
-                    break;
-                }
-            }
-        }
-        if (port == 0 && config.use_lan == 1) {
-            port = host ? HostLanPort : GuestLanPort;
-        }
-    }
+    std::uint16_t port = RoomAbi::ConfigureLan(config, options, host);
     progress.lan_broadcast = config.use_lan == 1 && !options.allow_loopback;
 
     // Adapter marks count from the now_ms given to open; the product's acceptance came earlier. The offset

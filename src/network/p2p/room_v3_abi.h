@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Helpers shared by the callers of the adapter's room API (the two-player secure room and the multi-member hub):
+// clocks, OS entropy, endpoint conversion and the same-NAT (LAN) configuration. Include only in builds with the
+// secure room (EDEN_P2P_ROOM_V3), after nothing else from the adapter.
+
+#pragma once
+
+#include <bit>
+#include <chrono>
+#include <cstdint>
+
+#include "eden_room_v3.h"
+#include "network/p2p/dht_node.h"
+#include "network/p2p/lan.h"
+#include "network/p2p/os_random.h"
+#include "network/p2p/session.h"
+#include "network/p2p/types.h"
+
+namespace Network::P2P::RoomAbi {
+
+/// The adapter's LAN ports (secure/driver.rs HOST_LAN_PORT / GUEST_LAN_PORT): the host's LAN Ready broadcast goes
+/// to the guest's port, so a same-LAN guest must bind it. Taken ports fall back to an OS-chosen one.
+inline constexpr std::uint16_t HostLanPort = 52'362;
+inline constexpr std::uint16_t GuestLanPort = 52'363;
+
+inline std::uint64_t SteadyMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+inline std::uint64_t UtcSeconds() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count());
+}
+
+/// OS entropy for the adapter (codes, nonces, PAKE scalars): getrandom, BCryptGenRandom or arc4random_buf through
+/// OsRandomBytes. Zero is success.
+inline std::uint32_t OsEntropy(void* /*context*/, std::uint8_t* out, std::size_t size) {
+    return OsRandomBytes(out, size) ? 0 : 1;
+}
+
+inline eden_dht_endpoint ToAbi(const Endpoint& e) {
+    eden_dht_endpoint out{};
+    out.ip[0] = static_cast<std::uint8_t>(e.ip >> 24);
+    out.ip[1] = static_cast<std::uint8_t>(e.ip >> 16);
+    out.ip[2] = static_cast<std::uint8_t>(e.ip >> 8);
+    out.ip[3] = static_cast<std::uint8_t>(e.ip);
+    out.port_be[0] = static_cast<std::uint8_t>(e.port >> 8);
+    out.port_be[1] = static_cast<std::uint8_t>(e.port);
+    return out;
+}
+
+inline Endpoint FromAbi(const eden_dht_endpoint& e) {
+    return Endpoint{(std::uint32_t{e.ip[0]} << 24) | (std::uint32_t{e.ip[1]} << 16) |
+                        (std::uint32_t{e.ip[2]} << 8) | std::uint32_t{e.ip[3]},
+                    static_cast<std::uint16_t>((e.port_be[0] << 8) | e.port_be[1])};
+}
+
+inline void PutIpv4(std::uint8_t (&out)[4], std::uint32_t ip) {
+    out[0] = static_cast<std::uint8_t>(ip >> 24);
+    out[1] = static_cast<std::uint8_t>(ip >> 16);
+    out[2] = static_cast<std::uint8_t>(ip >> 8);
+    out[3] = static_cast<std::uint8_t>(ip);
+}
+
+/// A contiguous prefix of /16 to /30, as the adapter's LanConfig requires.
+inline bool AdapterLanMask(std::uint32_t mask) {
+    const auto ones = std::popcount(mask);
+    return ones >= 16 && ones <= 30 && mask == (0xFFFFFFFFu << (32 - ones));
+}
+
+/**
+ * Fills the LAN part of an adapter config and picks the port to bind.
+ *
+ * Offline tests (allow_loopback) get a loopback transport with a synthetic private LAN: the adapter lets only
+ * such a handle use loopback seeds and peers, and accepts loopback seeds only in LAN mode. Otherwise, with the
+ * same-NAT path on, the on-link interface the internet route uses is the LAN when it qualifies (lan.h) and its
+ * prefix is one the adapter accepts; the role's LAN port is then preferred unless a port was configured.
+ * Returns the port to bind first (0: the OS picks).
+ */
+inline std::uint16_t ConfigureLan(eden_room_v3_config& config, const SessionOptions& options, bool host) {
+    std::uint16_t port = options.local_port;
+    if (options.allow_loopback) {
+        config.bind = ToAbi(Endpoint{0x7F000001u, 0});
+        config.use_lan = 1;
+        PutIpv4(config.lan_ipv4, 0x0AFFFF01u);
+        PutIpv4(config.lan_mask, 0xFFFFFF00u);
+    } else if (options.same_nat_path) {
+        const std::uint32_t route_source = LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
+        const auto interfaces = ListInterfaces();
+        if (PickBroadcast(interfaces, route_source)) {
+            for (const auto& i : interfaces) {
+                if (i.ip == route_source && AdapterLanMask(i.mask)) {
+                    config.use_lan = 1;
+                    PutIpv4(config.lan_ipv4, i.ip);
+                    PutIpv4(config.lan_mask, i.mask);
+                    break;
+                }
+            }
+        }
+        if (port == 0 && config.use_lan == 1) {
+            port = host ? HostLanPort : GuestLanPort;
+        }
+    }
+    return port;
+}
+
+} // namespace Network::P2P::RoomAbi

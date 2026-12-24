@@ -29,6 +29,7 @@ add_library(network_p2p STATIC
     room_code.h
     room_v3.cpp
     room_v3.h
+    room_v3_abi.h
     routing_cache.cpp
     routing_cache.h
     session.cpp

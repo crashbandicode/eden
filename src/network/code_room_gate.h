@@ -25,6 +25,10 @@ inline constexpr std::size_t CodeRoomChallengeSize = 16;
 inline constexpr std::size_t CodeRoomProofSize = 32;
 /// Upper bound of the authenticated Join fields (nickname length and bytes, preferred IPv4, version).
 inline constexpr std::size_t CodeRoomMaxJoinFields = 512;
+/// Socket reads per service turn on a code-room ENet host (room or member). Every read counts, whether ENet,
+/// the intercept or nothing takes the datagram; at the limit the service call returns, so the room thread runs
+/// its timers and the adapter before reading on (bundled ENet with Eden's receiveLimit patch).
+inline constexpr std::uint32_t CodeRoomReceiveBudget = 32;
 
 using CodeRoomChallenge = std::array<std::uint8_t, CodeRoomChallengeSize>;
 using CodeRoomProof = std::array<std::uint8_t, CodeRoomProofSize>;

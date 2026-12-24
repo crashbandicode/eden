@@ -1375,6 +1375,10 @@ bool Room::Create(const std::string& name, const std::string& description,
             return false;
         }
     }
+    if (room_impl->code_gate) {
+        // A shared code-room socket also carries DHT and rendezvous traffic, so its reads are budgeted.
+        room_impl->server->receiveLimit = CodeRoomReceiveBudget;
+    }
     room_impl->state = State::Open;
 
     room_impl->room_information.name = name;

@@ -33,8 +33,9 @@ if (ARCHITECTURE_x86 OR ARCHITECTURE_x86_64)
     AddJsonPackage(xbyak)
 endif()
 
-# enet
-AddJsonPackage(enet)
+# enet: always the bundled copy with Eden's patch (.patch/enet), which adds an opt-in per-pass receive limit.
+# Code rooms rely on it to bound socket reads per service turn; a system ENet does not have the field.
+AddJsonPackage(NAME enet FORCE_BUNDLED_PACKAGE ON)
 
 if (enet_ADDED)
     target_include_directories(enet INTERFACE ${enet_SOURCE_DIR}/include)

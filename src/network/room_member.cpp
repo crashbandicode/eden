@@ -760,6 +760,9 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         return;
     }
 
+    // A code-room member's socket is the one rendezvous used: budget its reads like the room's (0: ENet default).
+    room_member_impl->client->receiveLimit = next_prover ? CodeRoomReceiveBudget : 0;
+
     room_member_impl->member_count = 0;
     room_member_impl->SetState(State::Joining);
 

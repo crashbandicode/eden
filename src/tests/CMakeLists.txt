@@ -46,7 +46,8 @@ endif()
 add_test(NAME network-p2p-tests COMMAND network-p2p-tests)
 # Room admission (direct-room nicknames, code-room seat proofs) and adoption of a bound socket on 127.0.0.1:
 # the room module and ENet only.
-add_executable(network-room-tests network/room.cpp network/code_room.cpp network/socket_adopt.cpp)
+add_executable(network-room-tests network/room.cpp network/code_room.cpp network/enet_receive_limit.cpp
+    network/socket_adopt.cpp)
 target_link_libraries(network-room-tests PRIVATE network common enet::enet Catch2::Catch2WithMain)
 if (WIN32)
     target_link_libraries(network-room-tests PRIVATE winmm) # ENet's timer calls

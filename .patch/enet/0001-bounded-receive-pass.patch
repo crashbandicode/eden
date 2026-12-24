@@ -1,0 +1,63 @@
+diff --git a/host.c b/host.c
+index fff946a..96b90a9 100644
+--- a/host.c
++++ b/host.c
+@@ -110,6 +110,8 @@ enet_host_create (const ENetAddress * address, size_t peerCount, size_t channelL
+     host -> compressor.destroy = NULL;
+ 
+     host -> intercept = NULL;
++    host -> receiveLimit = 0;
++    host -> receiveExhausted = 0;
+ 
+     enet_list_clear (& host -> dispatchQueue);
+ 
+diff --git a/include/enet/enet.h b/include/enet/enet.h
+index 3001018..9495938 100644
+--- a/include/enet/enet.h
++++ b/include/enet/enet.h
+@@ -400,6 +400,8 @@ typedef struct _ENetHost
+    size_t               duplicatePeers;              /**< optional number of allowed peers from duplicate IPs, defaults to ENET_PROTOCOL_MAXIMUM_PEER_ID */
+    size_t               maximumPacketSize;           /**< the maximum allowable packet size that may be sent or received on a peer */
+    size_t               maximumWaitingData;          /**< the maximum aggregate amount of buffer space a peer may use waiting for packets to be delivered */
++   enet_uint32          receiveLimit;                /**< datagrams read per receive pass; 0 keeps the default of 256 */
++   int                  receiveExhausted;            /**< a limited pass ended at its limit: service returns instead of waiting */
+ } ENetHost;
+ 
+ /**
+diff --git a/protocol.c b/protocol.c
+index 843a719..ad8e3a6 100644
+--- a/protocol.c
++++ b/protocol.c
+@@ -1232,8 +1232,11 @@ static int
+ enet_protocol_receive_incoming_commands (ENetHost * host, ENetEvent * event)
+ {
+     int packets;
++    int limit = host -> receiveLimit != 0 ? (int) host -> receiveLimit : 256;
+ 
+-    for (packets = 0; packets < 256; ++ packets)
++    host -> receiveExhausted = 0;
++
++    for (packets = 0; packets < limit; ++ packets)
+     {
+        int receivedLength;
+        ENetBuffer buffer;
+@@ -1292,6 +1295,9 @@ enet_protocol_receive_incoming_commands (ENetHost * host, ENetEvent * event)
+        }
+     }
+ 
++    if (host -> receiveLimit != 0)
++      host -> receiveExhausted = 1;
++
+     return 0;
+ }
+ 
+@@ -1894,6 +1900,9 @@ enet_host_service (ENetHost * host, ENetEvent * event, enet_uint32 timeout)
+           }
+        }
+ 
++       if (host -> receiveExhausted)
++         return 0;
++
+        if (ENET_TIME_GREATER_EQUAL (host -> serviceTime, timeout))
+          return 0;
+ 

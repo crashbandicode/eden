@@ -444,7 +444,27 @@ void RoomMember::RoomMemberImpl::DropConnection() {
         }
     }
     enet_host_flush(client);
-    enet_peer_disconnect_now(server, 0); // the room learns at once; nothing waits for its answer
+    // A disconnect that reaches the room in the same receive pass as the last packets resets the peer's queues there
+    // and drops them (enet_protocol_handle_disconnect), so wait, briefly, until the room has acknowledged them: by
+    // then they are dispatched ahead of anything read later. Events that arrive meanwhile belong to the old room.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    bool gone = false;
+    while (!gone && std::chrono::steady_clock::now() < until &&
+           (!enet_list_empty(&server->sentReliableCommands) || !enet_list_empty(&server->outgoingCommands) ||
+            !enet_list_empty(&server->outgoingSendReliableCommands))) {
+        ENetEvent event{};
+        if (enet_host_service(client, &event, 10) <= 0) {
+            continue;
+        }
+        if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet);
+        } else if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
+            gone = true;
+        }
+    }
+    if (!gone) {
+        enet_peer_disconnect_now(server, 0); // the room learns at once; nothing waits for its answer
+    }
     server = nullptr;
 }
 

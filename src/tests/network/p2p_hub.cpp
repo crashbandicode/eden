@@ -1071,8 +1071,14 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             break;
         }
         CHECK(next_hub->Returning() == 1);
-        REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(3)));
-        REQUIRE(WaitFor([&] { return Admitted(*guests[successor]); }, std::chrono::seconds(5)));
+        if (!WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(3))) {
+            FAIL_CHECK("creator not told: " + views());
+            break;
+        }
+        if (!WaitFor([&] { return Admitted(*guests[successor]); }, std::chrono::seconds(5))) {
+            FAIL_CHECK("successor not in its room: " + views());
+            break;
+        }
         CHECK(guests[successor]->GetFakeIpAddress() == successor_kept);
         REQUIRE(ReturnToSuccessor(guests[follower], engines[follower], swap_options, "Guest", failure));
         if (!WaitFor([&] { return Admitted(*guests[follower]); }, std::chrono::seconds(10))) {

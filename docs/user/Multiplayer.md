@@ -58,7 +58,7 @@ On Android:
 
 <video src="assets/p2p-room/android-create-and-join.mp4" controls width="640"></video>
 
-[Watch the Android clip: Create Room, then Join by code](assets/p2p-room/android-create-and-join.mp4) (29 s, silent; the codes shown belong to closed rooms).
+[Watch the Android clip: a phone creates a room, the desktop app joins with its code](assets/p2p-room/android-create-and-join.mp4) (29 s, silent; the room shown is closed).
 
 ### Host a room
 

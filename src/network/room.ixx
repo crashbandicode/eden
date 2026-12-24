@@ -87,8 +87,14 @@ enum RoomMessageTypes : u8 {
     /// Code rooms: the room's per-connection challenge (16 bytes) after a gated CONNECT. The member answers
     /// with its Join, whose password field carries the proof. Fixed at 25: SSC uses the same value.
     IdJoinChallenge,
+    /// Code rooms: hub-to-member control, `0x1a || EDMI` (roster, addresses, introductions). Shared with SSC.
+    IdCodeRoomControl,
+    /// Code rooms: a pair frame between members through the hub, `0x1b || member[16] || EDMT`. The sender names the
+    /// destination member; the hub writes the sender's own ID in its place before forwarding. Shared with SSC.
+    IdCodeRoomRelay,
 };
 static_assert(IdJoinChallenge == 25, "the code-room challenge type is shared with SSC");
+static_assert(IdCodeRoomControl == 0x1a && IdCodeRoomRelay == 0x1b, "the code-room envelopes are shared with SSC");
 
 /// Types of system status messages
 enum StatusMessageTypes : u8 {

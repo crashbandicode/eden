@@ -6,9 +6,11 @@
 
 module;
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -162,6 +164,33 @@ public:
     void SetCodeRoomProver(CodeRoomProver prover);
     /// Whether the current join is a member of a room by code (it answered with a seat proof). Any thread.
     bool IsCodeRoomMember() const;
+
+    /// Code rooms: a control (`IdCodeRoomControl`) or relay (`IdCodeRoomRelay`) frame from the room. The body
+    /// excludes the type byte. Called on the network thread; it may call SendCodeRoomRelay, SendRawDatagram and
+    /// DeliverCodeRoomMessage, nothing that waits for the network thread.
+    using CodeRoomMessageHandler = std::function<void(u8 type, std::span<const u8> body)>;
+    /**
+     * Code rooms: offered every unicast room message (`IdProxyPacket`, complete, type byte first) before it
+     * goes to the room. Returning true takes it (a pair path carries it); false sends it through the room as
+     * before. Called on the sending thread, which may be any thread.
+     */
+    using CodeRoomPairRouter = std::function<bool(std::span<const u8> message)>;
+    /// Installs or clears (empty function) the hooks. Any thread; Leave clears both.
+    void SetCodeRoomMessageHandler(CodeRoomMessageHandler handler);
+    void SetCodeRoomPairRouter(CodeRoomPairRouter router);
+    /// Code rooms: `0x1b || member || frame` to the room, which forwards it to that member. Any thread. False when
+    /// it was not queued (not a code-room member, or an empty or oversized frame).
+    bool SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame);
+    /// Code rooms: a raw datagram from the room connection's own socket (pair probes and data). Queued and sent
+    /// by the network thread on its next pass. Any thread. ip is in network order as written.
+    /// failed, if set, runs on the network thread when the socket refuses the datagram (a hard send error).
+    void SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
+                         std::function<void()> failed = {});
+    /**
+     * Code rooms: a room message that arrived over a pair path, delivered as if the room had sent it. Only
+     * `IdProxyPacket` messages are accepted; returns false for anything else or a malformed message.
+     */
+    bool DeliverCodeRoomMessage(std::span<const u8> message);
 
     /**
      * Returns information about the members in the room we're currently connected to.

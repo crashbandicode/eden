@@ -72,6 +72,16 @@ CodeRoomProof ProofFor(std::uint64_t seat_key, const CodeRoomChallenge& challeng
     return proof;
 }
 
+/// The member ID the fake gate gives a seat: the seat in its first eight bytes (little endian), then a filler.
+std::array<std::uint8_t, 16> MemberId(std::uint64_t seat) {
+    std::array<std::uint8_t, 16> id{};
+    id.fill(0xA5);
+    for (std::size_t i = 0; i < 8; ++i) {
+        id[i] = static_cast<std::uint8_t>(seat >> (8 * i));
+    }
+    return id;
+}
+
 /// Stands in for the adapter: grants seats to loopback ports, checks proofs once, records commits and releases.
 class FakeGate final : public Network::CodeRoomGate {
 public:
@@ -153,7 +163,74 @@ public:
         return last_fields;
     }
 
+    // M2 envelope (service thread): the link, member IDs for relays, and an optional control frame per join.
+    void Linked(Network::CodeRoomLink* next) override {
+        std::lock_guard lock{mutex};
+        link = next;
+        ++link_changes;
+    }
+    std::optional<std::uint64_t> RelayTarget(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
+                                             std::array<std::uint8_t, 16>& from) override {
+        std::lock_guard lock{mutex};
+        ++relay_requests;
+        for (const auto seat : committed) {
+            const auto id = MemberId(seat);
+            if (std::equal(id.begin(), id.end(), to.begin()) && seat != from_seat &&
+                std::find(released.begin(), released.end(), seat) == released.end()) {
+                from = MemberId(from_seat);
+                return seat;
+            }
+        }
+        return std::nullopt;
+    }
+    void Joined(std::uint64_t seat) override {
+        Network::CodeRoomLink* current;
+        {
+            std::lock_guard lock{mutex};
+            current = control_on_join ? link : nullptr;
+        }
+        if (current != nullptr) {
+            const std::array<std::uint8_t, 2> frame{0xEE, static_cast<std::uint8_t>(seat)};
+            const auto address = current->SeatAddress(seat);
+            const auto tuple = current->SeatTuple(seat);
+            const auto creator = current->CreatorAddress();
+            std::lock_guard lock{mutex};
+            control_sent.push_back(current->SendControl(seat, frame));
+            seat_known.push_back(address.has_value() && tuple.has_value() && tuple->port != 0 && creator.has_value() && *creator != *address);
+        }
+    }
+    void SendControlOnJoin() {
+        std::lock_guard lock{mutex};
+        control_on_join = true;
+    }
+    int RelayRequests() {
+        std::lock_guard lock{mutex};
+        return relay_requests;
+    }
+    int LinkChanges() {
+        std::lock_guard lock{mutex};
+        return link_changes;
+    }
+    bool HasLink() {
+        std::lock_guard lock{mutex};
+        return link != nullptr;
+    }
+    std::vector<bool> ControlSent() {
+        std::lock_guard lock{mutex};
+        return control_sent;
+    }
+    std::vector<bool> SeatKnown() {
+        std::lock_guard lock{mutex};
+        return seat_known;
+    }
+
 private:
+    Network::CodeRoomLink* link = nullptr;
+    int link_changes = 0;
+    int relay_requests = 0;
+    bool control_on_join = false;
+    std::vector<bool> control_sent;
+    std::vector<bool> seat_known;
     std::mutex mutex;
     std::map<std::uint16_t, std::uint64_t> routes;
     std::set<std::uint64_t> spent;
@@ -380,4 +457,181 @@ TEST_CASE("Code room binds the creator's exact tuple and refuses another creator
     CHECK(f.gate->Creators().size() == 1);
     CHECK(f.gate->VerifyCalls() == 0);
     second.Leave();
+}
+
+namespace {
+
+/// What a member's code-room handler saw: the frame type, its body, and whether the member was already admitted.
+struct Received {
+    std::uint8_t type;
+    std::vector<std::uint8_t> body;
+    bool admitted;
+};
+
+class Inbox {
+public:
+    void Install(Network::RoomMember& member) {
+        member.SetCodeRoomMessageHandler([this, &member](std::uint8_t type, std::span<const std::uint8_t> body) {
+            std::lock_guard lock{mutex};
+            frames.push_back({type, {body.begin(), body.end()}, Admitted(member)});
+        });
+    }
+    std::vector<Received> Frames() {
+        std::lock_guard lock{mutex};
+        return frames;
+    }
+
+private:
+    std::mutex mutex;
+    std::vector<Received> frames;
+};
+
+std::vector<std::uint8_t> Concat(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b) {
+    std::vector<std::uint8_t> out(a.begin(), a.end());
+    out.insert(out.end(), b.begin(), b.end());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("Code room relays a pair frame under the sender's own member ID", "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    CHECK(f.gate->HasLink());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    std::array<Inbox, 2> inboxes;
+    std::array<std::uint64_t, 2> seats{};
+    for (std::size_t i = 0; i < 2; ++i) {
+        inboxes[i].Install(f.guests[i]);
+        seats[i] = f.gate->Grant(f.GuestPort(i));
+        f.JoinGuest(i, "Eden", ProverFor(seats[i]));
+    }
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[0]) && Admitted(f.guests[1]); }, std::chrono::seconds(5)));
+
+    // Dropped by the room: an unknown member, the sender itself, an empty and an oversized frame.
+    const std::array<std::uint8_t, 3> payload{1, 2, 3};
+    const auto unknown = MemberId(999);
+    const auto self = MemberId(seats[1]);
+    f.guests[1].SendCodeRoomRelay(unknown, payload);
+    f.guests[1].SendCodeRoomRelay(self, payload);
+    f.guests[1].SendCodeRoomRelay(MemberId(seats[0]), {});
+    f.guests[1].SendCodeRoomRelay(MemberId(seats[0]),
+                                  std::vector<std::uint8_t>(Network::CodeRoomRelayMax + 1, 0x42));
+    // Delivered, with the sender's ID in place of the destination's.
+    const std::array<std::uint8_t, 2> marker{7, 9};
+    f.guests[1].SendCodeRoomRelay(MemberId(seats[0]), marker);
+    REQUIRE(WaitFor([&] { return !inboxes[0].Frames().empty(); }, std::chrono::seconds(5)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    const auto frames = inboxes[0].Frames();
+    REQUIRE(frames.size() == 1);
+    CHECK(frames[0].type == 0x1b);
+    CHECK(frames[0].body == Concat(MemberId(seats[1]), marker));
+    CHECK(inboxes[1].Frames().empty());
+    CHECK(f.gate->RelayRequests() == 3); // the empty and oversized frames never left the sender
+}
+
+TEST_CASE("Code room sends a member's control frames after its JoinSuccess", "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    f.gate->SendControlOnJoin();
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    Inbox inbox;
+    inbox.Install(f.guests[0]);
+    const auto seat = f.gate->Grant(f.GuestPort(0));
+    f.JoinGuest(0, "Eden", ProverFor(seat));
+    REQUIRE(WaitFor([&] { return !inbox.Frames().empty(); }, std::chrono::seconds(5)));
+
+    const auto frames = inbox.Frames();
+    REQUIRE(frames.size() == 1);
+    CHECK(frames[0].type == 0x1a);
+    CHECK(frames[0].body == std::vector<std::uint8_t>{0xEE, static_cast<std::uint8_t>(seat)});
+    CHECK(frames[0].admitted); // the JoinSuccess came first on the same channel
+    CHECK(f.gate->ControlSent() == std::vector<bool>{true});
+    CHECK(f.gate->SeatKnown() == std::vector<bool>{true});
+    f.creator.Leave();
+    f.guests[0].Leave();
+    f.room.Destroy();
+    CHECK_FALSE(f.gate->HasLink());
+    CHECK(f.gate->LinkChanges() == 2);
+}
+
+TEST_CASE("Code room pair router takes unicast messages and delivery reproduces them", "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    for (std::size_t i = 0; i < 2; ++i) {
+        f.JoinGuest(i, "Eden", ProverFor(f.gate->Grant(f.GuestPort(i))));
+    }
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[0]) && Admitted(f.guests[1]); }, std::chrono::seconds(5)));
+
+    std::mutex mutex;
+    std::vector<std::vector<std::uint8_t>> routed;
+    std::vector<Network::ProxyPacket> received;
+    f.guests[0].SetCodeRoomPairRouter([&](std::span<const std::uint8_t> message) {
+        std::lock_guard lock{mutex};
+        routed.emplace_back(message.begin(), message.end());
+        return true;
+    });
+    const auto handle = f.guests[1].BindOnProxyPacketReceived([&](const Network::ProxyPacket& packet) {
+        std::lock_guard lock{mutex};
+        received.push_back(packet);
+    });
+
+    Network::ProxyPacket packet{};
+    packet.local_endpoint = {Network::Domain::INET, f.guests[0].GetFakeIpAddress(), 7000};
+    packet.remote_endpoint = {Network::Domain::INET, f.guests[1].GetFakeIpAddress(), 7001};
+    packet.protocol = Network::Protocol::UDP;
+    packet.broadcast = false;
+    packet.data = {0xDE, 0xAD, 0xBE, 0xEF};
+    f.guests[0].SendProxyPacket(packet);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::vector<std::uint8_t> message;
+    {
+        std::lock_guard lock{mutex};
+        REQUIRE(routed.size() == 1);
+        CHECK(received.empty()); // the pair path took it; the room never saw it
+        message = routed[0];
+    }
+    CHECK(message.size() == 21 + packet.data.size());
+    CHECK(message[0] == 0x05);
+
+    // Malformed or truncated messages are refused; the complete one arrives as if the room had sent it.
+    CHECK_FALSE(f.guests[1].DeliverCodeRoomMessage(std::span{message}.first(message.size() - 1)));
+    auto wrong_type = message;
+    wrong_type[0] = 0x06;
+    CHECK_FALSE(f.guests[1].DeliverCodeRoomMessage(wrong_type));
+    CHECK(f.guests[1].DeliverCodeRoomMessage(message));
+    {
+        std::lock_guard lock{mutex};
+        REQUIRE(received.size() == 1);
+        CHECK(received[0].data == packet.data);
+        CHECK(received[0].local_endpoint.portno == 7000);
+        CHECK(received[0].remote_endpoint.ip == f.guests[1].GetFakeIpAddress());
+        CHECK_FALSE(received[0].broadcast);
+    }
+
+    // A broadcast is never offered to the router; it goes through the room.
+    packet.broadcast = true;
+    f.guests[0].SendProxyPacket(packet);
+    REQUIRE(WaitFor(
+        [&] {
+            std::lock_guard lock{mutex};
+            return received.size() == 2;
+        },
+        std::chrono::seconds(5)));
+    {
+        std::lock_guard lock{mutex};
+        CHECK(routed.size() == 1);
+    }
+    f.guests[1].Unbind(handle);
 }

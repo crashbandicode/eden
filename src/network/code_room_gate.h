@@ -47,6 +47,25 @@ using CodeRoomProof = std::array<std::uint8_t, CodeRoomProofSize>;
  * Commit. Any later departure, kick or failure after VerifyJoin calls Release with the same incarnation.
  * The local creator joins over loopback with an in-process password and never reaches the gate.
  */
+/// Largest relayed pair frame after the `0x1b` type and member ID (EDMT of a 1,024-byte payload plus headroom).
+inline constexpr std::size_t CodeRoomRelayMax = 2048;
+
+/// What a running code room offers its gate for member control (room service thread only).
+class CodeRoomLink {
+public:
+    virtual ~CodeRoomLink() = default;
+    /// Sends `0x1a || frame` reliably to the member holding this seat; false when there is none or it failed.
+    virtual bool SendControl(std::uint64_t seat, std::span<const std::uint8_t> frame) = 0;
+    /// The room address (virtual IPv4 bytes) of the member holding this seat.
+    virtual std::optional<std::array<std::uint8_t, 4>> SeatAddress(std::uint64_t seat) = 0;
+    /// The transport tuple the room sees for this seat's member.
+    virtual std::optional<CodeRoomTuple> SeatTuple(std::uint64_t seat) = 0;
+    /// The room address of the local creator's member, once it joined.
+    virtual std::optional<std::array<std::uint8_t, 4>> CreatorAddress() = 0;
+    /// Ends this seat's member connection (a control frame it needed could not be queued); its Release follows.
+    virtual void Retire(std::uint64_t seat) = 0;
+};
+
 class CodeRoomGate {
 public:
     virtual ~CodeRoomGate() = default;
@@ -71,6 +90,29 @@ public:
     /// admitted for the room's life.
     virtual void CreatorBound(const CodeRoomTuple& tuple) {
         (void)tuple;
+    }
+
+    /// The room's link for member control and pair relays while it runs (nullptr when it stops). Its calls
+    /// belong to the room's service thread: make them from Commit, Joined, Release or RelayTarget only.
+    virtual void Linked(CodeRoomLink* link) {
+        (void)link;
+    }
+    /// The seat's member has been told it joined (after Commit); control frames sent now follow its JoinSuccess.
+    virtual void Joined(std::uint64_t seat) {
+        (void)seat;
+    }
+    /// A member's `0x1b` frame for the member ID `to`: the destination seat, with the sender's own member ID
+    /// written into `from` (never the ID the sender supplied); nullopt drops the frame.
+    virtual std::optional<std::uint64_t> RelayTarget(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
+                                                     std::array<std::uint8_t, 16>& from) {
+        (void)from_seat;
+        (void)to;
+        (void)from;
+        return std::nullopt;
+    }
+    /// The room disconnected this seat's member because a relayed frame could not be queued for it.
+    virtual void RelayFailed(std::uint64_t seat) {
+        (void)seat;
     }
 };
 

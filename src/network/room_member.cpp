@@ -8,6 +8,7 @@ module;
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <list>
 #include <mutex>
 #include <set>
@@ -88,6 +89,20 @@ public:
 
     /// Code rooms: answers the room's challenge with a Join that carries the proof (loop thread only).
     void HandleJoinChallenge(const ENetEvent* event);
+
+    /// Code rooms: the M2 hooks (see RoomMember). Snapshots are taken under the mutex and called outside it.
+    std::mutex code_room_hooks_mutex;
+    std::shared_ptr<const CodeRoomMessageHandler> code_room_handler;
+    std::shared_ptr<const CodeRoomPairRouter> code_room_router;
+    struct RawDatagram {
+        ENetAddress to;
+        std::vector<u8> bytes;
+        std::function<void()> failed;
+    };
+    std::vector<RawDatagram> raw_datagrams; ///< Guarded by send_list_mutex; sent by the loop.
+    void HandleCodeRoomFrame(const ENetEvent* event);
+    /// Parses a complete IdProxyPacket message; nothing for a malformed one.
+    static std::optional<ProxyPacket> ParseProxyPacket(std::span<const u8> message);
 
     /// Information about the clients connected to the same room as us.
     std::atomic<u32> member_count{0};
@@ -250,6 +265,10 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     case IdJoinChallenge:
                         HandleJoinChallenge(&event);
                         break;
+                    case IdCodeRoomControl:
+                    case IdCodeRoomRelay:
+                        HandleCodeRoomFrame(&event);
+                        break;
                     case IdJoinSuccess:
                     case IdJoinSuccessAsMod:
                         // The join request was successful, we are now in the room.
@@ -324,9 +343,22 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 }
             }
             std::vector<Packet> packets;
+            std::vector<RawDatagram> datagrams;
             {
                 std::lock_guard send_lock(send_list_mutex);
                 packets.swap(send_list);
+                datagrams.swap(raw_datagrams);
+            }
+            for (const auto& datagram : datagrams) {
+                ENetBuffer buffer{};
+                buffer.data = const_cast<u8*>(datagram.bytes.data());
+                buffer.dataLength = datagram.bytes.size();
+                if (enet_socket_send(client->socket, &datagram.to, &buffer, 1) < 0) {
+                    LOG_DEBUG(Network, "Code room: a pair datagram could not be sent");
+                    if (datagram.failed) {
+                        datagram.failed();
+                    }
+                }
             }
             for (auto const& packet : packets) {
                 ENetPacket* enetPacket = enet_packet_create(packet.GetData(), packet.GetDataSize(),
@@ -468,6 +500,51 @@ void RoomMember::RoomMemberImpl::HandleJoinPacket(const ENetEvent* event) {
         LOG_INFO(Network, "The room admitted this member under a distinct nickname");
         nickname = self->nickname;
     }
+}
+
+void RoomMember::RoomMemberImpl::HandleCodeRoomFrame(const ENetEvent* event) {
+    std::shared_ptr<const CodeRoomMessageHandler> handler;
+    {
+        std::lock_guard lock(code_room_hooks_mutex);
+        handler = code_room_handler;
+    }
+    if (!handler || !*handler || !code_room_member.load() || event->channelID != 0) {
+        return; // not a code room, or no M2 session: ignored
+    }
+    (*handler)(event->packet->data[0], std::span<const u8>{event->packet->data + 1, event->packet->dataLength - 1});
+}
+
+std::optional<ProxyPacket> RoomMember::RoomMemberImpl::ParseProxyPacket(std::span<const u8> message) {
+    // type, 2 x (family, ip[4], port), protocol, broadcast, then a u32-sized vector
+    constexpr std::size_t fixed = 1 + 2 * (1 + 4 + 2) + 1 + 1 + 4;
+    if (message.size() < fixed || message[0] != IdProxyPacket) {
+        return std::nullopt;
+    }
+    Packet packet;
+    packet.Append(message.data(), message.size());
+    packet.IgnoreBytes(sizeof(u8));
+    ProxyPacket proxy_packet{};
+    u8 local_family;
+    packet.Read(local_family);
+    proxy_packet.local_endpoint.family = static_cast<Domain>(local_family);
+    packet.Read(proxy_packet.local_endpoint.ip);
+    packet.Read(proxy_packet.local_endpoint.portno);
+    u8 remote_family;
+    packet.Read(remote_family);
+    proxy_packet.remote_endpoint.family = static_cast<Domain>(remote_family);
+    packet.Read(proxy_packet.remote_endpoint.ip);
+    packet.Read(proxy_packet.remote_endpoint.portno);
+    u8 protocol_type;
+    packet.Read(protocol_type);
+    proxy_packet.protocol = static_cast<Protocol>(protocol_type);
+    packet.Read(proxy_packet.broadcast);
+    u32 data_size = 0;
+    packet.Read(data_size);
+    if (data_size != message.size() - fixed) {
+        return std::nullopt; // exactly one complete message
+    }
+    proxy_packet.data.assign(message.begin() + fixed, message.end());
+    return proxy_packet;
 }
 
 void RoomMember::RoomMemberImpl::HandleProxyPackets(const ENetEvent* event) {
@@ -874,7 +951,63 @@ void RoomMember::SendProxyPacket(const ProxyPacket& proxy_packet) {
     packet.Write(proxy_packet.broadcast);
     packet.Write(proxy_packet.data);
 
+    if (!proxy_packet.broadcast) {
+        std::shared_ptr<const CodeRoomPairRouter> router;
+        {
+            std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+            router = room_member_impl->code_room_router;
+        }
+        if (router && *router &&
+            (*router)(std::span<const u8>{static_cast<const u8*>(packet.GetData()), packet.GetDataSize()})) {
+            return; // a pair path carries it
+        }
+    }
     room_member_impl->Send(std::move(packet));
+}
+
+void RoomMember::SetCodeRoomMessageHandler(CodeRoomMessageHandler handler) {
+    auto next = handler ? std::make_shared<const CodeRoomMessageHandler>(std::move(handler)) : nullptr;
+    std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+    room_member_impl->code_room_handler = std::move(next);
+}
+
+void RoomMember::SetCodeRoomPairRouter(CodeRoomPairRouter router) {
+    auto next = router ? std::make_shared<const CodeRoomPairRouter>(std::move(router)) : nullptr;
+    std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+    room_member_impl->code_room_router = std::move(next);
+}
+
+bool RoomMember::SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame) {
+    if (frame.empty() || frame.size() > CodeRoomRelayMax || !room_member_impl->code_room_member.load()) {
+        return false;
+    }
+    Packet packet;
+    packet.Write(static_cast<u8>(IdCodeRoomRelay));
+    packet.Append(member.data(), member.size());
+    packet.Append(frame.data(), frame.size());
+    room_member_impl->Send(std::move(packet));
+    return true;
+}
+
+void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
+                                 std::function<void()> failed) {
+    if (bytes.empty() || !room_member_impl->code_room_member.load()) {
+        return;
+    }
+    ENetAddress to{};
+    std::memcpy(&to.host, ip.data(), ip.size()); // already network order
+    to.port = port;
+    std::lock_guard lock(room_member_impl->send_list_mutex);
+    room_member_impl->raw_datagrams.push_back({to, std::move(bytes), std::move(failed)});
+}
+
+bool RoomMember::DeliverCodeRoomMessage(std::span<const u8> message) {
+    auto proxy_packet = RoomMemberImpl::ParseProxyPacket(message);
+    if (!proxy_packet || proxy_packet->broadcast) {
+        return false;
+    }
+    room_member_impl->Invoke<ProxyPacket>(*proxy_packet);
+    return true;
 }
 
 void RoomMember::SendLdnPacket(const LDNPacket& ldn_packet) {
@@ -988,6 +1121,12 @@ void RoomMember::Leave() {
     room_member_impl->prover = nullptr;
     room_member_impl->code_room_member = false;
     room_member_impl->next_prover = nullptr;
+    SetCodeRoomMessageHandler({});
+    SetCodeRoomPairRouter({});
+    {
+        std::lock_guard lock(room_member_impl->send_list_mutex);
+        room_member_impl->raw_datagrams.clear();
+    }
     enet_host_destroy(room_member_impl->client);
     room_member_impl->client = nullptr;
 }

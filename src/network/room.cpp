@@ -46,7 +46,7 @@ import :packet;
 
 namespace Network {
 
-class Room::RoomImpl {
+class Room::RoomImpl final : public CodeRoomLink {
 public:
     ENetHost* server = nullptr; ///< Network interface.
 
@@ -315,6 +315,20 @@ public:
      */
     void HandleProxyPacket(const ENetEvent* event);
 
+    /// Code rooms: a member's pair frame for another member, forwarded under the sender's own member ID.
+    void HandleCodeRoomRelay(const ENetEvent* event);
+    /// The live code connection holding this seat, if its member is in the room.
+    const CodeConnection* SeatConnection(u64 seat) const;
+
+    // CodeRoomLink (room service thread).
+    bool SendControl(u64 seat, std::span<const u8> frame) override;
+    std::optional<std::array<u8, 4>> SeatAddress(u64 seat) override;
+    std::optional<CodeRoomTuple> SeatTuple(u64 seat) override;
+    std::optional<std::array<u8, 4>> CreatorAddress() override;
+    void Retire(u64 seat) override;
+    /// The room address of this peer's member, if it is in the room.
+    std::optional<std::array<u8, 4>> MemberAddress(const ENetPeer* peer) const;
+
     /**
      * Broadcasts this packet to all members except the sender.
      * @param event The ENet event containing the data
@@ -370,6 +384,9 @@ void Room::RoomImpl::StartLoop() {
                         break;
                     case IdProxyPacket:
                         HandleProxyPacket(&event);
+                        break;
+                    case IdCodeRoomRelay:
+                        HandleCodeRoomRelay(&event);
                         break;
                     case IdLdnPacket:
                         HandleLdnPacket(&event);
@@ -692,6 +709,9 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         SendJoinSuccessAsMod(event->peer, preferred_fake_ip);
     } else {
         SendJoinSuccess(event->peer, preferred_fake_ip);
+    }
+    if (code != nullptr) {
+        code_gate->Joined(code->seat);
     }
 }
 
@@ -1150,6 +1170,112 @@ IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
     return IPv4Address{192, 168, 0, 0};
 }
 
+const Room::RoomImpl::CodeConnection* Room::RoomImpl::SeatConnection(u64 seat) const {
+    if (seat == 0) {
+        return nullptr;
+    }
+    const auto it = std::find_if(code_connections.begin(), code_connections.end(),
+                                 [seat](const CodeConnection& c) { return c.seat == seat && c.connect_id == c.peer->connectID; });
+    return it == code_connections.end() || !IsMember(it->peer) ? nullptr : &*it;
+}
+
+bool Room::RoomImpl::SendControl(u64 seat, std::span<const u8> frame) {
+    const auto* connection = SeatConnection(seat);
+    if (connection == nullptr || frame.empty() || frame.size() > CodeRoomRelayMax) {
+        return false;
+    }
+    std::vector<u8> bytes;
+    bytes.reserve(1 + frame.size());
+    bytes.push_back(static_cast<u8>(IdCodeRoomControl));
+    bytes.insert(bytes.end(), frame.begin(), frame.end());
+    ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
+    if (packet == nullptr) {
+        return false;
+    }
+    if (enet_peer_send(connection->peer, 0, packet) != 0) {
+        enet_packet_destroy(packet);
+        return false;
+    }
+    return true;
+}
+
+std::optional<std::array<u8, 4>> Room::RoomImpl::MemberAddress(const ENetPeer* peer) const {
+    std::shared_lock lock(member_mutex);
+    const auto it = std::find_if(members.begin(), members.end(), [peer](const Member& m) { return m.peer == peer; });
+    if (it == members.end()) {
+        return std::nullopt;
+    }
+    return std::array<u8, 4>{it->fake_ip[0], it->fake_ip[1], it->fake_ip[2], it->fake_ip[3]};
+}
+
+std::optional<std::array<u8, 4>> Room::RoomImpl::SeatAddress(u64 seat) {
+    const auto* connection = SeatConnection(seat);
+    return connection == nullptr ? std::nullopt : MemberAddress(connection->peer);
+}
+
+void Room::RoomImpl::Retire(u64 seat) {
+    if (const auto* connection = SeatConnection(seat)) {
+        enet_peer_disconnect(connection->peer, 0);
+    }
+}
+
+std::optional<std::array<u8, 4>> Room::RoomImpl::CreatorAddress() {
+    if (!code_creator) {
+        return std::nullopt;
+    }
+    // The creator joins by password over loopback and holds no code connection: its member is the one whose
+    // transport tuple is the bound creator tuple.
+    std::shared_lock lock(member_mutex);
+    const auto it = std::find_if(members.begin(), members.end(), [this](const Member& m) {
+        return m.peer != nullptr && m.peer->address.host == code_creator->host &&
+               m.peer->address.port == code_creator->port;
+    });
+    if (it == members.end()) {
+        return std::nullopt;
+    }
+    return std::array<u8, 4>{it->fake_ip[0], it->fake_ip[1], it->fake_ip[2], it->fake_ip[3]};
+}
+
+std::optional<CodeRoomTuple> Room::RoomImpl::SeatTuple(u64 seat) {
+    const auto* connection = SeatConnection(seat);
+    if (connection == nullptr) {
+        return std::nullopt;
+    }
+    return TupleOf(connection->peer->address);
+}
+
+void Room::RoomImpl::HandleCodeRoomRelay(const ENetEvent* event) {
+    constexpr std::size_t header = 1 + 16;
+    const auto size = event->packet->dataLength;
+    const auto* code = code_gate ? FindCodeConnection(event->peer) : nullptr;
+    if (code == nullptr || code->seat == 0 || event->channelID != 0 || size <= header ||
+        size > header + CodeRoomRelayMax) {
+        return; // only a member's well-formed frame; the creator has no pairs
+    }
+    const u8* data = event->packet->data;
+    std::array<u8, 16> from{};
+    const auto target = code_gate->RelayTarget(code->seat, std::span<const u8, 16>{data + 1, 16}, from);
+    const auto* destination = target ? SeatConnection(*target) : nullptr;
+    if (destination == nullptr || destination->peer == event->peer) {
+        return;
+    }
+    std::vector<u8> bytes(data, data + size);
+    std::copy(from.begin(), from.end(), bytes.begin() + 1); // the hub's word for the sender, never the sender's
+    ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
+    if (packet != nullptr && enet_peer_send(destination->peer, 0, packet) == 0) {
+        return;
+    }
+    if (packet != nullptr) {
+        enet_packet_destroy(packet);
+    }
+    // A frame the destination never gets would stall that pair for good: end the destination instead.
+    LOG_WARNING(Network, "Code room: a relayed frame could not be queued; disconnecting its destination");
+    const u64 seat = *target;
+    ENetPeer* peer = destination->peer;
+    code_gate->RelayFailed(seat);
+    enet_peer_disconnect(peer, 0);
+}
+
 void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
     Packet in_packet;
     in_packet.Append(event->packet->data, event->packet->dataLength);
@@ -1433,6 +1559,9 @@ bool Room::Create(const std::string& name, const std::string& description,
     room_impl->username_ban_list = ban_list.first;
     room_impl->ip_ban_list = ban_list.second;
 
+    if (room_impl->code_gate) {
+        room_impl->code_gate->Linked(room_impl.get()); // before the service thread starts
+    }
     room_impl->StartLoop();
     return true;
 }
@@ -1522,6 +1651,9 @@ void Room::SetVerifyUID(const std::string& uid) {
 void Room::Destroy() {
     room_impl->state = State::Closed;
     room_impl->room_thread.reset();
+    if (room_impl->code_gate) {
+        room_impl->code_gate->Linked(nullptr); // before any peer goes away
+    }
 
     if (room_impl->server) {
         // The service thread has stopped: no callback can run, and no stale entry survives address reuse.

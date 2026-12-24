@@ -44,7 +44,7 @@ internal fun nicknameFromProfileName(profileName: String): String {
             ch == '.' || ch == '_' || ch == ' ' || ch == '-'
         if (allowed && !(ch == ' ' && kept.isEmpty())) kept.append(ch)
     }
-    val nickname = kept.take(20).trimEnd(' ')
+    val nickname = kept.toString().take(20).trimEnd(' ')
     return if (nickname.length >= 4) nickname else ""
 }
 

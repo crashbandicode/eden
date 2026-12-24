@@ -1252,8 +1252,7 @@ IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
     for (u8 i = 0x01; i < 0xFF; ++i)
         for (u8 j = 0x01; j < 0xFF; ++j) {
             IPv4Address addr{192, 168, i, j};
-            if (std::all_of(members.begin(), members.end(), [&addr](auto const& member) { return member.fake_ip != addr; }) &&
-                !(code_gate && code_gate->AddressReserved(addr, CodeRoomTuple{})))
+            if (!taken(addr))
                 return addr;
         }
     LOG_ERROR(Network, "All addresses are taken");
@@ -1811,6 +1810,7 @@ void Room::Destroy() {
     {
         std::lock_guard lock(room_impl->member_mutex);
         room_impl->members.clear();
+        room_impl->pool_cursor.reset();
     }
     room_impl->room_information.member_slots = 0;
     room_impl->room_information.name.clear();

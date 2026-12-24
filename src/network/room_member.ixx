@@ -160,6 +160,8 @@ public:
      * Applies to the next Join only; Leave and every Join clear it.
      */
     void SetCodeRoomProver(CodeRoomProver prover);
+    /// Whether the current join is a member of a room by code (it answered with a seat proof). Any thread.
+    bool IsCodeRoomMember() const;
 
     /**
      * Returns information about the members in the room we're currently connected to.

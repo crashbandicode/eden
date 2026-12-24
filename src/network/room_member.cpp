@@ -83,6 +83,7 @@ public:
     /// Code rooms: the Join fields kept until the room's challenge arrives; answered once per connection.
     IPv4Address pending_fake_ip{};
     bool challenge_answered = false;
+    std::atomic<bool> code_room_member{false}; ///< The current join uses a prover (for the frontends).
 
     /// Code rooms: answers the room's challenge with a Join that carries the proof (loop thread only).
     void HandleJoinChallenge(const ENetEvent* event);
@@ -814,6 +815,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->challenge_answered = false;
         room_member_impl->pending_fake_ip = preferred_fake_ip;
         room_member_impl->prover = std::move(next_prover);
+        room_member_impl->code_room_member = static_cast<bool>(room_member_impl->prover);
         const bool code_room = static_cast<bool>(room_member_impl->prover);
         room_member_impl->StartLoop();
         if (!code_room) {
@@ -828,6 +830,10 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->SetState(State::Idle);
         room_member_impl->SetError(Error::CouldNotConnect);
     }
+}
+
+bool RoomMember::IsCodeRoomMember() const {
+    return room_member_impl->code_room_member.load();
 }
 
 bool RoomMember::IsConnected() const {
@@ -962,6 +968,7 @@ void RoomMember::Leave() {
     RawInterceptRegistry::Remove(room_member_impl->client);
     room_member_impl->raw_intercept = {};
     room_member_impl->prover = nullptr;
+    room_member_impl->code_room_member = false;
     room_member_impl->next_prover = nullptr;
     enet_host_destroy(room_member_impl->client);
     room_member_impl->client = nullptr;

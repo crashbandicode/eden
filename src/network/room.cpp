@@ -34,6 +34,7 @@ module;
 #endif
 
 #include "enet/enet.h"
+#include "network/code_room_channels.h"
 #include "network/code_room_gate.h"
 #include "network/enet_adopt.h"
 #define EDEN_RAW_INTERCEPT_ENET
@@ -67,6 +68,8 @@ public:
     /// Direct (P2P) rooms only: raw hook for the punched socket, set before Create.
     RawIntercept raw_intercept;
     std::shared_ptr<DatagramInbox> read_divert; ///< M3b E2, installed at Create (see SetReadDivert)
+    /// Code-room control frames on the wrong channel (R732): dropped and counted, never handled.
+    std::atomic<u64> control_wrong_channel{0};
     bool PeerAllowed(const ENetAddress& a) const {
         if (allowed_peers.empty()) {
             return true;
@@ -1313,11 +1316,16 @@ bool Room::RoomImpl::SendControl(u64 seat, std::span<const u8> frame) {
     bytes.reserve(1 + frame.size());
     bytes.push_back(static_cast<u8>(IdCodeRoomControl));
     bytes.insert(bytes.end(), frame.begin(), frame.end());
+    // Migration control between admitted members has its own channel (R732); a connection that settled on one
+    // channel cannot take it, and the caller retires that member.
+    if (connection->peer->channelCount <= ControlChannel) {
+        return false;
+    }
     ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
     if (packet == nullptr) {
         return false;
     }
-    if (enet_peer_send(connection->peer, 0, packet) != 0) {
+    if (enet_peer_send(connection->peer, ControlChannel, packet) != 0) {
         enet_packet_destroy(packet);
         return false;
     }
@@ -1374,7 +1382,7 @@ void Room::RoomImpl::HandleCodeRoomRelay(const ENetEvent* event) {
     constexpr std::size_t header = 1 + 16;
     const auto size = event->packet->dataLength;
     const auto* code = code_gate ? FindCodeConnection(event->peer) : nullptr;
-    if (code == nullptr || code->seat == 0 || event->channelID != 0 || size <= header ||
+    if (code == nullptr || code->seat == 0 || !RelayChannelAllowed(event->channelID) || size <= header ||
         size > header + CodeRoomRelayMax) {
         return; // only a member's well-formed frame; the creator has no pairs
     }
@@ -1405,8 +1413,13 @@ void Room::RoomImpl::HandleCodeRoomRelay(const ENetEvent* event) {
 void Room::RoomImpl::HandleCodeRoomControl(const ENetEvent* event) {
     const auto size = event->packet->dataLength;
     const auto* code = code_gate ? FindCodeConnection(event->peer) : nullptr;
-    if (code == nullptr || event->channelID != 0 || size <= 1 || size > 1 + CodeRoomRelayMax) {
+    if (code == nullptr || size <= 1 || size > 1 + CodeRoomRelayMax) {
         return; // the creator has no seat control
+    }
+    // A returning member's note comes before its Join on channel 0; a seated member's control on channel 1.
+    if (RoomControlVerdict(event->channelID, code->seat != 0) != ControlVerdict::Deliver) {
+        control_wrong_channel.fetch_add(1);
+        return;
     }
     const std::span<const u8> frame{event->packet->data + 1, size - 1};
     if (code->seat == 0) {
@@ -1771,6 +1784,10 @@ bool Room::SetReadDivert(std::shared_ptr<DatagramInbox> inbox) {
     }
     room_impl->read_divert = std::move(inbox);
     return true;
+}
+
+u64 Room::ControlWrongChannel() const {
+    return room_impl->control_wrong_channel.load();
 }
 
 bool Room::SetRawIntercept(RawIntercept intercept) {

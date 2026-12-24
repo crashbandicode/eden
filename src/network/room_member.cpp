@@ -30,6 +30,7 @@ module;
 #endif
 
 #include "enet/enet.h"
+#include "network/code_room_channels.h"
 #include "network/code_room_gate.h"
 #include "network/enet_adopt.h"
 #define EDEN_RAW_INTERCEPT_ENET
@@ -92,6 +93,25 @@ public:
     std::function<bool()> next_join_gate;
     std::function<bool()> join_gate;
     std::optional<CodeRoomChallenge> held_challenge;
+    /// Code rooms (R732): control goes on channel 1 once the Join result arrived; channel-1 control that came first
+    /// waits in early_control (loop thread; freed with the visit). Counts are over this member's life.
+    std::atomic<bool> control_admitted{false};
+    EarlyControlQueue early_control;
+    std::atomic<u64> control_wrong_channel{0};
+    std::atomic<u64> control_gap{0};
+    void ResetControl() {
+        control_admitted = false;
+        early_control.Clear();
+    }
+    /// The channel a queued packet goes out on: an admitted member's code-room control on channel 1 when the
+    /// connection settled on two channels, everything else on channel 0.
+    u8 ChannelFor(const Packet& packet) const {
+        const auto* data = static_cast<const u8*>(packet.GetData());
+        const bool control = packet.GetDataSize() > 0 && data[0] == IdCodeRoomControl;
+        return control && control_admitted.load() && server != nullptr && server->channelCount > ControlChannel
+                   ? ControlChannel
+                   : RoomChannel;
+    }
     /// Set by DetachSocket: the loop sends what is queued and ends the connection without waiting.
     std::atomic<bool> detaching{false};
 
@@ -196,6 +216,8 @@ public:
     };
     std::vector<RawDatagram> raw_datagrams; ///< Guarded by send_list_mutex; sent by the loop.
     void HandleCodeRoomFrame(const ENetEvent* event);
+    /// On the Join result: control moves to channel 1, and what waited is handled in arrival order first.
+    void DrainEarlyControl();
     /// Parses a complete IdProxyPacket message; nothing for a malformed one.
     static std::optional<ProxyPacket> ParseProxyPacket(std::span<const u8> message);
 
@@ -402,6 +424,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         } else {
                             SetState(State::Joined);
                         }
+                        DrainEarlyControl(); // before the next control frame is read
                         break;
                     case IdModBanListResponse:
                         HandleModBanListResponsePacket(&event);
@@ -513,7 +536,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             for (auto const& packet : packets) {
                 ENetPacket* enetPacket = enet_packet_create(packet.GetData(), packet.GetDataSize(),
                                                             ENET_PACKET_FLAG_RELIABLE);
-                if (!enetPacket || enet_peer_send(server, 0, enetPacket) != 0) {
+                if (!enetPacket || enet_peer_send(server, ChannelFor(packet), enetPacket) != 0) {
                     if (enetPacket) {
                         enet_packet_destroy(enetPacket);
                     }
@@ -629,7 +652,7 @@ void RoomMember::RoomMemberImpl::DropConnection() {
     for (const auto& packet : packets) {
         ENetPacket* enet_packet =
             enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-        if (enet_packet != nullptr && enet_peer_send(server, 0, enet_packet) != 0) {
+        if (enet_packet != nullptr && enet_peer_send(server, ChannelFor(packet), enet_packet) != 0) {
             enet_packet_destroy(enet_packet);
         }
     }
@@ -813,10 +836,55 @@ void RoomMember::RoomMemberImpl::HandleCodeRoomFrame(const ENetEvent* event) {
         std::lock_guard lock(code_room_hooks_mutex);
         handler = code_room_handler;
     }
-    if (!handler || !*handler || !code_room_member.load() || event->channelID != 0) {
+    if (!handler || !*handler || !code_room_member.load()) {
         return; // not a code room, or no M2 session: ignored
     }
-    (*handler)(event->packet->data[0], std::span<const u8>{event->packet->data + 1, event->packet->dataLength - 1});
+    const std::span<const u8> whole{event->packet->data, event->packet->dataLength};
+    if (whole[0] == IdCodeRoomRelay) {
+        if (RelayChannelAllowed(event->channelID)) {
+            (*handler)(whole[0], whole.subspan(1));
+        }
+        return;
+    }
+    // Control: channel 1 once admitted; before the Join result channel 0 is admission only and channel 1 waits.
+    const bool admitted = state == State::Joined || state == State::Moderator;
+    switch (MemberControlVerdict(event->channelID, admitted)) {
+    case ControlVerdict::Deliver:
+        (*handler)(whole[0], whole.subspan(1));
+        return;
+    case ControlVerdict::Drop:
+        control_wrong_channel.fetch_add(1);
+        return;
+    case ControlVerdict::Hold:
+        break;
+    }
+    if (early_control.Push(whole) == EarlyControlQueue::Result::Held) {
+        return;
+    }
+    // One frame over the burst, or an oversize one: a prerequisite could be missing, so the visit ends
+    // (control_gap) with the could-not-join text, and nothing rejoins by itself.
+    control_gap.fetch_add(1);
+    early_control.Clear();
+    LOG_WARNING(Network, "Code room: early control over its bound before the Join result (control_gap)");
+    EndWith(Error::CouldNotConnect);
+}
+
+void RoomMember::RoomMemberImpl::DrainEarlyControl() {
+    control_admitted = true;
+    if (early_control.Size() == 0) {
+        early_control.Clear();
+        return;
+    }
+    std::shared_ptr<const CodeRoomMessageHandler> handler;
+    {
+        std::lock_guard lock(code_room_hooks_mutex);
+        handler = code_room_handler;
+    }
+    early_control.Drain([&](std::span<const u8> frame) {
+        if (handler && *handler) {
+            (*handler)(frame[0], frame.subspan(1));
+        }
+    });
 }
 
 std::optional<ProxyPacket> RoomMember::RoomMemberImpl::ParseProxyPacket(std::span<const u8> message) {
@@ -1187,6 +1255,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     room_member_impl->client->receiveLimit = (next_prover || bind_creator) ? CodeRoomReceiveBudget : 0;
 
     room_member_impl->member_count = 0;
+    room_member_impl->ResetControl(); // a new visit holds no earlier control
     room_member_impl->SetState(State::Joining);
 
     ENetAddress address{};
@@ -1496,6 +1565,7 @@ void RoomMember::Leave() {
     room_member_impl->next_join_gate = nullptr;
     room_member_impl->join_gate = nullptr;
     room_member_impl->held_challenge.reset();
+    room_member_impl->ResetControl();
     room_member_impl->next_hooks = {};
     {
         std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
@@ -1532,6 +1602,7 @@ AdoptedSocket RoomMember::DetachSocket() {
     impl.next_join_gate = nullptr;
     impl.join_gate = nullptr;
     impl.held_challenge.reset();
+    impl.ResetControl();
     impl.next_hooks = {};
     {
         std::lock_guard lock(impl.code_room_hooks_mutex);
@@ -1717,6 +1788,12 @@ bool RoomMember::CommitNext(const std::function<void()>& rebind) {
     impl.join_refusal = -1;
     impl.code_room_member = n.code_room_member.load();
     impl.code_visit = n.code_visit.load();
+    // The shadow was admitted (its queue drained at its Join result): control stays on channel 1.
+    impl.early_control.Clear();
+    impl.control_admitted = n.control_admitted.load();
+    impl.control_wrong_channel += n.control_wrong_channel.exchange(0);
+    impl.control_gap += n.control_gap.exchange(0);
+    n.ResetControl();
     {
         std::scoped_lock hooks(impl.code_room_hooks_mutex, n.code_room_hooks_mutex);
         impl.code_room_handler = std::move(n.code_room_handler);
@@ -1801,6 +1878,16 @@ RoomMember::HandOffCounts RoomMember::LastHandOff() const {
     std::lock_guard lock(impl.counts_mutex);
     auto counts = impl.last_hand_off;
     counts.late_dropped = impl.late_packets.load() + (impl.last_inbox ? impl.last_inbox->late.load() : 0);
+    return counts;
+}
+
+RoomMember::ControlCounts RoomMember::CodeRoomControlCounts() const {
+    const auto& impl = *room_member_impl;
+    ControlCounts counts;
+    counts.wrong_channel = impl.control_wrong_channel.load();
+    counts.control_gap = impl.control_gap.load();
+    counts.on_control_channel = impl.control_admitted.load() && impl.server != nullptr &&
+                                impl.server->channelCount > ControlChannel;
     return counts;
 }
 

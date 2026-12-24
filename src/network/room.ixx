@@ -14,6 +14,7 @@ module;
 #include <vector>
 
 #include "network/adopted_socket.h"
+#include "network/code_room_channels.h"
 #include "network/code_room_gate.h"
 #include "network/datagram_inbox.h"
 #include "network/raw_intercept.h"
@@ -40,7 +41,9 @@ constexpr u32 MaxMessageSize = 500;
 /// Maximum number of concurrent connections allowed to this room.
 constexpr u32 MaxConcurrentConnections = 254;
 
-constexpr std::size_t NumChannels = 1; // Number of channels used for the connection
+/// Channels each connection asks for: room/game traffic and admission on 0, code-room control on 1 (R732). ENet
+/// settles on the smaller count of both ends; a one-channel room keeps everything on channel 0.
+constexpr std::size_t NumChannels = CodeRoomChannels;
 
 /// A special IP address that tells the room we're joining to assign us a IP address
 /// automatically.
@@ -196,6 +199,8 @@ public:
      * this inbox (RoomMember::YieldReads) for the member's network thread. Before Create only; false otherwise.
      */
     bool SetReadDivert(std::shared_ptr<DatagramInbox> inbox);
+    /// Code-room control frames dropped for arriving on the wrong ENet channel (R732), over the room's life.
+    u64 ControlWrongChannel() const;
 
     /**
      * Code rooms: remote members are admitted by seat proofs checked through gate (see code_room_gate.h);

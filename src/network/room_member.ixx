@@ -223,6 +223,14 @@ public:
     /// The last commit's counts (any thread after CommitNext returned).
     HandOffCounts LastHandOff() const;
 
+    /// Code-room control on its channel (R732/R736), over this member's life.
+    struct ControlCounts {
+        u64 wrong_channel = 0; ///< control frames on the wrong channel, dropped
+        u64 control_gap = 0;   ///< visits ended by an early burst over its bound or an oversize frame
+        bool on_control_channel = false; ///< this member's control goes on channel 1
+    };
+    ControlCounts CodeRoomControlCounts() const;
+
     /// Code rooms: a control (`IdCodeRoomControl`) or relay (`IdCodeRoomRelay`) frame from the room. The body
     /// excludes the type byte. Called on the network thread; it may call SendCodeRoomRelay, SendRawDatagram and
     /// DeliverCodeRoomMessage, nothing that waits for the network thread.

@@ -36,6 +36,7 @@ target_link_libraries(network PRIVATE common enet::enet Boost::headers)
 add_library(network_socket STATIC
     adopted_socket.cpp
     adopted_socket.h
+    code_room_channels.h
     code_room_gate.h)
 create_target_directory_groups(network_socket)
 if (WIN32)

@@ -625,6 +625,14 @@ TEST_CASE("Code room hands a member's own control frame to the gate under its se
     for (const auto& entry : got) {
         CHECK(entry.second == std::vector<std::uint8_t>(key.begin(), key.end()));
     }
+    // R732: admitted members sent on channel 1 and the room dropped nothing for arriving on the wrong channel.
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto counts = f.guests[i].CodeRoomControlCounts();
+        CHECK(counts.on_control_channel);
+        CHECK(counts.wrong_channel == 0);
+        CHECK(counts.control_gap == 0);
+    }
+    CHECK(f.room.ControlWrongChannel() == 0);
 }
 
 TEST_CASE("Code room sends a member's control frames after its JoinSuccess", "[network][room][p2p]") {
@@ -645,7 +653,13 @@ TEST_CASE("Code room sends a member's control frames after its JoinSuccess", "[n
     REQUIRE(frames.size() == 1);
     CHECK(frames[0].type == 0x1a);
     CHECK(frames[0].body == std::vector<std::uint8_t>{0xEE, static_cast<std::uint8_t>(seat)});
-    CHECK(frames[0].admitted); // the JoinSuccess came first on the same channel
+    // Channel 1 may overtake the JoinSuccess on channel 0; a held frame is handed over only once admitted.
+    CHECK(frames[0].admitted);
+    const auto counts = f.guests[0].CodeRoomControlCounts();
+    CHECK(counts.on_control_channel);
+    CHECK(counts.wrong_channel == 0);
+    CHECK(counts.control_gap == 0);
+    CHECK(f.room.ControlWrongChannel() == 0);
     CHECK(f.gate->ControlSent() == std::vector<bool>{true});
     CHECK(f.gate->SeatKnown() == std::vector<bool>{true});
     f.creator.Leave();

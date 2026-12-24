@@ -122,13 +122,13 @@ const char* Describe(Failure failure) {
     case Failure::CodeNotFound:
         return "Room not found. Check code and version.";
     case Failure::NoDirectRoute:
-        return "No direct path to the other player";
+        return "No direct path to a player";
     case Failure::CodeExpired:
         return "The room expired.";
     case Failure::BothSymmetric:
         return "Both networks use symmetric NAT, so a direct connection is not possible.";
     case Failure::PunchTimeout:
-        return "No direct path to the other player";
+        return "No direct path to a player";
     case Failure::Cancelled:
         return "Cancelled.";
     case Failure::BackendUnavailable:

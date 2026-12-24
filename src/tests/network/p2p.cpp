@@ -371,7 +371,7 @@ TEST_CASE("P2P discovery timeout distinguishes a missing record from an unusable
     REQUIRE(DiscoveryTimeout(Role::Guest, 1, 0) == Failure::NoDirectRoute);
     REQUIRE(DiscoveryTimeout(Role::Guest, 0, 1) == Failure::NoDirectRoute);
     REQUIRE(DiscoveryTimeout(Role::Guest, 1, 1) == Failure::NoDirectRoute);
-    REQUIRE(std::string{Describe(Failure::NoDirectRoute)} == "No direct path to the other player");
+    REQUIRE(std::string{Describe(Failure::NoDirectRoute)} == "No direct path to a player");
     // The host's room lifetime ending is not a display rotation.
     REQUIRE(std::string{Describe(Failure::CodeExpired)} == "The room expired.");
 }
@@ -386,8 +386,8 @@ TEST_CASE("P2P guest endings use SSC's texts word for word", "[network][p2p]") {
     REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} == "Room not found. Check code and version.");
     REQUIRE(std::string{Describe(Failure::CodeNotFound)} == "Room not found. Check code and version.");
     REQUIRE(std::string{Describe(Failure::NoSecureAnswer)} == "Could not connect. Check code, version and network.");
-    REQUIRE(std::string{Describe(Failure::NoDirectRoute)} == "No direct path to the other player");
-    REQUIRE(std::string{Describe(Failure::PunchTimeout)} == "No direct path to the other player");
+    REQUIRE(std::string{Describe(Failure::NoDirectRoute)} == "No direct path to a player");
+    REQUIRE(std::string{Describe(Failure::PunchTimeout)} == "No direct path to a player");
     REQUIRE(std::string{Describe(Failure::DhtUnreachable)} == "Could not reach the DHT");
 }
 

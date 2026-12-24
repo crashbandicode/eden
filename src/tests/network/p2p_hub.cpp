@@ -472,9 +472,9 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         SUCCEED("built without the pair calls");
         return;
     }
-    enum class Case { Direct, LateFrom0, LateFrom1, Stall, SendError, Window };
-    const Case which = GENERATE(Case::Direct, Case::LateFrom0, Case::LateFrom1, Case::Stall, Case::SendError,
-                                Case::Window);
+    enum class Case { Direct, LateConfirmed, LostConfirmed, Stall, SendError, Window };
+    const Case which = GENERATE(Case::Direct, Case::LateConfirmed, Case::LostConfirmed, Case::Stall,
+                                Case::SendError, Case::Window);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -488,20 +488,36 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     using Fate = PairWire::Fate;
     using Verdict = PairWire::Verdict;
 
-    // Proof flights: the first EDMP datagram each way is lost, and one guest's flights arrive 200 ms late. One of
-    // the two cases delays the final Confirmed flight behind the other end's hub offer.
-    if (which == Case::LateFrom0 || which == Case::LateFrom1) {
-        const std::size_t late = which == Case::LateFrom0 ? 0 : 1;
+    // Delayed proof (not an early hub offer: the end that sends Confirmed offers only after the peer's offer, so
+    // Eden ends never send one). EDMP byte 5 is the flight; 4 is Confirmed, the proof's final flight, sent by
+    // whichever end the pair made side 1. LateConfirmed also loses the first EDMP datagram each way and holds every
+    // Confirmed for 200 ms; LostConfirmed loses the first Confirmed, which the next probe round repeats.
+    constexpr std::uint8_t Confirmed = 4;
+    auto confirmed_sent = std::make_shared<std::atomic<int>>(0); // Confirmed flights the wire saw (any fate)
+    if (which == Case::LateConfirmed) {
         auto lost = std::make_shared<std::array<bool, 2>>();
-        wire.SetPolicy([late, lost](std::size_t from, std::size_t, std::span<const std::uint8_t> bytes) {
-            if (!IsKind(bytes, "EDMP\x01")) {
+        wire.SetPolicy([lost, confirmed_sent](std::size_t from, std::size_t, std::span<const std::uint8_t> bytes) {
+            if (!IsKind(bytes, "EDMP\x01") || bytes.size() < 6) {
                 return Verdict{};
             }
             if (!(*lost)[from]) {
                 (*lost)[from] = true;
                 return Verdict{Fate::Drop};
             }
-            return from == late ? Verdict{Fate::Deliver, std::chrono::milliseconds(200)} : Verdict{};
+            if (bytes[5] != Confirmed) {
+                return Verdict{};
+            }
+            ++*confirmed_sent;
+            return Verdict{Fate::Deliver, std::chrono::milliseconds(200)};
+        });
+    } else if (which == Case::LostConfirmed) {
+        wire.SetPolicy([confirmed_sent](std::size_t, std::size_t, std::span<const std::uint8_t> bytes) {
+            if (IsKind(bytes, "EDMP\x01") && bytes.size() >= 6 && bytes[5] == Confirmed) {
+                if ((*confirmed_sent)++ == 0) {
+                    return Verdict{Fate::Drop};
+                }
+            }
+            return Verdict{};
         });
     }
 
@@ -609,10 +625,15 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
 
     switch (which) {
     case Case::Direct:
-    case Case::LateFrom0:
-    case Case::LateFrom1: {
+    case Case::LateConfirmed:
+    case Case::LostConfirmed: {
         // At most four unacknowledged at a time (a ninth would rightly force the window fallback): each group waits
         // for its delivery and the ACK's way back, as paced game traffic would.
+        if (which == Case::LateConfirmed) {
+            CHECK(confirmed_sent->load() >= 1); // the proof ended with a Confirmed held 200 ms
+        } else if (which == Case::LostConfirmed) {
+            CHECK(confirmed_sent->load() >= 2); // the lost one and its repeat
+        }
         const std::uint16_t count = which == Case::Direct ? 20 : 5;
         for (std::uint16_t first = 0; first < count; first += 4) {
             const auto group = static_cast<std::uint16_t>(std::min<int>(4, count - first));

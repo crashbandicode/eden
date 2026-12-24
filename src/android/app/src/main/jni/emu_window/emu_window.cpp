@@ -69,7 +69,7 @@ void EmuWindow_Android::OnTouchReleased(int id) {
 }
 
 void EmuWindow_Android::OnFrameDisplayed() {
-    Network::P2P::MarkFirstGameplayFrame(); // R636 timing: one atomic load unless armed
+    Network::P2P::MarkFirstGameplayFrame(); // timing: one atomic load unless armed
     UpdateObservedFrameRate();
     UpdateFrameRateHint();
 

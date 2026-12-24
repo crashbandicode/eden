@@ -140,7 +140,7 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         LOG_INFO(Network, "P2P: connected after cancel; not joining");
         return;
     }
-    // The room password is the session's own (the adapter's R636 exporter): never typed, shown or logged.
+    // The room password is the session's own (the adapter's password exporter): never typed, shown or logged.
     // Eden passes it to Create and Join below, then wipes it.
     auto& c = *connection;
     LOG_INFO(Network, "P2P: connected as {} local_nat={} peer_nat={} punch_ms={}",
@@ -153,12 +153,12 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
     }
     if (c.role == P2P::Role::Host) {
         auto room = Network::GetRoom().lock();
-        // R576 event hand-off: answer the peer's late PROBEs on the punched port until admission.
+        // Event hand-off: answer the peer's late PROBEs on the punched port until admission.
         if (room && c.responder) {
             room->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
         }
         // Admit only the verified peer's punched tuple and our own local member, before the password. The room
-        // adopts the adapter's socket (R644: no close and rebind); a failed Create, or none, closes it once.
+        // adopts the adapter's socket (no close and rebind); a failed Create, or none, closes it once.
         if (!room || !room->SetAllowedPeers({{DottedIp(c.peer.ip), c.peer.port}, {"127.0.0.1", 0}}) ||
             !room->Create("Direct connection", "", "", c.local_port, c.room_password, 2, nickname, {}, {},
                           std::move(c.socket))) {
@@ -176,7 +176,7 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         if (c.responder) {
             member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
         }
-        // From the adapter's own socket, adopted by the member's ENet host (R644).
+        // From the adapter's own socket, adopted by the member's ENet host.
         member->Join(nickname, ip.c_str(), c.peer.port, c.local_port, Network::NoPreferredIP,
                      c.room_password, "", std::move(c.socket));
     }
@@ -209,7 +209,7 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         }
     }
     if (in_room && c.timeline) {
-        c.timeline->MarkOnce("room_admitted", "room"); // R636
+        c.timeline->MarkOnce("room_admitted", "room"); // timing mark
         P2P::SetGameplayTimeline(c.timeline);
     }
     if (in_room) {
@@ -249,14 +249,14 @@ void ClearFinished(P2PContext& c) {
     }
 }
 
-/// R636 product-clock step marks in the log: a step name and elapsed ms only (always on; nothing sensitive).
+/// Product-clock step marks in the log: a step name and elapsed ms only (always on; nothing sensitive).
 void EnableMarks(P2P::SessionOptions& options) {
     options.on_mark = [](std::string_view step, std::uint64_t ms, std::string_view source) {
         LOG_INFO(Network, "P2P mark step={} ms={} src={}", step, ms, source);
     };
 }
 
-/// R645 (D): the app's private files directory (Context.filesDir: no external storage, outside the backup rules),
+/// The app's private files directory (Context.filesDir: no external storage, outside the backup rules),
 /// set by the Kotlin side before a room starts. Empty: persistence is unavailable.
 std::mutex g_routing_mutex;
 std::string g_routing_dir;
@@ -270,7 +270,7 @@ void EnableRoutingCache(P2P::SessionOptions& options) {
         options.routing_cold = true;
     }
     value[0] = '\0';
-    // On by default (Ruling 655); `setprop debug.eden.p2p.routing_off 1` turns it off. The cold switch above
+    // On by default; `setprop debug.eden.p2p.routing_off 1` turns it off. The cold switch above
     // still wins over both: the session makes no storage call when it is set.
     if (__system_property_get("debug.eden.p2p.routing_off", value) > 0 && std::string_view{value} == "1") {
         return;
@@ -298,7 +298,7 @@ void Wipe(std::string& text) {
     std::fill(text.begin(), text.end(), '\0');
 }
 
-/// R675: the canonical code of the intact entry bytes (explicit length, so an embedded NUL reaches the adapter),
+/// The canonical code of the intact entry bytes (explicit length, so an embedded NUL reaches the adapter),
 /// or nullopt. The temporary copy of the entry is wiped. Never logged.
 std::optional<std::string> CanonicalFromBytes(JNIEnv* env, jbyteArray code) {
     if (code == nullptr) {
@@ -323,7 +323,7 @@ std::optional<std::string> CanonicalFromBytes(JNIEnv* env, jbyteArray code) {
 
 extern "C" {
 
-/// Records the app's private files directory (Context.filesDir) for the routing cache file (R645).
+/// Records the app's private files directory (Context.filesDir) for the routing cache file.
 JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PSetPrivateDir(
     JNIEnv* env, [[maybe_unused]] jobject obj, jstring directory) {
     const auto path = Common::Android::GetJString(env, directory);
@@ -360,7 +360,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     return JNI_TRUE;
 }
 
-/// R675: whether the bytes are a room code in any accepted entry form, by the adapter's grammar. No network work;
+/// Whether the bytes are a room code in any accepted entry form, by the adapter's grammar. No network work;
 /// the code is neither kept nor logged.
 JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCodeValid(
     JNIEnv* env, [[maybe_unused]] jobject obj, jbyteArray code) {
@@ -372,7 +372,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     return JNI_TRUE;
 }
 
-/// R675: the display form "XXXX-XXXX" of the entry bytes when they are a complete valid code, else "".
+/// The display form "XXXX-XXXX" of the entry bytes when they are a complete valid code, else "".
 JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCodeDisplayOf(
     JNIEnv* env, [[maybe_unused]] jobject obj, jbyteArray code) {
     auto canonical = CanonicalFromBytes(env, code);
@@ -433,7 +433,7 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
     return Common::Android::ToJString(env, c.status);
 }
 
-/// R635: the host's code snapshot in one string, so what is shown and what is copied cannot differ:
+/// The host's code snapshot in one string, so what is shown and what is copied cannot differ:
 /// "state,seconds,code". state 0 inactive, 1 refreshing, 2 current; seconds 0 means no countdown (the code does
 /// not rotate); code is the display form "XXXX-XXXX" for state 2 and empty otherwise. Never logged.
 JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCodeDisplay(
@@ -448,7 +448,7 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
     }
     std::string text = "0,0,";
     if (shown.HasCode()) {
-        // R675: the display form "XXXX-XXXX" (adapter formatting); the dialog shows and copies exactly this.
+        // The display form "XXXX-XXXX" (adapter formatting); the dialog shows and copies exactly this.
         text = "2," + std::to_string(shown.remaining_seconds.value_or(0)) + "," + shown.shown;
     } else if (shown.state == P2P::CodeDisplay::State::Refreshing) {
         text = "1,0,";
@@ -456,7 +456,7 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
     return Common::Android::ToJString(env, text);
 }
 
-/// R636: the dialog has just put a new code on screen.
+/// Timing: the dialog has just put a new code on screen.
 JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PMarkCodeShown(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
     std::shared_ptr<P2P::StepTimeline> timeline;

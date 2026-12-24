@@ -50,7 +50,7 @@ object NetPlayManager {
     external fun netPlayUnbanUser(username: String)
     external fun netPlayGetPublicRooms(): Array<String>
 
-    // Decentralized two-player rooms (DHT rendezvous + UDP hole punching).
+    // Decentralized rooms by code (DHT rendezvous + UDP hole punching; multi-member with the hub).
     /** Starts a room; false when one cannot be started now. The code comes from netPlayP2PCodeDisplay. */
     external fun netPlayP2PCreate(username: String): Boolean
     /** [code] is the intact UTF-8 bytes of the entry (explicit length, embedded NUL preserved). */
@@ -65,7 +65,7 @@ object NetPlayManager {
     /** The app's private files directory for the routing cache (not external storage, not backed up). */
     external fun netPlayP2PSetPrivateDir(directory: String)
     external fun netPlayP2PStatus(): String
-    /** 0 idle, 1 running, 2 connected (in the room), 3 failed. */
+    /** 0 idle, 1 running, 2 connected (in the room), 3 failed, 4 hosting a room by code (code panel stays up). */
     external fun netPlayP2PState(): Int
     external fun netPlayP2PCancel()
     /**
@@ -77,6 +77,12 @@ object NetPlayManager {
     external fun netPlayP2PMarkCodeShown()
     /** False only in builds configured with EDEN_P2P_ALLOW_JECH_ONLY=ON (the slower fallback DHT node). */
     external fun netPlayP2PMainlineAvailable(): Boolean
+    /** The most players of a room by code, this player included (8 with the multi-member hub, else 2). */
+    external fun netPlayP2PCapacity(): Int
+    /** The hosted room's seats "members,capacity,ended" (ended 1 once its code expired), or "". */
+    external fun netPlayP2PHubSeats(): String
+    /** Asks the hosted room for a fresh code after the previous one expired; members stay. */
+    external fun netPlayP2PNewCode()
 
     data class RoomInfo(
         val name: String,

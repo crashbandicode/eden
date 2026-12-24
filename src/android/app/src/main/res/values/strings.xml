@@ -179,8 +179,14 @@
     <string name="multiplayer_description">Host your own game room or join an existing one to play with people</string>
     <string name="multiplayer_create_room">Create</string>
     <string name="multiplayer_p2p">Direct connection (P2P)</string>
-    <string name="multiplayer_p2p_explain">Play with one other person without a room server. One player creates a room and tells the other the 8-character code (like ABCD-1234); the other joins with it.</string>
-    <string name="multiplayer_p2p_privacy">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The room code changes regularly; the previous code keeps working for a short time after it changes, and the room admits one player. There is no relay: if both networks use symmetric NAT, a direct connection is not possible.</string>
+    <plurals name="multiplayer_p2p_explain">
+        <item quantity="one">Play with one other person without a room server. One player creates a room and tells the other the 8-character code (like ABCD-1234); the other joins with it.</item>
+        <item quantity="other">Play with up to %d other people without a room server. One player creates a room and tells the others the 8-character code (like ABCD-1234); they join with it.</item>
+    </plurals>
+    <plurals name="multiplayer_p2p_privacy">
+        <item quantity="one">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The room code changes regularly; the previous code keeps working for a short time after it changes, and the room admits one player. There is no relay: if both networks use symmetric NAT, a direct connection is not possible.</item>
+        <item quantity="other">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The room code changes regularly; the previous code keeps working for a short time after it changes, and the room admits up to %d players. There is no relay: if both networks use symmetric NAT, a direct connection is not possible.</item>
+    </plurals>
     <string name="multiplayer_p2p_slow_backend">This build lacks the mainline DHT backend. Rooms use the older, slower DHT node and can take much longer to connect.</string>
     <string name="multiplayer_p2p_create">Create room</string>
     <string name="multiplayer_p2p_join">Join</string>
@@ -188,7 +194,14 @@
     <string name="multiplayer_p2p_invalid_code">Enter the 8-character room code</string>
     <string name="multiplayer_p2p_empty_code">Enter the room code</string>
     <string name="multiplayer_p2p_busy">Leave the current room before starting a direct connection.</string>
-    <string name="multiplayer_p2p_tell">Tell the other player this code.</string>
+    <plurals name="multiplayer_p2p_tell">
+        <item quantity="one">Tell the other player this code.</item>
+        <item quantity="other">Tell the other players this code.</item>
+    </plurals>
+    <string name="multiplayer_p2p_waiting_players">Waiting for players</string>
+    <string name="multiplayer_p2p_players">%1$d/%2$d players</string>
+    <string name="multiplayer_p2p_new_code">New code</string>
+    <string name="multiplayer_p2p_code_expired">The code expired. Players in the room stay; create a new code to admit more.</string>
     <string name="multiplayer_p2p_copy">Copy</string>
     <string name="multiplayer_p2p_copied">Copied</string>
     <string name="multiplayer_p2p_copy_description">Copy the room code</string>

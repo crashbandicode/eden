@@ -51,7 +51,7 @@ internal fun cursorAfterSymbols(shown: String, symbols: Int): Int {
 }
 
 /**
- * Create or join a decentralized two-player room by an 8-character code (XXXX-XXXX). The native side finds the peer over
+ * Create or join a decentralized room by an 8-character code (XXXX-XXXX). The native side finds the peer over
  * the BitTorrent DHT, punches through both NATs and then joins the ordinary room, so the usual multiplayer
  * screens work once the state reaches "connected".
  */
@@ -113,7 +113,12 @@ class P2PRoomDialog(private val context: Context) {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, 0)
         }
-        layout.addView(TextView(context).apply { setText(R.string.multiplayer_p2p_explain) })
+        // Other players a room by code admits: 7 with the multi-member hub, else 1.
+        val others = (NetPlayManager.netPlayP2PCapacity() - 1).coerceAtLeast(1)
+        val tell = context.resources.getQuantityString(R.plurals.multiplayer_p2p_tell, others)
+        layout.addView(TextView(context).apply {
+            text = context.resources.getQuantityString(R.plurals.multiplayer_p2p_explain, others, others)
+        })
         createButton = Button(context).apply { setText(R.string.multiplayer_p2p_create) }
         layout.addView(createButton)
         // The room code with a copy button beside it, shown while a created room waits for its guest.
@@ -174,7 +179,7 @@ class P2PRoomDialog(private val context: Context) {
         }
         layout.addView(status)
         layout.addView(TextView(context).apply {
-            setText(R.string.multiplayer_p2p_privacy)
+            text = context.resources.getQuantityString(R.plurals.multiplayer_p2p_privacy, others, others)
             textSize = 12f
         })
         // Only builds configured with EDEN_P2P_ALLOW_JECH_ONLY=ON lack mainline; say so instead of hiding it.
@@ -214,6 +219,12 @@ class P2PRoomDialog(private val context: Context) {
 
         val username = StringSetting.WEB_USERNAME.getString()
         createButton.setOnClickListener {
+            if (NetPlayManager.netPlayP2PState() == HOSTING) {
+                // "New code": the hosted room asks for a fresh code; its members stay.
+                NetPlayManager.netPlayP2PNewCode()
+                createButton.isEnabled = false
+                return@setOnClickListener
+            }
             if (!checkReady(username)) return@setOnClickListener
             NetPlayManager.netPlayP2PSetPrivateDir(context.filesDir?.absolutePath.orEmpty())
             if (!NetPlayManager.netPlayP2PCreate(username)) {
@@ -223,9 +234,9 @@ class P2PRoomDialog(private val context: Context) {
             copyButton.setText(R.string.multiplayer_p2p_copy)
             codeRow.visibility = View.VISIBLE
             showCode()
-            showStatus(context.getString(R.string.multiplayer_p2p_tell))
+            showStatus(tell)
             setBusy(true)
-            poll(dialog, codeLine = context.getString(R.string.multiplayer_p2p_tell), delayMs = 250)
+            poll(dialog, codeLine = tell, delayMs = 250)
         }
         copyButton.setOnClickListener {
             // The shown "XXXX-XXXX"; the code is never logged.
@@ -269,6 +280,13 @@ class P2PRoomDialog(private val context: Context) {
             poll(dialog, codeLine = "", delayMs = 500)
         }
         dialog.show()
+        if (NetPlayManager.netPlayP2PState() == HOSTING) {
+            // Opened again while this device hosts a room by code: its code panel.
+            copyButton.setText(R.string.multiplayer_p2p_copy)
+            codeRow.visibility = View.VISIBLE
+            setBusy(true)
+            poll(dialog, codeLine = tell, delayMs = 0)
+        }
     }
 
     private fun checkReady(username: String): Boolean {
@@ -331,25 +349,49 @@ class P2PRoomDialog(private val context: Context) {
         countdownView.visibility = View.GONE
     }
 
+    /** The hosted room's line, as SSC words it, and the "New code" button once its code expired. */
+    private fun showHosting() {
+        val parts = NetPlayManager.netPlayP2PHubSeats().split(',')
+        val members = parts.getOrNull(0)?.toIntOrNull() ?: return
+        val capacity = parts.getOrNull(1)?.toIntOrNull() ?: return
+        val ended = parts.getOrNull(2) == "1"
+        createButton.setText(if (ended) R.string.multiplayer_p2p_new_code else R.string.multiplayer_p2p_create)
+        createButton.isEnabled = ended
+        showStatus(
+            when {
+                ended -> context.getString(R.string.multiplayer_p2p_code_expired)
+                members <= 1 -> context.getString(R.string.multiplayer_p2p_waiting_players)
+                else -> context.getString(R.string.multiplayer_p2p_players, members, capacity)
+            }
+        )
+    }
+
     private fun poll(dialog: androidx.appcompat.app.AlertDialog, codeLine: String, delayMs: Long) {
         handler.postDelayed({
             val state = NetPlayManager.netPlayP2PState()
             val text = NetPlayManager.netPlayP2PStatus()
-            if (state == 1 && codeRow.visibility == View.VISIBLE) {
+            if ((state == 1 || state == HOSTING) && codeRow.visibility == View.VISIBLE) {
                 showCode()
-            } else if (state != 1 && state != 2) {
+            } else if (state != 1 && state != 2 && state != HOSTING) {
                 // The attempt ended: its code is no longer valid. Hidden first, so the status scrolls into view.
                 codeRow.visibility = View.GONE
                 codeView.text = ""
                 countdownView.visibility = View.GONE
                 roomCode = ""
+                createButton.setText(R.string.multiplayer_p2p_create)
                 setBusy(false)
             }
             showStatus(if (codeLine.isEmpty()) text else "$codeLine\n\n$text")
+            if (state == HOSTING) showHosting()
             when (state) {
-                1 -> poll(dialog, codeLine, delayMs)
+                1, HOSTING -> poll(dialog, codeLine, if (delayMs == 0L) 250 else delayMs)
                 2 -> dialog.dismiss()
             }
         }, delayMs)
+    }
+
+    private companion object {
+        /** netPlayP2PState: this device hosts a room by code and keeps its code panel. */
+        const val HOSTING = 4
     }
 }

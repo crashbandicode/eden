@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// JNI for decentralized two-player rooms (src/network/p2p). The Kotlin side starts a session, polls the status
-// text, and cancels. On success the ordinary room takes over here: the creator hosts a two-member room on the
-// punched port and joins it; the joiner joins the peer from the punched port. Logs carry no code or address.
+// JNI for decentralized rooms by code (src/network/p2p). The Kotlin side starts a session, polls the status text,
+// and cancels. On success the ordinary room takes over here. With the multi-member hub the creator hosts the room on
+// the hub's socket and stays on its code panel while players join; otherwise the creator hosts a two-member room
+// on the punched port. A joiner joins from the adapter's socket. Logs carry no code or address.
 
 #include <jni.h>
 #include <sys/system_properties.h>
@@ -23,6 +24,7 @@
 
 #include "common/logging.h"
 #include "network/p2p/dht_backend.h"
+#include "network/p2p/hub.h"
 #include "network/p2p/session.h"
 
 import common.android;
@@ -32,7 +34,8 @@ namespace P2P = Network::P2P;
 
 namespace {
 
-enum class P2PState : jint { Idle = 0, Running = 1, Connected = 2, Failed = 3 };
+/// Hosting: this process hosts a multi-member room by code and is in it; the code panel stays up.
+enum class P2PState : jint { Idle = 0, Running = 1, Connected = 2, Failed = 3, Hosting = 4 };
 
 struct P2PContext {
     std::mutex mutex;
@@ -151,7 +154,29 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         SetStatus(gen, P2PState::Failed, "Network is not initialised.");
         return;
     }
-    if (c.role == P2P::Role::Host) {
+    const bool hub_host = c.role == P2P::Role::Host && c.hub != nullptr;
+    if (hub_host) {
+        // The hub owns the socket's datagrams first and admits each member by its seat's proof; only this
+        // creator joins by password, over loopback.
+        auto room = Network::GetRoom().lock();
+        bool created = room && room->SetCodeRoomGate(c.hub) && room->SetAllowedPeers({{"127.0.0.1", 0}});
+        if (created) {
+            room->SetRawIntercept(c.hub->MakeIntercept());
+            created = room->Create("Room by code", "", "", c.local_port, c.room_password, c.capacity, nickname,
+                                   {}, {}, std::move(c.socket));
+            if (!created) {
+                room->ClearRawIntercept();
+            }
+        }
+        if (!created) {
+            c.hub.reset(); // the last reference closes the hub
+            c.WipeRoomPassword();
+            SetStatus(gen, P2PState::Failed, "Could not create the room.");
+            return;
+        }
+        P2P::SetActiveHub(c.hub);
+        member->Join(nickname, "127.0.0.1", c.local_port, 0, Network::NoPreferredIP, c.room_password);
+    } else if (c.role == P2P::Role::Host) {
         auto room = Network::GetRoom().lock();
         // Event hand-off: answer the peer's late PROBEs on the punched port until admission.
         if (room && c.responder) {
@@ -173,7 +198,12 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
                      c.room_password);
     } else {
         const auto ip = DottedIp(c.peer.ip);
-        if (c.responder) {
+        if (c.prover) {
+            // Multi-member room: answer the host's per-seat challenge; traffic from anyone but the host never
+            // reaches ENet.
+            member->SetCodeRoomProver(c.prover);
+            member->SetRawIntercept(P2P::MakeGuestDemux(c.peer));
+        } else if (c.responder) {
             member->SetRawIntercept(P2P::DirectPathResponder::MakeIntercept(c.responder));
         }
         // From the adapter's own socket, adopted by the member's ENet host.
@@ -181,14 +211,16 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
                      c.room_password, "", std::move(c.socket));
     }
     c.WipeRoomPassword();
-    // Join returns on ENet connect. Admission and room information arrive separately.
+    // Join returns on ENet connect. Admission and room information arrive separately. A hub's creator is done once
+    // it is in its own room; everyone else waits for a second member.
+    const std::uint32_t wanted = hub_host ? 1 : 2;
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     bool in_room = false;
     while (IsCurrent(gen) && std::chrono::steady_clock::now() < until) {
         const auto state = member->GetState();
         if ((state == Network::RoomMember::State::Joined ||
              state == Network::RoomMember::State::Moderator) &&
-            member->GetMemberCount() == 2) {
+            member->GetMemberCount() >= wanted) {
             in_room = true;
             break;
         }
@@ -216,8 +248,8 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         auto& context = Context();
         std::scoped_lock lock{context.mutex};
         if (context.generation == gen) {
-            context.state = P2PState::Connected;
-            context.status = "Connected.";
+            context.state = hub_host ? P2PState::Hosting : P2PState::Connected;
+            context.status = hub_host ? "" : "Connected.";
             return;
         }
     }
@@ -439,7 +471,9 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
 JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCodeDisplay(
     JNIEnv* env, [[maybe_unused]] jobject obj) {
     P2P::CodeDisplay shown;
-    {
+    if (const auto hub = P2P::ActiveHub()) {
+        shown = hub->Display();
+    } else {
         auto& c = Context();
         std::scoped_lock lock{c.mutex};
         if (c.session && c.state == P2PState::Running) {
@@ -476,7 +510,36 @@ JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2P
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
     auto& c = Context();
     std::scoped_lock lock{c.mutex};
+    if (c.state == P2PState::Hosting && !P2P::ActiveHub()) {
+        c.state = P2PState::Idle; // the hosted room has closed
+    }
     return static_cast<jint>(c.state);
+}
+
+/// The most players of a room by code, this player included: 8 with the multi-member hub, else 2.
+JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PCapacity(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return static_cast<jint>(P2P::HubAvailable() ? P2P::HubCapacity : 2);
+}
+
+/// The hosted room's seats as "members,capacity,ended" (ended 1 once the code expired), or "" with no hosted room.
+JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PHubSeats(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    std::string text;
+    if (const auto hub = P2P::ActiveHub()) {
+        const auto seats = hub->Seats();
+        text = std::to_string(seats.members) + "," + std::to_string(seats.capacity) + "," +
+               (hub->Admission() == P2P::HubAdmission::Ended ? "1" : "0");
+    }
+    return Common::Android::ToJString(env, text);
+}
+
+/// The host's explicit request for a fresh code after the previous one expired; members stay.
+JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PNewCode(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    if (const auto hub = P2P::ActiveHub()) {
+        hub->RequestReopen();
+    }
 }
 
 /// Cancels a running session, or clears a finished one. Never blocks the caller: the worker is joined on a
@@ -492,7 +555,7 @@ JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2P
         if (c.state == P2PState::Running) {
             c.state = P2PState::Idle;
             c.status = P2P::Describe(P2P::Failure::Cancelled);
-        } else if (c.state != P2PState::Connected) {
+        } else if (c.state != P2PState::Connected && c.state != P2PState::Hosting) {
             c.state = P2PState::Idle;
         }
     }

@@ -795,7 +795,7 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
                 if (c->pairs) {
                     // The player's relay consent (off by default), read by the engine and sent on a change.
                     c->pairs->SetRelayConsentSource(
-                        [] { return Settings::values.p2p_relay_consent.GetValue(); });
+                        [] { return Settings::values.p2p_relay_consent.Published(); });
                     // With pairs: the same demux, plus direct paths to the other guests.
                     P2P::AttachCodeRoomPairs(member, c->pairs, c->peer);
                 } else {

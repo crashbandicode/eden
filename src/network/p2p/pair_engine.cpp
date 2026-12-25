@@ -209,6 +209,9 @@ public:
         }
         ClearPlanned();
 #endif
+#ifdef EDEN_P2P_ROOM_RELAY
+        relay_pending.reset();
+#endif
         outbox.clear(); // discard unsubmitted ordinary replies before the leave notice
         departing = true;
         Trace("departure: leaving with the vote carried");
@@ -335,6 +338,10 @@ public:
         roster_count = 0;
         addresses.clear();
         outbox.clear();
+#ifdef EDEN_P2P_ROOM_RELAY
+        relay_pending.reset();
+        relay_on_for.reset();
+#endif
         voter_key.reset();
         returning = true;
         report_queued = false;
@@ -1469,7 +1476,7 @@ private:
 
     void OfferRelayIntent(std::uint64_t now) {
         if (!relay_source || control == nullptr || roster_count == 0 || failed || departing || returning ||
-            PlannedFenced() || now < relay_retry_ms) {
+            PlannedFenced() || now < relay_retry_ms || voter_key || !outbox.empty()) {
             return;
         }
         const bool want = relay_source();
@@ -1487,7 +1494,8 @@ private:
             return;
         }
         relay_refusal_traced = false;
-        relay_on_for = want ? std::optional<std::uint64_t>{roster.generation} : std::nullopt;
+        // Only seal onto an empty queue. One blocked head can never accumulate toggles.
+        relay_pending = RelayPending{roster.generation, want};
         outbox.push_back(std::move(frame));
         Trace(std::string{"relay intent queued permit="} + (want ? "1" : "0"));
     }
@@ -1498,11 +1506,28 @@ private:
             return; // the voting key goes first
         }
         while (!outbox.empty() && sink.control) {
+#ifdef EDEN_P2P_ROOM_RELAY
+            // A local enqueue failure did not transmit anything. Discard superseded
+            // intent before retry, including a revoked On. EDMI permits sequence gaps.
+            if (relay_pending && (relay_pending->generation != roster.generation ||
+                                  !relay_source || relay_source() != relay_pending->permit ||
+                                  PlannedFenced())) {
+                relay_pending.reset();
+                outbox.pop_front();
+                continue;
+            }
+#endif
             if (!sink.control(outbox.front())) {
                 return; // offered again on the next pass
             }
 #ifdef EDEN_P2P_ROOM_PLANNED
             planned_report_pending = false;
+#endif
+#ifdef EDEN_P2P_ROOM_RELAY
+            if (relay_pending) {
+                relay_on_for = relay_pending->permit ? std::optional{relay_pending->generation} : std::nullopt;
+                relay_pending.reset();
+            }
 #endif
             outbox.pop_front();
         }
@@ -2022,7 +2047,12 @@ private:
 #ifdef EDEN_P2P_ROOM_RELAY
     static constexpr std::uint64_t RelayRetryMs = 1'000; ///< After the adapter refused to seal an intent.
     std::function<bool()> relay_source;                  ///< The player's consent; unset: never asked, never sent.
-    std::optional<std::uint64_t> relay_on_for;           ///< Roster generation for which an On is queued or sent.
+    struct RelayPending {
+        std::uint64_t generation;
+        bool permit;
+    };
+    std::optional<RelayPending> relay_pending; ///< If present, always the first control in the queue.
+    std::optional<std::uint64_t> relay_on_for; ///< Generation for which the sink accepted On.
     std::uint64_t relay_retry_ms = 0;
     bool relay_refusal_traced = false;
 #endif

@@ -34,6 +34,7 @@
 #include "network/p2p/pair_engine.h"
 #include "network/p2p/session.h"
 
+import common.settings;
 import network;
 
 using namespace Network::P2P;
@@ -2189,6 +2190,8 @@ namespace {
 
 /// One guest on a CarrierRig whose control sink counts the relay intents (EDMI 12) that it hands to the member.
 struct RelayGuest {
+    std::shared_ptr<std::atomic<bool>> block = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> blocked = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> consent = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<std::uint32_t>> intents = std::make_shared<std::atomic<std::uint32_t>>(0);
     std::shared_ptr<CodeRoomPairs> pairs;
@@ -2207,7 +2210,11 @@ struct RelayGuest {
         AttachCodeRoomPairs(rig.guest, pairs, joined->peer);
         auto sink = MemberSink(rig.guest);
         sink.control = [weak = std::weak_ptr<Network::RoomMember>{rig.guest},
-                        count = intents](std::span<const std::uint8_t> frame) {
+                        count = intents, stop = block, hit = blocked](std::span<const std::uint8_t> frame) {
+            if (stop->load() && frame.size() == 49 && IsKind(frame, "EDMI\x01") && frame[5] == 12) {
+                hit->store(true);
+                return false;
+            }
             auto member = weak.lock();
             const bool sent = member && member->SendCodeRoomControl(frame);
             if (sent && frame.size() == 49 && IsKind(frame, "EDMI\x01") && frame[5] == 12) {
@@ -2310,4 +2317,51 @@ TEST_CASE("Hub: turning relay consent on sends one intent that today's hub ignor
     CHECK(ViewOf(rig) == before);
     CHECK(Admitted(*rig.guest));
     CHECK(rig.guest_log->Count("not sealed") == 0);
+}
+
+TEST_CASE("Relay consent publishes both front-end and registry writes", "[network][p2p][hub][relay]") {
+    Settings::Linkage registry;
+    Settings::RelayConsentSetting consent{registry};
+    CHECK_FALSE(consent.Published());
+    consent = true;
+    CHECK(consent.Published());
+    auto* entry = registry.by_key.at("p2p_relay_consent");
+    entry->LoadString("false");
+    CHECK_FALSE(consent.Published());
+    entry->LoadString("true");
+    CHECK(consent.Published());
+    entry->LoadString("");
+    CHECK_FALSE(consent.Published());
+}
+
+TEST_CASE("Hub: revoked relay On never escapes a blocked sink", "[network][p2p][hub][relay]") {
+    if (!RelayBuild()) {
+        SUCCEED("built without the relay intent call");
+        return;
+    }
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    RelayGuest guest;
+    guest.Join(rig);
+    guest.block->store(true);
+    guest.consent->store(true);
+    REQUIRE(WaitFor([&] { return guest.blocked->load(); }, std::chrono::seconds(5)));
+    // Serialize revocation with any in-flight service pass before reopening the sink.
+    guest.consent->store(false);
+    const auto reads = std::make_shared<std::atomic<unsigned>>(0);
+    guest.pairs->SetRelayConsentSource([on = guest.consent, reads] {
+        reads->fetch_add(1);
+        return on->load();
+    });
+    guest.block->store(false);
+    const auto baseline = reads->load();
+    REQUIRE(WaitFor([&] { return reads->load() >= baseline + 2; }, std::chrono::seconds(5)));
+    CHECK(guest.intents->load() == 0);
+    guest.consent->store(true);
+    REQUIRE(WaitFor([&] { return guest.intents->load() >= 1; }, std::chrono::seconds(5)));
+    CHECK(guest.intents->load() == 1);
+    CHECK(Admitted(*rig.guest));
 }

@@ -136,9 +136,11 @@ public:
         // Only an ordinary member of the live electorate, never in a hand-over (no such notice during retirement).
         const bool handing_over = view.cohort || view.voted || view.snapshot || view.removal_voted || view.asked ||
                                   view.leased || view.followed || view.voted_next || view.restored || returning;
-        if (voter == nullptr || control == nullptr || !voter_key_sent || handing_over) {
+        if (failed || departing || certification == nullptr || voter == nullptr || control == nullptr ||
+            !voter_key_sent || handing_over) {
             return false;
         }
+        outbox.clear(); // discard unsubmitted ordinary replies before the leave notice
         departing = true;
         Trace("departure: leaving with the vote carried");
         return true;
@@ -262,6 +264,15 @@ public:
         std::vector<std::vector<std::uint8_t>> deliveries;
         {
             std::lock_guard lock{mutex};
+            if (departing) {
+#ifdef EDEN_P2P_ROOM_CERTIFY
+                if (!departure_voted && type == ControlType && body.size() >= 16 &&
+                    StartsWith(body, "EDMI\x01") && body[5] == CertificationKind) {
+                    OnCertification(body);
+                }
+#endif
+                return;
+            }
             if (type == ControlType) {
                 OnControl(body);
             } else if (type == RelayType && body.size() > 16) {
@@ -278,7 +289,7 @@ public:
             return false;
         }
         std::lock_guard lock{mutex};
-        if (addresses.empty() || control == nullptr) {
+        if (departing || addresses.empty() || control == nullptr) {
             return false;
         }
         const std::array<std::uint8_t, 4> to{message[ProxyRemoteIp], message[ProxyRemoteIp + 1],
@@ -1324,6 +1335,9 @@ private:
         bool consumed = true;
         {
             std::lock_guard lock{self->mutex};
+            if (self->departing && from != self->room) {
+                return true; // no probes, pair data or authority over a departed member
+            }
             if (from == self->room) {
                 // The guest demux: late rendezvous (EDP3, EDMC) and KRPC never reach ENet.
                 consumed = (size >= 4 && (std::memcmp(data, "EDP3", 4) == 0 || std::memcmp(data, "EDMC", 4) == 0)) ||
@@ -1382,6 +1396,10 @@ private:
     static void OnIdle(void* context) noexcept {
         auto* self = static_cast<GuestPairs*>(context);
         std::lock_guard lock{self->mutex};
+        if (self->departing) {
+            self->Flush(); // retry only the same sealed departure reply
+            return;
+        }
         self->Tick(SteadyMs());
     }
 

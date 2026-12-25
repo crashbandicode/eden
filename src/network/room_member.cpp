@@ -416,6 +416,16 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             RawInterceptRegistry::Idle(client);
             ServiceRetiring();
             if (ServiceOnce(&event, 5) > 0) {
+                if (lingering.load() && (linger_stop.load() || std::chrono::steady_clock::now() >= linger_until)) {
+                    if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+                        enet_packet_destroy(event.packet);
+                    }
+                    if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
+                        server = nullptr;
+                    }
+                    ServiceLinger();
+                    break;
+                }
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
                     if (code_room_member.load() && event.channelID != RoomChannel && event.packet->dataLength != 0 &&
@@ -569,6 +579,12 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 }
                 break;
             }
+            if (lingering.load() && (outbound_failed.load() || linger_stop.load() ||
+                                     std::chrono::steady_clock::now() >= linger_until)) {
+                linger_stop = true;
+                ServiceLinger();
+                break;
+            }
             if (outbound_failed.load()) {
                 EndWith(Error::LostConnection);
                 break;
@@ -601,6 +617,10 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     // ENet never took ownership. Continuing would skip a sequence on the reliable stream.
                     if (code_room_member.load()) {
                         outbound_failed.store(true);
+                        if (lingering.load()) {
+                            linger_stop = true;
+                            break;
+                        }
                         EndWith(Error::LostConnection);
                         break;
                     }
@@ -679,7 +699,9 @@ bool RoomMember::RoomMemberImpl::StartLinger() {
     }
     {
         OutsideLock lock(*this);
-        if (server == nullptr || server->channelCount <= ControlChannel || retiring || !departure.begin ||
+        if (!(state == State::Joined || state == State::Moderator) || outbound_failed.load() ||
+            server == nullptr || server->state != ENET_PEER_STATE_CONNECTED ||
+            server->channelCount <= ControlChannel || retiring || !departure.begin ||
             !departure.begin()) {
             return false;
         }
@@ -691,11 +713,11 @@ bool RoomMember::RoomMemberImpl::StartLinger() {
             send_list.clear(); // nothing the game queued goes out any more
             raw_datagrams.clear();
             send_list.push_back(std::move(notice));
+            lingering = true; // no concurrent game producer may append after this notice
         }
         linger_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(DepartureCarrierMs);
         linger_disconnecting = false;
         linger_stop = false;
-        lingering = true;
     }
     departures.fetch_add(1);
     LOG_INFO(Network, "Code room: left; the departure vote is carried for at most {} ms", DepartureCarrierMs);
@@ -714,7 +736,8 @@ bool RoomMember::RoomMemberImpl::ServiceLinger() {
         lingering = false;
         return true;
     }
-    if (!linger_disconnecting && departure.voted && departure.voted()) {
+    if (!linger_disconnecting && server->state == ENET_PEER_STATE_CONNECTED &&
+        departure.voted && departure.voted()) {
         bool queued;
         {
             std::lock_guard send_lock(send_list_mutex);
@@ -802,6 +825,10 @@ void RoomMember::RoomMemberImpl::DropConnection() {
 
 bool RoomMember::RoomMemberImpl::Send(Packet&& packet, bool relay, bool optional) {
     std::lock_guard lock(send_list_mutex);
+    if (lingering.load() && (!optional || packet.GetDataSize() == 0 ||
+                             static_cast<const u8*>(packet.GetData())[0] != IdCodeRoomControl)) {
+        return false;
+    }
     if (outbound_failed.load() || (relay && (!code_room_member.load() || (!IsConnected() && !lingering.load())))) {
         return false;
     }

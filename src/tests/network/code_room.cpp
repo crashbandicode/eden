@@ -1177,6 +1177,7 @@ TEST_CASE("Code room leave notice: a kept carrier leaves the member list at once
     });
 
     // The gate keeps a carrier: the member is gone at once, its seat is not released yet.
+    REQUIRE(WaitFor([&] { return f.guests[0].GetMemberCount() == 3; }, std::chrono::seconds(2)));
     f.gate->KeepCarriers(true);
     REQUIRE(f.guests[0].SendCodeRoomControl(Network::CodeRoomLeaveNotice));
     REQUIRE(WaitFor([&] { return f.room.GetRoomMemberList().size() == 2; }, std::chrono::seconds(2)));
@@ -1195,6 +1196,10 @@ TEST_CASE("Code room leave notice: a kept carrier leaves the member list at once
     REQUIRE(WaitFor([&] { return f.gate->ControlsFrom().size() == 1; }, std::chrono::seconds(2)));
     CHECK(f.gate->ControlsFrom()[0].first == seats[0]);
     CHECK(f.gate->ControlsFrom()[0].second == std::vector<std::uint8_t>(vote.begin(), vote.end()));
+    // This fake leaver still listens on channel zero. Its old roster must not
+    // receive the live room's update removing it.
+    REQUIRE(WaitFor([&] { return f.guests[1].GetMemberCount() == 2; }, std::chrono::seconds(2)));
+    CHECK(f.guests[0].GetMemberCount() == 3);
     // The deadline ends it (forced), and only then is the seat released, once.
     REQUIRE(WaitFor([&] { return f.gate->Released() == std::vector<std::uint64_t>{seats[0]}; },
                     std::chrono::seconds(7)));

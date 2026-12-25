@@ -150,7 +150,8 @@ public:
     /// A departed member's vote carrier for this seat (see CodeRoomGate::Departing), or null.
     const CodeConnection* CarrierConnection(u64 seat) const {
         const auto it = std::find_if(code_connections.begin(), code_connections.end(), [seat](const auto& c) {
-            return c.seat == seat && c.carrier_until && c.connect_id == c.peer->connectID;
+            return c.seat == seat && c.carrier_until && std::chrono::steady_clock::now() < *c.carrier_until &&
+                   c.connect_id == c.peer->connectID;
         });
         return it == code_connections.end() ? nullptr : &*it;
     }
@@ -424,10 +425,10 @@ void Room::RoomImpl::StartLoop() {
         }
         while (state != State::Closed) {
             ENetEvent event;
-            RawInterceptRegistry::Idle(server);
             if (code_gate) {
-                SweepCodeConnections();
+                SweepCodeConnections(); // expire old vote routes before another control submission
             }
+            RawInterceptRegistry::Idle(server);
             if (enet_host_service(server, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
@@ -1263,6 +1264,9 @@ void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::strin
     }
     enet_host_flush(server);
 
+    if (code_gate) {
+        return; // no identifying status logs for code-room connections
+    }
     const std::string display_name =
         username.empty() ? nickname : std::format("{} ({})", nickname, username);
 
@@ -1312,7 +1316,22 @@ void Room::RoomImpl::BroadcastRoomInformation() {
 
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-    enet_host_broadcast(server, 0, enet_packet);
+    if (!enet_packet) {
+        return;
+    }
+    if (code_gate) {
+        // A connected peer can be an old vote carrier or a pending admission.
+        // Only current members may see the room roster.
+        std::lock_guard lock(member_mutex);
+        for (const auto& member : members) {
+            enet_peer_send(member.peer, 0, enet_packet);
+        }
+        if (enet_packet->referenceCount == 0) {
+            enet_packet_destroy(enet_packet);
+        }
+    } else {
+        enet_host_broadcast(server, 0, enet_packet);
+    }
     enet_host_flush(server);
 }
 
@@ -1499,7 +1518,8 @@ void Room::RoomImpl::HandleCodeRoomControl(const ENetEvent* event) {
     const std::span<const u8> frame{event->packet->data + 1, size - 1};
     if (code->carrier_until) {
         // A departed member's old control: the gate takes only its departure vote from it.
-        if (code->connect_id == event->peer->connectID) {
+        if (code->connect_id == event->peer->connectID &&
+            std::chrono::steady_clock::now() < *code->carrier_until) {
             code_gate->ControlFrom(code->seat, frame);
         }
         return;

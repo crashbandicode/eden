@@ -35,6 +35,7 @@ module;
 #include "network/enet_adopt.h"
 #define EDEN_RAW_INTERCEPT_ENET
 #include "network/raw_intercept.h"
+#include "network/standby_leg_enet.h"
 
 module network;
 
@@ -1876,6 +1877,14 @@ AdoptedSocket::Native RoomMember::NativeSocket() const {
         return AdoptedSocket::Invalid;
     }
     return static_cast<AdoptedSocket::Native>(client->socket);
+}
+
+std::unique_ptr<StandbyLeg> RoomMember::MakeStandbyLeg(bool candidate, std::vector<StandbyPeer> peers) const {
+    const auto socket = NativeSocket();
+    if (socket == AdoptedSocket::Invalid) {
+        return nullptr;
+    }
+    return MakeEnetStandbyLeg(socket, candidate, std::move(peers));
 }
 
 std::shared_ptr<DatagramInbox> RoomMember::YieldReads() {

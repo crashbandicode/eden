@@ -28,6 +28,7 @@
 #include "network/p2p/hub.h"
 #include "network/p2p/types.h"
 #include "network/raw_intercept.h"
+#include "network/standby_leg.h"
 
 namespace Network::P2P {
 
@@ -47,6 +48,9 @@ public:
         std::function<bool(std::span<const std::uint8_t> message)> deliver;
         /// `0x1a || frame` from this member to the hub (its voting key); false when not queued (offered again).
         std::function<bool(std::span<const std::uint8_t> frame)> control;
+        /// M3b part 3b: a standby leg on the member's room socket (RoomMember::MakeStandbyLeg); null if none.
+        std::function<std::unique_ptr<Network::StandbyLeg>(bool candidate, std::vector<Network::StandbyPeer> peers)>
+            standby;
     };
     struct Counters {
         std::uint32_t pairs = 0;     ///< Introduced pairs alive now.
@@ -174,6 +178,11 @@ CodeRoomPairs::Sink MemberSink(const std::shared_ptr<Member>& member) {
     sink.control = [weak](std::span<const std::uint8_t> frame) {
         auto m = weak.lock();
         return m && m->SendCodeRoomControl(frame);
+    };
+    sink.standby = [weak](bool candidate,
+                          std::vector<Network::StandbyPeer> peers) -> std::unique_ptr<Network::StandbyLeg> {
+        auto m = weak.lock();
+        return m ? m->MakeStandbyLeg(candidate, std::move(peers)) : nullptr;
     };
     return sink;
 }

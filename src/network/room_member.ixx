@@ -18,6 +18,7 @@ module;
 #include "network/code_room_gate.h"
 #include "network/datagram_inbox.h"
 #include "network/raw_intercept.h"
+#include "network/standby_leg.h"
 
 export module network:member;
 
@@ -186,6 +187,10 @@ public:
     /// Code rooms: the member's bound socket as the adapter ABI carries it, still owned by the member (a successor
     /// lends it to its room's adapter before it detaches), or AdoptedSocket::Invalid. The joining thread only.
     AdoptedSocket::Native NativeSocket() const;
+    /// M3b part 3b: a standby leg (network/standby_leg.h) on this member's room socket, which stays the member's: the
+    /// caller drops it before the socket is detached or closed. The network thread (or the joining thread). Null
+    /// without a socket or for an invalid peer list.
+    std::unique_ptr<StandbyLeg> MakeStandbyLeg(bool candidate, std::vector<StandbyPeer> peers) const;
 
     // --- M3b E2/E3: the next room is joined before this one is left (make before break) ---
     //

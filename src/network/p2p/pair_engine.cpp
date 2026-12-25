@@ -38,6 +38,7 @@ bool PlannedVerifyAvailable() {
 #include "monocypher.h"
 #include "network/p2p/os_random.h"
 #include "network/p2p/room_v3_abi.h"
+#include "network/p2p/stage_3b.h"
 
 namespace Network::P2P {
 
@@ -130,6 +131,49 @@ bool IsUnicastMessage(std::span<const std::uint8_t> message) {
     return message.size() > ProxyFixed && message.size() <= PayloadMax && message[0] == ProxyType &&
            message[ProxyBroadcast] == 0;
 }
+
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+static_assert(M3b::ShadowFrame == EDEN_ROOM_M3B_SHADOW_LEN);
+static_assert(M3b::DrainSealed == EDEN_ROOM_M3B_PAIR_MARKER_LEN);
+static_assert(1 + M3b::DrainSealed == Network::StandbyDrainFrame && M3b::Drain == Network::StandbyDrainTag);
+static_assert(M3b::Carried == Network::StandbyCarried);
+/// Most game messages held for draining pairs (they go on in order once the drain ends).
+constexpr std::size_t HeldLimit = 256;
+
+/// Part 3b: one replacement leg, the adapter's shadow control (owned; it keeps no reference to the pair).
+class ShadowLeg final : public M3b::Leg {
+public:
+    explicit ShadowLeg(eden_room_m3b_shadow* shadow_) : shadow{shadow_} {}
+    ~ShadowLeg() override {
+        eden_room_m3b_shadow_stop(shadow);
+    }
+    ShadowLeg(const ShadowLeg&) = delete;
+    ShadowLeg& operator=(const ShadowLeg&) = delete;
+
+    std::optional<M3b::Bytes> Seal(M3b::Phase phase, const M3b::Boundary& boundary) override {
+        M3b::Bytes out(EDEN_ROOM_M3B_SHADOW_LEN);
+        if (eden_room_m3b_shadow_seal(shadow, static_cast<std::uint32_t>(phase), boundary.data(), out.data()) !=
+            EDEN_DHT_OK) {
+            return std::nullopt;
+        }
+        return out;
+    }
+    bool Queued(M3b::Phase phase) override {
+        return eden_room_m3b_shadow_queued(shadow, static_cast<std::uint32_t>(phase)) == EDEN_DHT_OK;
+    }
+    bool Open(M3b::Phase phase, const M3b::Boundary& boundary, std::span<const std::uint8_t> frame) override {
+        return frame.size() == EDEN_ROOM_M3B_SHADOW_LEN &&
+               eden_room_m3b_shadow_open(shadow, static_cast<std::uint32_t>(phase), boundary.data(), frame.data()) ==
+                   EDEN_DHT_OK;
+    }
+    bool Confirmed(M3b::Phase phase) const override {
+        return eden_room_m3b_shadow_confirmed(shadow, static_cast<std::uint32_t>(phase)) == EDEN_DHT_OK;
+    }
+
+private:
+    eden_room_m3b_shadow* shadow;
+};
+#endif
 
 class GuestPairs final : public CodeRoomPairs, public std::enable_shared_from_this<GuestPairs> {
 public:
@@ -379,6 +423,18 @@ public:
         if (it == pairs.end()) {
             return false;
         }
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        // A draining pair takes no new data before its boundary: held in order, sent when the drain ends.
+        if (stage && stage->Draining(*member)) {
+            if (held.size() >= HeldLimit) {
+                ++held_dropped;
+                ++counters.refused;
+            } else {
+                held.emplace_back(*member, std::vector<std::uint8_t>(message.begin(), message.end()));
+            }
+            return true;
+        }
+#endif
         Send(it->first, it->second, message);
         return true; // once a pair exists, its member's messages stay on it in order
     }
@@ -711,6 +767,9 @@ private:
 
     void ClearPlanned() {
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        // Rollback before Retire (inbox 342571): every begun pair back to its old term, legs and standby closed,
+        // queued frames dropped; the held game data goes on. Before the retained set it uses.
+        CancelStage("attempt ended");
         // The plan borrows the rosters: drop it before them.
         eden_room_m3b_pairs_stop(planned_retained);
         planned_retained = nullptr;
@@ -829,7 +888,6 @@ private:
         const auto frozen_snapshot = planned_snapshot;
         const auto frozen_roster = roster;
         const auto message = *prepare_message;
-        const bool sole = roster_count == 2 && message[EDEN_ROOM_M3B_MANIFEST_LEN - 1] == 0;
         verifying_prepare = true;
         lock.unlock();
         const std::uint8_t disposition = message[EDEN_ROOM_M3B_MANIFEST_LEN - 1];
@@ -843,7 +901,7 @@ private:
                                         live.get(), survivors, 0, &plan, prepared.data()) == EDEN_DHT_OK;
         // pairs_prepare re-verifies the signature. Keep that work off the game-send mutex too.
         eden_room_m3b_retained_pairs* retained = nullptr;
-        if (verified && sole) {
+        if (verified) {
             if (eden_room_m3b_pairs_prepare(frozen_snapshot.get(), &plan, prepared.data(), &retained) != EDEN_DHT_OK) {
                 retained = nullptr;
             }
@@ -876,8 +934,9 @@ private:
 
     /// Part 3a: a sole survivor's Installed report (EDAE 13) on its old control: the transfer digest
     /// (prepared[32..64]) and its retained-pair boundary, which for an empty pair set is the transfer digest.
-    /// With other survivors the pair drain and the shadow exchange come first (not built yet): no report, and the
-    /// incumbent's window cancels the attempt.
+    /// Part 3b: with other survivors the stage (pair drain, then the shadow exchange on the standby legs) comes
+    /// first, and CarryStage reports once it is complete. Without a stage there is no report, and the incumbent's
+    /// window cancels the attempt with the room kept.
     void PlannedInstalled() {
         const std::size_t others = static_cast<std::size_t>(
             std::count_if(roster.members, roster.members + roster_count, [&](const auto& member) {
@@ -886,6 +945,9 @@ private:
             }));
         if (others != 0) {
             Trace("installed waits for the pair drain survivors=" + std::to_string(others + 1));
+            if (!stage) {
+                BuildStage();
+            }
             return;
         }
         std::array<std::uint8_t, 64> body{};
@@ -902,6 +964,271 @@ private:
         planned_report_pending = !outbox.empty(); // purge this unsent head on expiry or Abort too
         planned_installed_sent = true;
         Trace("installed report queued");
+    }
+
+    // --- part 3b: the stage of a hand-over with members that follow (R787) ------------------------------------------
+
+    /// The retained set and each surviving pair's drain, by the pair's other member (the adapter's calls).
+    class PairKeep final : public M3b::Keep {
+    public:
+        explicit PairKeep(GuestPairs& engine_) : engine{engine_} {}
+
+        bool Has(const M3b::Id& m) const override {
+            return Handle(m) != nullptr && engine.planned_retained != nullptr;
+        }
+        bool Begin(const M3b::Id& m) override {
+            return Has(m) && eden_room_m3b_pair_begin(Handle(m), engine.planned_retained) == EDEN_DHT_OK;
+        }
+        std::optional<M3b::Bytes> Frame(const M3b::Id& m) override {
+            M3b::Bytes out(EDEN_ROOM_M3B_PAIR_MARKER_LEN);
+            if (!Has(m) || eden_room_m3b_pair_marker(Handle(m), out.data()) != EDEN_DHT_OK) {
+                return std::nullopt;
+            }
+            return out;
+        }
+        bool Queued(const M3b::Id& m, std::span<const std::uint8_t> sent) override {
+            return Has(m) && sent.size() == EDEN_ROOM_M3B_PAIR_MARKER_LEN &&
+                   eden_room_m3b_pair_marker_queued(Handle(m), sent.data()) == EDEN_DHT_OK;
+        }
+        bool Receive(const M3b::Id& m, std::span<const std::uint8_t> wire) override {
+            return Has(m) && wire.size() == EDEN_ROOM_M3B_PAIR_MARKER_LEN &&
+                   eden_room_m3b_pair_receive_marker(Handle(m), wire.data()) == EDEN_DHT_OK;
+        }
+        bool Drained(const M3b::Id& m) const override {
+            return Has(m) && eden_room_m3b_pair_drained(Handle(m)) == EDEN_DHT_OK;
+        }
+        bool Cancel(const M3b::Id& m) override {
+            return Has(m) && eden_room_m3b_pair_cancel(Handle(m), engine.planned_retained) == EDEN_DHT_OK;
+        }
+        bool Install(const M3b::Id& m) override {
+            return Has(m) && eden_room_m3b_pair_install(Handle(m), engine.planned_retained) == EDEN_DHT_OK;
+        }
+        void Remove(const M3b::Id& m) override {
+            if (engine.planned_retained != nullptr) {
+                (void)eden_room_m3b_pairs_remove(engine.planned_retained, m.data());
+            }
+        }
+        std::optional<M3b::Boundary> BoundaryOf(std::span<const M3b::Id> members) const override {
+            std::vector<const eden_room_m2_pair*> handles;
+            for (const auto& m : members) {
+                if (!Has(m)) {
+                    return std::nullopt;
+                }
+                handles.push_back(Handle(m));
+            }
+            M3b::Boundary out{};
+            if (eden_room_m3b_shadow_boundary(engine.planned_retained, handles.empty() ? nullptr : handles.data(),
+                                              handles.size(), out.data()) != EDEN_DHT_OK) {
+                return std::nullopt;
+            }
+            return out;
+        }
+
+    private:
+        eden_room_m2_pair* Handle(const M3b::Id& m) const {
+            const auto it = engine.pairs.find(m);
+            return it == engine.pairs.end() ? nullptr : it->second.handle;
+        }
+        GuestPairs& engine;
+    };
+
+    /// After a verified Prepare with other survivors: the candidate gets a leg (shadow, side 1) to each follower and
+    /// a standby server; a follower its one leg (side 2) to the candidate and a standby client. Every pair with
+    /// another survivor drains; a pair of two followers through the candidate. A leg needs the pair's proved
+    /// route. No partial stage: anything missing means no stage and no report (the room is kept).
+    void BuildStage() {
+        MemberId candidate_id{};
+        std::copy_n(planned_plan.candidate, candidate_id.size(), candidate_id.begin());
+        const bool candidate = candidate_id == self_id;
+        std::vector<std::pair<M3b::Id, std::unique_ptr<M3b::Leg>>> legs;
+        std::vector<M3b::Stage::PairSpec> specs;
+        std::vector<Network::StandbyPeer> peers;
+        for (std::size_t i = 0; i < roster_count; ++i) {
+            MemberId id{};
+            std::copy(std::begin(roster.members[i]), std::end(roster.members[i]), id.begin());
+            if (id == self_id || std::equal(id.begin(), id.end(), roster.coordinator)) {
+                continue;
+            }
+            const auto it = pairs.find(id);
+            if (it == pairs.end() || it->second.handle == nullptr) {
+                Trace("stage refused: a survivor has no pair");
+                return;
+            }
+            const bool leg = candidate || id == candidate_id;
+            if (leg) {
+                if (!it->second.route) {
+                    Trace("stage refused: a leg's pair has no direct route");
+                    return;
+                }
+                eden_room_m3b_shadow* shadow = nullptr;
+                const std::uint8_t* member = candidate ? id.data() : self_id.data();
+                if (eden_room_m3b_shadow_prepare(planned_snapshot.get(), &planned_plan, planned_prepared.data(),
+                                                 member, candidate ? 1u : 2u, it->second.handle,
+                                                 &shadow) != EDEN_DHT_OK ||
+                    shadow == nullptr) {
+                    eden_room_m3b_shadow_stop(shadow);
+                    Trace("stage refused: shadow");
+                    return;
+                }
+                legs.emplace_back(id, std::make_unique<ShadowLeg>(shadow));
+                peers.push_back({id, {it->second.route->ip, it->second.route->port}});
+            }
+            specs.push_back({id, !candidate && id != candidate_id});
+        }
+        if (legs.empty() || (!candidate && legs.size() != 1)) {
+            Trace("stage refused: legs=" + std::to_string(legs.size()));
+            return;
+        }
+        if (!sink.standby) {
+            Trace("stage refused: no standby transport");
+            return;
+        }
+        standby = sink.standby(candidate, std::move(peers));
+        if (!standby) {
+            Trace("stage refused: standby leg");
+            return;
+        }
+        stage = std::make_unique<M3b::Stage>(std::move(legs), std::make_unique<PairKeep>(*this), specs);
+        Trace(std::string{"stage built role="} + (candidate ? "candidate" : "follower") +
+              " legs=" + std::to_string(stage->Peers().size()) + " pairs=" + std::to_string(specs.size()));
+    }
+
+    /// Rollback before Retire: begun pairs back to their old term, legs and standby closed, held data sent on.
+    /// After a verified Retire nothing is rolled back: the stage stays until it commits.
+    void CancelStage(const char* why) {
+        if (stage && stage->Retired()) {
+            return;
+        }
+        const bool had = stage != nullptr;
+        if (stage) {
+            stage->Cancel();
+            stage.reset();
+        }
+        if (standby) {
+            standby->Close();
+            standby.reset();
+        }
+        ReleaseHeld();
+        if (had) {
+            Trace(std::string{"stage cancelled "} + why);
+        }
+    }
+
+    /// Held game data goes on in order, now that its pair no longer drains.
+    void ReleaseHeld() {
+        auto waiting = std::move(held);
+        held.clear();
+        for (auto& [id, message] : waiting) {
+            const auto it = pairs.find(id);
+            if (it == pairs.end()) {
+                ++counters.refused; // the pair went with its member
+                continue;
+            }
+            if (stage && stage->Draining(id)) {
+                held.emplace_back(id, std::move(message));
+                continue;
+            }
+            Send(it->first, it->second, message);
+        }
+    }
+
+    /// The member's service pass (SSC carry): the standby leg, the drain, Ready, then Installed on every leg and the
+    /// report (EDAE 13: prepared[32..64] || the boundary over all this member's pairs). After the Retire: commit
+    /// once every leg confirmed Installed, or at the attempt's window with the data boundary alone.
+    void CarryStage(std::uint64_t now) {
+        if (!stage) {
+            return;
+        }
+        if (standby) {
+            standby->Service([this](const Network::StandbyMember& from, std::span<const std::uint8_t> frame) {
+                OnStandbyFrame(from, frame);
+            });
+        }
+        if (!stage) {
+            return;
+        }
+        if (stage->Retired()) {
+            if (!stage->committed && (stage->Confirmed() || now >= planned_until)) {
+                const bool confirmed = stage->Confirmed();
+                const auto lost = stage->KeepData();
+                Trace(std::string{"stage committed confirmed="} + (confirmed ? "1" : "0") +
+                      " room_route=" + std::to_string(lost.size()));
+                ReleaseHeld();
+            }
+            return;
+        }
+        if (stage->Declined()) {
+            return;
+        }
+        for (const auto& peer : stage->Peers()) {
+            if (standby->State(peer) == Network::StandbyLeg::LegState::Failed) {
+                CancelStage("standby leg failed");
+                return;
+            }
+        }
+        if (!stage->Start()) {
+            CancelStage("drain refused");
+            return;
+        }
+        const M3b::Send send = [this](const M3b::Carrier& carrier, std::span<const std::uint8_t> frame) {
+            return carrier.relay ? standby->SendRelay(carrier.to, frame) : standby->SendLeg(carrier.to, frame);
+        };
+        bool incomplete = false;
+        if (!stage->Pump(send)) {
+            DeclineStage();
+            return;
+        }
+        if (stage->reported || !stage->Drained()) {
+            return;
+        }
+        const auto all = stage->ReportBoundary(incomplete);
+        if (incomplete) {
+            DeclineStage();
+            return;
+        }
+        if (!all || !stage->Install(send, incomplete)) {
+            if (incomplete) {
+                DeclineStage();
+            }
+            return;
+        }
+        std::array<std::uint8_t, 64> body{};
+        std::copy(planned_prepared.begin() + 32, planned_prepared.begin() + 64, body.begin());
+        std::copy(all->begin(), all->end(), body.begin() + 32);
+        if (!outbox.empty() || !Queue(EDEN_ROOM_M3B_PLANNED_INSTALLED, body)) {
+            return; // offered again on the next pass, after the queue drained
+        }
+        planned_report_pending = !outbox.empty();
+        planned_installed_sent = true;
+        stage->reported = true;
+        Trace("installed report queued pairs=" + std::to_string(stage->Peers().size()));
+    }
+
+    void DeclineStage() {
+        if (stage && stage->Decline()) {
+            Trace("stage declined: inventory");
+            ReleaseHeld();
+        }
+    }
+
+    /// A frame of the standby leg from `from` (a leg's peer, or a follower's drain through the candidate).
+    void OnStandbyFrame(const Network::StandbyMember& from, std::span<const std::uint8_t> frame) {
+        if (!stage || frame.empty() || frame.size() > M3b::Carried || !pairs.contains(from)) {
+            return;
+        }
+        if (!stage->Retired() && !stage->Start()) {
+            return;
+        }
+        std::optional<M3b::Boundary> at;
+        if (stage->HasLeg(from)) {
+            bool incomplete = false;
+            at = stage->LegBoundary(from, incomplete);
+            if (incomplete) {
+                DeclineStage();
+                return;
+            }
+        }
+        (void)stage->Heard(from, frame, at);
     }
 
     /// The incumbent's Retire (EDAE 14, the 144 B receipt): verified with Prepare against our snapshot and plan,
@@ -934,6 +1261,9 @@ private:
         }
         // Even if local pair installation fails, a valid Retire is irreversible.
         planned_retired = true;
+        if (stage && !stage->Retire(installed)) {
+            Trace("stage not retired: pairs stay on their old term until the room route");
+        }
         Trace(installed ? "retire verified" : "retire fenced: pair retirement failed");
     }
 #endif
@@ -1512,6 +1842,15 @@ private:
                 ++it;
                 continue;
             }
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+            if (stage) {
+                if (stage->Retired()) {
+                    stage->Removed(it->first); // its pairs are revoked in the retained set (SSC left)
+                } else {
+                    CancelStage("member left");
+                }
+            }
+#endif
             TracePair(ordinal, it->second, "left");
             eden_room_m2_pair_stop(it->second.handle);
             it = pairs.erase(it);
@@ -1537,6 +1876,17 @@ private:
         const bool first = std::equal(self_id.begin(), self_id.end(), info.members[0]);
         std::copy(std::begin(info.members[first ? 1 : 0]), std::end(info.members[first ? 1 : 0]), other.begin());
         if (const auto old = pairs.find(other); old != pairs.end()) {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+            if (stage) {
+                // A staged pair is replaced: its drain cannot finish. Before Retire the stage is cancelled; after it
+                // the pair is revoked in the retained set.
+                if (stage->Retired()) {
+                    stage->Removed(other);
+                } else {
+                    CancelStage("pair replaced");
+                }
+            }
+#endif
             TracePair(static_cast<std::size_t>(std::distance(pairs.begin(), old)) + 1, old->second, "replaced");
             eden_room_m2_pair_stop(old->second.handle);
             pairs.erase(old);
@@ -1767,6 +2117,13 @@ private:
                     }
                 }
             }
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+            // Part 3b: a datagram from a standby leg's proved tuple that is not pair traffic is the leg's ENet
+            // (no ENet header of these hosts starts like EDMP or EDMT). The room's own tuple never reaches here.
+            else if (self->standby) {
+                (void)self->standby->Offer({from.ip, from.port}, data, size);
+            }
+#endif
         }
         self->Deliver(deliveries);
         return consumed;
@@ -1837,6 +2194,9 @@ private:
             Succession(now);
         }
 #endif
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        CarryStage(now);
+#endif
         Flush();
         for (auto& [id, pair] : pairs) {
             if (!pair.route && !pair.ended && now >= pair.next_probe_ms) {
@@ -1857,8 +2217,12 @@ private:
             }
             // 250 ms or more without a higher watermark while frames wait. The idle hook runs before the socket is
             // read: decide on the pass after the deadline, so an advancing ACK already queued wins.
-            const bool stalled = pair.direct && !pair.ended && eden_room_m2_awaiting_delivery(pair.handle) != 0 &&
-                                 now >= pair.progress_ms && now - pair.progress_ms >= StallMs;
+            bool stalled = pair.direct && !pair.ended && eden_room_m2_awaiting_delivery(pair.handle) != 0 &&
+                           now >= pair.progress_ms && now - pair.progress_ms >= StallMs;
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+            // The drain owns delivery progress until install or cancellation (SSC): no stall fallback meanwhile.
+            stalled = stalled && !(stage && stage->Draining(id));
+#endif
             if (!stalled) {
                 pair.stall_seen = false;
             } else if (!pair.stall_seen) {
@@ -1917,6 +2281,11 @@ private:
     bool verifying_retire = false;
     bool planned_retired = false;
     std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> planned_retire{};
+    // Part 3b. ClearPlanned (also in the destructor) cancels and drops the stage before the retained set.
+    std::unique_ptr<Network::StandbyLeg> standby; ///< This member's standby leg on its room socket while it stages.
+    std::unique_ptr<M3b::Stage> stage;            ///< Its make-before-break with other survivors.
+    std::deque<std::pair<MemberId, std::vector<std::uint8_t>>> held; ///< Game data for draining pairs, in order.
+    std::uint64_t held_dropped = 0;
 #endif
     std::uint64_t reports_queued = 0;
 #endif

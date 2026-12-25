@@ -9,7 +9,8 @@ add_library(network STATIC
     network.cpp
     packet.cpp
     room.cpp
-    room_member.cpp)
+    room_member.cpp
+    standby_leg.cpp)
 
 # module sources
 target_sources(network PUBLIC FILE_SET network_modules
@@ -37,7 +38,9 @@ add_library(network_socket STATIC
     adopted_socket.cpp
     adopted_socket.h
     code_room_channels.h
-    code_room_gate.h)
+    code_room_gate.h
+    standby_leg.h
+    standby_leg_enet.h)
 create_target_directory_groups(network_socket)
 if (WIN32)
     target_link_libraries(network_socket PRIVATE ws2_32)

@@ -92,6 +92,9 @@ struct SessionOptions {
     /// report has arrived, so a fixture can end it before the manifest is sealed (an Abort by the collection
     /// nonce). The collection deadline still applies. Empty: the manifest is sealed once every report is in.
     std::function<bool()> test_hold_collection;
+    /// Tests only (M3b planned flow): sees, and may alter, each Abort body (tag, then nonce or manifest digest)
+    /// before it is sealed, so a fixture can deliver a stale reference. Empty: the attempt's own reference.
+    std::function<void(std::span<std::uint8_t> body)> test_abort_body;
 
     /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
     /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.

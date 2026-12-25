@@ -1033,6 +1033,8 @@ struct CarrierRig {
     std::shared_ptr<WithholdRoom> fault;
     /// The planned flow's test_hold_collection: while set, an attempt stays collecting.
     std::shared_ptr<std::atomic<bool>> hold_collection = std::make_shared<std::atomic<bool>>(false);
+    /// While set, the creator's Abort names a stale manifest digest (one byte changed).
+    std::shared_ptr<std::atomic<bool>> stale_abort = std::make_shared<std::atomic<bool>>(false);
     bool created = false;
 
     ~CarrierRig() {
@@ -1057,6 +1059,11 @@ struct CarrierRig {
             log->traces.emplace_back(line, std::chrono::steady_clock::now());
         };
         options.test_hold_collection = [hold = hold_collection] { return hold->load(); };
+        options.test_abort_body = [stale = stale_abort](std::span<std::uint8_t> body) {
+            if (stale->load() && body.size() > 1 && body[0] == 1) {
+                body[1] ^= 0x01;
+            }
+        };
         Outcome done;
         host = Session::Host(options, nullptr, done.Fn());
         REQUIRE(done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
@@ -1344,6 +1351,12 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
     CHECK(rig.guest_log->Count("reachability report queued") == 2);
     CHECK(rig.guest_log->Count("planned cohort refused") == 0);
     CHECK(rig.guest_log->Count("reachability report refused") == 0);
+    if (PlannedVerifyAvailable()) {
+        // Each survivor verified the exact Prepare: the live cohort as prior, its own Leave survivors roster.
+        REQUIRE(WaitFor([&] { return rig.guest_log->Count("prepare verified disposition=leave") == 2; },
+                        std::chrono::seconds(2)));
+        CHECK(rig.guest_log->Count("prepare refused") == 0);
+    }
     // Frozen: certification pauses while the attempt runs.
     const auto frozen_installs = rig.Installed();
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1357,24 +1370,35 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
         }
         CHECK(rig.hub_log->Count("no Installed reports") == 1);
     } else {
+        // This Abort names a stale manifest digest (one byte changed by the fixture).
+        rig.stale_abort->store(true);
         rig.hub->CancelHandOver();
         REQUIRE(WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Cancelled; }, std::chrono::seconds(2)));
+        rig.stale_abort->store(false);
         CHECK(rig.hub_log->Count("cancelled by the host") == 1);
         CHECK(rig.hub_log->Count("planned cancel adapter=1 waiting=1") == 1);
     }
-    const auto ignored = [&] {
-        return rig.guest_log->Count("abort ignored: not this attempt") +
-               rig.guest_log->Count("abort ignored: no attempt");
-    };
+    const auto aborted = [&] { return rig.guest_log->Count("planned attempt aborted"); };
+    const auto expired = [&] { return rig.guest_log->Count("planned state expired"); };
     if (PlannedAbortAvailable()) {
-        // After the manifest is sealed the Abort names its digest. No survivor holds a verified plan yet, so the
-        // digest matches nothing it holds (as a stale one would not): every held attempt stays as it was.
+        // After the manifest is sealed the Abort names its digest.
         CHECK(rig.hub_log->Count("planned abort sent tag=1 controls=2/2") == 1);
-        REQUIRE(WaitFor([&] { return ignored() == 2; }, std::chrono::seconds(2)));
-        if (!by_window) {
-            CHECK(rig.guest_log->Count("abort ignored: not this attempt") == 2);
+        if (!by_window || !PlannedVerifyAvailable()) {
+            // A stale digest, or any digest with no verified plan, matches nothing a survivor holds: every held
+            // attempt stays exactly as it was (to its local expiry or the next attempt).
+            REQUIRE(WaitFor([&] { return rig.guest_log->Count("abort ignored: not this attempt") +
+                                         rig.guest_log->Count("abort ignored: no attempt") == 2; },
+                            std::chrono::seconds(2)));
+            CHECK(aborted() == 0);
+            if (!by_window) {
+                CHECK(rig.guest_log->Count("abort ignored: not this attempt") == 2);
+            }
+        } else {
+            // The attempt's own digest rolls every verified survivor back at once (unless its own 20 s local
+            // expiry, which runs alongside the incumbent's window, got there first).
+            REQUIRE(WaitFor([&] { return aborted() + expired() == 2; }, std::chrono::seconds(2)));
+            CHECK(rig.guest_log->Count("abort ignored: not this attempt") == 0);
         }
-        CHECK(rig.guest_log->Count("planned attempt aborted") == 0);
     }
     // The room is kept: both guests stay, the electorate is certified again, and a new player is admitted.
     CHECK(rig.hub->VoterKeys() == 2);
@@ -1383,21 +1407,30 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
         CHECK_FALSE(engine->HandOver().snapshot);
     }
     if (by_window) {
-        REQUIRE(WaitFor([&] { return rig.guest_log->Count("planned state expired") == 2; },
-                        std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return aborted() + expired() == 2; }, std::chrono::seconds(5)));
     } else {
-        // Supersede the first held Prepare without a membership change or a new grant.
+        // Supersede the first held (still verified) Prepare without a membership change or a new grant.
         REQUIRE(rig.hub->BeginHandOver(true));
         REQUIRE(WaitFor([&] { return rig.guest_log->Count("prepare received") == 4; },
                         std::chrono::seconds(8)));
+        if (PlannedVerifyAvailable()) {
+            REQUIRE(WaitFor([&] { return rig.guest_log->Count("prepare verified disposition=leave") == 4; },
+                            std::chrono::seconds(2)));
+        }
         rig.hub->CancelHandOver();
         REQUIRE(WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Cancelled; },
                         std::chrono::seconds(2)));
+        if (PlannedAbortAvailable() && PlannedVerifyAvailable()) {
+            // This time the Abort names the current attempt's own digest: both survivors roll back at once.
+            CHECK(rig.hub_log->Count("planned abort sent tag=1 controls=2/2") == 2);
+            REQUIRE(WaitFor([&] { return aborted() == 2; }, std::chrono::seconds(2)));
+        }
     }
     if (PlannedAbortAvailable()) {
         // Before the manifest is sealed the Abort names the collection nonce (the adapter matches it to each
         // control's current freeze anchor): every survivor drops the attempt at once, with no local expiry.
         const auto accepted = rig.hub_log->Count("reachability report accepted count=2");
+        const auto aborted_before = aborted();
         rig.hold_collection->store(true);
         REQUIRE(rig.hub->BeginHandOver(true));
         if (!WaitFor([&] { return rig.hub_log->Count("reachability report accepted count=2") > accepted; },
@@ -1409,8 +1442,7 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
         REQUIRE(WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Cancelled; }, std::chrono::seconds(2)));
         rig.hold_collection->store(false);
         CHECK(rig.hub_log->Count("planned abort sent tag=0 controls=2/2") == 1);
-        if (!WaitFor([&] { return rig.guest_log->Count("planned attempt aborted") == 2; },
-                     std::chrono::seconds(2))) {
+        if (!WaitFor([&] { return aborted() == aborted_before + 2; }, std::chrono::seconds(2))) {
             FAIL(rig.guest_log->Dump());
         }
         CHECK(rig.guest_log->Count("authority frame refused") == 0);

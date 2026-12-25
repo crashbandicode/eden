@@ -806,7 +806,6 @@ struct CodeRoomHub::Impl {
     struct Planned {
         std::array<std::uint8_t, 16> nonce{};
         std::array<std::uint8_t, EDEN_ROOM_M3B_COLLECTION_LEN> collection{};
-        eden_room_m3_roster* prior = nullptr;     ///< The certified predecessor (owned).
         eden_room_m3_roster* live = nullptr;      ///< The certified live electorate (owned).
         eden_room_m3_roster* survivors = nullptr; ///< The guests alone, one generation on (owned).
         eden_room_m3b_reports* reports = nullptr;
@@ -826,7 +825,6 @@ struct CodeRoomHub::Impl {
         eden_room_m3b_collection_stop(planned.reports);
         eden_room_m3_roster_stop(planned.survivors);
         eden_room_m3_roster_stop(planned.live);
-        eden_room_m3_roster_stop(planned.prior);
         crypto_wipe(planned.nonce.data(), planned.nonce.size());
         crypto_wipe(planned.collection.data(), planned.collection.size());
         planned = Planned{};
@@ -851,6 +849,9 @@ struct CodeRoomHub::Impl {
             body[0] = 0;
             std::copy(p.nonce.begin(), p.nonce.end(), body.begin() + 1);
             size = 1 + p.nonce.size();
+        }
+        if (options.test_abort_body) {
+            options.test_abort_body({body.data(), size});
         }
         std::size_t sent = 0;
         for (auto& [seat, member] : controls) {
@@ -909,8 +910,6 @@ struct CodeRoomHub::Impl {
         const char* refused = nullptr;
         if (zero_nonce) {
             refused = "no randomness";
-        } else if (eden_room_m3b_certified_predecessor(handle, &p.prior) != EDEN_DHT_OK || p.prior == nullptr) {
-            refused = "no certified predecessor";
         } else if (eden_room_m3_roster_open(room.data(), generation + 1, guests.data(), guests.size(),
                                             &p.survivors) != EDEN_DHT_OK) {
             refused = "survivors not opened";
@@ -994,7 +993,9 @@ struct CodeRoomHub::Impl {
                 eligible = static_cast<std::uint8_t>(eligible | (1u << i));
             }
         }
-        if (eden_room_m3b_manifest_seal(handle, p.reports, p.prior, p.live, p.survivors, eligible, 0,
+        // A strict transfer binds the certified live electorate as its own prior (R784): survivors hold only that
+        // one roster (EDMI 10). A distinct predecessor belongs to the private transfer (EDAE 8 first; not built).
+        if (eden_room_m3b_manifest_seal(handle, p.reports, p.live, p.live, p.survivors, eligible, 0,
                                         p.manifest.data(), &p.plan) != EDEN_DHT_OK) {
             CancelPlanned(hub, now, "manifest not sealed");
             return;

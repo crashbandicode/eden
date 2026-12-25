@@ -145,6 +145,8 @@ bool HandOverAvailable();
 bool PlannedAvailable();
 /// True when the planned flow also has the authenticated rollback (EDAE 18 Abort; adapter pin 0a13041d2 or later).
 bool PlannedAbortAvailable();
+/// True when a survivor verifies the Prepare (manifest_open with the derived survivors roster; pin 2358e7c2d).
+bool PlannedVerifyAvailable();
 
 /// The engine's outputs through `member` (held weakly). A hand-over's commit points the engine at the bound member
 /// with this (RoomMember::CommitNext), after the shadow joined with AttachCodeRoomPairs.

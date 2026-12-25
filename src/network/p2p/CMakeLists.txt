@@ -244,6 +244,13 @@ if (_p2p_lib OR _p2p_inc)
                             NOT _p2p_m3b_manifest EQUAL -1 AND NOT _p2p_m3b_roster EQUAL -1)
                             target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_PLANNED)
                             message(STATUS "P2P: M3b planned hand-over calls available (eden_room_m3b_manifest_seal)")
+                            # A survivor verifies the Prepare (manifest_open) only with the survivors roster
+                            # export (pin 2358e7c2d, R786).
+                            string(FIND "${_p2p_v3_header}" "eden_room_m3b_planned_survivors_roster" _p2p_m3b_survivors)
+                            if (NOT _p2p_m3b_survivors EQUAL -1)
+                                target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_PLANNED_VERIFY)
+                                message(STATUS "P2P: M3b survivors verify the Prepare (eden_room_m3b_planned_survivors_roster)")
+                            endif()
                         endif()
                     else()
                         message(STATUS "P2P: adapter has no certification calls; the cohort is taken at hand-over")

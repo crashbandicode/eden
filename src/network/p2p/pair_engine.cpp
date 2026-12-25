@@ -18,6 +18,9 @@ bool PlannedAvailable() {
 bool PlannedAbortAvailable() {
     return false;
 }
+bool PlannedVerifyAvailable() {
+    return false;
+}
 } // namespace Network::P2P
 
 #else
@@ -60,6 +63,14 @@ bool PlannedAvailable() {
 
 bool PlannedAbortAvailable() {
 #if defined(EDEN_P2P_ROOM_PLANNED) && defined(EDEN_ROOM_M3B_PLANNED_ABORT)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool PlannedVerifyAvailable() {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
     return true;
 #else
     return false;
@@ -655,6 +666,14 @@ private:
     // keeps the certified electorate and its vote state. The adapter checks every frame; framing grants nothing.
 
     void ClearPlanned() {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        // The plan borrows the rosters: drop it before them.
+        planned_verified = false;
+        planned_plan = {};
+        crypto_wipe(planned_prepared.data(), planned_prepared.size());
+        eden_room_m3_roster_stop(planned_survivors);
+        planned_survivors = nullptr;
+#endif
         prepare_message.reset();
         // A report can only be queued on an empty outbox. Do not retry its sealed bytes after expiry.
         if (planned_report_pending && !outbox.empty()) {
@@ -730,21 +749,61 @@ private:
         prepare_message.emplace();
         std::copy(body.begin(), body.end(), prepare_message->begin());
         Trace("prepare received");
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        VerifyPrepare();
+#endif
     }
+
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+    /// The held Prepare against this attempt's snapshot and rosters (R784/R786). A strict transfer binds the live
+    /// cohort as its prior, so the one EDMI 10 roster stands for both; the survivors roster is derived from it with
+    /// the manifest's disposition (its last byte) and holds only if manifest_open accepts the exact bytes and the
+    /// chair's signed Prepare. A Prepare that does not verify ends this attempt here: nothing may act on it.
+    void VerifyPrepare() {
+        const auto& message = *prepare_message;
+        const std::uint8_t disposition = message[EDEN_ROOM_M3B_MANIFEST_LEN - 1];
+        eden_room_m3_roster* survivors = nullptr;
+        eden_room_m3b_plan plan{};
+        std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> prepared{};
+        const bool verified =
+            eden_room_m3b_planned_survivors_roster(planned_live, roster.coordinator, disposition, &survivors) ==
+                EDEN_DHT_OK &&
+            eden_room_m3b_manifest_open(message.data(), planned_snapshot, &roster, planned_live, planned_live,
+                                        survivors, 0, &plan, prepared.data()) == EDEN_DHT_OK;
+        if (!verified) {
+            eden_room_m3_roster_stop(survivors);
+            crypto_wipe(prepared.data(), prepared.size());
+            ClearPlanned();
+            Trace("prepare refused");
+            return;
+        }
+        planned_survivors = survivors;
+        planned_plan = plan;
+        planned_prepared = prepared;
+        crypto_wipe(prepared.data(), prepared.size());
+        planned_verified = true;
+        Trace(std::string{"prepare verified disposition="} + (disposition == 0 ? "leave" : "stay"));
+    }
+#endif
 
 #ifdef EDEN_ROOM_M3B_PLANNED_ABORT
     /// The incumbent's authenticated rollback (EDAE 18). The adapter opened it only from the coordinator, once, and
     /// a collection nonce only when it is this control's current freeze anchor; applying it is ours, and only to the
-    /// current attempt before a verified Retire (none is accepted before part 3). A manifest digest names a verified
-    /// plan; with none held yet (manifest_open is not wired) it matches nothing and the attempt stays as it is, to
-    /// its local expiry. Rollback drops everything this attempt holds: snapshot, report, Prepare, cohort.
+    /// current attempt before a verified Retire (none is accepted before part 3). A manifest digest matches only the
+    /// plan this survivor verified; any other digest (stale, or with no verified plan) leaves the attempt as it is,
+    /// to its local expiry. Rollback drops everything this attempt holds: plan, Prepare, report, snapshot, cohort.
     void OnAbort(std::span<const std::uint8_t> body) {
         if (!PlannedCurrent(SteadyMs())) {
             Trace("abort ignored: no attempt");
             return;
         }
-        const bool by_nonce = body.size() == 17 && body[0] == 0;
-        if (!by_nonce) {
+        bool matched = body.size() == 17 && body[0] == 0;
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        if (body.size() == 1 + EDEN_ROOM_M3B_MANIFEST_BYTES && body[0] == 1 && planned_verified) {
+            matched = crypto_verify32(body.data() + 1, planned_plan.manifest) == 0;
+        }
+#endif
+        if (!matched) {
             Trace("abort ignored: not this attempt");
             return;
         }
@@ -1668,6 +1727,13 @@ private:
     std::uint64_t planned_until = 0;
     bool planned_reported = false;
     bool planned_report_pending = false;
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+    /// The survivors roster derived from `planned_live`; the verified plan borrows it and `planned_live`.
+    eden_room_m3_roster* planned_survivors = nullptr;
+    eden_room_m3b_plan planned_plan{}; ///< Meaningful only while `planned_verified`.
+    std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> planned_prepared{};
+    bool planned_verified = false; ///< manifest_open accepted the held Prepare.
+#endif
     std::uint64_t reports_queued = 0;
 #endif
     std::uint64_t cohort_generation = 0;

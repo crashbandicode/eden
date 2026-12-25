@@ -180,6 +180,9 @@ public:
             return false;
         }
 #ifdef EDEN_P2P_ROOM_PLANNED
+        if (PlannedFenced()) {
+            return false; // no old-term departure vote during or after verified retirement
+        }
         ClearPlanned();
 #endif
         outbox.clear(); // discard unsubmitted ordinary replies before the leave notice
@@ -211,6 +214,12 @@ public:
                                                AdoptedSocket::Native socket, Failure& failure) override {
         std::lock_guard lock{mutex};
         failure = Failure::None;
+#ifdef EDEN_P2P_ROOM_PLANNED
+        if (PlannedFenced()) {
+            failure = Failure::Busy;
+            return nullptr;
+        }
+#endif
         const auto own = addresses.find(self_id);
         if (!view.leased || view.restored || successor_lease == nullptr || snapshot == nullptr ||
             own == addresses.end()) {
@@ -248,6 +257,11 @@ public:
 
     bool ReportInstalled() override {
         std::lock_guard lock{mutex};
+#ifdef EDEN_P2P_ROOM_PLANNED
+        if (PlannedFenced()) {
+            return false;
+        }
+#endif
         if (!view.restored || install_reported || !outbox.empty() || voter_key) {
             return false;
         }
@@ -267,6 +281,11 @@ public:
 
     bool PrepareReturn() override {
         std::lock_guard lock{mutex};
+#ifdef EDEN_P2P_ROOM_PLANNED
+        if (PlannedFenced()) {
+            return false;
+        }
+#endif
         if (!view.followed || follow_control == nullptr || !successor_route || returning) {
             return false;
         }
@@ -319,10 +338,18 @@ public:
                 return;
             }
             if (type == ControlType) {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+                if (verifying_retire) {
+                    return; // only the ordered old member loop can start receipt verification
+                }
+#endif
                 OnControl(body);
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
                 if (prepare_message && !planned_verified && !verifying_prepare) {
                     VerifyPrepare(lock);
+                }
+                if (verifying_retire) {
+                    VerifyRetire(lock);
                 }
 #endif
             } else if (type == RelayType && body.size() > 16) {
@@ -482,6 +509,13 @@ private:
             std::copy(std::begin(grant.member), std::end(grant.member), self_id.begin());
             OpenVoter();
         }
+#ifdef EDEN_P2P_ROOM_PLANNED
+        // No old roster, map, introduction, legacy cohort, certification or snapshot
+        // can mutate the committed attempt. Authenticate late Aborts for diagnostics.
+        if (PlannedFenced() && frame[5] != AuthorityKind) {
+            return;
+        }
+#endif
         switch (frame[5]) {
         case RosterKind:
             OnRoster(frame);
@@ -556,7 +590,7 @@ private:
             return;
         }
 #ifdef EDEN_P2P_ROOM_PLANNED
-        if (!PlannedRetired()) {
+        if (!PlannedFenced()) {
             ClearPlanned();
         }
 #endif
@@ -702,9 +736,9 @@ private:
     }
 
     /// A verified Retire is never rolled back: not by expiry, replacement, roster change or Abort.
-    bool PlannedRetired() const {
+    bool PlannedFenced() const {
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
-        return planned_retired;
+        return verifying_retire || planned_retired;
 #else
         return false;
 #endif
@@ -712,7 +746,7 @@ private:
 
     // Local retention ceiling only. The incumbent's original freeze deadline governs Retire.
     bool PlannedCurrent(std::uint64_t now) {
-        if (planned_live != nullptr && now >= planned_until && !PlannedRetired()) {
+        if (planned_live != nullptr && now >= planned_until && !PlannedFenced()) {
             ClearPlanned();
             Trace("planned state expired");
         }
@@ -720,7 +754,7 @@ private:
     }
 
     void OnPlannedCohort(std::span<const std::uint8_t> frame) {
-        if (PlannedRetired()) {
+        if (PlannedFenced()) {
             Trace("planned cohort ignored: retired");
             return;
         }
@@ -795,6 +829,7 @@ private:
         const auto frozen_snapshot = planned_snapshot;
         const auto frozen_roster = roster;
         const auto message = *prepare_message;
+        const bool sole = roster_count == 2 && message[EDEN_ROOM_M3B_MANIFEST_LEN - 1] == 0;
         verifying_prepare = true;
         lock.unlock();
         const std::uint8_t disposition = message[EDEN_ROOM_M3B_MANIFEST_LEN - 1];
@@ -806,9 +841,17 @@ private:
                 EDEN_DHT_OK &&
             eden_room_m3b_manifest_open(message.data(), frozen_snapshot.get(), &frozen_roster, live.get(),
                                         live.get(), survivors, 0, &plan, prepared.data()) == EDEN_DHT_OK;
+        // pairs_prepare re-verifies the signature. Keep that work off the game-send mutex too.
+        eden_room_m3b_retained_pairs* retained = nullptr;
+        if (verified && sole) {
+            if (eden_room_m3b_pairs_prepare(frozen_snapshot.get(), &plan, prepared.data(), &retained) != EDEN_DHT_OK) {
+                retained = nullptr;
+            }
+        }
         lock.lock();
         verifying_prepare = false;
         if (planned_live != live || planned_snapshot != frozen_snapshot || !PlannedCurrent(SteadyMs())) {
+            eden_room_m3b_pairs_stop(retained);
             plan = {};
             eden_room_m3_roster_stop(survivors);
             crypto_wipe(prepared.data(), prepared.size());
@@ -821,6 +864,7 @@ private:
             Trace("prepare refused");
             return;
         }
+        planned_retained = retained;
         planned_survivors = survivors;
         planned_plan = plan;
         planned_prepared = prepared;
@@ -846,16 +890,16 @@ private:
         }
         std::array<std::uint8_t, 64> body{};
         std::copy(planned_prepared.begin() + 32, planned_prepared.begin() + 64, body.begin());
-        if (eden_room_m3b_pairs_prepare(planned_snapshot.get(), &planned_plan, planned_prepared.data(),
-                                        &planned_retained) != EDEN_DHT_OK ||
+        if (planned_retained == nullptr ||
             eden_room_m3b_shadow_boundary(planned_retained, nullptr, 0, body.data() + 32) != EDEN_DHT_OK) {
             Trace("installed report refused");
             return;
         }
-        if (!Queue(EDEN_ROOM_M3B_PLANNED_INSTALLED, body)) {
+        if (!outbox.empty() || !Queue(EDEN_ROOM_M3B_PLANNED_INSTALLED, body)) {
             Trace("installed report not queued");
             return;
         }
+        planned_report_pending = !outbox.empty(); // purge this unsent head on expiry or Abort too
         planned_installed_sent = true;
         Trace("installed report queued");
     }
@@ -869,16 +913,28 @@ private:
             return;
         }
         std::copy(body.begin(), body.end(), planned_retire.begin());
-        if (eden_room_m3b_verify_receipts(planned_snapshot.get(), &planned_plan, planned_prepared.data(),
-                                          planned_retire.data()) != EDEN_DHT_OK ||
+        verifying_retire = true;
+    }
+
+    void VerifyRetire(std::unique_lock<std::mutex>& lock) {
+        // Reserve the attempt under the same mutex as expiry, Leave and control replacement.
+        // The member loop owns it through completion. Route can still service game packets.
+        lock.unlock();
+        const bool verified = eden_room_m3b_verify_receipts(planned_snapshot.get(), &planned_plan,
+                                                           planned_prepared.data(), planned_retire.data()) == EDEN_DHT_OK;
+        const bool installed = verified &&
             eden_room_m3b_pairs_retire(planned_retained, planned_snapshot.get(), &planned_plan,
-                                       planned_retire.data()) != EDEN_DHT_OK) {
+                                       planned_retire.data()) == EDEN_DHT_OK;
+        lock.lock();
+        verifying_retire = false;
+        if (!verified) {
             crypto_wipe(planned_retire.data(), planned_retire.size());
             Trace("retire refused");
             return;
         }
+        // Even if local pair installation fails, a valid Retire is irreversible.
         planned_retired = true;
-        Trace("retire verified");
+        Trace(installed ? "retire verified" : "retire fenced: pair retirement failed");
     }
 #endif
 
@@ -889,7 +945,7 @@ private:
     /// plan this survivor verified; any other digest (stale, or with no verified plan) leaves the attempt as it is,
     /// to its local expiry. Rollback drops everything this attempt holds: plan, Prepare, report, snapshot, cohort.
     void OnAbort(std::span<const std::uint8_t> body) {
-        if (PlannedRetired()) {
+        if (PlannedFenced()) {
             Trace("abort ignored: retired");
             return;
         }
@@ -914,7 +970,7 @@ private:
 #endif
 
     void OnAuthority(std::span<const std::uint8_t> frame) {
-        std::uint8_t plain[EDEN_ROOM_M3_AUTHORITY_MAX];
+        std::uint8_t plain[EDEN_ROOM_M3_AUTHORITY_MAX]{};
         std::size_t length = 0;
         if (eden_room_m3_control_open(control, frame.data(), frame.size(), plain, &length) != EDEN_DHT_OK ||
             length < EDEN_ROOM_M3_AUTHORITY_HEADER) {
@@ -924,6 +980,12 @@ private:
         const auto kind = eden_room_m3_authority_kind(plain, length);
         const std::span<const std::uint8_t> body{plain + EDEN_ROOM_M3_AUTHORITY_HEADER,
                                                  length - EDEN_ROOM_M3_AUTHORITY_HEADER};
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        if (PlannedFenced() && kind != EDEN_ROOM_M3B_PLANNED_ABORT) {
+            crypto_wipe(plain, sizeof(plain));
+            return;
+        }
+#endif
         switch (kind) {
         case EDEN_ROOM_M3_REQUEST:
             VoteLease(body);
@@ -961,7 +1023,7 @@ private:
 
     /// One EDAE reply on this member's control, queued in order behind any earlier one.
     bool Queue(std::uint8_t kind, std::span<const std::uint8_t> body) {
-        std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX];
+        std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX]{};
         std::vector<std::uint8_t> frame(EDEN_ROOM_M3_AUTHORITY_MAX + 32);
         std::size_t length = 0;
         std::size_t sealed = 0;
@@ -1300,6 +1362,11 @@ private:
     }
 
     void OnPairAuthority(const MemberId& from, Pair& pair, std::span<const std::uint8_t> message) {
+#ifdef EDEN_P2P_ROOM_PLANNED
+        if (PlannedFenced()) {
+            return;
+        }
+#endif
         if (message.size() < EDEN_ROOM_M3_AUTHORITY_HEADER) {
             return;
         }
@@ -1425,7 +1492,7 @@ private:
             return;
         }
 #ifdef EDEN_P2P_ROOM_PLANNED
-        if (roster.generation != opened.generation && !PlannedRetired()) {
+        if (roster.generation != opened.generation && !PlannedFenced()) {
             ClearPlanned();
         }
 #endif
@@ -1762,8 +1829,13 @@ private:
         PlannedCurrent(now);
 #endif
 #ifdef EDEN_P2P_ROOM_M3
-        TrySignRemoval(now);
-        Succession(now);
+#ifdef EDEN_P2P_ROOM_PLANNED
+        if (!PlannedFenced())
+#endif
+        {
+            TrySignRemoval(now);
+            Succession(now);
+        }
 #endif
         Flush();
         for (auto& [id, pair] : pairs) {
@@ -1842,6 +1914,7 @@ private:
     eden_room_m3b_retained_pairs* planned_retained = nullptr; ///< pairs_prepare's owner for this attempt.
     bool planned_installed_sent = false;                     ///< Our Installed report (EDAE 13) is queued.
     /// Retire (EDAE 14) verified against our snapshot and plan: from here nothing rolls this attempt back.
+    bool verifying_retire = false;
     bool planned_retired = false;
     std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> planned_retire{};
 #endif

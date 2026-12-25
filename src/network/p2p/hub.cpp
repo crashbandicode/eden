@@ -820,6 +820,8 @@ struct CodeRoomHub::Impl {
         std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> prepared{};
         eden_room_m3b_installed* installed = nullptr; ///< planned_survivors' collector, after the Prepare.
         std::set<MemberId> installed_from;
+        // At most one sealed receipt per old seat. Retry only failed local enqueue, never a sent frame.
+        std::map<std::uint64_t, std::vector<std::uint8_t>> pending_retire;
         std::uint64_t started = 0;
         std::uint64_t deadline = 0;
     } planned;
@@ -1301,15 +1303,16 @@ struct CodeRoomHub::Impl {
     /// One EDAE message on a member's control (EDMI 7, sent as 0x1a).
     bool SendAuthority(std::uint64_t seat, eden_room_m2_control* control, std::uint8_t kind,
                        std::span<const std::uint8_t> body) {
-        std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX];
-        std::uint8_t frame[EDEN_ROOM_M3_AUTHORITY_MAX + 32];
+        std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX]{};
+        std::uint8_t frame[EDEN_ROOM_M3_AUTHORITY_MAX + 32]{};
         std::size_t length = 0;
         std::size_t sealed = 0;
         const bool ok =
             eden_room_m3_authority_encode(kind, body.data(), body.size(), message, &length) == EDEN_DHT_OK &&
             eden_room_m3_control_seal(control, message, length, frame, &sealed) == EDEN_DHT_OK &&
 #ifdef EDEN_P2P_ROOM_PLANNED
-            (kind == EDEN_ROOM_M3B_REACHABILITY_COLLECTION || kind == EDEN_ROOM_M3B_PLANNED_PREPARE
+            (kind == EDEN_ROOM_M3B_REACHABILITY_COLLECTION || kind == EDEN_ROOM_M3B_PLANNED_PREPARE ||
+                     kind == EDEN_ROOM_M3B_PLANNED_RETIRE
 #ifdef EDEN_ROOM_M3B_PLANNED_ABORT
                      || kind == EDEN_ROOM_M3B_PLANNED_ABORT
 #endif
@@ -1317,6 +1320,11 @@ struct CodeRoomHub::Impl {
                  : Send(seat, frame, sealed));
 #else
             Send(seat, frame, sealed);
+#endif
+#ifdef EDEN_P2P_ROOM_PLANNED
+        if (!ok && kind == EDEN_ROOM_M3B_PLANNED_RETIRE && sealed != 0 && sealed <= sizeof(frame)) {
+            planned.pending_retire[seat].assign(frame, frame + sealed);
+        }
 #endif
         crypto_wipe(message, sizeof(message));
         return ok;
@@ -1354,6 +1362,15 @@ struct CodeRoomHub::Impl {
             }
             return;
         case HubHandOver::PlannedRetired:
+            // One more local enqueue chance on the following pass. Never evict a survivor
+            // or reopen authority on queue failure. The old control must still exist.
+            for (const auto& [seat, bytes] : planned.pending_retire) {
+                if (now >= planned.started + HandOverWindowMs || !controls.contains(seat) ||
+                    !SendPlanned(seat, bytes.data(), bytes.size())) {
+                    Trace("planned retire enqueue failed: fenced");
+                }
+            }
+            planned.pending_retire.clear();
             return; // fenced; the joint removal and the successor's lease follow (parts 4 and 5)
         default:
             break;

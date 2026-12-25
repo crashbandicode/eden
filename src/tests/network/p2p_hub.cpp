@@ -1523,7 +1523,10 @@ TEST_CASE("Hub: a planned M3b sole survivor reports Installed, verifies Retire, 
     CHECK(rig.hub_log->Count("cancelled by the host") == 0);
     CHECK(rig.guest_log->Count("planned state expired") == 0);
     CHECK(rig.guest_log->Count("planned attempt aborted") == 0);
+    const auto departures = rig.guest->CodeRoomControlCounts().departures;
     rig.guest->Leave();
+    CHECK(rig.guest->CodeRoomControlCounts().departures == departures);
+    CHECK_FALSE(rig.guest->CodeRoomControlCounts().lingering);
 }
 
 TEST_CASE("Hub: a guest's failed succession names SSC's reason", "[network][p2p][hub]") {

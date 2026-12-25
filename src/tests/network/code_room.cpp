@@ -923,11 +923,11 @@ TEST_CASE("Code room member frees its held early control when its admission fail
     }
     REQUIRE(server != nullptr);
     std::atomic<bool> refused_sent{false};
-    std::atomic<bool> stop{false};
-    std::thread room_thread([&] {
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> owner{server, &enet_host_destroy};
+    std::jthread room_thread([&](std::stop_token stop) {
         ENetPeer* member = nullptr;
         std::optional<std::chrono::steady_clock::time_point> refuse_at;
-        while (!stop.load()) {
+        while (!stop.stop_requested()) {
             ENetEvent event{};
             if (enet_host_service(server, &event, 10) > 0) {
                 if (event.type == ENET_EVENT_TYPE_CONNECT && member == nullptr) {
@@ -955,14 +955,13 @@ TEST_CASE("Code room member frees its held early control when its admission fail
     member.SetCodeRoomProver(ProverFor(1));
     member.Join("Holder", Loopback, port, 0, Network::NoPreferredIP, "");
     REQUIRE(WaitFor([&] { return member.CodeRoomControlCounts().early_held_max == 3; }, std::chrono::seconds(5)));
-    REQUIRE(WaitFor([&] { return member.GetJoinRefusal().has_value(); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return member.GetJoinRefusal() == Error::WrongPassword; }, std::chrono::seconds(5)));
     REQUIRE(WaitFor([&] { return member.CodeRoomControlCounts().early_held == 0; }, std::chrono::seconds(5)));
     CHECK(inbox.Frames().empty()); // nothing held was ever handed over without admission
     CHECK(member.CodeRoomControlCounts().control_gap == 0);
     member.Leave();
-    stop = true;
+    room_thread.request_stop();
     room_thread.join();
-    enet_host_destroy(server);
 }
 
 TEST_CASE("Code room address reuse: late traffic for a member that left reaches nobody, and datagrams are bound to "

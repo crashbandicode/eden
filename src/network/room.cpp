@@ -1151,7 +1151,13 @@ void Room::RoomImpl::SendVersionMismatch(ENetPeer* client) {
 
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-    enet_peer_send(client, 0, enet_packet);
+    if (!enet_packet) {
+        return;
+    }
+    if (enet_peer_send(client, RoomChannel, enet_packet) != 0) {
+        enet_packet_destroy(enet_packet);
+        return;
+    }
     enet_host_flush(server);
 }
 

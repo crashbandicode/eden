@@ -248,6 +248,7 @@ private:
     std::atomic<std::size_t> voter_keys{0};
     bool successor_room = false; // immutable after construction
     std::atomic<HubHandOver> hand_over{HubHandOver::None};
+    std::mutex hand_over_request_mutex; ///< Publish mode and stage as one request across competing callers.
     std::atomic<bool> planned_requested{false};
     std::atomic<bool> cancel_requested{false};
     std::atomic<std::size_t> returning{0};

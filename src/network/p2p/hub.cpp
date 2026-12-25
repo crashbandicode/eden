@@ -795,6 +795,11 @@ struct CodeRoomHub::Impl {
     // that fails cancels: the adapter attempt is cancelled, the freeze lifted and the waiting permit restored, and
     // the room keeps its members and admits again (Cancelled). Retire is not reached in part 1.
 
+    // Losing a pre-Retire attempt must not evict a member. Control sequences admit gaps.
+    bool SendPlanned(std::uint64_t seat, const std::uint8_t* bytes, std::size_t size) {
+        return link != nullptr && size != 0 && link->SendControl(seat, {bytes, size});
+    }
+
     /// Every survivor's report, from the frozen collection.
     static constexpr std::uint64_t CollectWaitMs = 3'000;
 
@@ -835,7 +840,12 @@ struct CodeRoomHub::Impl {
                                         : eden_room_m3b_cancel_collection(handle, planned.nonce.data())) ==
                         EDEN_DHT_OK;
         }
-        const bool waiting = !planned.frozen || eden_room_m3b_waiting(handle, 1, now) == EDEN_DHT_OK;
+        const bool waiting = !planned.frozen ||
+                             (cancelled && eden_room_m3b_waiting(handle, 1, now) == EDEN_DHT_OK);
+        if (!cancelled || !waiting) {
+            Stage(hub, HubHandOver::Failed, "planned cancellation not confirmed");
+            return;
+        }
         frozen = false;
         ++planned_cancels;
         StopPlanned();
@@ -899,7 +909,7 @@ struct CodeRoomHub::Impl {
         for (auto& [seat, member] : controls) {
             if (eden_room_m3b_seal_planned_voter_roster(handle, member.control, p.live, chair, now, roster_frame) !=
                     EDEN_DHT_OK ||
-                !Send(seat, roster_frame, sizeof(roster_frame))) {
+                !SendPlanned(seat, roster_frame, sizeof(roster_frame))) {
                 CancelPlanned(hub, now, "planned cohort not sent");
                 return;
             }
@@ -911,7 +921,7 @@ struct CodeRoomHub::Impl {
         for (auto& [seat, member] : controls) {
             const bool sent = eden_room_m3_seal_snapshot(handle, member.control, utc_ms, now, snapshot) ==
                                   EDEN_DHT_OK &&
-                              Send(seat, snapshot, sizeof(snapshot));
+                              SendPlanned(seat, snapshot, sizeof(snapshot));
             crypto_wipe(snapshot, sizeof(snapshot));
             if (!sent) {
                 CancelPlanned(hub, now, "snapshot not sent");
@@ -931,10 +941,11 @@ struct CodeRoomHub::Impl {
     /// Collecting: every survivor's report, then the manifest, the Prepare receipt and EDAE 11 to every survivor.
     void FinishCollection(CodeRoomHub& hub, std::uint64_t now) {
         auto& p = planned;
-        if (p.reported.size() < controls.size()) {
-            if (now >= p.deadline) {
-                CancelPlanned(hub, now, "reachability reports missing"); // a missing report proves no route
-            }
+        if (now >= p.deadline) {
+            CancelPlanned(hub, now, "collection expired");
+            return;
+        }
+        if (p.reported.size() != controls.size()) {
             return;
         }
         // Every guest of the frozen roster may be the candidate; the adapter picks by corroborated routes.
@@ -1207,19 +1218,37 @@ struct CodeRoomHub::Impl {
         const bool ok =
             eden_room_m3_authority_encode(kind, body.data(), body.size(), message, &length) == EDEN_DHT_OK &&
             eden_room_m3_control_seal(control, message, length, frame, &sealed) == EDEN_DHT_OK &&
+#ifdef EDEN_P2P_ROOM_PLANNED
+            (kind == EDEN_ROOM_M3B_REACHABILITY_COLLECTION || kind == EDEN_ROOM_M3B_PLANNED_PREPARE
+                 ? SendPlanned(seat, frame, sealed)
+                 : Send(seat, frame, sealed));
+#else
             Send(seat, frame, sealed);
+#endif
         crypto_wipe(message, sizeof(message));
         return ok;
     }
 
     void ServiceHandOver(CodeRoomHub& hub, std::uint64_t now) {
-        const bool cancel = hub.cancel_requested.exchange(false);
+        // Sample the stage first. A concurrent new request is serviced on the next pass.
+        const auto stage = hub.hand_over.load();
 #ifdef EDEN_P2P_ROOM_PLANNED
-        if (cancel && planned.frozen) {
-            CancelPlanned(hub, now, "cancelled by the host");
-            return;
+        if ((stage == HubHandOver::Checking && hub.planned_requested.load()) ||
+            stage == HubHandOver::Collecting || stage == HubHandOver::Prepared) {
+            if (hub.cancel_requested.exchange(false)) {
+                CancelPlanned(hub, now, "cancelled by the host");
+                return;
+            }
+            if (planned.frozen) {
+                std::uint64_t current = 0;
+                if (eden_room_m2_roster_generation(handle, &current) != EDEN_DHT_OK ||
+                    current != planned.roster.generation) {
+                    CancelPlanned(hub, now, "roster changed");
+                    return;
+                }
+            }
         }
-        switch (hub.hand_over.load()) {
+        switch (stage) {
         case HubHandOver::Collecting:
             FinishCollection(hub, now);
             return;
@@ -1232,10 +1261,8 @@ struct CodeRoomHub::Impl {
         default:
             break;
         }
-#else
-        (void)cancel;
 #endif
-        switch (hub.hand_over.load()) {
+        switch (stage) {
         case HubHandOver::Checking:
             StartHandOver(hub, now);
             break;
@@ -2348,6 +2375,7 @@ bool CodeRoomHub::BeginHandOver(bool planned) {
         return false;
     }
 #endif
+    std::lock_guard request_lock{hand_over_request_mutex};
     auto stage = hand_over.load();
     if (successor_room ||
         !(stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Cancelled)) {

@@ -1255,6 +1255,7 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
         SUCCEED("built without the planned-flow calls");
         return;
     }
+    std::vector<std::shared_ptr<CodeRoomPairs>> planned_guests;
     // How the attempt ends before Retire: the host cancels it, or the window passes with no Installed report.
     const bool by_window = GENERATE(false, true);
     CAPTURE(by_window);
@@ -1286,6 +1287,8 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         guests.push_back(std::move(guest));
+        REQUIRE(joined->pairs != nullptr);
+        planned_guests.push_back(joined->pairs);
         REQUIRE(WaitFor([&] { return rig.hub->VoterKeys() == expected_keys; }, std::chrono::seconds(5)));
         if (!WaitFor([&] { return rig.Installed() > before; }, std::chrono::seconds(5))) {
             FAIL("join not certified\n" << rig.hub_log->Dump());
@@ -1295,6 +1298,7 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
     join(2);
 
     REQUIRE(rig.hub->BeginHandOver(true));
+    CHECK_FALSE(rig.hub->BeginHandOver()); // a losing legacy request must not switch the mode
     CHECK_FALSE(rig.hub->BeginHandOver(true)); // one at a time
     if (!WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Prepared; }, std::chrono::seconds(8))) {
         FAIL("planned stage " << static_cast<int>(rig.hub->HandOver()) << "\n"
@@ -1329,8 +1333,28 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
     // The room is kept: both guests stay, the electorate is certified again, and a new player is admitted.
     CHECK(rig.hub->VoterKeys() == 2);
     CHECK(rig.hub->CanHandOver());
+    for (const auto& engine : planned_guests) {
+        CHECK_FALSE(engine->HandOver().snapshot);
+    }
+    if (by_window) {
+        REQUIRE(WaitFor([&] { return rig.guest_log->Count("planned state expired") == 2; },
+                        std::chrono::seconds(5)));
+    } else {
+        // Supersede the first held Prepare without a membership change or a new grant.
+        REQUIRE(rig.hub->BeginHandOver(true));
+        REQUIRE(WaitFor([&] { return rig.guest_log->Count("prepare received") == 4; },
+                        std::chrono::seconds(8)));
+        rig.hub->CancelHandOver();
+        REQUIRE(WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Cancelled; },
+                        std::chrono::seconds(2)));
+    }
     join(3);
     CHECK(rig.hub->HandOver() == HubHandOver::Cancelled);
+    REQUIRE(rig.hub->BeginHandOver(true));
+    rig.hub->CancelHandOver(); // may arrive during Checking, before the service thread freezes
+    REQUIRE(WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Cancelled; },
+                    std::chrono::seconds(2)));
+    CHECK(rig.hub->VoterKeys() == 3);
 
     for (auto& guest : guests) {
         guest->Leave();

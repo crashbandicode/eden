@@ -130,7 +130,7 @@ public:
         eden_room_m3_roster_stop(next_cohort);
         eden_room_m3_roster_stop(cohort);
 #ifdef EDEN_P2P_ROOM_PLANNED
-        eden_room_m3_roster_stop(planned_live);
+        ClearPlanned();
 #endif
         StopCertification();
         if (voter != nullptr) {
@@ -157,6 +157,9 @@ public:
             !voter_key_sent || handing_over) {
             return false;
         }
+#ifdef EDEN_P2P_ROOM_PLANNED
+        ClearPlanned();
+#endif
         outbox.clear(); // discard unsubmitted ordinary replies before the leave notice
         departing = true;
         Trace("departure: leaving with the vote carried");
@@ -522,6 +525,9 @@ private:
             Trace("cohort refused");
             return;
         }
+#ifdef EDEN_P2P_ROOM_PLANNED
+        ClearPlanned();
+#endif
         cohort = opened;
         cohort_generation = roster.generation;
         view.cohort = true;
@@ -609,6 +615,21 @@ private:
             Trace("snapshot refused");
             return;
         }
+#ifdef EDEN_P2P_ROOM_PLANNED
+        // Never expose an uncommitted planned snapshot to legacy succession or the departure veto.
+        if (planned_live != nullptr) {
+            if (PlannedCurrent(SteadyMs()) && planned_snapshot == nullptr) {
+                planned_snapshot = opened;
+            } else {
+                eden_room_m3_snapshot_stop(opened);
+            }
+            return;
+        }
+        if (cohort == nullptr) {
+            eden_room_m3_snapshot_stop(opened);
+            return;
+        }
+#endif
         eden_room_m3_snapshot_stop(snapshot); // a later snapshot supersedes an earlier one
         snapshot = opened;
         view.snapshot = true;
@@ -622,6 +643,30 @@ private:
     // (EDAE 11: manifest then receipt). A later attempt's cohort replaces an earlier one; the planned registration
     // keeps the certified electorate and its vote state. The adapter checks every frame; framing grants nothing.
 
+    void ClearPlanned() {
+        prepare_message.reset();
+        // A report can only be queued on an empty outbox. Do not retry its sealed bytes after expiry.
+        if (planned_report_pending && !outbox.empty()) {
+            outbox.pop_front();
+        }
+        planned_report_pending = false;
+        planned_reported = false;
+        planned_until = 0;
+        eden_room_m3_snapshot_stop(planned_snapshot);
+        planned_snapshot = nullptr;
+        eden_room_m3_roster_stop(planned_live);
+        planned_live = nullptr;
+    }
+
+    // Local retention ceiling only. The incumbent's original freeze deadline governs Retire.
+    bool PlannedCurrent(std::uint64_t now) {
+        if (planned_live != nullptr && now >= planned_until) {
+            ClearPlanned();
+            Trace("planned state expired");
+        }
+        return planned_live != nullptr;
+    }
+
     void OnPlannedCohort(std::span<const std::uint8_t> frame) {
         eden_room_m3_roster* opened = nullptr;
         if (voter == nullptr || frame.size() != EDEN_ROOM_M3B_PLANNED_VOTER_ROSTER_LEN ||
@@ -631,14 +676,15 @@ private:
             Trace("planned cohort refused");
             return;
         }
-        eden_room_m3_roster_stop(planned_live);
+        ClearPlanned();
         planned_live = opened;
-        prepare_message.reset(); // a new attempt
+        planned_until = SteadyMs() + SuccessionMs;
         Trace("planned cohort registered");
     }
 
     void OnCollection(std::span<const std::uint8_t> context) {
-        if (planned_live == nullptr || snapshot == nullptr || context.size() != EDEN_ROOM_M3B_COLLECTION_LEN) {
+        if (!PlannedCurrent(SteadyMs()) || planned_snapshot == nullptr || planned_reported ||
+            context.size() != EDEN_ROOM_M3B_COLLECTION_LEN) {
             Trace("collection ignored");
             return;
         }
@@ -656,14 +702,17 @@ private:
             Trace("reachability report refused");
             return;
         }
-        if (Queue(EDEN_ROOM_M3B_REACHABILITY_REPORT, report)) {
+        if (outbox.empty() && Queue(EDEN_ROOM_M3B_REACHABILITY_REPORT, report)) {
+            planned_reported = true;
+            planned_report_pending = !outbox.empty();
             ++reports_queued;
             Trace("reachability report queued pairs=" + std::to_string(handles.size()));
         }
     }
 
     void OnPrepare(std::span<const std::uint8_t> body) {
-        if (planned_live == nullptr || snapshot == nullptr || body.size() != EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN) {
+        if (!PlannedCurrent(SteadyMs()) || planned_snapshot == nullptr || !planned_reported ||
+            prepare_message || body.size() != EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN) {
             Trace("prepare ignored");
             return;
         }
@@ -1126,6 +1175,9 @@ private:
             if (!sink.control(outbox.front())) {
                 return; // offered again on the next pass
             }
+#ifdef EDEN_P2P_ROOM_PLANNED
+            planned_report_pending = false;
+#endif
             outbox.pop_front();
         }
     }
@@ -1171,6 +1223,11 @@ private:
             Trace("roster refused");
             return;
         }
+#ifdef EDEN_P2P_ROOM_PLANNED
+        if (roster.generation != opened.generation) {
+            ClearPlanned();
+        }
+#endif
         roster = opened;
         roster_count = 0;
         while (roster_count < 8 && !std::all_of(std::begin(roster.members[roster_count]),
@@ -1500,6 +1557,9 @@ private:
             next_counts_ms = now + CountsEveryMs;
         }
         OfferVoterKey();
+#ifdef EDEN_P2P_ROOM_PLANNED
+        PlannedCurrent(now);
+#endif
 #ifdef EDEN_P2P_ROOM_M3
         TrySignRemoval(now);
         Succession(now);
@@ -1567,6 +1627,10 @@ private:
     eden_room_m3_roster* planned_live = nullptr; ///< The planned flow's live cohort (EDMI 10), latest attempt.
     /// The planned flow's Prepare (EDAE 11): manifest then receipt, held for the survivor's part (R760 b, part 2).
     std::optional<std::array<std::uint8_t, EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN>> prepare_message;
+    eden_room_m3_snapshot* planned_snapshot = nullptr;
+    std::uint64_t planned_until = 0;
+    bool planned_reported = false;
+    bool planned_report_pending = false;
     std::uint64_t reports_queued = 0;
 #endif
     std::uint64_t cohort_generation = 0;

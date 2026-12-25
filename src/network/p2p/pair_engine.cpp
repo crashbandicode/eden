@@ -12,6 +12,9 @@ bool PairsAvailable() {
 bool HandOverAvailable() {
     return false;
 }
+bool PlannedAvailable() {
+    return false;
+}
 } // namespace Network::P2P
 
 #else
@@ -44,6 +47,14 @@ bool HandOverAvailable() {
 #endif
 }
 
+bool PlannedAvailable() {
+#ifdef EDEN_P2P_ROOM_PLANNED
+    return true;
+#else
+    return false;
+#endif
+}
+
 namespace {
 
 using RoomAbi::FromAbi;
@@ -61,6 +72,9 @@ constexpr std::uint8_t SnapshotKind = 3;    ///< The live snapshot, sealed while
 constexpr std::uint8_t VoterRosterKind = 6; ///< The creator's live cohort, sent only at a hand-over.
 constexpr std::uint8_t AuthorityKind = 7;   ///< An EDAE message on the control.
 constexpr std::uint8_t CertificationKind = 11; ///< The host's background certification (Ruling 753).
+#ifdef EDEN_P2P_ROOM_PLANNED
+constexpr std::uint8_t PlannedRosterKind = 10; ///< The planned flow's live cohort (EDMI 10), before the snapshot.
+#endif
 /// A guest signs the creator's removal once its lease vote is no longer held (5 s), within this long.
 constexpr std::uint64_t RemovalWaitMs = 8'000;
 /// The successor turn rule (both products): a guest with a proved route to every other staying guest asks at
@@ -115,6 +129,9 @@ public:
         eden_room_m3_snapshot_stop(snapshot);
         eden_room_m3_roster_stop(next_cohort);
         eden_room_m3_roster_stop(cohort);
+#ifdef EDEN_P2P_ROOM_PLANNED
+        eden_room_m3_roster_stop(planned_live);
+#endif
         StopCertification();
         if (voter != nullptr) {
             eden_room_m3_voter_stop(voter);
@@ -471,6 +488,11 @@ private:
             OnCertification(frame);
             break;
 #endif
+#ifdef EDEN_P2P_ROOM_PLANNED
+        case PlannedRosterKind:
+            OnPlannedCohort(frame);
+            break;
+#endif
         default:
             break;
         }
@@ -592,6 +614,65 @@ private:
         view.snapshot = true;
     }
 
+#ifdef EDEN_P2P_ROOM_PLANNED
+    // --- the M3b planned flow (R760 b), a survivor's part 1 ----------------------------------------------------------
+    //
+    // On this member's own control, in the incumbent's order: the live cohort (EDMI 10), the frozen snapshot (EDMI 3),
+    // the collection context (EDAE 9, answered with this member's reachability report, EDAE 10) and the Prepare
+    // (EDAE 11: manifest then receipt). A later attempt's cohort replaces an earlier one; the planned registration
+    // keeps the certified electorate and its vote state. The adapter checks every frame; framing grants nothing.
+
+    void OnPlannedCohort(std::span<const std::uint8_t> frame) {
+        eden_room_m3_roster* opened = nullptr;
+        if (voter == nullptr || frame.size() != EDEN_ROOM_M3B_PLANNED_VOTER_ROSTER_LEN ||
+            eden_room_m3b_open_planned_voter_roster(control, voter, frame.data(), &opened) != EDEN_DHT_OK ||
+            eden_room_m3b_voter_register_planned(voter, opened) != EDEN_DHT_OK) {
+            eden_room_m3_roster_stop(opened);
+            Trace("planned cohort refused");
+            return;
+        }
+        eden_room_m3_roster_stop(planned_live);
+        planned_live = opened;
+        prepare_message.reset(); // a new attempt
+        Trace("planned cohort registered");
+    }
+
+    void OnCollection(std::span<const std::uint8_t> context) {
+        if (planned_live == nullptr || snapshot == nullptr || context.size() != EDEN_ROOM_M3B_COLLECTION_LEN) {
+            Trace("collection ignored");
+            return;
+        }
+        // Direct evidence from this member's pairs (at most seven), in no particular order.
+        std::vector<const eden_room_m2_pair*> handles;
+        for (const auto& [id, pair] : pairs) {
+            if (pair.handle != nullptr && handles.size() < 7) {
+                handles.push_back(pair.handle);
+            }
+        }
+        std::array<std::uint8_t, EDEN_ROOM_M3B_REPORT_LEN> report{};
+        if (eden_room_m3b_collect_report(context.data(), &roster, self_id.data(),
+                                         handles.empty() ? nullptr : handles.data(), handles.size(), SteadyMs(),
+                                         report.data()) != EDEN_DHT_OK) {
+            Trace("reachability report refused");
+            return;
+        }
+        if (Queue(EDEN_ROOM_M3B_REACHABILITY_REPORT, report)) {
+            ++reports_queued;
+            Trace("reachability report queued pairs=" + std::to_string(handles.size()));
+        }
+    }
+
+    void OnPrepare(std::span<const std::uint8_t> body) {
+        if (planned_live == nullptr || snapshot == nullptr || body.size() != EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN) {
+            Trace("prepare ignored");
+            return;
+        }
+        prepare_message.emplace();
+        std::copy(body.begin(), body.end(), prepare_message->begin());
+        Trace("prepare received");
+    }
+#endif
+
     void OnAuthority(std::span<const std::uint8_t> frame) {
         std::uint8_t plain[EDEN_ROOM_M3_AUTHORITY_MAX];
         std::size_t length = 0;
@@ -613,6 +694,14 @@ private:
         case EDEN_ROOM_M3_TRANSITION_CERTIFICATE:
             OnRemovalHalf(body);
             break;
+#ifdef EDEN_P2P_ROOM_PLANNED
+        case EDEN_ROOM_M3B_REACHABILITY_COLLECTION:
+            OnCollection(body);
+            break;
+        case EDEN_ROOM_M3B_PLANNED_PREPARE:
+            OnPrepare(body);
+            break;
+#endif
         default:
             Trace("authority message ignored kind=" + std::to_string(kind));
             break;
@@ -1474,6 +1563,12 @@ private:
     eden_room_m3_roster* cohort = nullptr;      ///< The creator's live cohort, pinned at a hand-over.
     eden_room_m3_roster* next_cohort = nullptr; ///< The proposed cohort without the creator.
     eden_room_m3_snapshot* snapshot = nullptr;  ///< The latest live snapshot.
+#ifdef EDEN_P2P_ROOM_PLANNED
+    eden_room_m3_roster* planned_live = nullptr; ///< The planned flow's live cohort (EDMI 10), latest attempt.
+    /// The planned flow's Prepare (EDAE 11): manifest then receipt, held for the survivor's part (R760 b, part 2).
+    std::optional<std::array<std::uint8_t, EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN>> prepare_message;
+    std::uint64_t reports_queued = 0;
+#endif
     std::uint64_t cohort_generation = 0;
     bool removal_pending = false; ///< A proposal awaits this member's signature.
     std::uint64_t removal_until = 0;

@@ -141,6 +141,8 @@ inline std::function<bool()> ReturnGate(const std::shared_ptr<CodeRoomPairs>& pa
 
 /// True when this build links the planned hand-over calls (an adapter with eden_room_m3).
 bool HandOverAvailable();
+/// True when this build links the M3b planned-flow calls (freeze collection, manifest, Prepare; R760 b).
+bool PlannedAvailable();
 
 /// The engine's outputs through `member` (held weakly). A hand-over's commit points the engine at the bound member
 /// with this (RoomMember::CommitNext), after the shadow joined with AttachCodeRoomPairs.

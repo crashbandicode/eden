@@ -103,6 +103,10 @@ enum class HubHandOver : std::uint8_t {
     Removed,  ///< Both halves of the removal certificate are queued for every guest.
     Attached, ///< A staying guest reported the successor's lease (EDAE 7): the old connections may go.
     Failed,   ///< Stopped after the freeze, or no successor within 20 s (fenced: no admission).
+    // The M3b planned flow (R760 b). Before Retire every failure cancels: the room is kept and admits again.
+    Collecting, ///< Frozen; planned roster, snapshot and collection context (EDAE 9) sent; reports awaited.
+    Prepared,   ///< Manifest sealed and Prepare (EDAE 11) sent to every survivor; Installed reports awaited.
+    Cancelled,  ///< A planned attempt was cancelled before Retire; the room carries on as before.
 };
 
 class CodeRoomHub final : public Network::CodeRoomGate, public std::enable_shared_from_this<CodeRoomHub> {
@@ -202,9 +206,15 @@ public:
     /// False when this build has no hand-over or one was already asked for.
     bool CanHandOver() const {
         const auto stage = hand_over.load();
-        return !successor_room && (stage == HubHandOver::None || stage == HubHandOver::Refused);
+        return !successor_room &&
+               (stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Cancelled);
     }
-    bool BeginHandOver();
+    /// `planned`: the M3b planned flow instead of the M3a lease (false until the planned rows pass, R760 b).
+    bool BeginHandOver(bool planned = false);
+    /// Any thread: asks the service thread to cancel a planned attempt that has not retired (kept room).
+    void CancelHandOver() {
+        cancel_requested.store(true);
+    }
     /// Any thread: how far the hand-over has gone.
     HubHandOver HandOver() const {
         return hand_over.load();
@@ -238,6 +248,8 @@ private:
     std::atomic<std::size_t> voter_keys{0};
     bool successor_room = false; // immutable after construction
     std::atomic<HubHandOver> hand_over{HubHandOver::None};
+    std::atomic<bool> planned_requested{false};
+    std::atomic<bool> cancel_requested{false};
     std::atomic<std::size_t> returning{0};
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.

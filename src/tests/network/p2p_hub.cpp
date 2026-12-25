@@ -1248,6 +1248,95 @@ TEST_CASE("Hub: leaving again or detaching while the vote ACK is withheld ends t
     CHECK(rig.room.ControlWrongChannel() == 0);
 }
 
+TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, then cancels before Retire and "
+          "keeps the room (R760 b part 1)",
+          "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable() || !PlannedAvailable()) {
+        SUCCEED("built without the planned-flow calls");
+        return;
+    }
+    // How the attempt ends before Retire: the host cancels it, or the window passes with no Installed report.
+    const bool by_window = GENERATE(false, true);
+    CAPTURE(by_window);
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    const auto join = [&](std::size_t expected_keys) {
+        const auto before = rig.Installed();
+        auto options = Offline(rig.dht);
+        options.trace = [log = rig.guest_log](const std::string& line) {
+            std::lock_guard lock{log->mutex};
+            log->traces.emplace_back(line, std::chrono::steady_clock::now());
+        };
+        REQUIRE(WaitFor([&] { return rig.hub->Display().HasCode(); }, std::chrono::seconds(20)));
+        Outcome done;
+        sessions.push_back(Session::Join(rig.hub->Display().code, options, nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        AttachCodeRoomPairs(guest, joined->pairs, joined->peer);
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        guests.push_back(std::move(guest));
+        REQUIRE(WaitFor([&] { return rig.hub->VoterKeys() == expected_keys; }, std::chrono::seconds(5)));
+        if (!WaitFor([&] { return rig.Installed() > before; }, std::chrono::seconds(5))) {
+            FAIL("join not certified\n" << rig.hub_log->Dump());
+        }
+    };
+    join(1);
+    join(2);
+
+    REQUIRE(rig.hub->BeginHandOver(true));
+    CHECK_FALSE(rig.hub->BeginHandOver(true)); // one at a time
+    if (!WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Prepared; }, std::chrono::seconds(8))) {
+        FAIL("planned stage " << static_cast<int>(rig.hub->HandOver()) << "\n"
+                              << rig.hub_log->Dump() << rig.guest_log->Dump());
+    }
+    // In the contract's order on every survivor's control: cohort, snapshot, collection, then the Prepare.
+    CHECK(rig.hub_log->Count("reachability report accepted count=2") == 1);
+    CHECK(rig.hub_log->Count("planned prepare sent survivors=2") == 1);
+    REQUIRE(WaitFor([&] { return rig.guest_log->Count("prepare received") == 2; }, std::chrono::seconds(2)));
+    CHECK(rig.guest_log->Count("planned cohort registered") == 2);
+    CHECK(rig.guest_log->Count("reachability report queued") == 2);
+    CHECK(rig.guest_log->Count("planned cohort refused") == 0);
+    CHECK(rig.guest_log->Count("reachability report refused") == 0);
+    // Frozen: certification pauses while the attempt runs.
+    const auto frozen_installs = rig.Installed();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    CHECK(rig.Installed() == frozen_installs);
+    CHECK(rig.hub->HandOver() == HubHandOver::Prepared);
+
+    if (by_window) {
+        // Part 1 sends no Installed report: the attempt cancels when the 20 s window from the freeze ends.
+        if (!WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Cancelled; }, std::chrono::seconds(25))) {
+            FAIL("planned stage " << static_cast<int>(rig.hub->HandOver()) << "\n" << rig.hub_log->Dump());
+        }
+        CHECK(rig.hub_log->Count("no Installed reports") == 1);
+    } else {
+        rig.hub->CancelHandOver();
+        REQUIRE(WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Cancelled; }, std::chrono::seconds(2)));
+        CHECK(rig.hub_log->Count("cancelled by the host") == 1);
+        CHECK(rig.hub_log->Count("planned cancel adapter=1 waiting=1") == 1);
+    }
+    // The room is kept: both guests stay, the electorate is certified again, and a new player is admitted.
+    CHECK(rig.hub->VoterKeys() == 2);
+    CHECK(rig.hub->CanHandOver());
+    join(3);
+    CHECK(rig.hub->HandOver() == HubHandOver::Cancelled);
+
+    for (auto& guest : guests) {
+        guest->Leave();
+    }
+}
+
 TEST_CASE("Hub: a guest's failed succession names SSC's reason", "[network][p2p][hub]") {
     CodeRoomPairs::HandOverView view;
     CHECK(std::string{SuccessionFailureReason(view)} == "state");

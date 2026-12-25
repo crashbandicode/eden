@@ -964,6 +964,81 @@ TEST_CASE("Code room member frees its held early control when its admission fail
     room_thread.join();
 }
 
+TEST_CASE("Code room member caps its early control by the granted capacity (R744: 3/5/9 for 2/4/8 seats)",
+          "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    // A stand-in room on two channels that sends `frames` control frames on channel 1 and never a Join result.
+    const auto visit = [&](std::uint32_t capacity, std::uint8_t frames) {
+        ENetHost* server = nullptr;
+        std::uint16_t port = 0;
+        for (std::uint16_t candidate = 48170; candidate < 48230 && server == nullptr; candidate += 3) {
+            const auto bind = LoopbackTo(candidate);
+            server = enet_host_create(&bind, 2, 2, 0, 0);
+            port = candidate;
+        }
+        REQUIRE(server != nullptr);
+        std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> owner{server, &enet_host_destroy};
+        std::jthread room_thread([&](std::stop_token stop) {
+            ENetPeer* member = nullptr;
+            while (!stop.stop_requested()) {
+                ENetEvent event{};
+                if (enet_host_service(server, &event, 10) <= 0) {
+                    continue;
+                }
+                if (event.type == ENET_EVENT_TYPE_CONNECT && member == nullptr) {
+                    member = event.peer;
+                    for (std::uint8_t i = 0; i < frames; ++i) {
+                        SendRaw(member, Network::ControlChannel,
+                                {static_cast<std::uint8_t>(Network::IdCodeRoomControl), 'E', 'D', 'M', 'I', 1, 9, i});
+                    }
+                    enet_host_flush(server);
+                } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+                    enet_packet_destroy(event.packet);
+                }
+            }
+        });
+        Inbox inbox;
+        Network::RoomMember member;
+        inbox.Install(member);
+        member.SetCodeRoomProver(ProverFor(1));
+        if (capacity != 0) {
+            member.SetCodeRoomCapacity(capacity);
+        }
+        member.Join("Holder", Loopback, port, 0, Network::NoPreferredIP, "");
+        const auto limit = Network::EarlyControlFramesFor(capacity);
+        REQUIRE(WaitFor([&] { return member.CodeRoomControlCounts().early_limit == limit; },
+                        std::chrono::seconds(5)));
+        if (frames > limit) {
+            // One over the granted cap ends the visit (control_gap) and frees what was held.
+            REQUIRE(WaitFor([&] { return member.CodeRoomControlCounts().control_gap == 1; }, std::chrono::seconds(5)));
+            REQUIRE(WaitFor([&] { return !member.IsConnected(); }, std::chrono::seconds(5)));
+            CHECK(member.CodeRoomControlCounts().early_held == 0);
+            CHECK(member.CodeRoomControlCounts().early_held_max == limit);
+        } else {
+            REQUIRE(WaitFor([&] { return member.CodeRoomControlCounts().early_held == frames; },
+                            std::chrono::seconds(5)));
+            CHECK(member.CodeRoomControlCounts().control_gap == 0);
+        }
+        CHECK(inbox.Frames().empty()); // never handed over without admission
+        member.Leave();
+        room_thread.request_stop();
+        room_thread.join();
+    };
+    SECTION("two seats hold three and end on the fourth") {
+        visit(2, 4);
+    }
+    SECTION("four seats hold five and end on the sixth") {
+        visit(4, 6);
+    }
+    SECTION("eight seats hold the same burst of four") {
+        visit(8, 4);
+    }
+    SECTION("an unknown capacity keeps the largest cap") {
+        visit(0, 4);
+    }
+}
+
 TEST_CASE("Code room address reuse: late traffic for a member that left reaches nobody, and datagrams are bound to "
           "their sender (R734)",
           "[network][room][p2p]") {

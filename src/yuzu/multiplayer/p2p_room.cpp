@@ -770,6 +770,7 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
                 // Multi-member room: answer the host's per-seat challenge; traffic from anyone but the host
                 // (late DHT or rendezvous datagrams) never reaches ENet.
                 member->SetCodeRoomProver(c->prover);
+                member->SetCodeRoomCapacity(c->capacity); // the early control cap (R744)
                 if (c->pairs) {
                     // With pairs: the same demux, plus direct paths to the other guests.
                     P2P::AttachCodeRoomPairs(member, c->pairs, c->peer);

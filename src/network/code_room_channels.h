@@ -30,9 +30,15 @@ inline constexpr std::size_t CodeRoomChannels = 2;
 
 /// The largest code-room control frame on the wire: the envelope byte and a 544-byte EDMI frame.
 inline constexpr std::size_t EarlyControlFrameMax = 545;
-/// Frames a pending member may hold before its Join result: 2 + (capacity - 1) for Eden's 8 seats.
+/// The largest room capacity a code room grants (Eden's hub and SSC: 8 seats, host included).
+inline constexpr std::size_t CodeRoomMaxCapacity = 8;
+/// Frames a pending member may hold before its Join result: 2 + (capacity - 1), from the capacity in the host's
+/// authenticated Grant (3/5/9 for 2/4/8 seats, as SSC). An unknown (0) or out-of-range capacity takes the largest.
 inline constexpr std::size_t EarlyControlFramesFor(std::size_t capacity) {
-    return capacity == 0 ? 2 : 2 + (capacity - 1);
+    if (capacity == 0 || capacity > CodeRoomMaxCapacity) {
+        capacity = CodeRoomMaxCapacity;
+    }
+    return 2 + (capacity - 1);
 }
 inline constexpr std::size_t EarlyControlFrames = EarlyControlFramesFor(8);
 static_assert(EarlyControlFrames == 9);
@@ -127,6 +133,13 @@ public:
     /// Frees every held frame (refusal, close, a new visit).
     void Clear() {
         decltype(frames){}.swap(frames);
+    }
+
+    /// A new visit's cap (owner thread, before the visit's first frame): frees anything held and resets the mark.
+    void Reset(std::size_t max_frames) {
+        Clear();
+        limit = max_frames;
+        high_water = 0;
     }
 
     std::size_t Size() const {

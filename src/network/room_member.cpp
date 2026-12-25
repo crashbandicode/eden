@@ -85,6 +85,10 @@ public:
     std::chrono::steady_clock::time_point join_deadline{};
     CodeRoomProver next_prover;
     CodeRoomProver prover;
+    /// Code rooms: the capacity from the host's authenticated Grant for the next Join (0: unknown), and the early
+    /// control cap the current visit took from it.
+    std::uint32_t next_capacity = 0;
+    std::atomic<std::size_t> early_limit{EarlyControlFrames};
     /// Code rooms: the Join fields kept until the room's challenge arrives; answered once per connection.
     IPv4Address pending_fake_ip{};
     bool challenge_answered = false;
@@ -1325,6 +1329,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     room_member_impl->next_hooks = {};
     auto next_prover = std::move(room_member_impl->next_prover);
     room_member_impl->next_prover = nullptr;
+    const auto next_capacity = std::exchange(room_member_impl->next_capacity, 0u);
     auto next_join_gate = std::move(room_member_impl->next_join_gate);
     room_member_impl->next_join_gate = nullptr;
     room_member_impl->join_refusal = -1;
@@ -1468,6 +1473,10 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         const bool code_room = static_cast<bool>(room_member_impl->prover);
         room_member_impl->join_gate = code_room ? std::move(next_join_gate) : nullptr;
         room_member_impl->held_challenge.reset();
+        // The early control cap for this visit (R744), before the loop takes its first frame.
+        room_member_impl->early_limit = EarlyControlFramesFor(code_room ? next_capacity : 0);
+        room_member_impl->early_control.Reset(room_member_impl->early_limit.load());
+        room_member_impl->NoteEarly();
         if (code_room) {
             std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
             room_member_impl->code_visit = hooks.visit;
@@ -1735,6 +1744,7 @@ void RoomMember::Leave() {
     room_member_impl->prover = nullptr;
     room_member_impl->code_room_member = false;
     room_member_impl->next_prover = nullptr;
+    room_member_impl->next_capacity = 0;
     room_member_impl->next_join_gate = nullptr;
     room_member_impl->join_gate = nullptr;
     room_member_impl->held_challenge.reset();
@@ -1776,6 +1786,7 @@ AdoptedSocket RoomMember::DetachSocket() {
     impl.prover = nullptr;
     impl.code_room_member = false;
     impl.next_prover = nullptr;
+    impl.next_capacity = 0;
     impl.next_join_gate = nullptr;
     impl.join_gate = nullptr;
     impl.held_challenge.reset();
@@ -2068,6 +2079,7 @@ RoomMember::ControlCounts RoomMember::CodeRoomControlCounts() const {
     counts.on_control_channel = impl.control_admitted.load() && impl.control_channel_open.load();
     counts.early_held = impl.early_held.load();
     counts.early_held_max = impl.early_held_max.load();
+    counts.early_limit = impl.early_limit.load();
     counts.departures = impl.departures.load();
     counts.departure_votes = impl.departure_votes.load();
     counts.lingering = impl.lingering.load();
@@ -2084,6 +2096,10 @@ void RoomMember::SetRawIntercept(RawIntercept intercept) {
 
 void RoomMember::SetCodeRoomProver(CodeRoomProver prover) {
     room_member_impl->next_prover = std::move(prover);
+}
+
+void RoomMember::SetCodeRoomCapacity(std::uint32_t capacity) {
+    room_member_impl->next_capacity = capacity;
 }
 
 void RoomMember::ClearRawIntercept() {

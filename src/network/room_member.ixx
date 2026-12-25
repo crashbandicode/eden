@@ -164,6 +164,12 @@ public:
      */
     void SetCodeRoomProver(CodeRoomProver prover);
     /**
+     * Code rooms: the room's capacity from the host's authenticated Grant (host included; 0 when unknown). The next
+     * Join holds at most 2 + (capacity - 1) control frames before its Join result (R744; 3/5/9 for 2/4/8 seats).
+     * Applies to the next Join only, like SetCodeRoomProver.
+     */
+    void SetCodeRoomCapacity(std::uint32_t capacity);
+    /**
      * Code rooms: the next Join holds its answer to the room's challenge until ready returns true (asked on the
      * network thread after each frame and on each pass; never blocking). A member returning to a handed-over room
      * first reports itself on the control channel. Applies to the next Join only, like SetCodeRoomProver.
@@ -230,6 +236,7 @@ public:
         bool on_control_channel = false; ///< this member's control goes on channel 1
         std::size_t early_held = 0;     ///< channel-1 control held before the Join result, now
         std::size_t early_held_max = 0; ///< the most ever held at once
+        std::size_t early_limit = 0;    ///< the current visit's cap, from the granted capacity
         u64 departures = 0;      ///< Leaves that carried a departure vote (the front end saw Idle at once)
         u64 departure_votes = 0; ///< of those, votes ENet acknowledged before the disconnect
         bool lingering = false;  ///< a departure vote is being carried now

@@ -56,8 +56,32 @@ TEST_CASE("Code room control channels: verdicts by channel and admission", "[net
     CHECK_FALSE(Network::RelayChannelAllowed(ControlChannel));
     // The cap: 2 + (capacity - 1).
     CHECK(Network::EarlyControlFramesFor(2) == 3);
+    CHECK(Network::EarlyControlFramesFor(4) == 5);
     CHECK(Network::EarlyControlFramesFor(8) == 9);
+    // R744: from the authenticated Grant; unknown or out of range takes the largest room's cap.
+    CHECK(Network::EarlyControlFramesFor(0) == 9);
+    CHECK(Network::EarlyControlFramesFor(9) == 9);
+    CHECK(Network::EarlyControlFramesFor(1) == 2);
     CHECK(Network::CodeRoomChannels == 2);
+}
+
+TEST_CASE("Code room early control: a new visit's cap replaces the last one and frees what was held",
+          "[network][room][p2p]") {
+    EarlyControlQueue queue;
+    for (std::uint8_t i = 0; i < 6; ++i) {
+        REQUIRE(queue.Push(Frame(32, i)) == EarlyControlQueue::Result::Held);
+    }
+    queue.Reset(Network::EarlyControlFramesFor(2));
+    CHECK(queue.Size() == 0);
+    CHECK(queue.Capacity() == 0);
+    CHECK(queue.HighWater() == 0);
+    CHECK(queue.Limit() == 3);
+    for (std::uint8_t i = 0; i < 3; ++i) {
+        REQUIRE(queue.Push(Frame(32, i)) == EarlyControlQueue::Result::Held);
+    }
+    CHECK(queue.Push(Frame(32, 3)) == EarlyControlQueue::Result::Overflow);
+    queue.Reset(Network::EarlyControlFramesFor(8));
+    CHECK(queue.Limit() == 9);
 }
 
 TEST_CASE("Code room early control: a full burst drains in order", "[network][room][p2p]") {

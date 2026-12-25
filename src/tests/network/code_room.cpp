@@ -966,10 +966,11 @@ TEST_CASE("Code room member frees its held early control when its admission fail
 
 TEST_CASE("Code room member caps its early control by the granted capacity (R744: 3/5/9 for 2/4/8 seats)",
           "[network][room][p2p]") {
+    Inbox inbox;
     Fixture f;
     REQUIRE(f.initialised);
     // A stand-in room on two channels that sends `frames` control frames on channel 1 and never a Join result.
-    const auto visit = [&](std::uint32_t capacity, std::uint8_t frames) {
+    const auto visit = [&](std::uint32_t capacity, std::uint8_t frames, bool returning = false) {
         ENetHost* server = nullptr;
         std::uint16_t port = 0;
         for (std::uint16_t candidate = 48170; candidate < 48230 && server == nullptr; candidate += 3) {
@@ -998,11 +999,12 @@ TEST_CASE("Code room member caps its early control by the granted capacity (R744
                 }
             }
         });
-        Inbox inbox;
-        Network::RoomMember member;
+        auto pending = returning ? f.guests[0].PrepareNext(true) : std::make_shared<Network::RoomMember>();
+        REQUIRE(pending != nullptr);
+        auto& member = *pending;
         inbox.Install(member);
         member.SetCodeRoomProver(ProverFor(1));
-        if (capacity != 0) {
+        if (!returning && capacity != 0) {
             member.SetCodeRoomCapacity(capacity);
         }
         member.Join("Holder", Loopback, port, 0, Network::NoPreferredIP, "");
@@ -1021,10 +1023,25 @@ TEST_CASE("Code room member caps its early control by the granted capacity (R744
             CHECK(member.CodeRoomControlCounts().control_gap == 0);
         }
         CHECK(inbox.Frames().empty()); // never handed over without admission
-        member.Leave();
+        if (returning) {
+            f.guests[0].AbortNext();
+            CHECK(Admitted(f.guests[0]));
+        } else {
+            member.Leave();
+        }
         room_thread.request_stop();
         room_thread.join();
     };
+    SECTION("a returning shadow inherits the two-seat grant and rejects the fourth frame") {
+        const auto original = f.Create(2);
+        REQUIRE(original.has_value());
+        f.creator.Join("Eden", Loopback, *original, 0, Network::NoPreferredIP, CreatorPassword);
+        REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+        f.guests[0].SetCodeRoomCapacity(2);
+        f.JoinGuest(0, "Guest", ProverFor(f.gate->Grant(f.GuestPort(0))));
+        REQUIRE(WaitFor([&] { return Admitted(f.guests[0]); }, std::chrono::seconds(5)));
+        visit(2, 4, true);
+    }
     SECTION("two seats hold three and end on the fourth") {
         visit(2, 4);
     }

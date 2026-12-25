@@ -88,6 +88,7 @@ public:
     /// Code rooms: the capacity from the host's authenticated Grant for the next Join (0: unknown), and the early
     /// control cap the current visit took from it.
     std::uint32_t next_capacity = 0;
+    std::uint32_t visit_capacity = 0; ///< Same Grant across coordinator changes, protected by lifecycle.
     std::atomic<std::size_t> early_limit{EarlyControlFrames};
     /// Code rooms: the Join fields kept until the room's challenge arrives; answered once per connection.
     IPv4Address pending_fake_ip{};
@@ -1474,7 +1475,8 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->join_gate = code_room ? std::move(next_join_gate) : nullptr;
         room_member_impl->held_challenge.reset();
         // The early control cap for this visit (R744), before the loop takes its first frame.
-        room_member_impl->early_limit = EarlyControlFramesFor(code_room ? next_capacity : 0);
+        room_member_impl->visit_capacity = code_room ? next_capacity : 0;
+        room_member_impl->early_limit = EarlyControlFramesFor(room_member_impl->visit_capacity);
         room_member_impl->early_control.Reset(room_member_impl->early_limit.load());
         room_member_impl->NoteEarly();
         if (code_room) {
@@ -1745,6 +1747,7 @@ void RoomMember::Leave() {
     room_member_impl->code_room_member = false;
     room_member_impl->next_prover = nullptr;
     room_member_impl->next_capacity = 0;
+    room_member_impl->visit_capacity = 0;
     room_member_impl->next_join_gate = nullptr;
     room_member_impl->join_gate = nullptr;
     room_member_impl->held_challenge.reset();
@@ -1787,6 +1790,7 @@ AdoptedSocket RoomMember::DetachSocket() {
     impl.code_room_member = false;
     impl.next_prover = nullptr;
     impl.next_capacity = 0;
+    impl.visit_capacity = 0;
     impl.next_join_gate = nullptr;
     impl.join_gate = nullptr;
     impl.held_challenge.reset();
@@ -1890,6 +1894,8 @@ std::shared_ptr<RoomMember> RoomMember::PrepareNext(bool share_socket) {
         std::lock_guard hooks(impl.code_room_hooks_mutex);
         impl.code_room_handler.reset();
     }
+    // The successor restores this visit without issuing a new Grant. Keep its original pre-admission bound.
+    n.next_capacity = impl.visit_capacity;
     n.current_game_info = impl.current_game_info;
     // One delivery owner: what the next room sends for the game waits for the commit, in arrival order.
     auto held = std::make_shared<RoomMemberImpl::Held>();
@@ -1975,6 +1981,8 @@ bool RoomMember::CommitNext(const std::function<void()>& rebind) {
     impl.join_deadline = n.join_deadline;
     impl.join_refusal = -1;
     impl.code_room_member = n.code_room_member.load();
+    impl.visit_capacity = n.visit_capacity;
+    impl.early_limit = n.early_limit.load();
     impl.code_visit = n.code_visit.load();
     // The shadow was admitted (its queue drained at its Join result): control stays on channel 1.
     impl.ClearEarly();

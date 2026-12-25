@@ -1267,7 +1267,25 @@ RoomMember::CallbackHandle<T> RoomMember::RoomMemberImpl::Bind(
 // RoomMember
 RoomMember::RoomMember() : room_member_impl{std::make_unique<RoomMemberImpl>()} {}
 
+RoomMember::RoomMember(std::unique_ptr<RoomMemberImpl> adopted) : room_member_impl{std::move(adopted)} {}
+
 RoomMember::~RoomMember() {
+    if (room_member_impl && room_member_impl->loop_thread &&
+        room_member_impl->loop_thread->get_id() == std::this_thread::get_id()) {
+        // The last owner was released on this member's own loop: a callback there (a pair engine's sink, say)
+        // held it while the owner let go. The loop cannot join itself, and it still runs on this state, so the
+        // state goes to a reaper thread that finishes the destruction (the normal Leave, which joins this loop
+        // once it returns). The loop stops at once: destruction allows no departure carrier.
+        room_member_impl->linger_allowed = false;
+        room_member_impl->linger_stop = true;
+        RoomMemberImpl* const state = room_member_impl.release();
+        try {
+            std::thread([state] { RoomMember reaped{std::unique_ptr<RoomMemberImpl>(state)}; }).detach();
+        } catch (const std::system_error&) {
+            // No thread to finish it: the state stays alive for the loop (leaked) rather than freed under it.
+        }
+        return;
+    }
     ASSERT_MSG(!IsConnected(), "RoomMember is being destroyed while connected");
     if (room_member_impl->loop_thread) {
         room_member_impl->linger_allowed = false; // destruction ends any departure carrier at once

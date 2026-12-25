@@ -529,7 +529,7 @@ bool P2PRoomWindow::PrepareMember(const char* action) {
     if (Service::LDN::LanOnlineBypassesRoom(Settings::values.ldn_mitm.GetValue(),
                                             Network::NsoLan::GetAutomaticTransport() != nullptr)) {
         LOG_INFO(Network, "P2P: {} held: LAN Online", action);
-        status->setText(tr("LAN Online is on. Turn it off in Eden's settings and restart the game to use a room code."));
+        status->setText(tr("LAN Online is on. Turn it off in Eden's settings and restart Eden to use a room code."));
         return false;
     }
     if (!Network::GetSelectedNetworkInterface()) {

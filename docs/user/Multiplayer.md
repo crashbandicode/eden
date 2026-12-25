@@ -102,6 +102,15 @@ A room that was handed over keeps the players who return to it and takes no new 
 
 A room can be handed over once: the new host cannot hand it over again. A room in a match is not carried over: the match ends with the old host.
 
+### Room addresses (known limitation)
+
+Each player in a code room gets a room address, which the game uses for its own traffic. Most room traffic is tied to the player itself, but game and local-wireless messages sent to one player are delivered by address only. This matters when a player leaves and their address is given to someone else later.
+
+- **Tied to the player:** the room checks that every game and local-wireless message comes from the address of the connection that sent it. Pair (direct connection) traffic carries the player's member ID and its pair session. Room control messages carry the player's seat and its incarnation. The player list is authenticated and belongs to one room generation.
+- **Address only:** a game or local-wireless message sent to one player is delivered to whoever holds that address when it arrives.
+- **Bound:** a released address is not given out again until the room's address cursor has gone round to it, about 253 further automatic address grants in a typical small room. This is not a time limit or a fixed countdown. Addresses in use are skipped, and requested addresses or a change of host move the cursor. Once an address is reused, a late message for the player who left can reach the new holder.
+- **Why it is accepted:** about 253 grants inside one room is enough for private rooms. Generation-aware addressing is to be reconsidered if Eden adds persistent public matchmaking rooms.
+
 ### Compatibility
 
 Both players need a build with 8-character codes (2026-12-23 or later); builds that used digit codes cannot join these rooms. The Smash Switch Connect (SSC) plugin v0.2.6 uses the same codes, so Eden and SSC players can join each other.

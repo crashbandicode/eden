@@ -82,7 +82,7 @@ On Android:
 | No direct path to the other player | The two networks could not reach each other directly. There is no relay, so this happens, for example, when both sides are behind strict (symmetric) NAT. |
 | Could not reach the DHT | Eden could not reach the public DHT that carries room records. Check the internet connection. |
 | The room expired. | Shown to the host when the room ends without a guest. |
-| LAN Online is on. Turn it off in Eden's settings and restart the game to use a room code. | LAN Online is running in this Eden session, so the game's network traffic does not go through a room. Eden creates and joins no room while it is on. |
+| LAN Online is on. Turn it off in Eden's settings and restart the game to use a room code. | LAN Online routes game datagrams outside the room. The desktop room-code window blocks new Create and Join attempts while this route is active. |
 
 ### Handing the room over
 
@@ -105,11 +105,11 @@ A room can be handed over once: the new host cannot hand it over again. A room i
 
 ### Room addresses (known limitation)
 
-Each player in a code room gets a room address, which the game uses for its own traffic. Most room traffic is tied to the player itself, but game and local-wireless messages sent to one player are delivered by address only. This matters when a player leaves and their address is given to someone else later.
+Each player gets a room address. When the room forwards a game or local-wireless message to one player, it checks the sender and looks up the destination separately.
 
-- **Tied to the player:** the room checks that every game and local-wireless message comes from the address of the connection that sent it. Pair (direct connection) traffic carries the player's member ID and its pair session. Room control messages carry the player's seat and its incarnation. The player list is authenticated and belongs to one room generation.
-- **Address only:** a game or local-wireless message sent to one player is delivered to whoever holds that address when it arrives.
-- **Bound:** a released address is not given out again until the room's address cursor has gone round to it, about 253 further automatic address grants in a typical small room. This is not a time limit or a fixed countdown. Addresses in use are skipped, and requested addresses or a change of host move the cursor. Once an address is reused, a late message for the player who left can reach the new holder.
+- **Sender checks.** The room checks the source address against the sending connection. Pair traffic belongs to a session between two members. Room controls use the authenticated connection for that particular stay in the room. The authenticated player list belongs to one room generation.
+- **Destination checks.** For a message forwarded by room address alone, the room looks up whoever holds that address when it forwards the message. A delayed message can therefore reach a replacement player.
+- **Reuse interval.** The automatic allocator works around the pool in order, skipping occupied and reserved addresses. In a typical small room, about 253 automatic grants separate uses of an address. There is no guaranteed minimum after a player leaves. The cursor may already be close to that address. A requested address can affect which slots the allocator skips, and a new host starts after its own address.
 - **Why it is accepted:** about 253 grants inside one room is enough for private rooms. Generation-aware addressing is to be reconsidered if Eden adds persistent public matchmaking rooms.
 
 ### Compatibility

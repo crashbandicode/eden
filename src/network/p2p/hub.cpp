@@ -1739,6 +1739,7 @@ struct CodeRoomHub::Impl {
         bool reported = false;
     };
     bool restored = false;
+    std::shared_ptr<void> recovery_owner; ///< The predecessor guest's recovery owner for this socket (kept only).
     std::map<std::uint64_t, ReturningMember> returning_members;
     std::set<std::uint64_t> returned; ///< Committed back, its Joined not yet seen.
     std::array<std::uint8_t, 4> creator_address{};
@@ -2395,6 +2396,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
         return nullptr;
     }
     impl->restored = true;
+    impl->recovery_owner = seed.recovery;
     impl->creator_id = seed.self;
     impl->creator_address = seed.self_address;
     impl->followed_digest = seed.request_digest;

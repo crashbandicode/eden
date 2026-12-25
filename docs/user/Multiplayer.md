@@ -82,6 +82,7 @@ On Android:
 | No direct path to the other player | The two networks could not reach each other directly. There is no relay, so this happens, for example, when both sides are behind strict (symmetric) NAT. |
 | Could not reach the DHT | Eden could not reach the public DHT that carries room records. Check the internet connection. |
 | The room expired. | Shown to the host when the room ends without a guest. |
+| LAN Online is on. Turn it off in Eden's settings and restart the game to use a room code. | LAN Online is running in this Eden session, so the game's network traffic does not go through a room. Eden creates and joins no room while it is on. |
 
 ### Handing the room over
 

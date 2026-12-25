@@ -24,7 +24,9 @@
 #include <QtConcurrentRun>
 
 #include "common/logging.h"
+#include "core/hle/service/ldn/ldn_backend.h"
 #include "core/internal_network/network_interface.h"
+#include "core/internal_network/nso_lan.h"
 #include "network/p2p/dht_backend.h"
 #include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"
@@ -37,6 +39,7 @@
 #include "yuzu/util/clickable_label.h"
 
 import common.fs;
+import common.settings;
 import network;
 
 namespace P2P = Network::P2P;
@@ -520,6 +523,13 @@ bool P2PRoomWindow::PrepareMember(const char* action) {
         LOG_INFO(Network, "P2P: {} held: nickname", action);
         status->setText(tr("Enter a nickname (4–20 characters)"));
         nickname->setFocus();
+        return false;
+    }
+    // R761: exact, not inferred from a DHT timeout. Once installed, the automatic transport stays for the session.
+    if (Service::LDN::LanOnlineBypassesRoom(Settings::values.ldn_mitm.GetValue(),
+                                            Network::NsoLan::GetAutomaticTransport() != nullptr)) {
+        LOG_INFO(Network, "P2P: {} held: LAN Online", action);
+        status->setText(tr("LAN Online is on. Turn it off in Eden's settings and restart the game to use a room code."));
         return false;
     }
     if (!Network::GetSelectedNetworkInterface()) {

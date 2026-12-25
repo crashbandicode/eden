@@ -408,6 +408,13 @@ void BackendSelection() {
                 "datagram backend selection");
         Require(SelectSocketBackend(row.mitm, row.automatic, row.room, false) == row.stream,
                 "stream backend selection");
+        // R761: the LAN Online notice is shown exactly when LAN Online, not ldn_mitm, keeps sockets off a room.
+        const bool lan_online_takes_sockets = row.datagram == B::AutomaticLanOnline;
+        Require(Service::LDN::LanOnlineBypassesRoom(row.mitm, row.automatic) == lan_online_takes_sockets,
+                "LAN Online room bypass");
+        if (row.room && lan_online_takes_sockets) {
+            Require(row.datagram != B::Room && row.stream != B::Room, "LAN Online leaves no socket on the room");
+        }
     }
 }
 

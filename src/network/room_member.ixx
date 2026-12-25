@@ -454,10 +454,13 @@ public:
      */
     void Leave();
 
+    /// Lifecycle thread only. Stop even an already idle departure carrier before releasing its socket.
+    void StopAndJoin();
+    /// Network shutdown only, after stopping the global member and before ENet teardown.
+    static void DrainDepartureLoops();
+
 private:
     class RoomMemberImpl;
-    /// Adopts the state of a member released on its own loop thread, so another thread can finish its destruction.
-    explicit RoomMember(std::unique_ptr<RoomMemberImpl> adopted);
     std::unique_ptr<RoomMemberImpl> room_member_impl;
 };
 

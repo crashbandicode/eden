@@ -966,6 +966,8 @@ struct WithholdRoom {
     std::atomic<bool> armed{false};
     std::atomic<bool> lifted{false};
     std::atomic<bool> withholding{false};
+    std::shared_ptr<Network::RoomMember> last_owner;
+    std::atomic<bool> release_on_idle{false};
     std::atomic<std::uint64_t> dropped{0};
 
     static bool OnDatagram(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
@@ -990,6 +992,9 @@ struct WithholdRoom {
     }
     static void OnIdle(void* context) noexcept {
         auto* self = static_cast<WithholdRoom*>(context);
+        if (self->release_on_idle.exchange(false)) {
+            self->last_owner.reset();
+        }
         if (self->inner.on_idle) {
             self->inner.on_idle(self->inner.context.get());
         }
@@ -1125,6 +1130,30 @@ struct CarrierRig {
 };
 
 } // namespace
+
+TEST_CASE("Hub: last owner released by the departure loop frees its intercept before shutdown",
+          "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable()) {
+        SUCCEED("built without the hand-over calls");
+        return;
+    }
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    rig.Visit();
+    (void)rig.LeaveWithheld();
+    REQUIRE(rig.guest->CodeRoomControlCounts().lingering);
+    std::weak_ptr<Network::RoomMember> member = rig.guest;
+    std::weak_ptr<WithholdRoom> hook = rig.fault;
+    rig.fault->last_owner = std::move(rig.guest);
+    rig.fault->release_on_idle = true;
+    rig.fault.reset();
+    Network::RoomMember::DrainDepartureLoops();
+    CHECK(member.expired());
+    CHECK(hook.expired());
+}
 
 TEST_CASE("Hub: a withheld acknowledgement of the departure vote ends at the carrier deadline (R753 carrier)",
           "[network][p2p][hub]") {

@@ -223,7 +223,7 @@ public:
     /// Leaves the uncommitted next room (its connection says goodbye on the shared socket) and frees the shadow.
     void DropShadow() {
         if (shadow) {
-            shadow->Leave();
+            shadow->StopAndJoin();
             shadow.reset();
         }
     }
@@ -294,6 +294,8 @@ public:
     };
     /// Thread that receives and dispatches network packets
     std::optional<std::jthread> loop_thread;
+    bool delete_on_exit = false; // loop only, after the facade lost its last owner in a callback
+    bool counted_departure = false; // set under network_mutex, consumed once at loop exit
     std::mutex send_list_mutex;  ///< Mutex that controls access to the `send_list` variable.
     std::vector<Packet> send_list; ///< A list that stores all packets to send the async
 
@@ -399,8 +401,18 @@ public:
 };
 
 // RoomMemberImpl
+// A carrier can outlive its public owner. Count it before Leave exposes Idle, through final
+// socket and hook destruction on a self-release. No new carriers may start during shutdown.
+static std::atomic<unsigned> departure_loops{0};
+
+void RoomMember::DrainDepartureLoops() {
+    while (const unsigned pending = departure_loops.load()) {
+        departure_loops.wait(pending);
+    }
+}
+
 void RoomMember::RoomMemberImpl::StartLoop() {
-    loop_thread.emplace([&](std::stop_token stoken) {
+    loop_thread.emplace([this](std::stop_token) {
         // Receive packets while the connection is open
         while ((IsConnected() || lingering.load()) && !handing_off.load()) {
             // The loop re-locks at once after each pass and std::mutex is not fair: step aside for callers that
@@ -647,6 +659,19 @@ void RoomMember::RoomMemberImpl::StartLoop() {
         } else {
             Disconnect();
         }
+        const bool counted = std::exchange(counted_departure, false);
+        if (delete_on_exit) {
+            // Last use of this. No callback, lock guard or ENet operation on this state survives
+            // this point. The facade released ownership on this loop, so nobody can be joining it.
+            std::unique_ptr<RoomMemberImpl> owner{this};
+            loop_thread->detach();
+            DropShadow();
+            DestroyClient();
+        }
+        if (counted) {
+            --departure_loops;
+            departure_loops.notify_all();
+        }
     });
 }
 
@@ -718,6 +743,8 @@ bool RoomMember::RoomMemberImpl::StartLinger() {
             send_list.clear(); // nothing the game queued goes out any more
             raw_datagrams.clear();
             send_list.push_back(std::move(notice));
+            ++departure_loops;
+            counted_departure = true;
             lingering = true; // no concurrent game producer may append after this notice
         }
         linger_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(DepartureCarrierMs);
@@ -1267,23 +1294,22 @@ RoomMember::CallbackHandle<T> RoomMember::RoomMemberImpl::Bind(
 // RoomMember
 RoomMember::RoomMember() : room_member_impl{std::make_unique<RoomMemberImpl>()} {}
 
-RoomMember::RoomMember(std::unique_ptr<RoomMemberImpl> adopted) : room_member_impl{std::move(adopted)} {}
+void RoomMember::StopAndJoin() {
+    std::lock_guard lock(room_member_impl->lifecycle);
+    const bool allowed = std::exchange(room_member_impl->linger_allowed, false);
+    Leave();
+    room_member_impl->linger_allowed = allowed;
+}
 
 RoomMember::~RoomMember() {
-    if (room_member_impl && room_member_impl->loop_thread &&
+    if (room_member_impl->loop_thread &&
         room_member_impl->loop_thread->get_id() == std::this_thread::get_id()) {
-        // The last owner was released on this member's own loop: a callback there (a pair engine's sink, say)
-        // held it while the owner let go. The loop cannot join itself, and it still runs on this state, so the
-        // state goes to a reaper thread that finishes the destruction (the normal Leave, which joins this loop
-        // once it returns). The loop stops at once: destruction allows no departure carrier.
-        room_member_impl->linger_allowed = false;
-        room_member_impl->linger_stop = true;
-        RoomMemberImpl* const state = room_member_impl.release();
-        try {
-            std::thread([state] { RoomMember reaped{std::unique_ptr<RoomMemberImpl>(state)}; }).detach();
-        } catch (const std::system_error&) {
-            // No thread to finish it: the state stays alive for the loop (leaked) rather than freed under it.
-        }
+        // The callback must unwind on the live impl. Reclaim it at the end of this very loop,
+        // without allocating a reaper or invoking state callbacks recursively.
+        auto* state = room_member_impl.release();
+        state->delete_on_exit = true;
+        state->linger_stop = true;
+        state->state = State::Idle;
         return;
     }
     ASSERT_MSG(!IsConnected(), "RoomMember is being destroyed while connected");

@@ -953,6 +953,282 @@ TEST_CASE("Hub: a graceful leave carries the departure vote; the front end does 
     room.Destroy();
 }
 
+namespace {
+
+/// Carrier fault injection, in the fixture only: the guest's ENet socket hook with a switch that drops every
+/// datagram from the room before ENet parses it, so the room's acknowledgements (retransmitted ones included) of
+/// the leaver's vote never arrive. Armed by the test before the leave, it starts withholding at the first room
+/// datagram after the guest's pair engine queued its vote, so the proposal itself still gets through.
+struct WithholdRoom {
+    Network::RawIntercept inner;
+    std::shared_ptr<CodeRoomPairs> pairs;
+    Endpoint room;
+    std::atomic<bool> armed{false};
+    std::atomic<bool> lifted{false};
+    std::atomic<bool> withholding{false};
+    std::atomic<std::uint64_t> dropped{0};
+
+    static bool OnDatagram(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                           std::size_t size, const std::uint8_t** reply, std::size_t* reply_size) noexcept {
+        auto* self = static_cast<WithholdRoom*>(context);
+        if (ip == self->room.ip && port == self->room.port && self->armed.load() && !self->lifted.load()) {
+            if (!self->withholding.load() && self->pairs->DepartureVoted()) {
+                self->withholding = true;
+            }
+            if (self->withholding.load()) {
+                self->dropped.fetch_add(1);
+                return true; // consumed: ENet never sees it
+            }
+        }
+        return self->inner.on_datagram(self->inner.context.get(), ip, port, data, size, reply, reply_size);
+    }
+    static void OnSent(void* context, bool ok) noexcept {
+        auto* self = static_cast<WithholdRoom*>(context);
+        if (self->inner.on_sent) {
+            self->inner.on_sent(self->inner.context.get(), ok);
+        }
+    }
+    static void OnIdle(void* context) noexcept {
+        auto* self = static_cast<WithholdRoom*>(context);
+        if (self->inner.on_idle) {
+            self->inner.on_idle(self->inner.context.get());
+        }
+    }
+    static void OnAdmitted(void* context) noexcept {
+        auto* self = static_cast<WithholdRoom*>(context);
+        if (self->inner.on_admitted) {
+            self->inner.on_admitted(self->inner.context.get());
+        }
+    }
+    static Network::RawIntercept Hook(const std::shared_ptr<WithholdRoom>& self) {
+        Network::RawIntercept hook;
+        hook.on_datagram = &OnDatagram;
+        hook.on_sent = &OnSent;
+        hook.on_idle = &OnIdle;
+        hook.on_admitted = &OnAdmitted;
+        hook.context = self;
+        return hook;
+    }
+};
+
+/// A certified room by code with its creator and one guest, as in the carrier case above, with the guest's pair
+/// trace kept and the WithholdRoom switch on the guest's socket.
+struct CarrierRig {
+    NetworkScope network;
+    LocalDht dht;
+    std::shared_ptr<GuestLog> hub_log = std::make_shared<GuestLog>();
+    std::shared_ptr<GuestLog> guest_log = std::make_shared<GuestLog>();
+    std::unique_ptr<Session> host;
+    std::shared_ptr<CodeRoomHub> hub;
+    Network::Room room;
+    Network::RoomMember creator;
+    std::string code;
+    std::unique_ptr<Session> session;
+    std::shared_ptr<Network::RoomMember> guest;
+    std::shared_ptr<WithholdRoom> fault;
+    bool created = false;
+
+    ~CarrierRig() {
+        guest.reset();
+        creator.Leave();
+        if (created) {
+            room.Destroy();
+        }
+    }
+
+    std::size_t Installed() {
+        return hub_log->Count("certification installed");
+    }
+
+    /// False when this build has no certification (then the case is skipped).
+    bool Open() {
+        REQUIRE(network.ok);
+        REQUIRE(!dht.address.empty());
+        auto options = Offline(dht);
+        options.trace = [log = hub_log](const std::string& line) {
+            std::lock_guard lock{log->mutex};
+            log->traces.emplace_back(line, std::chrono::steady_clock::now());
+        };
+        Outcome done;
+        host = Session::Host(options, nullptr, done.Fn());
+        REQUIRE(done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+        auto [opened, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(opened.has_value());
+        hub = opened->hub;
+        REQUIRE(hub != nullptr);
+        REQUIRE(room.SetCodeRoomGate(hub));
+        REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+        room.SetRawIntercept(hub->MakeIntercept());
+        REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                            "Host", {}, {}, std::move(opened->socket)));
+        created = true;
+        creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "",
+                     {}, [h = hub](std::uint16_t port) { return h->BindCreator(port); });
+        REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+        code = hub->Display().code;
+        return hub_log->Count("certification start=genesis enabled=1") != 0;
+    }
+
+    /// One guest visit (on the same RoomMember after the first), certified, with the fault switch installed but off.
+    void Visit() {
+        const auto before = Installed();
+        auto options = Offline(dht);
+        options.trace = [log = guest_log](const std::string& line) {
+            std::lock_guard lock{log->mutex};
+            log->traces.emplace_back(line, std::chrono::steady_clock::now());
+        };
+        Outcome done;
+        session = Session::Join(code, options, nullptr, done.Fn());
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        if (!guest) {
+            guest = std::make_shared<Network::RoomMember>();
+        }
+        guest->SetCodeRoomProver(joined->prover);
+        AttachCodeRoomPairs(guest, joined->pairs, joined->peer);
+        fault = std::make_shared<WithholdRoom>();
+        fault->inner = joined->pairs->MakeIntercept(joined->peer);
+        fault->pairs = joined->pairs;
+        fault->room = joined->peer;
+        guest->SetRawIntercept(WithholdRoom::Hook(fault));
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        REQUIRE(WaitFor([&] { return hub->VoterKeys() == 1; }, std::chrono::seconds(5)));
+        if (!WaitFor([&] { return Installed() > before; }, std::chrono::seconds(5))) {
+            FAIL("join not certified\n" << hub_log->Dump());
+        }
+    }
+
+    /// Leaves with the switch armed; returns when the vote was heard and the room's answers are being withheld.
+    std::chrono::steady_clock::time_point LeaveWithheld() {
+        const auto before = Installed();
+        fault->armed = true;
+        const auto left = std::chrono::steady_clock::now();
+        guest->Leave();
+        CHECK(guest->CodeRoomControlCounts().departures >= 1);
+        REQUIRE(WaitFor([&] { return room.GetRoomMemberList().size() == 1; }, std::chrono::seconds(2)));
+        if (!WaitFor([&] { return Installed() > before; }, std::chrono::seconds(4))) {
+            FAIL("departure not certified\n" << hub_log->Dump());
+        }
+        REQUIRE(WaitFor([&] { return fault->withholding.load() && fault->dropped.load() > 0; },
+                        std::chrono::seconds(2)));
+        return left;
+    }
+};
+
+} // namespace
+
+TEST_CASE("Hub: a withheld acknowledgement of the departure vote ends at the carrier deadline (R753 carrier)",
+          "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable()) {
+        SUCCEED("built without the hand-over calls");
+        return;
+    }
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    rig.Visit();
+    const auto left = rig.LeaveWithheld();
+
+    // The vote reached the hub once at application level; the leaver never saw its delivery acknowledged.
+    CHECK(rig.hub_log->Count("departure carrier open") == 1);
+    CHECK(rig.guest_log->Count("departure: vote queued") == 1);
+    std::this_thread::sleep_until(left + std::chrono::milliseconds(3500));
+    CHECK(rig.guest->CodeRoomControlCounts().lingering);
+    CHECK(rig.guest->CodeRoomControlCounts().departure_votes == 0);
+
+    // The original five-second deadline forces cleanup on both sides: one close, no reconnect.
+    REQUIRE(WaitFor([&] { return !rig.guest->CodeRoomControlCounts().lingering; }, std::chrono::seconds(4)));
+    CHECK(std::chrono::steady_clock::now() - left >= std::chrono::milliseconds(4500));
+    REQUIRE(WaitFor([&] { return rig.hub_log->Count("departure carrier closed") == 1; }, std::chrono::seconds(4)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    CHECK(rig.hub_log->Count("departure vote heard") == 1);
+    CHECK(rig.hub_log->Count("departure carrier closed") == 1);
+    CHECK(rig.hub_log->Count("departure carrier open") == 1);
+    CHECK(rig.guest->CodeRoomControlCounts().departure_votes == 0);
+    CHECK_FALSE(rig.guest->IsConnected());
+    CHECK(rig.guest->GetState() == Network::RoomMember::State::Idle);
+    CHECK(rig.room.GetRoomMemberList().size() == 1);
+    CHECK(rig.hub->VoterKeys() == 0);
+}
+
+TEST_CASE("Hub: a departure vote acknowledged after a lifted block counts once and disconnects in order "
+          "(R753 carrier)",
+          "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable()) {
+        SUCCEED("built without the hand-over calls");
+        return;
+    }
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    rig.Visit();
+    const auto left = rig.LeaveWithheld();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    CHECK(rig.guest->CodeRoomControlCounts().departure_votes == 0);
+    CHECK(rig.guest->CodeRoomControlCounts().lingering);
+
+    // Lift the block before the deadline: ENet's retransmission is acknowledged and the carrier closes in order.
+    rig.fault->lifted = true;
+    REQUIRE(WaitFor([&] { return !rig.guest->CodeRoomControlCounts().lingering; }, std::chrono::seconds(4)));
+    CHECK(std::chrono::steady_clock::now() - left < std::chrono::milliseconds(4500));
+    CHECK(rig.guest->CodeRoomControlCounts().departure_votes == 1);
+    REQUIRE(WaitFor([&] { return rig.hub_log->Count("departure carrier closed") == 1; }, std::chrono::seconds(4)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    CHECK(rig.hub_log->Count("departure vote heard") == 1);
+    CHECK(rig.hub_log->Count("departure carrier closed") == 1);
+    CHECK(rig.guest_log->Count("departure: vote queued") == 1);
+    CHECK(rig.room.GetRoomMemberList().size() == 1);
+}
+
+TEST_CASE("Hub: leaving again while the vote's acknowledgement is withheld ends the carrier at once; the next "
+          "visit gets no stale vote (R753 carrier)",
+          "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable()) {
+        SUCCEED("built without the hand-over calls");
+        return;
+    }
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    rig.Visit();
+    (void)rig.LeaveWithheld();
+    CHECK(rig.guest->CodeRoomControlCounts().lingering);
+
+    // The second lifecycle call stops the carrier promptly, with the acknowledgement still withheld.
+    const auto stop = std::chrono::steady_clock::now();
+    rig.guest->Leave();
+    CHECK(std::chrono::steady_clock::now() - stop < std::chrono::milliseconds(500));
+    CHECK_FALSE(rig.guest->CodeRoomControlCounts().lingering);
+    CHECK(rig.guest->CodeRoomControlCounts().departure_votes == 0);
+    REQUIRE(WaitFor([&] { return rig.hub_log->Count("departure carrier closed") == 1; }, std::chrono::seconds(4)));
+
+    // A new visit on the same member: admitted and certified with no vote, carrier or stale frame from the old one.
+    const auto queued_before = rig.guest_log->Count("departure: vote queued");
+    rig.Visit();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    CHECK(rig.hub_log->Count("departure vote heard") == 1);
+    CHECK(rig.hub_log->Count("departure carrier open") == 1);
+    CHECK(rig.hub_log->Count("departure carrier closed") == 1);
+    CHECK(rig.guest_log->Count("departure: vote queued") == queued_before);
+    CHECK_FALSE(rig.guest->CodeRoomControlCounts().lingering);
+    CHECK(rig.guest->CodeRoomControlCounts().control_gap == 0);
+    CHECK(rig.room.GetRoomMemberList().size() == 2);
+    CHECK(rig.hub->VoterKeys() == 1);
+    CHECK(rig.room.ControlWrongChannel() == 0);
+}
+
 TEST_CASE("Hub: a guest's failed succession names SSC's reason", "[network][p2p][hub]") {
     CodeRoomPairs::HandOverView view;
     CHECK(std::string{SuccessionFailureReason(view)} == "state");

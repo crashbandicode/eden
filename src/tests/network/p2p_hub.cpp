@@ -27,7 +27,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <enet/enet.h>
+
 #include "network/code_room_gate.h"
+#include "network/standby_leg_enet.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"
@@ -2177,5 +2180,426 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     creator.Leave();
     next_room.Destroy();
     other_room.Destroy();
+    room.Destroy();
+}
+
+namespace {
+
+/// The guests' standby legs (part 3b) on real UDP sockets on 127.0.0.1, one per wire end, since the wire's test
+/// endpoints are not sockets. A leg made for end i runs on end i's socket, with each peer's test endpoint mapped to
+/// that peer's loopback socket; the rig's own thread is each socket's one reader and offers every datagram to the
+/// leg there (as a member's raw intercept does), through a per-datagram policy: how many copies (0 drops it).
+class StandbyRig {
+public:
+    using Policy = std::function<int(std::size_t from, std::size_t to)>;
+
+    explicit StandbyRig(std::vector<Endpoint> fakes_) : fakes{std::move(fakes_)}, ends(fakes.size()) {
+        for (auto& end : ends) {
+            end.socket = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
+            REQUIRE(end.socket != ENET_SOCKET_NULL);
+            ENetAddress any{};
+            enet_address_set_host_ip(&any, "127.0.0.1");
+            REQUIRE(enet_socket_bind(end.socket, &any) == 0);
+            REQUIRE(enet_socket_set_option(end.socket, ENET_SOCKOPT_NONBLOCK, 1) == 0);
+            ENetAddress bound{};
+            REQUIRE(enet_socket_get_address(end.socket, &bound) == 0);
+            end.real = {0x7F000001u, bound.port};
+        }
+        reader = std::thread([this] { Run(); });
+    }
+    ~StandbyRig() {
+        stop = true;
+        reader.join();
+        for (auto& end : ends) {
+            enet_socket_destroy(end.socket);
+        }
+    }
+    StandbyRig(const StandbyRig&) = delete;
+    StandbyRig& operator=(const StandbyRig&) = delete;
+
+    void SetPolicy(Policy next) {
+        std::lock_guard lock{mutex};
+        policy = std::move(next);
+    }
+
+    /// The sink's standby factory for end i.
+    std::function<std::unique_ptr<Network::StandbyLeg>(bool, std::vector<Network::StandbyPeer>)> Factory(
+        std::size_t i) {
+        return [this, i](bool candidate,
+                         std::vector<Network::StandbyPeer> peers) -> std::unique_ptr<Network::StandbyLeg> {
+            for (auto& peer : peers) {
+                const Endpoint fake{peer.route.ip, peer.route.port};
+                const auto it = std::find(fakes.begin(), fakes.end(), fake);
+                if (it == fakes.end()) {
+                    return nullptr;
+                }
+                const auto& real = ends[static_cast<std::size_t>(it - fakes.begin())].real;
+                peer.route = {real.ip, real.port};
+            }
+            std::shared_ptr<Network::StandbyLeg> inner = Network::MakeEnetStandbyLeg(
+                static_cast<Network::AdoptedSocket::Native>(ends[i].socket), candidate, std::move(peers));
+            if (!inner) {
+                return nullptr;
+            }
+            {
+                std::lock_guard lock{mutex};
+                ends[i].leg = inner;
+                ends[i].made.push_back(inner);
+            }
+            return std::make_unique<Proxy>(this, i, inner);
+        };
+    }
+
+    /// Every leg made for end i, oldest first (kept for their counts).
+    std::vector<std::shared_ptr<Network::StandbyLeg>> Made(std::size_t i) {
+        std::lock_guard lock{mutex};
+        return ends[i].made;
+    }
+    std::uint64_t Dropped() const {
+        return dropped.load();
+    }
+    std::uint64_t Duplicated() const {
+        return duplicated.load();
+    }
+
+private:
+    struct End {
+        ENetSocket socket = ENET_SOCKET_NULL;
+        Network::StandbyEndpoint real{};
+        std::shared_ptr<Network::StandbyLeg> leg; ///< The live leg (reader offers to it).
+        std::vector<std::shared_ptr<Network::StandbyLeg>> made;
+    };
+
+    /// What the engine owns: the leg, and on its end the reader stops offering to it.
+    class Proxy final : public Network::StandbyLeg {
+    public:
+        Proxy(StandbyRig* rig_, std::size_t i_, std::shared_ptr<Network::StandbyLeg> inner_)
+            : rig{rig_}, i{i_}, inner{std::move(inner_)} {}
+        ~Proxy() override {
+            std::lock_guard lock{rig->mutex};
+            if (rig->ends[i].leg == inner) {
+                rig->ends[i].leg.reset();
+            }
+        }
+        bool Candidate() const override {
+            return inner->Candidate();
+        }
+        bool Offer(const Network::StandbyEndpoint& from, const std::uint8_t* data,
+                   std::size_t size) noexcept override {
+            (void)from; // the engine sees the test endpoints only; the rig offers from the loopback sockets
+            (void)data;
+            (void)size;
+            return false;
+        }
+        void Service(const std::function<void(const Network::StandbyMember&, std::span<const std::uint8_t>)>&
+                         heard) override {
+            inner->Service(heard);
+        }
+        bool SendLeg(const Network::StandbyMember& to, std::span<const std::uint8_t> frame) override {
+            return inner->SendLeg(to, frame);
+        }
+        bool SendRelay(const Network::StandbyMember& to, std::span<const std::uint8_t> drain) override {
+            return inner->SendRelay(to, drain);
+        }
+        LegState State(const Network::StandbyMember& peer) const override {
+            return inner->State(peer);
+        }
+        bool AllConnected() const override {
+            return inner->AllConnected();
+        }
+        Counts Count() const override {
+            return inner->Count();
+        }
+        void Close() noexcept override {
+            inner->Close();
+        }
+
+    private:
+        StandbyRig* rig;
+        std::size_t i;
+        std::shared_ptr<Network::StandbyLeg> inner;
+    };
+
+    void Run() {
+        std::array<std::uint8_t, ENET_PROTOCOL_MAXIMUM_MTU> data{};
+        while (!stop) {
+            bool any = false;
+            for (std::size_t to = 0; to < ends.size(); ++to) {
+                for (;;) {
+                    ENetAddress from{};
+                    ENetBuffer buffer{};
+                    buffer.data = data.data();
+                    buffer.dataLength = data.size();
+                    const int length = enet_socket_receive(ends[to].socket, &from, &buffer, 1);
+                    if (length <= 0) {
+                        break;
+                    }
+                    any = true;
+                    const Network::StandbyEndpoint sender{ENET_NET_TO_HOST_32(from.host), from.port};
+                    std::size_t from_end = ends.size();
+                    for (std::size_t j = 0; j < ends.size(); ++j) {
+                        if (ends[j].real == sender) {
+                            from_end = j;
+                        }
+                    }
+                    std::shared_ptr<Network::StandbyLeg> leg;
+                    int copies = 1;
+                    {
+                        std::lock_guard lock{mutex};
+                        leg = ends[to].leg;
+                        if (policy && from_end < ends.size()) {
+                            copies = policy(from_end, to);
+                        }
+                    }
+                    if (copies == 0) {
+                        ++dropped;
+                    } else if (copies > 1) {
+                        ++duplicated;
+                    }
+                    for (int c = 0; leg && c < copies; ++c) {
+                        (void)leg->Offer(sender, data.data(), static_cast<std::size_t>(length));
+                    }
+                }
+            }
+            if (!any) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+
+    const std::vector<Endpoint> fakes;
+    std::vector<End> ends;
+    std::mutex mutex;
+    Policy policy;
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> dropped{0};
+    std::atomic<std::uint64_t> duplicated{0};
+    std::thread reader;
+};
+
+} // namespace
+
+TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, reports and retires (R787 part 3b)",
+          "[network][p2p][hub][m3b3b]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable() || !PlannedAvailable() ||
+        !PlannedVerifyAvailable()) {
+        SUCCEED("built without the planned verify calls");
+        return;
+    }
+    // Three: a 3-member room (two guests survive). Four: three guests, a follower-to-follower drain through the
+    // candidate, with standby datagrams lost and duplicated. Blocked: a 3-member room whose one standby leg never
+    // connects: the attempt cancels with the room kept.
+    enum class Case { Three, FourLossy, Blocked };
+    const Case which = GENERATE(Case::Three, Case::FourLossy, Case::Blocked);
+    INFO("case " << static_cast<int>(which));
+    const std::size_t n = which == Case::FourLossy ? 3 : 2;
+
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+    std::vector<Endpoint> ends;
+    for (std::size_t i = 0; i < n; ++i) {
+        ends.push_back({0x0A4D0001u + static_cast<std::uint32_t>(i), static_cast<std::uint16_t>(41001 + i)});
+    }
+    PairWire wire{ends};
+    StandbyRig standby{ends};
+    if (which == Case::FourLossy) {
+        // Every fifth standby datagram is lost and every seventh arrives twice, in both directions on every leg.
+        auto count = std::make_shared<std::uint64_t>(0);
+        standby.SetPolicy([count](std::size_t, std::size_t) {
+            const auto k = ++*count;
+            return k % 5 == 0 ? 0 : (k % 7 == 0 ? 2 : 1);
+        });
+    } else if (which == Case::Blocked) {
+        // Nothing reaches guest 1's standby leg, and nothing from it arrives.
+        standby.SetPolicy([](std::size_t from, std::size_t to) { return from == 1 || to == 1 ? 0 : 1; });
+    }
+
+    auto by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    auto by_port_mutex = std::make_shared<std::mutex>();
+    auto hub_log = std::make_shared<GuestLog>();
+    auto host_options = Offline(dht);
+    host_options.trace = [hub_log](const std::string& line) {
+        std::lock_guard lock{hub_log->mutex};
+        hub_log->traces.emplace_back(line, std::chrono::steady_clock::now());
+    };
+    host_options.test_pair_candidate = [by_port, by_port_mutex](const Endpoint& seen) {
+        std::lock_guard lock{*by_port_mutex};
+        const auto it = by_port->find(seen.port);
+        return it == by_port->end() ? Endpoint{} : it->second;
+    };
+    Outcome host_done;
+    auto host = Session::Host(host_options, nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity, "Host",
+                        {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "", {},
+                 [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    if (hub_log->Count("certification start=genesis enabled=1") == 0) {
+        creator.Leave();
+        room.Destroy();
+        SUCCEED("built without the certification calls");
+        return;
+    }
+
+    std::vector<GuestLog> logs(n);
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<decltype(creator.BindOnProxyPacketReceived({}))> handles;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto installed = hub_log->Count("certification installed");
+        auto options = Offline(dht);
+        options.trace = [&log = logs[i]](const std::string& line) {
+            std::lock_guard lock{log.mutex};
+            log.traces.emplace_back(line, std::chrono::steady_clock::now());
+        };
+        Outcome done;
+        sessions.push_back(Session::Join(hub->Display().code, options, nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        {
+            std::lock_guard lock{*by_port_mutex};
+            (*by_port)[joined->local_port] = ends[i];
+        }
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, i);
+        // AttachOverWire's sink has no standby factory: bind again with this end's rig leg added.
+        {
+            std::weak_ptr<Network::RoomMember> weak = guest;
+            CodeRoomPairs::Sink sink;
+            sink.relay = [weak](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
+                auto m = weak.lock();
+                return m && m->SendCodeRoomRelay(id, frame);
+            };
+            sink.datagram = [&wire, i](const Endpoint& to, std::vector<std::uint8_t> bytes,
+                                       std::function<void()> failed) {
+                wire.Send(i, to, std::move(bytes), std::move(failed));
+            };
+            sink.deliver = [weak](std::span<const std::uint8_t> message) {
+                auto m = weak.lock();
+                return m && m->DeliverCodeRoomMessage(message);
+            };
+            sink.control = [weak](std::span<const std::uint8_t> frame) {
+                auto m = weak.lock();
+                return m && m->SendCodeRoomControl(frame);
+            };
+            sink.standby = standby.Factory(i);
+            joined->pairs->Bind(std::move(sink));
+        }
+        handles.push_back(guest->BindOnProxyPacketReceived([&log = logs[i]](const Network::ProxyPacket& packet) {
+            std::lock_guard lock{log.mutex};
+            log.payloads.push_back(packet.data);
+        }));
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        engines.push_back(joined->pairs);
+        guests.push_back(std::move(guest));
+        REQUIRE(WaitFor([&] { return hub->VoterKeys() == i + 1; }, std::chrono::seconds(5)));
+        if (!WaitFor([&] { return hub_log->Count("certification installed") > installed; }, std::chrono::seconds(5))) {
+            FAIL("join not certified\n" << hub_log->Dump());
+        }
+    }
+    // Every pair proved its direct route (a leg needs it).
+    REQUIRE(WaitFor(
+        [&] {
+            return std::all_of(engines.begin(), engines.end(),
+                               [&](const auto& e) { return e->Count().proved == n - 1; });
+        },
+        std::chrono::seconds(10)));
+
+    const auto count_all = [&](const std::string& part) {
+        std::size_t total = 0;
+        for (auto& log : logs) {
+            total += log.Count(part);
+        }
+        return total;
+    };
+    const auto dump = [&] {
+        std::string all = hub_log->Dump();
+        for (std::size_t i = 0; i < n; ++i) {
+            all += "--- guest " + std::to_string(i) + "\n" + logs[i].Dump();
+        }
+        return all;
+    };
+
+    REQUIRE(hub->BeginHandOver(true));
+    if (which == Case::Blocked) {
+        // The blocked leg fails at its connect deadline; its ends cancel their stage before any Installed, so the
+        // incumbent's window ends the attempt with the room kept.
+        if (!WaitFor([&] { return hub->HandOver() == HubHandOver::Cancelled; }, std::chrono::seconds(30))) {
+            FAIL("planned stage " << static_cast<int>(hub->HandOver()) << "\n" << dump());
+        }
+        CHECK(count_all("stage built") == n);
+        CHECK(count_all("stage cancelled standby leg failed") == n);
+        CHECK(hub_log->Count("planned retire sent") == 0);
+        CHECK(count_all("retire verified") == 0);
+        CHECK(hub->VoterKeys() == n);
+        CHECK(hub->CanHandOver());
+    } else {
+        if (!WaitFor([&] { return hub->HandOver() == HubHandOver::PlannedRetired; }, std::chrono::seconds(20))) {
+            FAIL("planned stage " << static_cast<int>(hub->HandOver()) << "\n" << dump());
+        }
+        const std::string all = std::to_string(n);
+        CHECK(hub_log->Count("planned prepare sent survivors=" + all) == 1);
+        CHECK(count_all("stage built role=candidate") == 1);
+        CHECK(count_all("stage built role=follower") == n - 1);
+        CHECK(count_all("installed report queued pairs=") == n);
+        CHECK(hub_log->Count("installed report accepted count=" + all) == 1);
+        CHECK(hub_log->Count("planned retire sent survivors=" + all + "/" + all) == 1);
+        if (!WaitFor([&] { return count_all("retire verified") == n; }, std::chrono::seconds(3))) {
+            FAIL(dump());
+        }
+        // Bilateral Installed on every leg, then each survivor's drained pairs move into the next term.
+        if (!WaitFor([&] { return count_all("stage committed confirmed=1 room_route=0") == n; },
+                     std::chrono::seconds(5))) {
+            FAIL(dump());
+        }
+        CHECK(count_all("stage cancelled") == 0);
+        CHECK(count_all("stage declined") == 0);
+        CHECK(count_all("stage refused") == 0);
+        CHECK(count_all("retire refused") == 0);
+        if (which == Case::FourLossy) {
+            CHECK(standby.Dropped() > 0);
+            CHECK(standby.Duplicated() > 0);
+            // The two followers' pair drained through the candidate: an offer and an acknowledgement each way.
+            std::uint64_t forwarded = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                for (const auto& leg : standby.Made(i)) {
+                    if (leg->Candidate()) {
+                        forwarded += leg->Count().forwarded;
+                        CHECK(leg->Count().forward_capped == 0);
+                    }
+                }
+            }
+            CHECK(forwarded == 4);
+        }
+    }
+
+    for (std::size_t i = 0; i < guests.size(); ++i) {
+        guests[i]->Unbind(handles[i]);
+    }
+    for (auto& guest : guests) {
+        guest->Leave();
+    }
+    creator.Leave();
     room.Destroy();
 }

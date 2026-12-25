@@ -15,6 +15,9 @@ bool HandOverAvailable() {
 bool PlannedAvailable() {
     return false;
 }
+bool PlannedAbortAvailable() {
+    return false;
+}
 } // namespace Network::P2P
 
 #else
@@ -49,6 +52,14 @@ bool HandOverAvailable() {
 
 bool PlannedAvailable() {
 #ifdef EDEN_P2P_ROOM_PLANNED
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool PlannedAbortAvailable() {
+#if defined(EDEN_P2P_ROOM_PLANNED) && defined(EDEN_ROOM_M3B_PLANNED_ABORT)
     return true;
 #else
     return false;
@@ -720,6 +731,27 @@ private:
         std::copy(body.begin(), body.end(), prepare_message->begin());
         Trace("prepare received");
     }
+
+#ifdef EDEN_ROOM_M3B_PLANNED_ABORT
+    /// The incumbent's authenticated rollback (EDAE 18). The adapter opened it only from the coordinator, once, and
+    /// a collection nonce only when it is this control's current freeze anchor; applying it is ours, and only to the
+    /// current attempt before a verified Retire (none is accepted before part 3). A manifest digest names a verified
+    /// plan; with none held yet (manifest_open is not wired) it matches nothing and the attempt stays as it is, to
+    /// its local expiry. Rollback drops everything this attempt holds: snapshot, report, Prepare, cohort.
+    void OnAbort(std::span<const std::uint8_t> body) {
+        if (!PlannedCurrent(SteadyMs())) {
+            Trace("abort ignored: no attempt");
+            return;
+        }
+        const bool by_nonce = body.size() == 17 && body[0] == 0;
+        if (!by_nonce) {
+            Trace("abort ignored: not this attempt");
+            return;
+        }
+        ClearPlanned();
+        Trace("planned attempt aborted");
+    }
+#endif
 #endif
 
     void OnAuthority(std::span<const std::uint8_t> frame) {
@@ -750,6 +782,11 @@ private:
         case EDEN_ROOM_M3B_PLANNED_PREPARE:
             OnPrepare(body);
             break;
+#ifdef EDEN_ROOM_M3B_PLANNED_ABORT
+        case EDEN_ROOM_M3B_PLANNED_ABORT:
+            OnAbort(body);
+            break;
+#endif
 #endif
         default:
             Trace("authority message ignored kind=" + std::to_string(kind));

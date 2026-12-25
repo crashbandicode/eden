@@ -143,6 +143,8 @@ inline std::function<bool()> ReturnGate(const std::shared_ptr<CodeRoomPairs>& pa
 bool HandOverAvailable();
 /// True when this build links the M3b planned-flow calls (freeze collection, manifest, Prepare; R760 b).
 bool PlannedAvailable();
+/// True when the planned flow also has the authenticated rollback (EDAE 18 Abort; adapter pin 0a13041d2 or later).
+bool PlannedAbortAvailable();
 
 /// The engine's outputs through `member` (held weakly). A hand-over's commit points the engine at the bound member
 /// with this (RoomMember::CommitNext), after the shadow joined with AttachCodeRoomPairs.

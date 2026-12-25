@@ -1026,6 +1026,8 @@ struct CarrierRig {
     std::unique_ptr<Session> session;
     std::shared_ptr<Network::RoomMember> guest;
     std::shared_ptr<WithholdRoom> fault;
+    /// The planned flow's test_hold_collection: while set, an attempt stays collecting.
+    std::shared_ptr<std::atomic<bool>> hold_collection = std::make_shared<std::atomic<bool>>(false);
     bool created = false;
 
     ~CarrierRig() {
@@ -1049,6 +1051,7 @@ struct CarrierRig {
             std::lock_guard lock{log->mutex};
             log->traces.emplace_back(line, std::chrono::steady_clock::now());
         };
+        options.test_hold_collection = [hold = hold_collection] { return hold->load(); };
         Outcome done;
         host = Session::Host(options, nullptr, done.Fn());
         REQUIRE(done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
@@ -1330,6 +1333,20 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
         CHECK(rig.hub_log->Count("cancelled by the host") == 1);
         CHECK(rig.hub_log->Count("planned cancel adapter=1 waiting=1") == 1);
     }
+    const auto ignored = [&] {
+        return rig.guest_log->Count("abort ignored: not this attempt") +
+               rig.guest_log->Count("abort ignored: no attempt");
+    };
+    if (PlannedAbortAvailable()) {
+        // After the manifest is sealed the Abort names its digest. No survivor holds a verified plan yet, so the
+        // digest matches nothing it holds (as a stale one would not): every held attempt stays as it was.
+        CHECK(rig.hub_log->Count("planned abort sent tag=1 controls=2/2") == 1);
+        REQUIRE(WaitFor([&] { return ignored() == 2; }, std::chrono::seconds(2)));
+        if (!by_window) {
+            CHECK(rig.guest_log->Count("abort ignored: not this attempt") == 2);
+        }
+        CHECK(rig.guest_log->Count("planned attempt aborted") == 0);
+    }
     // The room is kept: both guests stay, the electorate is certified again, and a new player is admitted.
     CHECK(rig.hub->VoterKeys() == 2);
     CHECK(rig.hub->CanHandOver());
@@ -1347,6 +1364,30 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
         rig.hub->CancelHandOver();
         REQUIRE(WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Cancelled; },
                         std::chrono::seconds(2)));
+    }
+    if (PlannedAbortAvailable()) {
+        // Before the manifest is sealed the Abort names the collection nonce (the adapter matches it to each
+        // control's current freeze anchor): every survivor drops the attempt at once, with no local expiry.
+        const auto accepted = rig.hub_log->Count("reachability report accepted count=2");
+        rig.hold_collection->store(true);
+        REQUIRE(rig.hub->BeginHandOver(true));
+        if (!WaitFor([&] { return rig.hub_log->Count("reachability report accepted count=2") > accepted; },
+                     std::chrono::seconds(8))) {
+            FAIL("planned stage " << static_cast<int>(rig.hub->HandOver()) << "\n" << rig.hub_log->Dump());
+        }
+        CHECK(rig.hub->HandOver() == HubHandOver::Collecting);
+        rig.hub->CancelHandOver();
+        REQUIRE(WaitFor([&] { return rig.hub->HandOver() == HubHandOver::Cancelled; }, std::chrono::seconds(2)));
+        rig.hold_collection->store(false);
+        CHECK(rig.hub_log->Count("planned abort sent tag=0 controls=2/2") == 1);
+        if (!WaitFor([&] { return rig.guest_log->Count("planned attempt aborted") == 2; },
+                     std::chrono::seconds(2))) {
+            FAIL(rig.guest_log->Dump());
+        }
+        CHECK(rig.guest_log->Count("authority frame refused") == 0);
+        for (const auto& engine : planned_guests) {
+            CHECK_FALSE(engine->HandOver().snapshot);
+        }
     }
     join(3);
     CHECK(rig.hub->HandOver() == HubHandOver::Cancelled);

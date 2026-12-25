@@ -88,6 +88,10 @@ struct SessionOptions {
     /// pair route proved between two test endpoints names the member's room socket on loopback: where a follower
     /// returns, and the tuple a successor's restored seat expects. Empty: the proved tuple as it is.
     std::function<Endpoint(const Endpoint& proved)> test_room_tuple;
+    /// Tests only (M3b planned flow): while it returns true, the creator's attempt stays collecting after every
+    /// report has arrived, so a fixture can end it before the manifest is sealed (an Abort by the collection
+    /// nonce). The collection deadline still applies. Empty: the manifest is sealed once every report is in.
+    std::function<bool()> test_hold_collection;
 
     /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
     /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.

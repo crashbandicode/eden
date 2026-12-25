@@ -832,8 +832,44 @@ struct CodeRoomHub::Impl {
         planned = Planned{};
     }
 
-    /// Before Retire: cancel the adapter attempt, lift the freeze, restore the waiting permit; the room is kept.
+#ifdef EDEN_ROOM_M3B_PLANNED_ABORT
+    /// The authenticated rollback (EDAE 18) on every survivor's old control, best effort (a lost one ends by the
+    /// survivor's local expiry): the collection nonce before the manifest is sealed, its digest afterwards. Only
+    /// for a frozen attempt, which is the only kind anything was sent for, and never after Retire.
+    void SendPlannedAbort() {
+        const auto& p = planned;
+        if (!p.frozen) {
+            return;
+        }
+        std::array<std::uint8_t, 1 + EDEN_ROOM_M3B_MANIFEST_BYTES> body{};
+        std::size_t size = 0;
+        if (p.sealed) {
+            body[0] = 1;
+            std::copy(std::begin(p.plan.manifest), std::end(p.plan.manifest), body.begin() + 1);
+            size = 1 + EDEN_ROOM_M3B_MANIFEST_BYTES;
+        } else {
+            body[0] = 0;
+            std::copy(p.nonce.begin(), p.nonce.end(), body.begin() + 1);
+            size = 1 + p.nonce.size();
+        }
+        std::size_t sent = 0;
+        for (auto& [seat, member] : controls) {
+            if (SendAuthority(seat, member.control, EDEN_ROOM_M3B_PLANNED_ABORT, {body.data(), size})) {
+                ++sent;
+            }
+        }
+        crypto_wipe(body.data(), body.size());
+        Trace(std::string{"planned abort sent tag="} + (p.sealed ? "1" : "0") + " controls=" + std::to_string(sent) +
+              "/" + std::to_string(controls.size()));
+    }
+#endif
+
+    /// Before Retire: tell every survivor (EDAE 18), cancel the adapter attempt, lift the freeze, restore the
+    /// waiting permit; the room is kept.
     void CancelPlanned(CodeRoomHub& hub, std::uint64_t now, const char* why) {
+#ifdef EDEN_ROOM_M3B_PLANNED_ABORT
+        SendPlannedAbort();
+#endif
         bool cancelled = true;
         if (planned.frozen) {
             cancelled = (planned.sealed ? eden_room_m3b_cancel(handle, planned.plan.manifest)
@@ -945,7 +981,8 @@ struct CodeRoomHub::Impl {
             CancelPlanned(hub, now, "collection expired");
             return;
         }
-        if (p.reported.size() != controls.size()) {
+        if (p.reported.size() != controls.size() ||
+            (options.test_hold_collection && options.test_hold_collection())) {
             return;
         }
         // Every guest of the frozen roster may be the candidate; the adapter picks by corroborated routes.
@@ -1220,6 +1257,9 @@ struct CodeRoomHub::Impl {
             eden_room_m3_control_seal(control, message, length, frame, &sealed) == EDEN_DHT_OK &&
 #ifdef EDEN_P2P_ROOM_PLANNED
             (kind == EDEN_ROOM_M3B_REACHABILITY_COLLECTION || kind == EDEN_ROOM_M3B_PLANNED_PREPARE
+#ifdef EDEN_ROOM_M3B_PLANNED_ABORT
+                     || kind == EDEN_ROOM_M3B_PLANNED_ABORT
+#endif
                  ? SendPlanned(seat, frame, sealed)
                  : Send(seat, frame, sealed));
 #else

@@ -1190,8 +1190,8 @@ TEST_CASE("Hub: a departure vote acknowledged after a lifted block counts once a
     CHECK(rig.room.GetRoomMemberList().size() == 1);
 }
 
-TEST_CASE("Hub: leaving again while the vote's acknowledgement is withheld ends the carrier at once; the next "
-          "visit gets no stale vote (R753 carrier)",
+TEST_CASE("Hub: leaving again or detaching while the vote ACK is withheld ends the carrier at once; "
+          "the next visit gets no stale vote (R753 carrier)",
           "[network][p2p][hub]") {
     if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable()) {
         SUCCEED("built without the hand-over calls");
@@ -1202,14 +1202,28 @@ TEST_CASE("Hub: leaving again while the vote's acknowledgement is withheld ends 
         SUCCEED("built without the certification calls");
         return;
     }
+    const bool detach = GENERATE(false, true);
+    CAPTURE(detach);
     rig.Visit();
+    const auto original = rig.guest->NativeSocket();
+    REQUIRE(original != Network::AdoptedSocket::Invalid);
     (void)rig.LeaveWithheld();
-    CHECK(rig.guest->CodeRoomControlCounts().lingering);
+    REQUIRE(rig.guest->CodeRoomControlCounts().lingering);
 
-    // The second lifecycle call stops the carrier promptly, with the acknowledgement still withheld.
+    // Keep the detached socket alive through the next visit. The member must relinquish it exactly once.
+    Network::AdoptedSocket retained;
     const auto stop = std::chrono::steady_clock::now();
-    rig.guest->Leave();
+    if (detach) {
+        retained = rig.guest->DetachSocket();
+    } else {
+        rig.guest->Leave();
+    }
     CHECK(std::chrono::steady_clock::now() - stop < std::chrono::milliseconds(500));
+    CHECK(rig.guest->NativeSocket() == Network::AdoptedSocket::Invalid);
+    if (detach) {
+        REQUIRE(retained.Valid());
+        CHECK(retained.Get() == original);
+    }
     CHECK_FALSE(rig.guest->CodeRoomControlCounts().lingering);
     CHECK(rig.guest->CodeRoomControlCounts().departure_votes == 0);
     REQUIRE(WaitFor([&] { return rig.hub_log->Count("departure carrier closed") == 1; }, std::chrono::seconds(4)));
@@ -1217,6 +1231,11 @@ TEST_CASE("Hub: leaving again while the vote's acknowledgement is withheld ends 
     // A new visit on the same member: admitted and certified with no vote, carrier or stale frame from the old one.
     const auto queued_before = rig.guest_log->Count("departure: vote queued");
     rig.Visit();
+    if (detach) {
+        CHECK(rig.guest->NativeSocket() != retained.Get());
+        retained.Close();
+        CHECK_FALSE(retained.Valid());
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     CHECK(rig.hub_log->Count("departure vote heard") == 1);
     CHECK(rig.hub_log->Count("departure carrier open") == 1);

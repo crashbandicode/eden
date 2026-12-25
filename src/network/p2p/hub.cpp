@@ -822,6 +822,7 @@ struct CodeRoomHub::Impl {
     std::uint64_t planned_cancels = 0;
 
     void StopPlanned() {
+        planned.plan = {}; // release both borrowed roster pointers before their owners
         eden_room_m3b_collection_stop(planned.reports);
         eden_room_m3_roster_stop(planned.survivors);
         eden_room_m3_roster_stop(planned.live);
@@ -850,9 +851,11 @@ struct CodeRoomHub::Impl {
             std::copy(p.nonce.begin(), p.nonce.end(), body.begin() + 1);
             size = 1 + p.nonce.size();
         }
-        if (options.test_abort_body) {
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        if (options.allow_loopback && options.test_abort_body) {
             options.test_abort_body({body.data(), size});
         }
+#endif
         std::size_t sent = 0;
         for (auto& [seat, member] : controls) {
             if (SendAuthority(seat, member.control, EDEN_ROOM_M3B_PLANNED_ABORT, {body.data(), size})) {
@@ -980,10 +983,14 @@ struct CodeRoomHub::Impl {
             CancelPlanned(hub, now, "collection expired");
             return;
         }
-        if (p.reported.size() != controls.size() ||
-            (options.test_hold_collection && options.test_hold_collection())) {
+        if (p.reported.size() != controls.size()) {
             return;
         }
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        if (options.allow_loopback && options.test_hold_collection && options.test_hold_collection()) {
+            return;
+        }
+#endif
         // Every guest of the frozen roster may be the candidate; the adapter picks by corroborated routes.
         std::uint8_t eligible = 0;
         for (std::size_t i = 0; i < std::size(p.roster.members) && i < 8; ++i) {

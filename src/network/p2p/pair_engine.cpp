@@ -280,6 +280,9 @@ public:
         if (control != nullptr) {
             eden_room_m2_control_stop(control);
         }
+#ifdef EDEN_P2P_ROOM_PLANNED
+        ClearPlanned(); // never carry old-control attempts to the restored channel
+#endif
         control = follow_control;
         follow_control = nullptr;
         // Its certification state belonged to the old control; the successor's room does not certify (M3a lease).
@@ -305,7 +308,7 @@ public:
     void OnFrame(std::uint8_t type, std::span<const std::uint8_t> body) override {
         std::vector<std::vector<std::uint8_t>> deliveries;
         {
-            std::lock_guard lock{mutex};
+            std::unique_lock lock{mutex};
             if (departing) {
 #ifdef EDEN_P2P_ROOM_CERTIFY
                 if (!departure_voted && type == ControlType && body.size() >= 16 &&
@@ -317,6 +320,11 @@ public:
             }
             if (type == ControlType) {
                 OnControl(body);
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+                if (prepare_message && !planned_verified && !verifying_prepare) {
+                    VerifyPrepare(lock);
+                }
+#endif
             } else if (type == RelayType && body.size() > 16) {
                 MemberId from{};
                 std::copy_n(body.begin(), 16, from.begin());
@@ -641,7 +649,7 @@ private:
         // Never expose an uncommitted planned snapshot to legacy succession or the departure veto.
         if (planned_live != nullptr) {
             if (PlannedCurrent(SteadyMs()) && planned_snapshot == nullptr) {
-                planned_snapshot = opened;
+                planned_snapshot.reset(opened, eden_room_m3_snapshot_stop);
             } else {
                 eden_room_m3_snapshot_stop(opened);
             }
@@ -682,10 +690,8 @@ private:
         planned_report_pending = false;
         planned_reported = false;
         planned_until = 0;
-        eden_room_m3_snapshot_stop(planned_snapshot);
-        planned_snapshot = nullptr;
-        eden_room_m3_roster_stop(planned_live);
-        planned_live = nullptr;
+        planned_snapshot.reset();
+        planned_live.reset();
     }
 
     // Local retention ceiling only. The incumbent's original freeze deadline governs Retire.
@@ -700,14 +706,20 @@ private:
     void OnPlannedCohort(std::span<const std::uint8_t> frame) {
         eden_room_m3_roster* opened = nullptr;
         if (voter == nullptr || frame.size() != EDEN_ROOM_M3B_PLANNED_VOTER_ROSTER_LEN ||
-            eden_room_m3b_open_planned_voter_roster(control, voter, frame.data(), &opened) != EDEN_DHT_OK ||
-            eden_room_m3b_voter_register_planned(voter, opened) != EDEN_DHT_OK) {
+            eden_room_m3b_open_planned_voter_roster(control, voter, frame.data(), &opened) != EDEN_DHT_OK) {
             eden_room_m3_roster_stop(opened);
             Trace("planned cohort refused");
             return;
         }
+        // Successful EDMI 10 open has already replaced the control's freeze anchor.
+        // Even if the voter refuses registration, no previous attempt can survive it.
         ClearPlanned();
-        planned_live = opened;
+        if (eden_room_m3b_voter_register_planned(voter, opened) != EDEN_DHT_OK) {
+            eden_room_m3_roster_stop(opened);
+            Trace("planned registration refused");
+            return;
+        }
+        planned_live.reset(opened, eden_room_m3_roster_stop);
         planned_until = SteadyMs() + SuccessionMs;
         Trace("planned cohort registered");
     }
@@ -749,9 +761,6 @@ private:
         prepare_message.emplace();
         std::copy(body.begin(), body.end(), prepare_message->begin());
         Trace("prepare received");
-#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
-        VerifyPrepare();
-#endif
     }
 
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
@@ -759,17 +768,32 @@ private:
     /// cohort as its prior, so the one EDMI 10 roster stands for both; the survivors roster is derived from it with
     /// the manifest's disposition (its last byte) and holds only if manifest_open accepts the exact bytes and the
     /// chair's signed Prepare. A Prepare that does not verify ends this attempt here: nothing may act on it.
-    void VerifyPrepare() {
-        const auto& message = *prepare_message;
+    void VerifyPrepare(std::unique_lock<std::mutex>& lock) {
+        // The member loop still serializes the old control. Pin the immutable inputs and
+        // let game sends take the pair mutex during roster construction and signature checks.
+        const auto live = planned_live;
+        const auto frozen_snapshot = planned_snapshot;
+        const auto frozen_roster = roster;
+        const auto message = *prepare_message;
+        verifying_prepare = true;
+        lock.unlock();
         const std::uint8_t disposition = message[EDEN_ROOM_M3B_MANIFEST_LEN - 1];
         eden_room_m3_roster* survivors = nullptr;
         eden_room_m3b_plan plan{};
         std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> prepared{};
         const bool verified =
-            eden_room_m3b_planned_survivors_roster(planned_live, roster.coordinator, disposition, &survivors) ==
+            eden_room_m3b_planned_survivors_roster(live.get(), frozen_roster.coordinator, disposition, &survivors) ==
                 EDEN_DHT_OK &&
-            eden_room_m3b_manifest_open(message.data(), planned_snapshot, &roster, planned_live, planned_live,
-                                        survivors, 0, &plan, prepared.data()) == EDEN_DHT_OK;
+            eden_room_m3b_manifest_open(message.data(), frozen_snapshot.get(), &frozen_roster, live.get(),
+                                        live.get(), survivors, 0, &plan, prepared.data()) == EDEN_DHT_OK;
+        lock.lock();
+        verifying_prepare = false;
+        if (planned_live != live || planned_snapshot != frozen_snapshot || !PlannedCurrent(SteadyMs())) {
+            plan = {};
+            eden_room_m3_roster_stop(survivors);
+            crypto_wipe(prepared.data(), prepared.size());
+            return;
+        }
         if (!verified) {
             eden_room_m3_roster_stop(survivors);
             crypto_wipe(prepared.data(), prepared.size());
@@ -1720,10 +1744,10 @@ private:
     eden_room_m3_roster* next_cohort = nullptr; ///< The proposed cohort without the creator.
     eden_room_m3_snapshot* snapshot = nullptr;  ///< The latest live snapshot.
 #ifdef EDEN_P2P_ROOM_PLANNED
-    eden_room_m3_roster* planned_live = nullptr; ///< The planned flow's live cohort (EDMI 10), latest attempt.
+    std::shared_ptr<eden_room_m3_roster> planned_live; ///< The planned flow's live cohort (EDMI 10), latest attempt.
     /// The planned flow's Prepare (EDAE 11): manifest then receipt, held for the survivor's part (R760 b, part 2).
     std::optional<std::array<std::uint8_t, EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN>> prepare_message;
-    eden_room_m3_snapshot* planned_snapshot = nullptr;
+    std::shared_ptr<eden_room_m3_snapshot> planned_snapshot;
     std::uint64_t planned_until = 0;
     bool planned_reported = false;
     bool planned_report_pending = false;
@@ -1732,6 +1756,7 @@ private:
     eden_room_m3_roster* planned_survivors = nullptr;
     eden_room_m3b_plan planned_plan{}; ///< Meaningful only while `planned_verified`.
     std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> planned_prepared{};
+    bool verifying_prepare = false;
     bool planned_verified = false; ///< manifest_open accepted the held Prepare.
 #endif
     std::uint64_t reports_queued = 0;

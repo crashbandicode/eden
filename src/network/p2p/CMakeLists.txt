@@ -47,6 +47,12 @@ add_library(network_p2p STATIC
 
 create_target_directory_groups(network_p2p)
 
+# Keep SessionOptions layout identical for every consumer. Only the test build calls
+# the planned-flow fault hooks, and only for its loopback fixture.
+if (YUZU_TESTS)
+    target_compile_definitions(network_p2p PRIVATE EDEN_P2P_PLANNED_FIXTURES)
+endif()
+
 target_include_directories(network_p2p PRIVATE
     ${P2P_EXTERNALS}/jech-dht
     ${P2P_EXTERNALS}/monocypher)

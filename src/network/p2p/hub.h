@@ -107,6 +107,9 @@ enum class HubHandOver : std::uint8_t {
     Collecting, ///< Frozen; planned roster, snapshot and collection context (EDAE 9) sent; reports awaited.
     Prepared,   ///< Manifest sealed and Prepare (EDAE 11) sent to every survivor; Installed reports awaited.
     Cancelled,  ///< A planned attempt was cancelled before Retire; the room carries on as before.
+    /// Every survivor's Installed report accepted and Retire (EDAE 14) sent: the creator is fenced and the attempt
+    /// can no longer cancel. The joint removal and the successor's lease follow (parts 4 and 5).
+    PlannedRetired,
 };
 
 class CodeRoomHub final : public Network::CodeRoomGate, public std::enable_shared_from_this<CodeRoomHub> {

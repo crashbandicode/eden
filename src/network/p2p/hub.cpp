@@ -752,6 +752,8 @@ struct CodeRoomHub::Impl {
             return "prepared";
         case HubHandOver::Cancelled:
             return "cancelled";
+        case HubHandOver::PlannedRetired:
+            return "planned retired";
         }
         return "?";
     }
@@ -816,12 +818,16 @@ struct CodeRoomHub::Impl {
         bool frozen = false;                      ///< The adapter attempt is frozen: cancel it.
         std::array<std::uint8_t, EDEN_ROOM_M3B_MANIFEST_LEN> manifest{};
         std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> prepared{};
+        eden_room_m3b_installed* installed = nullptr; ///< planned_survivors' collector, after the Prepare.
+        std::set<MemberId> installed_from;
         std::uint64_t started = 0;
         std::uint64_t deadline = 0;
     } planned;
     std::uint64_t planned_cancels = 0;
 
     void StopPlanned() {
+        eden_room_m3b_installed_stop(planned.installed); // the collector may borrow the plan
+        planned.installed = nullptr;
         planned.plan = {}; // release both borrowed roster pointers before their owners
         eden_room_m3b_collection_stop(planned.reports);
         eden_room_m3_roster_stop(planned.survivors);
@@ -836,13 +842,16 @@ struct CodeRoomHub::Impl {
     /// survivor's local expiry): the collection nonce before the manifest is sealed, its digest afterwards. Only
     /// for a frozen attempt, which is the only kind anything was sent for, and never after Retire.
     void SendPlannedAbort() {
-        const auto& p = planned;
-        if (!p.frozen) {
-            return;
+        if (planned.frozen) {
+            SendPlannedAbort(planned.sealed);
         }
+    }
+
+    void SendPlannedAbort(bool by_digest) {
+        const auto& p = planned;
         std::array<std::uint8_t, 1 + EDEN_ROOM_M3B_MANIFEST_BYTES> body{};
         std::size_t size = 0;
-        if (p.sealed) {
+        if (by_digest) {
             body[0] = 1;
             std::copy(std::begin(p.plan.manifest), std::end(p.plan.manifest), body.begin() + 1);
             size = 1 + EDEN_ROOM_M3B_MANIFEST_BYTES;
@@ -863,7 +872,7 @@ struct CodeRoomHub::Impl {
             }
         }
         crypto_wipe(body.data(), body.size());
-        Trace(std::string{"planned abort sent tag="} + (p.sealed ? "1" : "0") + " controls=" + std::to_string(sent) +
+        Trace(std::string{"planned abort sent tag="} + (by_digest ? "1" : "0") + " controls=" + std::to_string(sent) +
               "/" + std::to_string(controls.size()));
     }
 #endif
@@ -1012,6 +1021,12 @@ struct CodeRoomHub::Impl {
             CancelPlanned(hub, now, "not prepared");
             return;
         }
+        // The live-worker collector for every survivor's old-control Installed report (EDAE 13), before any can come.
+        if (eden_room_m3b_planned_survivors(handle, &p.plan, chair, now, &p.installed) != EDEN_DHT_OK ||
+            p.installed == nullptr) {
+            CancelPlanned(hub, now, "no Installed collector");
+            return;
+        }
         std::array<std::uint8_t, EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN> body{};
         std::copy(p.manifest.begin(), p.manifest.end(), body.begin());
         std::copy(p.prepared.begin(), p.prepared.end(), body.begin() + EDEN_ROOM_M3B_MANIFEST_LEN);
@@ -1023,6 +1038,36 @@ struct CodeRoomHub::Impl {
         }
         Trace("planned prepare sent survivors=" + std::to_string(controls.size()));
         Stage(hub, HubHandOver::Prepared);
+    }
+
+    /// Prepared, with every survivor's Installed report accepted: retire_ready fences this worker and signs the
+    /// Retire receipt, sent as EDAE 14 on every old control. No cancel is possible from here; a lost Retire is the
+    /// survivor's to recover (its expiry no longer runs once Retire verifies, and A stays fenced regardless).
+    void FinishRetire(CodeRoomHub& hub, std::uint64_t now) {
+        auto& p = planned;
+        std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> retired{};
+        if (eden_room_m3b_retire_ready(handle, &p.plan, chair, p.installed, now, retired.data()) != EDEN_DHT_OK) {
+            CancelPlanned(hub, now, "retire not ready");
+            return;
+        }
+        eden_room_m3b_installed_stop(p.installed);
+        p.installed = nullptr;
+        std::size_t sent = 0;
+        for (auto& [seat, member] : controls) {
+            if (SendAuthority(seat, member.control, EDEN_ROOM_M3B_PLANNED_RETIRE, retired)) {
+                ++sent;
+            }
+        }
+        crypto_wipe(retired.data(), retired.size());
+        Trace("planned retire sent survivors=" + std::to_string(sent) + "/" + std::to_string(controls.size()));
+        Stage(hub, HubHandOver::PlannedRetired);
+#if defined(EDEN_ROOM_M3B_PLANNED_ABORT) && defined(EDEN_P2P_PLANNED_FIXTURES)
+        // Tests only: a faulty incumbent's Abort after Retire, by nonce and by digest; survivors must refuse both.
+        if (options.allow_loopback && options.test_abort_after_retire && options.test_abort_after_retire()) {
+            SendPlannedAbort(false);
+            SendPlannedAbort(true);
+        }
+#endif
     }
 #endif
 
@@ -1301,11 +1346,15 @@ struct CodeRoomHub::Impl {
             FinishCollection(hub, now);
             return;
         case HubHandOver::Prepared:
-            // Part 1 ends here: with no Installed reports (part 3) the attempt cancels at the window's end.
-            if (now >= planned.started + HandOverWindowMs) {
+            // Every survivor's Installed report retires this term; short of that the window's end cancels.
+            if (!controls.empty() && planned.installed_from.size() == controls.size()) {
+                FinishRetire(hub, now);
+            } else if (now >= planned.started + HandOverWindowMs) {
                 CancelPlanned(hub, now, "no Installed reports");
             }
             return;
+        case HubHandOver::PlannedRetired:
+            return; // fenced; the joint removal and the successor's lease follow (parts 4 and 5)
         default:
             break;
         }
@@ -1601,6 +1650,15 @@ struct CodeRoomHub::Impl {
                 EDEN_DHT_OK) {
             planned.reported.insert(IdOf(member.info));
             Trace("reachability report accepted count=" + std::to_string(planned.reported.size()));
+            return;
+        }
+        // A survivor's old-control Installed report (EDAE 13) goes to planned_survivors' collector, once each.
+        if (hub.hand_over.load() == HubHandOver::Prepared && planned.installed != nullptr &&
+            !planned.installed_from.contains(IdOf(member.info)) &&
+            eden_room_m3b_installed_accept(planned.installed, member.control, frame.data(), frame.size()) ==
+                EDEN_DHT_OK) {
+            planned.installed_from.insert(IdOf(member.info));
+            Trace("installed report accepted count=" + std::to_string(planned.installed_from.size()));
             return;
         }
 #endif

@@ -1035,6 +1035,8 @@ struct CarrierRig {
     std::shared_ptr<std::atomic<bool>> hold_collection = std::make_shared<std::atomic<bool>>(false);
     /// While set, the creator's Abort names a stale manifest digest (one byte changed).
     std::shared_ptr<std::atomic<bool>> stale_abort = std::make_shared<std::atomic<bool>>(false);
+    /// While set, the creator sends a nonce Abort and a digest Abort right after a verified Retire.
+    std::shared_ptr<std::atomic<bool>> abort_after_retire = std::make_shared<std::atomic<bool>>(false);
     bool created = false;
 
     ~CarrierRig() {
@@ -1064,6 +1066,7 @@ struct CarrierRig {
                 body[1] ^= 0x01;
             }
         };
+        options.test_abort_after_retire = [after = abort_after_retire] { return after->load(); };
         Outcome done;
         host = Session::Host(options, nullptr, done.Fn());
         REQUIRE(done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
@@ -1356,6 +1359,10 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
         REQUIRE(WaitFor([&] { return rig.guest_log->Count("prepare verified disposition=leave") == 2; },
                         std::chrono::seconds(2)));
         CHECK(rig.guest_log->Count("prepare refused") == 0);
+        // Two survivors: each waits for its pair drain (part 3b), so no Installed report is sent yet.
+        REQUIRE(WaitFor([&] { return rig.guest_log->Count("installed waits for the pair drain survivors=2") == 2; },
+                        std::chrono::seconds(2)));
+        CHECK(rig.guest_log->Count("installed report queued") == 0);
     }
     // Frozen: certification pauses while the attempt runs.
     const auto frozen_installs = rig.Installed();
@@ -1461,6 +1468,62 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
     for (auto& guest : guests) {
         guest->Leave();
     }
+}
+
+TEST_CASE("Hub: a planned M3b sole survivor reports Installed, verifies Retire, then refuses any Abort "
+          "(R760 b part 3a)",
+          "[network][p2p][hub]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable() || !PlannedAvailable() ||
+        !PlannedVerifyAvailable()) {
+        SUCCEED("built without the planned verify calls");
+        return;
+    }
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    rig.Visit();
+    rig.abort_after_retire->store(true);
+
+    REQUIRE(rig.hub->BeginHandOver(true));
+    if (!WaitFor([&] { return rig.hub->HandOver() == HubHandOver::PlannedRetired; }, std::chrono::seconds(10))) {
+        FAIL("planned stage " << static_cast<int>(rig.hub->HandOver()) << "\n"
+                              << rig.hub_log->Dump() << rig.guest_log->Dump());
+    }
+    // The sole survivor verified the Prepare, needed no pair drain, and sent its Installed report.
+    CHECK(rig.hub_log->Count("planned prepare sent survivors=1") == 1);
+    CHECK(rig.guest_log->Count("prepare verified disposition=leave") == 1);
+    CHECK(rig.guest_log->Count("installed waits for the pair drain") == 0);
+    CHECK(rig.guest_log->Count("installed report queued") == 1);
+    CHECK(rig.hub_log->Count("installed report accepted count=1") == 1);
+    CHECK(rig.hub_log->Count("planned retire sent survivors=1/1") == 1);
+    if (!WaitFor([&] { return rig.guest_log->Count("retire verified") == 1; }, std::chrono::seconds(2))) {
+        FAIL(rig.guest_log->Dump());
+    }
+    CHECK(rig.guest_log->Count("retire refused") == 0);
+    CHECK(rig.guest_log->Count("retire ignored") == 0);
+
+    if (PlannedAbortAvailable()) {
+        // A faulty incumbent's Abort after Retire, by nonce and by the attempt's own digest: both are refused and
+        // the verified Retire is never rolled back.
+        CHECK(rig.hub_log->Count("planned abort sent tag=0 controls=1/1") == 1);
+        CHECK(rig.hub_log->Count("planned abort sent tag=1 controls=1/1") == 1);
+        if (!WaitFor([&] { return rig.guest_log->Count("abort ignored: retired") == 2; },
+                     std::chrono::seconds(2))) {
+            FAIL(rig.guest_log->Dump());
+        }
+        CHECK(rig.guest_log->Count("planned attempt aborted") == 0);
+    }
+    // After Retire the host can neither cancel nor restart, and the survivor's state does not expire.
+    rig.hub->CancelHandOver();
+    CHECK_FALSE(rig.hub->BeginHandOver(true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    CHECK(rig.hub->HandOver() == HubHandOver::PlannedRetired);
+    CHECK(rig.hub_log->Count("cancelled by the host") == 0);
+    CHECK(rig.guest_log->Count("planned state expired") == 0);
+    CHECK(rig.guest_log->Count("planned attempt aborted") == 0);
+    rig.guest->Leave();
 }
 
 TEST_CASE("Hub: a guest's failed succession names SSC's reason", "[network][p2p][hub]") {

@@ -95,6 +95,9 @@ struct SessionOptions {
     /// Tests only (M3b planned flow): sees, and may alter, each Abort body (tag, then nonce or manifest digest)
     /// before it is sealed, so a fixture can deliver a stale reference. Empty: the attempt's own reference.
     std::function<void(std::span<std::uint8_t> body)> test_abort_body;
+    /// Tests only (M3b planned flow): when it returns true at Retire, the creator also sends an Abort by nonce and
+    /// one by digest right after its Retire (a faulty incumbent), so a fixture proves survivors refuse both.
+    std::function<bool()> test_abort_after_retire;
 
     /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
     /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.

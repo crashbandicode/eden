@@ -556,7 +556,9 @@ private:
             return;
         }
 #ifdef EDEN_P2P_ROOM_PLANNED
-        ClearPlanned();
+        if (!PlannedRetired()) {
+            ClearPlanned();
+        }
 #endif
         cohort = opened;
         cohort_generation = roster.generation;
@@ -676,6 +678,11 @@ private:
     void ClearPlanned() {
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
         // The plan borrows the rosters: drop it before them.
+        eden_room_m3b_pairs_stop(planned_retained);
+        planned_retained = nullptr;
+        planned_installed_sent = false;
+        planned_retired = false;
+        crypto_wipe(planned_retire.data(), planned_retire.size());
         planned_verified = false;
         planned_plan = {};
         crypto_wipe(planned_prepared.data(), planned_prepared.size());
@@ -694,9 +701,18 @@ private:
         planned_live.reset();
     }
 
+    /// A verified Retire is never rolled back: not by expiry, replacement, roster change or Abort.
+    bool PlannedRetired() const {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        return planned_retired;
+#else
+        return false;
+#endif
+    }
+
     // Local retention ceiling only. The incumbent's original freeze deadline governs Retire.
     bool PlannedCurrent(std::uint64_t now) {
-        if (planned_live != nullptr && now >= planned_until) {
+        if (planned_live != nullptr && now >= planned_until && !PlannedRetired()) {
             ClearPlanned();
             Trace("planned state expired");
         }
@@ -704,6 +720,10 @@ private:
     }
 
     void OnPlannedCohort(std::span<const std::uint8_t> frame) {
+        if (PlannedRetired()) {
+            Trace("planned cohort ignored: retired");
+            return;
+        }
         eden_room_m3_roster* opened = nullptr;
         if (voter == nullptr || frame.size() != EDEN_ROOM_M3B_PLANNED_VOTER_ROSTER_LEN ||
             eden_room_m3b_open_planned_voter_roster(control, voter, frame.data(), &opened) != EDEN_DHT_OK) {
@@ -807,16 +827,72 @@ private:
         crypto_wipe(prepared.data(), prepared.size());
         planned_verified = true;
         Trace(std::string{"prepare verified disposition="} + (disposition == 0 ? "leave" : "stay"));
+        PlannedInstalled();
+    }
+
+    /// Part 3a: a sole survivor's Installed report (EDAE 13) on its old control: the transfer digest
+    /// (prepared[32..64]) and its retained-pair boundary, which for an empty pair set is the transfer digest.
+    /// With other survivors the pair drain and the shadow exchange come first (not built yet): no report, and the
+    /// incumbent's window cancels the attempt.
+    void PlannedInstalled() {
+        const std::size_t others = static_cast<std::size_t>(
+            std::count_if(roster.members, roster.members + roster_count, [&](const auto& member) {
+                return !std::equal(std::begin(member), std::end(member), roster.coordinator) &&
+                       !std::equal(self_id.begin(), self_id.end(), std::begin(member));
+            }));
+        if (others != 0) {
+            Trace("installed waits for the pair drain survivors=" + std::to_string(others + 1));
+            return;
+        }
+        std::array<std::uint8_t, 64> body{};
+        std::copy(planned_prepared.begin() + 32, planned_prepared.begin() + 64, body.begin());
+        if (eden_room_m3b_pairs_prepare(planned_snapshot.get(), &planned_plan, planned_prepared.data(),
+                                        &planned_retained) != EDEN_DHT_OK ||
+            eden_room_m3b_shadow_boundary(planned_retained, nullptr, 0, body.data() + 32) != EDEN_DHT_OK) {
+            Trace("installed report refused");
+            return;
+        }
+        if (!Queue(EDEN_ROOM_M3B_PLANNED_INSTALLED, body)) {
+            Trace("installed report not queued");
+            return;
+        }
+        planned_installed_sent = true;
+        Trace("installed report queued");
+    }
+
+    /// The incumbent's Retire (EDAE 14, the 144 B receipt): verified with Prepare against our snapshot and plan,
+    /// then our pair retention is marked retired. From here the attempt is never rolled back.
+    void OnRetire(std::span<const std::uint8_t> body) {
+        if (!PlannedCurrent(SteadyMs()) || !planned_verified || !planned_installed_sent || planned_retired ||
+            body.size() != EDEN_ROOM_M3B_RECEIPT_BYTES) {
+            Trace("retire ignored");
+            return;
+        }
+        std::copy(body.begin(), body.end(), planned_retire.begin());
+        if (eden_room_m3b_verify_receipts(planned_snapshot.get(), &planned_plan, planned_prepared.data(),
+                                          planned_retire.data()) != EDEN_DHT_OK ||
+            eden_room_m3b_pairs_retire(planned_retained, planned_snapshot.get(), &planned_plan,
+                                       planned_retire.data()) != EDEN_DHT_OK) {
+            crypto_wipe(planned_retire.data(), planned_retire.size());
+            Trace("retire refused");
+            return;
+        }
+        planned_retired = true;
+        Trace("retire verified");
     }
 #endif
 
 #ifdef EDEN_ROOM_M3B_PLANNED_ABORT
     /// The incumbent's authenticated rollback (EDAE 18). The adapter opened it only from the coordinator, once, and
     /// a collection nonce only when it is this control's current freeze anchor; applying it is ours, and only to the
-    /// current attempt before a verified Retire (none is accepted before part 3). A manifest digest matches only the
+    /// current attempt before a verified Retire (after one, every Abort is refused). A manifest digest matches only the
     /// plan this survivor verified; any other digest (stale, or with no verified plan) leaves the attempt as it is,
     /// to its local expiry. Rollback drops everything this attempt holds: plan, Prepare, report, snapshot, cohort.
     void OnAbort(std::span<const std::uint8_t> body) {
+        if (PlannedRetired()) {
+            Trace("abort ignored: retired");
+            return;
+        }
         if (!PlannedCurrent(SteadyMs())) {
             Trace("abort ignored: no attempt");
             return;
@@ -868,6 +944,11 @@ private:
 #ifdef EDEN_ROOM_M3B_PLANNED_ABORT
         case EDEN_ROOM_M3B_PLANNED_ABORT:
             OnAbort(body);
+            break;
+#endif
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        case EDEN_ROOM_M3B_PLANNED_RETIRE:
+            OnRetire(body);
             break;
 #endif
 #endif
@@ -1344,7 +1425,7 @@ private:
             return;
         }
 #ifdef EDEN_P2P_ROOM_PLANNED
-        if (roster.generation != opened.generation) {
+        if (roster.generation != opened.generation && !PlannedRetired()) {
             ClearPlanned();
         }
 #endif
@@ -1758,6 +1839,11 @@ private:
     std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> planned_prepared{};
     bool verifying_prepare = false;
     bool planned_verified = false; ///< manifest_open accepted the held Prepare.
+    eden_room_m3b_retained_pairs* planned_retained = nullptr; ///< pairs_prepare's owner for this attempt.
+    bool planned_installed_sent = false;                     ///< Our Installed report (EDAE 13) is queued.
+    /// Retire (EDAE 14) verified against our snapshot and plan: from here nothing rolls this attempt back.
+    bool planned_retired = false;
+    std::array<std::uint8_t, EDEN_ROOM_M3B_RECEIPT_BYTES> planned_retire{};
 #endif
     std::uint64_t reports_queued = 0;
 #endif

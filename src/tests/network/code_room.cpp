@@ -1073,6 +1073,87 @@ TEST_CASE("Code room address reuse: late traffic for a member that left reaches 
     CHECK(f.room.SourceMismatches() == 4);
 }
 
+TEST_CASE("Room drops a game or LDN datagram one byte short of its routing header and routes an exactly complete one",
+          "[network][room][p2p]") {
+    // The length check is shared by every room; a stock room lets a raw ENet peer send without a Join, so the
+    // exact byte counts can be driven directly (17 B proxy header, 11 B LDN header).
+    Fixture f;
+    REQUIRE(f.initialised);
+    std::uint16_t port = 0;
+    for (std::uint16_t candidate = 48200; candidate < 48260 && port == 0; candidate += 3) {
+        if (f.room.Create("Plain room", "", "", candidate, "", 4, "Eden")) {
+            port = candidate;
+        }
+    }
+    REQUIRE(port != 0);
+    auto& receiver = f.guests[0];
+    std::mutex mutex;
+    std::vector<Network::ProxyPacket> proxies;
+    std::vector<Network::LDNPacket> ldns;
+    const auto h1 = receiver.BindOnProxyPacketReceived([&](const Network::ProxyPacket& p) {
+        std::lock_guard lock{mutex};
+        proxies.push_back(p);
+    });
+    const auto h2 = receiver.BindOnLdnPacketReceived([&](const Network::LDNPacket& p) {
+        std::lock_guard lock{mutex};
+        ldns.push_back(p);
+    });
+    receiver.Join("Receiver", Loopback, port, 0, Network::NoPreferredIP, "");
+    REQUIRE(WaitFor([&] { return receiver.IsConnected() && f.room.GetRoomMemberList().size() == 1; },
+                    std::chrono::seconds(5)));
+
+    const auto bind = LoopbackTo(static_cast<std::uint16_t>(port + 2));
+    ENetHost* host = enet_host_create(&bind, 1, Network::CodeRoomChannels, 0, 0);
+    REQUIRE(host != nullptr);
+    const auto to = LoopbackTo(port);
+    ENetPeer* peer = enet_host_connect(host, &to, Network::CodeRoomChannels, 0);
+    REQUIRE(peer != nullptr);
+    bool connected = false;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!connected && std::chrono::steady_clock::now() < until) {
+        ENetEvent event{};
+        if (enet_host_service(host, &event, 20) > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
+            connected = true;
+        }
+    }
+    REQUIRE(connected);
+    // Proxy: type, domain, address, port, domain, address, port, protocol, broadcast. LDN: type, kind, two
+    // addresses, broadcast. The broadcast flag is the last header byte, so the short forms end just before it.
+    std::vector<std::uint8_t> proxy{static_cast<std::uint8_t>(Network::IdProxyPacket), 0, 10, 13, 0, 9, 0x1B, 0x58,
+                                    0, 10, 13, 0, 8, 0x1B, 0x59, 1, 1};
+    std::vector<std::uint8_t> ldn{static_cast<std::uint8_t>(Network::IdLdnPacket), 1, 10, 13, 0, 9, 10, 13, 0, 8, 1};
+    REQUIRE(proxy.size() == 17);
+    REQUIRE(ldn.size() == 11);
+    SendRaw(peer, Network::RoomChannel, {proxy.begin(), proxy.end() - 1});
+    SendRaw(peer, Network::RoomChannel, {ldn.begin(), ldn.end() - 1});
+    SendRaw(peer, Network::RoomChannel, proxy);
+    SendRaw(peer, Network::RoomChannel, ldn);
+    enet_host_flush(host);
+    const auto received = [&] {
+        std::lock_guard lock{mutex};
+        return !proxies.empty() && !ldns.empty();
+    };
+    const auto served_until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!received() && std::chrono::steady_clock::now() < served_until) {
+        ENetEvent event{};
+        if (enet_host_service(host, &event, 20) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet);
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    enet_peer_disconnect_now(peer, 0);
+    enet_host_destroy(host);
+    receiver.Unbind(h1);
+    receiver.Unbind(h2);
+    std::lock_guard lock{mutex};
+    REQUIRE(proxies.size() == 1); // only the complete header was routed
+    CHECK(proxies[0].broadcast);
+    CHECK(proxies[0].data.empty());
+    REQUIRE(ldns.size() == 1);
+    CHECK(ldns[0].broadcast);
+    CHECK(ldns[0].data.empty());
+}
+
 TEST_CASE("Code room leave notice: a kept carrier leaves the member list at once, carries control only and ends "
           "by its deadline",
           "[network][room][p2p]") {

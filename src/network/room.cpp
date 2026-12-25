@@ -74,8 +74,8 @@ public:
     /// Code rooms (R734 item 4): room-path datagrams whose claimed source is not the sending member's own address.
     std::atomic<u64> source_mismatch{0};
     /// Code rooms bind a game or LDN datagram to the connection that sent it: the claimed source must be that
-    /// member's own address, so traffic is never attributed to another member, including a later holder of an
-    /// address. Other rooms keep the stock behaviour.
+    /// member's current address at ingress. The destination is address-only. After a pool wrap
+    /// a delayed unicast can reach the new holder. Other rooms keep the stock behaviour.
     bool SourceIsSender(const ENetPeer* peer, const IPv4Address& source) {
         if (!code_gate) {
             return true;
@@ -1554,6 +1554,12 @@ void Room::RoomImpl::RemoveMember(const ENetPeer* peer, std::string& nickname, s
 }
 
 void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
+    // Packet::Read(array) copies its element even on a short read. Check the whole
+    // routing header before inspecting either address or the broadcast flag.
+    constexpr std::size_t routing_header = 2 * (sizeof(u8) + sizeof(IPv4Address) + sizeof(u16)) + 3 * sizeof(u8);
+    if (event->packet->dataLength < routing_header) {
+        return;
+    }
     Packet in_packet;
     in_packet.Append(event->packet->data, event->packet->dataLength);
     in_packet.IgnoreBytes(sizeof(u8)); // Message type
@@ -1604,11 +1610,13 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
         if (member != members.end()) {
             enet_peer_send(member->peer, 0, enet_packet);
         } else {
-            LOG_ERROR(Network,
-                      "Attempting to send to unknown IP address: "
-                      "{}.{}.{}.{}",
-                      destination_address[0], destination_address[1], destination_address[2],
-                      destination_address[3]);
+            if (!code_gate) {
+                LOG_ERROR(Network,
+                          "Attempting to send to unknown IP address: "
+                          "{}.{}.{}.{}",
+                          destination_address[0], destination_address[1], destination_address[2],
+                          destination_address[3]);
+            }
             enet_packet_destroy(enet_packet);
         }
     }
@@ -1616,6 +1624,12 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
 }
 
 void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+    // Packet::Read(array) copies its element even on a short read. Check the whole
+    // routing header before inspecting either address or the broadcast flag.
+    constexpr std::size_t routing_header = 2 * sizeof(IPv4Address) + 3 * sizeof(u8);
+    if (event->packet->dataLength < routing_header) {
+        return;
+    }
     Packet in_packet;
     in_packet.Append(event->packet->data, event->packet->dataLength);
 
@@ -1662,11 +1676,13 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
         if (member != members.end()) {
             enet_peer_send(member->peer, 0, enet_packet);
         } else {
-            LOG_ERROR(Network,
-                      "Attempting to send to unknown IP address: "
-                      "{}.{}.{}.{}",
-                      destination_address[0], destination_address[1], destination_address[2],
-                      destination_address[3]);
+            if (!code_gate) {
+                LOG_ERROR(Network,
+                          "Attempting to send to unknown IP address: "
+                          "{}.{}.{}.{}",
+                          destination_address[0], destination_address[1], destination_address[2],
+                          destination_address[3]);
+            }
             enet_packet_destroy(enet_packet);
         }
     }

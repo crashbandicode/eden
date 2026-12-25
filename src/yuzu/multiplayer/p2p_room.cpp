@@ -64,6 +64,8 @@ QString g_hand_over_text;
 /// A creator's hand-over runs on a helper thread (the control or a close); the control is offered once.
 std::atomic<bool> g_handing_over{false};
 std::atomic<bool> g_room_closing{false};
+/// The pair engine of the room by code this process has joined as a guest (GUI thread only); the relay status reads it.
+std::weak_ptr<P2P::CodeRoomPairs> g_guest_pairs;
 
 void HandOverLogLine(const std::string& line) {
     LOG_INFO(Network, "{}", line);
@@ -212,6 +214,15 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     status->setWordWrap(true);
     layout->addWidget(status);
 
+    // Shown only while this member lets others connect through it (setting on) and relays for at least one player.
+    relay_status = new QLabel(this);
+    relay_status->setVisible(false);
+    layout->addWidget(relay_status);
+    relay_timer = new QTimer(this);
+    relay_timer->setInterval(1000);
+    connect(relay_timer, &QTimer::timeout, this, &P2PRoomWindow::UpdateRelayStatus);
+    relay_timer->start();
+
     auto* privacy = new QLabel(
         tr("<small>Privacy: creating or joining a room publishes your public IP address and "
            "port on the BitTorrent DHT, where anyone who looks up the code can see them. The "
@@ -254,6 +265,16 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
 
     if (P2P::ActiveHub()) {
         ShowHosting(); // opened again while this process hosts a room
+    }
+}
+
+void P2PRoomWindow::UpdateRelayStatus() {
+    const auto pairs = g_guest_pairs.lock();
+    const auto relayed = pairs ? pairs->RelayingFor() : 0u;
+    const bool show = Settings::values.p2p_relay_consent.GetValue() && relayed >= 1;
+    relay_status->setVisible(show);
+    if (show) {
+        relay_status->setText(tr("Relaying for %1 players").arg(relayed)); // as given, also for 1
     }
 }
 
@@ -772,6 +793,9 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
                 member->SetCodeRoomProver(c->prover);
                 member->SetCodeRoomCapacity(c->capacity); // the early control cap (R744)
                 if (c->pairs) {
+                    // The player's relay consent (off by default), read by the engine and sent on a change.
+                    c->pairs->SetRelayConsentSource(
+                        [] { return Settings::values.p2p_relay_consent.GetValue(); });
                     // With pairs: the same demux, plus direct paths to the other guests.
                     P2P::AttachCodeRoomPairs(member, c->pairs, c->peer);
                 } else {
@@ -801,6 +825,7 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
         }
     });
     if (c->role != P2P::Role::Host && c->pairs) {
+        g_guest_pairs = c->pairs;
         // A guest of a room by code takes the room over, or follows whoever does, if its creator hands it over.
         FollowRoomHandOver(c->pairs, Options(), c->timeline, nick, QPointer<QWidget>{parentWidget()});
     }

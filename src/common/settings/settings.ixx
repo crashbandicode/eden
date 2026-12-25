@@ -1007,6 +1007,9 @@ struct Values {
     Setting<std::string> lan_online_extra_destinations{
         linkage, std::string(), "lan_online_extra_destinations", Category::Network};
     Setting<bool> ldn_mitm{linkage, false, "ldn_mitm", Category::Network};
+    // Participant relay consent for rooms by code (Ruling 763): when on, this player lets the coordinator route
+    // other members' traffic through it. Read while a room is joined; the member re-sends its intent on a change.
+    Setting<bool> p2p_relay_consent{linkage, false, "p2p_relay_consent", Category::Network};
 
     // WebService
     Setting<std::string> web_api_url{linkage, "api.ynet-fun.xyz", "web_api_url",

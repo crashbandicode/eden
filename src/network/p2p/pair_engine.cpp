@@ -21,6 +21,9 @@ bool PlannedAbortAvailable() {
 bool PlannedVerifyAvailable() {
     return false;
 }
+bool RelayIntentAvailable() {
+    return false;
+}
 } // namespace Network::P2P
 
 #else
@@ -71,6 +74,14 @@ bool PlannedAbortAvailable() {
 
 bool PlannedVerifyAvailable() {
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool RelayIntentAvailable() {
+#ifdef EDEN_P2P_ROOM_RELAY
     return true;
 #else
     return false;
@@ -167,6 +178,19 @@ public:
     bool VoterKeySent() const override {
         std::lock_guard lock{mutex};
         return voter_key_sent;
+    }
+
+    void SetRelayConsentSource(std::function<bool()> source) override {
+#ifdef EDEN_P2P_ROOM_RELAY
+        std::lock_guard lock{mutex};
+        relay_source = std::move(source);
+#else
+        (void)source;
+#endif
+    }
+
+    std::uint32_t RelayingFor() const override {
+        return relaying.load();
     }
 
     bool BeginDeparture() override {
@@ -1435,6 +1459,40 @@ private:
     }
 #endif
 
+#ifdef EDEN_P2P_ROOM_RELAY
+    // --- participant-relay consent (Ruling 797, E-R2) --------------------------------------------------------------
+    //
+    // The player's setting rides this member's control as EDMI 12, sealed by the adapter (no framing here) and queued
+    // behind any earlier reply. The coordinator's pool is built per roster generation and starts with nobody
+    // consenting, so an On is sent once for each generation, and an Off only to withdraw an On sent for the current
+    // one. Default Off therefore sends nothing at all. Today's hub ignores the frame (the coordinator side is E-R3).
+
+    void OfferRelayIntent(std::uint64_t now) {
+        if (!relay_source || control == nullptr || roster_count == 0 || failed || departing || returning ||
+            PlannedFenced() || now < relay_retry_ms) {
+            return;
+        }
+        const bool want = relay_source();
+        const bool on_here = relay_on_for && *relay_on_for == roster.generation;
+        if (want == on_here) {
+            return;
+        }
+        std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_RELAY_INTENT);
+        if (eden_room_m3b_relay_intent(control, want ? 1u : 0u, frame.data()) != EDEN_DHT_OK) {
+            relay_retry_ms = now + RelayRetryMs;
+            if (!relay_refusal_traced) {
+                relay_refusal_traced = true;
+                Trace("relay intent not sealed");
+            }
+            return;
+        }
+        relay_refusal_traced = false;
+        relay_on_for = want ? std::optional<std::uint64_t>{roster.generation} : std::nullopt;
+        outbox.push_back(std::move(frame));
+        Trace(std::string{"relay intent queued permit="} + (want ? "1" : "0"));
+    }
+#endif
+
     void Flush() {
         if (voter_key) {
             return; // the voting key goes first
@@ -1837,6 +1895,9 @@ private:
             Succession(now);
         }
 #endif
+#ifdef EDEN_P2P_ROOM_RELAY
+        OfferRelayIntent(now);
+#endif
         Flush();
         for (auto& [id, pair] : pairs) {
             if (!pair.route && !pair.ended && now >= pair.next_probe_ms) {
@@ -1958,6 +2019,14 @@ private:
     std::uint64_t certification_refused = 0;
 #endif
 #endif
+#ifdef EDEN_P2P_ROOM_RELAY
+    static constexpr std::uint64_t RelayRetryMs = 1'000; ///< After the adapter refused to seal an intent.
+    std::function<bool()> relay_source;                  ///< The player's consent; unset: never asked, never sent.
+    std::optional<std::uint64_t> relay_on_for;           ///< Roster generation for which an On is queued or sent.
+    std::uint64_t relay_retry_ms = 0;
+    bool relay_refusal_traced = false;
+#endif
+    std::atomic<std::uint32_t> relaying{0}; ///< Players relayed for now; the forwarder (a later step) sets it.
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.
     bool voter_key_sent = false;
     bool departing = false;       ///< Graceful leave: this member carries its departure vote (BeginDeparture).

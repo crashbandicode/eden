@@ -43,6 +43,7 @@ void ConfigureNetwork::ApplyConfiguration() {
     }
     Settings::values.airplane_mode = ui->airplane_mode->isChecked();
     Settings::values.lan_online = ui->lan_online->isChecked();
+    Settings::values.p2p_relay_consent = ui->p2p_relay_consent->isChecked();
     UISettings::values.lan_online_tls = ui->lan_online_tls->isChecked();
     Settings::values.lan_online_extra_destinations =
         ui->lan_online_extra_destinations->text().trimmed().toStdString();
@@ -71,6 +72,8 @@ void ConfigureNetwork::SetConfiguration() {
     ui->airplane_mode->setChecked(airplane_mode);
     ui->lan_online->setChecked(Settings::values.lan_online.GetValue());
     ui->lan_online->setEnabled(runtime_lock);
+    // Read by the room member's engine while a room is joined, so this can change at any time.
+    ui->p2p_relay_consent->setChecked(Settings::values.p2p_relay_consent.GetValue());
     ui->lan_online_tls->setChecked(UISettings::values.lan_online_tls.GetValue());
     ui->lan_online_tls->setEnabled(runtime_lock);
     // Read on every lookup and connect, so this can change while a game runs.

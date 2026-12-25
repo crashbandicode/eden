@@ -62,6 +62,8 @@ private:
     /// Renders the current code snapshot (the hosted hub's, else the session's: code, countdown, refreshing), the
     /// hub's player count, and keeps the copy value.
     void UpdateCodeDisplay();
+    /// "Relaying for N players": shown only while the relay consent setting is on and the engine relays for N >= 1.
+    void UpdateRelayStatus();
     /// Shows the panel of the hub this process hosts (also when the window is opened again later).
     void ShowHosting();
     /// The explicit "Hand over room" control (creator with guests; once).
@@ -77,6 +79,8 @@ private:
     /// The code of the snapshot on screen ("XXXX-XXXX"); the copy button copies exactly this (empty: nothing).
     QString shown_code;
     QLabel* status = nullptr;
+    QLabel* relay_status = nullptr; ///< "Relaying for N players" (consent on, N >= 1).
+    QTimer* relay_timer = nullptr;
     QPushButton* create_button = nullptr;
     QPushButton* join_button = nullptr;
     QPushButton* cancel_button = nullptr;

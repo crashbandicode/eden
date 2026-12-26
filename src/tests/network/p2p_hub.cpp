@@ -3006,6 +3006,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     struct Captured {
         std::mutex mutex;
         std::map<std::pair<std::size_t, std::size_t>, std::vector<std::uint8_t>> frames;
+        std::vector<std::uint8_t> check;
         std::atomic<bool> on{false};
     };
     auto captured = std::make_shared<Captured>();
@@ -3015,6 +3016,11 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     auto one_way = std::make_shared<std::atomic<bool>>(false);
     wire.SetPolicy([linked, cut_pair, cut_all, cut_drops, captured, one_way](std::size_t from, std::size_t to,
                                                                              std::span<const std::uint8_t> bytes) {
+        if (one_way->load() && from == 0 && to == 1 && IsKind(bytes, "EDMP\x03") &&
+            bytes.size() > 5 && bytes[5] == 1) {
+            std::lock_guard lock{captured->mutex};
+            captured->check.assign(bytes.begin(), bytes.end());
+        }
         if (one_way->load() && from == 1 && to == 0 && IsKind(bytes, "EDMP\x03") && bytes.size() > 5 &&
             bytes[5] == 2) {
             return PairWire::Verdict{PairWire::Fate::Drop};
@@ -3048,6 +3054,40 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     };
     host_options.test_hold_collection = [hold] { return hold->load(); };
     host_options.test_blind_planned_witness = [blind] { return blind->load(); };
+    // Refuse one survivor's exact Retire twice. The third submission must carry the same bytes.
+    struct RetireQueue {
+        std::uint64_t seat{};
+        std::vector<std::uint8_t> head;
+        std::atomic<unsigned> offers{};
+        std::atomic<bool> identical{true};
+    };
+    auto retire_queue = std::make_shared<RetireQueue>();
+    if (which == Case::Production) {
+        host_options.test_accept_retire = [retire_queue](auto seat, auto frame) {
+            auto& queue = *retire_queue;
+            if (queue.head.empty()) {
+                queue.seat = seat;
+                queue.head.assign(frame.begin(), frame.end());
+            }
+            if (seat != queue.seat) {
+                return true;
+            }
+            if (!std::equal(frame.begin(), frame.end(), queue.head.begin(), queue.head.end())) {
+                queue.identical.store(false);
+            }
+            return ++queue.offers >= 3;
+        };
+    } else if (which == Case::Star) {
+        host_options.test_removal_proposal = [](auto& body) {
+            // A valid prefix followed by an unlisted member. The real proposal follows on the same control.
+            std::fill_n(body.end() - 48, 16, 0xff);
+        };
+    } else if (which == Case::Witnessed) {
+        host_options.test_removal_proposal = [](auto& body) {
+            // Keep the roster membership and exchange two verification keys.
+            std::swap_ranges(body.begin() + 25, body.begin() + 57, body.end() - 32);
+        };
+    }
     Outcome host_done;
     auto host = Session::Host(host_options, nullptr, host_done.Fn());
     REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
@@ -3294,6 +3334,21 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             kept("no direct Leave qualifier");
         }
         one_way->store(false);
+        if (cancelled()) {
+            REQUIRE(WaitFor([&] { return logs[1].Count("planned attempt aborted") == 1; }, std::chrono::seconds(3)));
+            std::vector<std::uint8_t> check;
+            {
+                std::lock_guard lock{captured->mutex};
+                check = captured->check;
+            }
+            REQUIRE_FALSE(check.empty());
+            wire.Send(0, ends[1], check, {});
+            wire.Send(0, ends[1], check, {});
+            REQUIRE(WaitFor([&] { return engines[1]->Count().early_checks == 1; }, std::chrono::seconds(3)));
+            guests[0]->Leave();
+            REQUIRE(WaitFor([&] { return engines[1]->Count().pairs == 0; }, std::chrono::seconds(5)));
+            CHECK(engines[1]->Count().early_checks == 0);
+        }
         break;
     }
     case Case::Chain4:
@@ -3305,6 +3360,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         Exchange(guests, received);
         REQUIRE(hub->BeginHandOver(true));
         transfers(2);
+        CHECK(count_all("removal proposal refused") == n);
         break;
     case Case::Witnessed:
         Exchange(guests, received);
@@ -3320,6 +3376,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         }
         hold->store(false);
         transfers(2);
+        CHECK(count_all("planned removal proposal refused") == n);
         break;
     case Case::AllFell:
     case Case::StaleLeg:
@@ -3506,6 +3563,10 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         INFO(all_lines << dump());
         CHECK(result == CreatorHandOver::Done);
         CHECK(said[n].texts == std::vector<HandOverText>{HandOverText::Running, HandOverText::Done});
+        if (which == Case::Production) {
+            CHECK(retire_queue->offers.load() == 3);
+            CHECK(retire_queue->identical.load());
+        }
         CHECK(hub_log->Count("planned hand-over step removed") == 1);
         CHECK(hub_log->Count("planned retired control finished rc=0") == 1);
         CHECK(hub->HandOver() == HubHandOver::Attached);

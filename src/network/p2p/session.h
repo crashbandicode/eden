@@ -115,6 +115,9 @@ struct SessionOptions {
     /// planned hand-over does not record the survivor fallbacks the hub carries, as if it had not seen them, so a
     /// fixture can show a survivor refusing a stale leg itself. Empty: every carried fallback is recorded.
     std::function<bool()> test_blind_planned_witness;
+    /// Loopback fixtures can reject a sealed Retire at enqueue and submit a malformed proposal before the real one.
+    std::function<bool(std::uint64_t, std::span<const std::uint8_t>)> test_accept_retire;
+    std::function<void(std::vector<std::uint8_t>&)> test_removal_proposal;
 
     /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
     /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.

@@ -1466,6 +1466,15 @@ struct CodeRoomHub::Impl {
         return link != nullptr && size != 0 && link->SendControl(seat, {bytes, size});
     }
 
+    bool SendRetire(std::uint64_t seat, std::span<const std::uint8_t> frame) {
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        if (options.allow_loopback && options.test_accept_retire && !options.test_accept_retire(seat, frame)) {
+            return false;
+        }
+#endif
+        return SendPlanned(seat, frame.data(), frame.size());
+    }
+
     /// Every survivor's report, from the frozen collection.
     static constexpr std::uint64_t CollectWaitMs = RoomAbi::PlannedCollectWaitMs;
 
@@ -2074,8 +2083,8 @@ struct CodeRoomHub::Impl {
             eden_room_m3_authority_encode(kind, body.data(), body.size(), message, &length) == EDEN_DHT_OK &&
             eden_room_m3_control_seal(control, message, length, frame, &sealed) == EDEN_DHT_OK &&
 #ifdef EDEN_P2P_ROOM_PLANNED
-            (kind == EDEN_ROOM_M3B_REACHABILITY_COLLECTION || kind == EDEN_ROOM_M3B_PLANNED_PREPARE ||
-                     kind == EDEN_ROOM_M3B_PLANNED_RETIRE
+            (kind == EDEN_ROOM_M3B_PLANNED_RETIRE ? SendRetire(seat, {frame, sealed}) :
+             kind == EDEN_ROOM_M3B_REACHABILITY_COLLECTION || kind == EDEN_ROOM_M3B_PLANNED_PREPARE
 #ifdef EDEN_ROOM_M3B_PLANNED_ABORT
                      || kind == EDEN_ROOM_M3B_PLANNED_ABORT
 #endif
@@ -2134,7 +2143,7 @@ struct CodeRoomHub::Impl {
             // or reopen authority on queue failure. The old control must still exist.
             for (const auto& [seat, bytes] : planned.pending_retire) {
                 if (now >= planned.started + HandOverWindowMs || !controls.contains(seat) ||
-                    !SendPlanned(seat, bytes.data(), bytes.size())) {
+                    !SendRetire(seat, bytes)) {
                     Trace("planned retire enqueue failed: fenced");
                 }
             }
@@ -2390,6 +2399,13 @@ struct CodeRoomHub::Impl {
                       body.begin() + 9 + 48 * i + 16);
         }
         for (auto& [seat, member] : controls) {
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+            if (h.planned && options.allow_loopback && options.test_removal_proposal) {
+                auto malformed = body;
+                options.test_removal_proposal(malformed);
+                SendAuthority(seat, member.control, EDEN_ROOM_M3_TRANSITION_PROPOSAL, malformed);
+            }
+#endif
             if (!SendAuthority(seat, member.control, EDEN_ROOM_M3_TRANSITION_PROPOSAL, body)) {
                 Fail(hub, "removal not proposed");
                 return;

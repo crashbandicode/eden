@@ -642,6 +642,9 @@ public:
         std::lock_guard lock{mutex};
         auto counted = counters;
         counted.pairs = static_cast<std::uint32_t>(pairs.size());
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        counted.early_checks = early_checks.size();
+#endif
         return counted;
     }
 

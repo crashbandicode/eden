@@ -76,6 +76,7 @@ public:
     };
     struct Counters {
         std::uint32_t pairs = 0;     ///< Introduced pairs alive now.
+        std::size_t early_checks = 0; ///< Check datagrams held for the next ask.
         std::uint32_t proved = 0;    ///< Pairs with a proved direct route (ever).
         std::uint32_t direct = 0;    ///< Pairs whose outgoing direct path became active (ever).
         std::uint32_t fallbacks = 0; ///< Falls back to the hub (ever, each time).

@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -211,9 +212,11 @@ private:
 /// Sees each control frame the engine handed to its member and the member took.
 using ControlTap = std::function<void(std::span<const std::uint8_t> frame)>;
 
-/// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`.
+/// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`. While `hold` is set the
+/// member takes no control frame (the engine keeps it queued, in order, as for a full reliable queue).
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
-                    const Endpoint& room, PairWire& wire, std::size_t end, ControlTap tap = {}) {
+                    const Endpoint& room, PairWire& wire, std::size_t end, ControlTap tap = {},
+                    std::shared_ptr<std::atomic<bool>> hold = nullptr) {
     std::weak_ptr<Network::RoomMember> weak = member;
     CodeRoomPairs::Sink sink;
     sink.relay = [weak, &wire](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
@@ -233,7 +236,10 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         auto m = weak.lock();
         return m && m->DeliverCodeRoomMessage(message);
     };
-    sink.control = [weak, on_control = std::move(tap)](std::span<const std::uint8_t> frame) {
+    sink.control = [weak, on_control = std::move(tap), held = std::move(hold)](std::span<const std::uint8_t> frame) {
+        if (held && held->load()) {
+            return false;
+        }
         auto m = weak.lock();
         const bool sent = m && m->SendCodeRoomControl(frame);
         if (sent && on_control) {
@@ -693,13 +699,14 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
     CHECK_FALSE(wire.sent_in_receive.load());
 }
 
-// --- Participant relay selection (R797, R801, R804, R812; E-R3) ---------------------------------------------------
+// --- Participant relay selection (R797, R801, R804, R812, R820; E-R3) --------------------------------------------
 //
-// Guests over the in-memory wire. The pair 0-1 proves its direct path and then loses it (the wire drops 0<->1), so
-// it falls back and its game data goes on the hub: the hub's own observation strands it (R812 i). The direct legs
-// 0-2 and 1-2 are "proved" by the fixture hook, which stands in for the core's reachability graph (R812 ii: the
-// adapter does not expose it yet, so a product build proves nothing and keeps every pair on the hub). Guest 2 is the
-// only member whose player consents.
+// Guests over the in-memory wire. A pair proves its direct path and then loses it (the wire drops its datagrams),
+// so it falls back and its game data goes on the hub: the hub's own observation strands it (R812 i). Its legs are
+// proved only by the core's reachability collection, which the stranded observation opens on the members' controls
+// (R812 ii, R820): each guest answers from its own pairs' direct evidence. Guest 2 is the only member whose player
+// consents, unless the case says otherwise. Fixture holds (a member's control sink, the coordinator's next
+// collection, its consent snapshot) only delay what the product does anyway.
 
 namespace {
 
@@ -709,34 +716,56 @@ bool RelayBuild() {
     return HubAvailable() && PairsAvailable() && HandOverAvailable() && RelayIntentAvailable();
 }
 
-/// The route reports (EDMI 15) one guest's member took: length and time only.
-struct ReportTap {
+/// The control frames one guest's member took: route reports (EDMI 15, length and time) and authority messages
+/// (EDMI 7, here only answers to a collection).
+struct ControlLog {
     std::mutex mutex;
-    std::vector<std::pair<std::size_t, std::chrono::steady_clock::time_point>> sent;
+    std::vector<std::pair<std::size_t, std::chrono::steady_clock::time_point>> reports;
+    std::size_t authority = 0;
 
     void Add(std::span<const std::uint8_t> frame) {
-        if (frame.size() >= 6 && IsKind(frame, "EDMI\x01") && frame[5] == 15) {
-            std::lock_guard lock{mutex};
-            sent.emplace_back(frame.size(), std::chrono::steady_clock::now());
+        if (frame.size() < 6 || !IsKind(frame, "EDMI\x01")) {
+            return;
+        }
+        std::lock_guard lock{mutex};
+        if (frame[5] == 15) {
+            reports.emplace_back(frame.size(), std::chrono::steady_clock::now());
+        } else if (frame[5] == 7) {
+            ++authority;
         }
     }
-    std::vector<std::pair<std::size_t, std::chrono::steady_clock::time_point>> Sent() {
+    std::vector<std::pair<std::size_t, std::chrono::steady_clock::time_point>> Reports() {
         std::lock_guard lock{mutex};
-        return sent;
+        return reports;
+    }
+    std::size_t Authority() {
+        std::lock_guard lock{mutex};
+        return authority;
     }
 };
 
 } // namespace
 
-TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved legs (R797, R812)",
+TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collected legs (R797, R812, R820)",
           "[network][p2p][hub][relay]") {
     if (!RelayBuild()) {
         SUCCEED("built without the relay calls");
         return;
     }
-    enum class Case { Grant, NoConsent, NotProved, ConsentChange, RosterChange, Reports };
-    const Case which =
-        GENERATE(Case::Grant, Case::NoConsent, Case::NotProved, Case::ConsentChange, Case::RosterChange, Case::Reports);
+    enum class Case {
+        Grant,
+        NoConsent,
+        EndpointConsents,
+        ConsentChange,
+        RosterChange,
+        Reports,
+        Replace,
+        LostDuring,
+        LateSnapshot,
+    };
+    const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::EndpointConsents, Case::ConsentChange,
+                                Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
+                                Case::LateSnapshot);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -747,19 +776,33 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved 
     const std::size_t count = which == Case::RosterChange ? 4 : 3;
     std::array<GuestLog, 4> logs;
     GuestLog hub_log;
-    std::array<ReportTap, 4> taps;
+    std::array<ControlLog, 4> sent;
+    std::array<std::shared_ptr<std::atomic<bool>>, 4> holds;
+    for (auto& hold : holds) {
+        hold = std::make_shared<std::atomic<bool>>(false);
+    }
     const std::vector<Endpoint> ends{
         {0x0A4D0001u, 41001}, {0x0A4D0002u, 41002}, {0x0A4D0003u, 41003}, {0x0A4D0004u, 41004}};
     PairWire wire{ends};
-    auto blocked = std::make_shared<std::atomic<bool>>(false);
-    wire.SetPolicy([blocked](std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
-        return blocked->load() && from < 2 && to < 2 ? PairWire::Fate::Drop : PairWire::Fate::Deliver;
+    // The wire drops every datagram between the guests of a blocked pair (either way).
+    auto blocked = std::make_shared<std::set<std::pair<std::size_t, std::size_t>>>();
+    auto blocked_mutex = std::make_shared<std::mutex>();
+    wire.SetPolicy([blocked, blocked_mutex](std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
+        std::lock_guard lock{*blocked_mutex};
+        return blocked->contains({std::min(from, to), std::max(from, to)}) ? PairWire::Fate::Drop
+                                                                           : PairWire::Fate::Deliver;
     });
+    const auto block = [&](std::size_t a, std::size_t b, bool on) {
+        std::lock_guard lock{*blocked_mutex};
+        if (on) {
+            blocked->insert({std::min(a, b), std::max(a, b)});
+        } else {
+            blocked->erase({std::min(a, b), std::max(a, b)});
+        }
+    };
 
-    // Room addresses of the guests in join order, for the leg-proof stand-in: only 0-2 and 1-2 are proved.
-    auto addresses = std::make_shared<std::vector<std::array<std::uint8_t, 4>>>();
-    auto addresses_mutex = std::make_shared<std::mutex>();
-    const bool prove = which != Case::NotProved;
+    auto hold_collection = std::make_shared<std::atomic<bool>>(false);
+    auto hold_consent = std::make_shared<std::atomic<bool>>(which == Case::LateSnapshot);
     auto by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
     auto by_port_mutex = std::make_shared<std::mutex>();
     auto host_options = Offline(dht);
@@ -768,17 +811,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved 
         const auto it = by_port->find(seen.port);
         return it == by_port->end() ? Endpoint{} : it->second;
     };
-    host_options.test_relay_leg_proved = [addresses, addresses_mutex, prove](const std::array<std::uint8_t, 4>& a,
-                                                                             const std::array<std::uint8_t, 4>& b) {
-        std::lock_guard lock{*addresses_mutex};
-        const auto index = [&](const std::array<std::uint8_t, 4>& address) {
-            return static_cast<std::size_t>(std::find(addresses->begin(), addresses->end(), address) -
-                                            addresses->begin());
-        };
-        const auto x = std::min(index(a), index(b));
-        const auto y = std::max(index(a), index(b));
-        return prove && x < 2 && y == 2;
-    };
+    host_options.test_hold_relay_collection = [hold_collection] { return hold_collection->load(); };
+    host_options.test_hold_relay_consent = [hold_consent] { return hold_consent->load(); };
     host_options.trace = [&hub_log](const std::string& line) {
         std::lock_guard lock{hub_log.mutex};
         hub_log.traces.emplace_back(line, std::chrono::steady_clock::now());
@@ -806,10 +840,13 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved 
     REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
     const std::string code = hub->Display().code;
 
-    // Every guest has a setting; only guest 2's is On (except where the case says otherwise).
+    // Every guest has a setting; which are On depends on the case.
     std::array<std::shared_ptr<std::atomic<bool>>, 4> consent;
     for (std::size_t i = 0; i < consent.size(); ++i) {
-        consent[i] = std::make_shared<std::atomic<bool>>(i == 2 && which != Case::NoConsent);
+        const bool on = which == Case::EndpointConsents ? i == 0
+                                                        : i == 2 && which != Case::NoConsent &&
+                                                              which != Case::LateSnapshot;
+        consent[i] = std::make_shared<std::atomic<bool>>(on);
     }
 
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
@@ -834,16 +871,13 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved 
         }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
-        AttachOverWire(guest, joined->pairs, joined->peer, wire, i,
-                       [&tap = taps[i]](std::span<const std::uint8_t> frame) { tap.Add(frame); });
+        AttachOverWire(
+            guest, joined->pairs, joined->peer, wire, i,
+            [&control_log = sent[i]](std::span<const std::uint8_t> frame) { control_log.Add(frame); }, holds[i]);
         joined->pairs->SetRelayConsentSource([on = consent[i]] { return on->load(); });
         guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
-        {
-            std::lock_guard lock{*addresses_mutex};
-            addresses->push_back(guest->GetFakeIpAddress());
-        }
         engines.push_back(joined->pairs);
         guests.push_back(std::move(guest));
     };
@@ -856,14 +890,15 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved 
         },
         std::chrono::seconds(10)));
 
-    const auto send = [&](std::size_t from, std::size_t to, std::uint16_t first, std::uint16_t n) {
+    std::uint16_t next = 0;
+    const auto send = [&](std::size_t from, std::size_t to, std::uint16_t n) {
         Network::ProxyPacket packet{};
         packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
         packet.remote_endpoint = {Network::Domain::INET, guests[to]->GetFakeIpAddress(), 7001};
         packet.protocol = Network::Protocol::UDP;
         packet.broadcast = false;
-        for (std::uint16_t k = first; k < first + n; ++k) {
-            packet.data = Numbered(k);
+        for (std::uint16_t k = 0; k < n; ++k) {
+            packet.data = Numbered(next++);
             guests[from]->SendProxyPacket(packet);
         }
     };
@@ -872,28 +907,19 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved 
     const auto snapshots_held = [&] {
         return std::all_of(engines.begin(), engines.end(), [](const auto& e) { return e->Count().relay_consents > 0; });
     };
-    if (which != Case::NoConsent) {
-        // Consent On -> the pool records guest 2's intent and every member opens the snapshot.
-        REQUIRE(WaitFor([&] { return relay().intents >= 1 && relay().consents_sent >= 1 && snapshots_held(); },
-                        std::chrono::seconds(10)));
-        CHECK(relay().intents_refused == 0);
-    }
-
-    // Strand 0-1: its direct path dies with data awaiting delivery; it falls back; its later data goes on the hub.
-    std::uint16_t next = 0;
-    const auto hub_data = [&](std::uint16_t n) {
-        send(0, 1, next, n);
-        next = static_cast<std::uint16_t>(next + n);
+    // The hub carries more of the pair's data: a new stranded observation if the pair is not stranded already.
+    const auto strand = [&](std::size_t from, std::size_t to, std::uint64_t stranded) {
+        send(from, to, 2);
+        REQUIRE(WaitFor([&] { return relay().stranded == stranded; }, std::chrono::seconds(5)));
     };
-    const auto strand = [&](std::uint64_t times) {
-        hub_data(2);
-        REQUIRE(WaitFor([&] { return relay().stranded == times; }, std::chrono::seconds(5)));
+    // The pair from-to loses its direct path with data awaiting delivery: it falls back, then its data is on the hub.
+    const auto fall = [&](std::size_t from, std::size_t to, std::uint64_t stranded) {
+        const auto before = engines[from]->Count().fallbacks;
+        block(from, to, true);
+        send(from, to, 3);
+        REQUIRE(WaitFor([&] { return engines[from]->Count().fallbacks > before; }, std::chrono::seconds(3)));
+        strand(from, to, stranded);
     };
-    blocked->store(true);
-    hub_data(3);
-    REQUIRE(WaitFor([&] { return logs[0].Traced("fallback stall").has_value(); }, std::chrono::seconds(3)));
-    strand(1);
-
     // The consenting guest 2 is granted: material to both endpoints and to it, each once.
     const auto granted = [&](std::uint32_t times) {
         REQUIRE(WaitFor(
@@ -904,100 +930,149 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved 
             std::chrono::seconds(10)));
         CHECK(relay().allocations == times);
     };
+    // (collections opened, members asked, answers the core filed).
+    const auto collected = [&](std::uint64_t collections, std::uint64_t asked, std::uint64_t reached) {
+        return WaitFor(
+            [&] {
+                const auto c = relay();
+                return c.collections == collections && c.asked == asked && c.reached == reached;
+            },
+            std::chrono::seconds(5));
+    };
+
+    if (which != Case::NoConsent && which != Case::LateSnapshot) {
+        // Consent On -> the pool records the intent and every member opens the snapshot.
+        REQUIRE(WaitFor([&] { return relay().intents >= 1 && relay().consents_sent >= 1 && snapshots_held(); },
+                        std::chrono::seconds(10)));
+        CHECK(relay().intents_refused == 0);
+    }
+    // Nothing is collected before a pair is stranded.
+    CHECK(relay().collections == 0);
 
     switch (which) {
     case Case::Grant: {
+        fall(0, 1, 1);
+        // One collection for the observation; at capacity 4 it is six messages: three asked, three answers.
+        REQUIRE(collected(1, 3, 3));
         granted(1);
-        std::this_thread::sleep_for(std::chrono::milliseconds(500)); // later passes add nothing
+        CHECK(relay().proved >= 2); // 0-2 and 1-2, never the fallen 0-1
+        // More of the same pair's data on the hub is no new observation: no new collection.
+        send(0, 1, 2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const auto c = relay();
+        CHECK(c.collections == 1);
+        CHECK(c.asked == 3);
+        CHECK(c.reached == 3);
         CHECK(c.allocations == 1);
         CHECK(c.grants_sent == 3);
-        CHECK(c.kept_on_hub == 0);
         CHECK(c.release_due == 0);
         CHECK(c.stranded == 1);
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK(engines[i]->Count().relay_answers == 1);
+        }
         CHECK(hub_log.Traced("relay grant material sent to both endpoints and the relay").has_value());
         break;
     }
-    case Case::NoConsent:
-    case Case::NotProved: {
-        // No consenting candidate, or no proved legs: the pair stays on the hub, the last resort.
-        REQUIRE(WaitFor([&] { return relay().kept_on_hub == 1; }, std::chrono::seconds(5)));
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    case Case::NoConsent: {
+        // All Off: no intent, no snapshot, no collection, no grant, no report.
+        fall(0, 1, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
         const auto c = relay();
-        CHECK(c.kept_on_hub == 1); // counted once per pair, not per pass
+        CHECK(c.intents == 0);
+        CHECK(c.consents_sent == 0);
+        CHECK(c.collections == 0);
+        CHECK(c.asked == 0);
         CHECK(c.allocations == 0);
         CHECK(c.grants_sent == 0);
+        CHECK(c.kept_on_hub == 0); // an all-Off room selects nothing
+        CHECK(c.reports == 0);
         for (std::size_t i = 0; i < 3; ++i) {
-            CHECK(grants(i) == 0);
-        }
-        if (which == Case::NoConsent) {
-            // Default Off everywhere: no intent, so no snapshot, no consent held and no report.
-            CHECK(c.intents == 0);
-            CHECK(c.consents_sent == 0);
-            CHECK(c.reports == 0);
-            for (std::size_t i = 0; i < 3; ++i) {
-                CHECK(engines[i]->Count().relay_consents == 0);
-                CHECK(engines[i]->Count().route_reports == 0);
-            }
-            CHECK(hub_log.Traced("the pair stays on the hub (no allocation)").has_value());
-        } else {
-            CHECK(hub_log.Traced("the pair stays on the hub (no proved candidate)").has_value());
+            CHECK(engines[i]->Count().relay_consents == 0);
+            CHECK(engines[i]->Count().relay_answers == 0);
+            CHECK(engines[i]->Count().route_reports == 0);
         }
         // Its data still arrives, on the hub.
         CHECK(WaitFor([&] { return engines[1]->Count().delivered == next; }, std::chrono::seconds(5)));
         break;
     }
+    case Case::EndpointConsents: {
+        // The only consenting member is an endpoint of the stranded pair: no candidate, so no collection, and the
+        // pair stays on the hub.
+        fall(0, 1, 1);
+        REQUIRE(WaitFor([&] { return relay().kept_on_hub == 1; }, std::chrono::seconds(5)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const auto c = relay();
+        CHECK(c.collections == 0);
+        CHECK(c.asked == 0);
+        CHECK(c.allocations == 0);
+        CHECK(c.grants_sent == 0);
+        CHECK(c.kept_on_hub == 1); // counted once per pair, not per pass
+        CHECK(hub_log.Traced("the pair stays on the hub (no proved candidate)").has_value());
+        CHECK(WaitFor([&] { return engines[1]->Count().delivered == next; }, std::chrono::seconds(5)));
+        break;
+    }
     case Case::ConsentChange: {
+        fall(0, 1, 1);
+        REQUIRE(collected(1, 3, 3));
         granted(1);
-        // Off: the core drops the allocation with the old consent; the next hub data finds no candidate.
+        // Off: the core drops the allocation with the old consent, and the proved legs go with it.
         const auto intents = relay().intents;
         consent[2]->store(false);
         REQUIRE(WaitFor([&] { return relay().intents == intents + 1; }, std::chrono::seconds(5)));
-        REQUIRE(WaitFor([&] { return hub_log.Traced("relay consent changed; grants dropped=1").has_value(); },
-                        std::chrono::seconds(5)));
-        strand(2);
-        REQUIRE(WaitFor([&] { return relay().kept_on_hub == 1; }, std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return relay().proved == 0; }, std::chrono::seconds(5)));
+        CHECK(hub_log.Traced("relay consent changed; grants dropped=1").has_value());
+        // The next hub data is a new observation, but nobody may relay: no collection, and no grant.
+        strand(0, 1, 2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        CHECK(relay().collections == 1);
         CHECK(relay().allocations == 1);
-        // On again: reselected, and granted afresh.
+        // On again: a new observation opens a new collection, and the pair is granted afresh.
         consent[2]->store(true);
         REQUIRE(WaitFor([&] { return relay().intents == intents + 2; }, std::chrono::seconds(5)));
-        strand(3);
+        strand(0, 1, 3);
+        REQUIRE(collected(2, 6, 6));
         granted(2);
-        CHECK(relay().kept_on_hub == 1);
         break;
     }
     case Case::RosterChange: {
+        fall(0, 1, 1);
+        REQUIRE(collected(1, 3, 3));
         granted(1);
-        // A new member: a new roster, a new pool; the grant stays with the old one (its release is E-R6's).
+        // A new member: a new roster, a new pool; the proved legs and the grant go with the old one (its release
+        // is E-R6's).
         const auto intents = relay().intents;
         join(3);
         REQUIRE(WaitFor([&] { return hub_log.Traced("relay grants left with the old roster=1").has_value(); },
                         std::chrono::seconds(5)));
-        // Guest 2 tells the new pool its consent; the pair is stranded again by its next hub data and reselected.
-        REQUIRE(WaitFor([&] { return relay().intents > intents; }, std::chrono::seconds(10)));
-        strand(2);
+        REQUIRE(WaitFor([&] { return relay().proved == 0; }, std::chrono::seconds(5)));
+        // Guest 2 tells the new pool its consent; the pair's next hub data strands it again, a new collection asks
+        // all four guests, and the pair is reselected.
+        REQUIRE(WaitFor([&] { return relay().intents > intents && snapshots_held(); }, std::chrono::seconds(10)));
+        strand(0, 1, 2);
+        REQUIRE(collected(2, 7, 7));
         granted(2);
         CHECK(grants(3) == 0);
-        CHECK(relay().kept_on_hub == 0);
         break;
     }
     case Case::Reports: {
+        fall(0, 1, 1);
         granted(1);
         // Every report a member took is exactly 74 bytes, at least the core's 2 s apart per member.
         std::this_thread::sleep_for(std::chrono::milliseconds(4500));
         std::size_t total = 0;
         for (std::size_t i = 0; i < 3; ++i) {
-            const auto sent = taps[i].Sent();
-            CHECK(!sent.empty()); // each holds the snapshot, so each said its first report
-            CHECK(sent.size() == engines[i]->Count().route_reports);
-            for (std::size_t k = 0; k < sent.size(); ++k) {
-                CHECK(sent[k].first == RouteReportSize);
+            const auto reports = sent[i].Reports();
+            CHECK(!reports.empty()); // each holds the snapshot, so each said its first report
+            CHECK(reports.size() == engines[i]->Count().route_reports);
+            for (std::size_t k = 0; k < reports.size(); ++k) {
+                CHECK(reports[k].first == RouteReportSize);
                 if (k > 0) {
-                    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(sent[k].second - sent[k - 1].second)
+                    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(reports[k].second -
+                                                                                reports[k - 1].second)
                               .count() >= 1990);
                 }
             }
-            total += sent.size();
+            total += reports.size();
         }
         REQUIRE(WaitFor([&] { return relay().reports + relay().reports_refused == total; }, std::chrono::seconds(5)));
         CHECK(relay().reports >= 1);
@@ -1015,6 +1090,65 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved 
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         CHECK(Admitted(*guests[0]));
         CHECK(room.GetRoomMemberList().size() == 4);
+        break;
+    }
+    case Case::Replace: {
+        // Guest 2 answers late: its sink takes nothing.
+        holds[2]->store(true);
+        fall(0, 1, 1);
+        REQUIRE(collected(1, 3, 2));
+        // A second new observation: a new collection replaces the first and asks everyone again.
+        fall(0, 2, 2);
+        REQUIRE(collected(2, 6, 4));
+        // Guest 2 answered both, but holds only its latest answer: one answer goes out, and it is filed.
+        CHECK(engines[2]->Count().relay_answers == 2);
+        const auto authority = sent[2].Authority();
+        holds[2]->store(false);
+        REQUIRE(collected(2, 6, 5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        CHECK(relay().reached == 5);
+        CHECK(sent[2].Authority() == authority + 1);
+        break;
+    }
+    case Case::LostDuring: {
+        // Guest 2 answers late, and the coordinator opens no new collection for now.
+        holds[2]->store(true);
+        fall(0, 1, 1);
+        REQUIRE(collected(1, 3, 2));
+        CHECK(relay().proved == 0); // 0-2 and 1-2 still lack guest 2's row
+        hold_collection->store(true);
+        // 0-2 falls back while the collection is open; then guest 2's answer, built before, arrives. The graph is
+        // cumulative and still holds 0-2, but a leg lost since the collection opened is not proved from it.
+        fall(0, 2, 2);
+        holds[2]->store(false);
+        REQUIRE(collected(1, 3, 3));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(relay().proved == 1); // 1-2 only
+        CHECK(relay().allocations == 0);
+        // 0-2 returns to direct; only a fresh collection proves it again, and then 0-1 is granted.
+        block(0, 2, false);
+        REQUIRE(WaitFor([&] { return engines[0]->Count().recovered >= 1 && engines[2]->Count().recovered >= 1; },
+                        std::chrono::seconds(20)));
+        CHECK(relay().proved == 1);
+        CHECK(relay().allocations == 0);
+        hold_collection->store(false);
+        REQUIRE(collected(2, 6, 6));
+        granted(1);
+        CHECK(relay().proved >= 2);
+        break;
+    }
+    case Case::LateSnapshot: {
+        // The consent changes, but its snapshot is not told yet: the observation that comes meanwhile is kept, and
+        // the collection opens once the members hold the snapshot.
+        consent[2]->store(true);
+        REQUIRE(WaitFor([&] { return relay().intents == 1; }, std::chrono::seconds(5)));
+        fall(0, 1, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        CHECK(relay().consents_sent == 0);
+        CHECK(relay().collections == 0);
+        hold_consent->store(false);
+        REQUIRE(collected(1, 3, 3));
+        granted(1);
         break;
     }
     }

@@ -128,6 +128,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
 
 #else
 
+#include "common/logging.h"
 #include "eden_room_v3.h"
 #include "monocypher.h"
 #include "network/p2p/bootstrap_dns.h"
@@ -155,6 +156,17 @@ static_assert(EDEN_ROOM_V3_MARK_MAIN_TOKEN == 12 && EDEN_ROOM_V3_MARK_MAIN_ANNOU
               EDEN_ROOM_V3_MARK_HELLO_RETRY_ADVANCED == 22);
 
 namespace Network::P2P {
+
+void RoomAbi::LogRoomFull(std::span<const eden_room_v3_room_full> records) {
+    for (const auto& record : records) {
+        if (record.dropped != 0) {
+            LOG_INFO(Network, "Code room full: {} records dropped", record.dropped);
+            continue;
+        }
+        LOG_INFO(Network, "Code room full: capacity={} members={} attaching={} reserved={} same_group={}",
+                 record.capacity, record.members, record.attaching, record.reserved, record.same_group);
+    }
+}
 
 namespace {
 
@@ -410,6 +422,10 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             }
             timeline->MarkAt(RoomV3MarkName(mark.step), open_offset + mark.elapsed_ms, "adapter");
         }
+        // The worker holds no lock here: copy the FULL records out, then log them.
+        std::vector<eden_room_v3_room_full> full;
+        RoomAbi::DrainRoomFull(handle, full);
+        RoomAbi::LogRoomFull(full);
     };
     drain();
     routing.Begin(handle, UtcSeconds()); // once, on this worker, before the first tick

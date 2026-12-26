@@ -11,6 +11,8 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <vector>
 
 #include "eden_room_v3.h"
 #include "network/p2p/dht_node.h"
@@ -47,6 +49,19 @@ inline const std::optional<eden_room_timing>& PairTiming() {
     return timing;
 }
 #endif
+
+/// The adapter's FULL decisions (eden_room_v3_next_room_full, pin 95b8933), copied out of the handle after a tick:
+/// until NO_RESULT, and any other result ends the drain too. Counts only, never an ID or address. The worker drains
+/// on its own thread; log the copies with LogRoomFull once it holds no lock.
+inline void DrainRoomFull(eden_room_v3_handle* handle, std::vector<eden_room_v3_room_full>& out) {
+    eden_room_v3_room_full record{};
+    while (eden_room_v3_next_room_full(handle, &record) == EDEN_DHT_OK) {
+        out.push_back(record);
+    }
+}
+
+/// Eden's log (Network, info) for drained FULL records. A record with dropped != 0 logs the dropped count only.
+void LogRoomFull(std::span<const eden_room_v3_room_full> records);
 
 inline std::uint64_t UtcSeconds() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(

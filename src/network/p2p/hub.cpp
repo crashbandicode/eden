@@ -2794,6 +2794,9 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
     eden_room_v3_poll polled{};
     const auto rc = eden_room_v3_tick(impl.handle, utc, now, &polled);
     impl.DrainMarks();
+    // FULL decisions are copied out here and logged at the end of the pass, once the snapshot lock is released.
+    std::vector<eden_room_v3_room_full> full;
+    RoomAbi::DrainRoomFull(impl.handle, full);
     (void)impl.routing.ObserveProgressFlags(polled.progress_flags);
 
     // Granted seats on their way in.
@@ -2854,19 +2857,22 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
     }
     eden_room_m1_seats counted{};
     const bool have_seats = eden_room_m1_occupancy(impl.handle, now, &counted) == EDEN_DHT_OK;
-    std::lock_guard lock{self->snapshot_mutex};
-    self->display = std::move(shown_now);
-    if (have_seats) {
-        self->seats = HubSeats{counted.capacity, counted.reserved, counted.attaching, counted.members};
+    {
+        std::lock_guard lock{self->snapshot_mutex};
+        self->display = std::move(shown_now);
+        if (have_seats) {
+            self->seats = HubSeats{counted.capacity, counted.reserved, counted.attaching, counted.members};
 #ifdef EDEN_P2P_ROOM_M3
-        // The adapter reserves restored routes as active. They do not count as Joined on this transport yet.
-        const auto pending = static_cast<std::uint32_t>(impl.returning_members.size());
-        if (pending < self->seats.members) {
-            self->seats.members -= pending;
-            self->seats.attaching += pending;
-        }
+            // The adapter reserves restored routes as active. They do not count as Joined on this transport yet.
+            const auto pending = static_cast<std::uint32_t>(impl.returning_members.size());
+            if (pending < self->seats.members) {
+                self->seats.members -= pending;
+                self->seats.attaching += pending;
+            }
 #endif
+        }
     }
+    RoomAbi::LogRoomFull(full);
 }
 
 bool CodeRoomHub::RouteAllowed(const Network::CodeRoomTuple& tuple) {

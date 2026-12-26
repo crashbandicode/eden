@@ -189,6 +189,14 @@ if (_p2p_lib OR _p2p_inc)
             message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' is too old (no next_mark, room-password "
                                 "exporter or connect-timing marks). Stage an adapter with the socket hand-off.")
         endif()
+        # The room-full observer (pin 95b8933, R860): every room drains its FULL records after each tick and logs
+        # their counts with Eden's logger. No fallback.
+        string(FIND "${_p2p_v3_header}" "eden_room_v3_next_room_full" _p2p_v3_room_full)
+        if (_p2p_v3_room_full EQUAL -1)
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no eden_room_v3_next_room_full. "
+                                "Stage the adapter of pin 95b8933 or later.")
+        endif()
+        target_link_libraries(network_p2p PRIVATE common) # LOG_INFO for the room-full counts
         # The room-code grammar (Crockford Base32) is the adapter's only (pin d4d1fc4 or later); Eden has no
         # copy and no digit fallback.
         string(FIND "${_p2p_v3_header}" "eden_room_code_canonicalize" _p2p_v3_code_canon)
@@ -287,7 +295,8 @@ if (_p2p_lib OR _p2p_inc)
                                     message(STATUS "P2P: M3b on-demand hand-over check (eden_room_m3b_handover_ask)")
                                 endif()
                             endif()
-                            # Pinned to core e571aa5 (R855/R856: the timing config, additive), on 692daa4 (R854: the
+                            # Pinned to core 95b8933 (R860: the room-full observer, additive; 414aca9 between), on
+                            # e571aa5 (R855/R856: the timing config, additive), on 692daa4 (R854: the
                             # on-demand hand-over check, additive), 87d284a (R850: seat reservation fixes; headers
                             # byte-identical to 22961ce), 22961ce (R844/R845/R847: standby assignment 23ba641,
                             # collection dispatch fix adcab7c, R1 wire view; additive declarations only), cb478e8
@@ -313,7 +322,7 @@ if (_p2p_lib OR _p2p_inc)
                             endforeach()
                             if (_p2p_relay_ok)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY)
-                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin e571aa5)")
+                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin 95b8933)")
                             else()
                                 message(STATUS "P2P: adapter older than pin df8d372; no participant relay")
                             endif()

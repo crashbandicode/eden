@@ -225,7 +225,7 @@ bool PlannedVerifyAvailable();
 /// True when the planned collection's on-demand check of each proved leg is built (kind 19, pin 692daa4, R854).
 bool HandOverCheckAvailable();
 /// True when this build links the participant-relay calls (intent, consent, grant, route report and the collection's
-/// graph; API of df8d372, pinned to e571aa5).
+/// graph; API of df8d372; pin 95b8933).
 bool RelayIntentAvailable();
 
 /// The engine's outputs through `member` (held weakly). A hand-over's commit points the engine at the bound member

@@ -322,8 +322,8 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
         SUCCEED("built without the adapter's recovery calls");
         return;
     }
-    enum class Case { Return, Stream, Blocked };
-    const Case which = GENERATE(Case::Return, Case::Stream, Case::Blocked);
+    enum class Case { Return, Stream, Blocked, Again };
+    const Case which = GENERATE(Case::Return, Case::Stream, Case::Blocked, Case::Again);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -530,6 +530,99 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
             CHECK(engine->Count().recovered == 1);
             CHECK(engine->Count().delivered == next);
             CHECK(engine->Count().refused == 0);
+        }
+        break;
+    }
+    case Case::Again: {
+        // A second loss after sustained direct traffic. The core re-arms its fast schedule only after 30 s of
+        // authenticated direct receipt (gaps under 5 s): so the second fallback's first recovery datagram follows it
+        // by about 1 s again, the pair returns a second time, and every message arrives once and in order.
+        std::array<std::uint16_t, 2> next{0, 0}; // per sender
+        const auto each_way = [&] {
+            send(0, next[0]++, 1);
+            send(1, next[1]++, 1);
+        };
+        const auto fallbacks_traced = [&](std::size_t end) {
+            std::lock_guard lock{logs[end].mutex};
+            return std::count_if(logs[end].traces.begin(), logs[end].traces.end(),
+                                 [](const auto& t) { return t.first.find("fallback stall") != std::string::npos; });
+        };
+        const auto recovered = [&](std::uint64_t times) {
+            return engines[0]->Count().recovered == times && engines[1]->Count().recovered == times;
+        };
+        const auto lose = [&](std::uint64_t round) -> std::chrono::steady_clock::time_point {
+            blocked->store(true);
+            send(0, next[0], 3);
+            next[0] += 3;
+            REQUIRE(WaitFor([&] { return fallbacks_traced(0) == static_cast<std::ptrdiff_t>(round); },
+                            std::chrono::seconds(3)));
+            {
+                std::lock_guard lock{logs[0].mutex};
+                for (auto it = logs[0].traces.rbegin(); it != logs[0].traces.rend(); ++it) {
+                    if (it->first.find("fallback stall") != std::string::npos) {
+                        return it->second;
+                    }
+                }
+            }
+            FAIL("no fallback trace");
+            return std::chrono::steady_clock::time_point{};
+        };
+
+        each_way();
+        expect_numbered(1, next[0]);
+        expect_numbered(0, next[1]);
+        lose(1);
+        blocked->store(false);
+        INFO(logs[0].Dump() << "-- guest 1\n" << logs[1].Dump());
+        REQUIRE(WaitFor([&] { return recovered(1); }, std::chrono::seconds(20)));
+
+        // Sustained direct traffic both ways for 32 s, one message each way every 400 ms.
+        const auto hub_before = std::array{engines[0]->Count().sent_hub, engines[1]->Count().sent_hub};
+        const auto steady_until = std::chrono::steady_clock::now() + std::chrono::seconds(32);
+        while (std::chrono::steady_clock::now() < steady_until) {
+            each_way();
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        }
+        expect_numbered(1, next[0]);
+        expect_numbered(0, next[1]);
+        for (std::size_t i = 0; i < 2; ++i) {
+            CHECK(engines[i]->Count().sent_hub == hub_before[i]); // all of it direct
+            CHECK(engines[i]->Count().fallbacks == 1);
+        }
+
+        // The second loss: the first recovery datagram from guest 0 comes on the fast schedule again.
+        const auto fell = lose(2);
+        const auto first_after = [&]() -> std::optional<std::chrono::steady_clock::time_point> {
+            std::lock_guard lock{*flights_mutex};
+            for (const auto& flight : *flights) {
+                if (flight.from == 0 && flight.at > fell) {
+                    return flight.at;
+                }
+            }
+            return std::nullopt;
+        };
+        REQUIRE(WaitFor([&] { return first_after().has_value(); }, std::chrono::seconds(3)));
+        const auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(*first_after() - fell).count();
+        CHECK(ms >= 900);
+        CHECK(ms <= 1600);
+        blocked->store(false);
+        REQUIRE(WaitFor([&] { return recovered(2); }, std::chrono::seconds(20)));
+
+        // Five more each way, direct; everything once and in order.
+        const auto direct_before = std::array{engines[0]->Count().sent_direct, engines[1]->Count().sent_direct};
+        for (int i = 0; i < 5; ++i) {
+            each_way();
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        expect_numbered(1, next[0]);
+        expect_numbered(0, next[1]);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto c = engines[i]->Count();
+            CHECK(c.sent_direct == direct_before[i] + 5);
+            CHECK(c.fallbacks == 2);
+            CHECK(c.recovered == 2);
+            CHECK(c.refused == 0);
         }
         break;
     }

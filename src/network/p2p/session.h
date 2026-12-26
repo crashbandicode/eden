@@ -111,6 +111,10 @@ struct SessionOptions {
     /// once its repeat opened. (clock_ms would move every room timer.) Empty: real time. Like every hook here the
     /// field stays in all builds (SessionOptions keeps one layout for every consumer); its effect is compiled out.
     std::function<bool()> test_relay_collection_aged;
+    /// Tests only (E-P1), with allow_loopback, built with EDEN_P2P_PLANNED_FIXTURES: while it returns true, the
+    /// planned hand-over does not record the survivor fallbacks the hub carries, as if it had not seen them, so a
+    /// fixture can show a survivor refusing a stale leg itself. Empty: every carried fallback is recorded.
+    std::function<bool()> test_blind_planned_witness;
 
     /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
     /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.

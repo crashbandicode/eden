@@ -680,7 +680,7 @@ struct CodeRoomHub::Impl {
             if (both) {
                 ++pairs_introduced;
                 introduced.emplace(a, b);
-#ifdef EDEN_P2P_ROOM_RELAY
+#if defined(EDEN_P2P_ROOM_RELAY) || defined(EDEN_P2P_ROOM_PLANNED)
                 // What the hub later carries for this pair is read against this introduction only.
                 ObservedPair observation;
                 std::copy(std::begin(intro.pair), std::end(intro.pair), observation.pair.begin());
@@ -694,30 +694,16 @@ struct CodeRoomHub::Impl {
     }
 #endif
 
-#ifdef EDEN_P2P_ROOM_RELAY
-    // --- participant relay, the coordinator (R797, R801, R804, R806, R812; E-R3) ---------------------------------
+#if defined(EDEN_P2P_ROOM_RELAY) || defined(EDEN_P2P_ROOM_PLANNED)
+    // --- the pair frames the hub carries (R812 i; E-P1) ----------------------------------------------------------
     //
-    // One core pool per roster generation, for the roster every member's control was sealed with. A member's
-    // intent (EDMI 12) and route report (EDMI 15) are opened by the pool on that member's own control, each checked
-    // for its exact length first. A changed consent goes to every member as the core's snapshot (EDMI 13), ahead of
-    // any grant on the same control. A pair is stranded only by the hub's own observation (R812 i): it carried the
-    // pair's fallback (EDMT 4) and then its game data (EDMT 1); an accept (EDMT 3) ends both. A leg is proved only
-    // by the core's own reachability collection (R812 ii, R820, as SSC S6c): each new stranded observation opens one
-    // (EDAE 9 on EDMI 7; a newer one replaces the open one) when a stranded pair of seated members has a consenting
-    // candidate, and so does resumed game data of a pair still stranded without a grant, at most once per steady
-    // window (R828 item 6, R832, below); each member answers from its own pairs' direct evidence (EDAE 10), and every filed answer adds the
-    // core's mutual-edge graph. A proved leg goes with its own fallback, and with the pool (roster, term) or its
-    // consent. Candidates are the other consenting seated members with both legs proved; the core ranks them by the
-    // admitted reports (advisory only) and allocates (allocate_reported). The grant material (EDMI 14) goes to both
-    // endpoints and the relay. No candidate or no slot: the pair stays on the hub, the last resort. No framing,
-    // figure, timer or ceiling of our own: every frame here is one control frame on the room's existing channel.
+    // Read once per carried frame and shared: the relay strands a fallen pair from it, and the planned hand-over
+    // discards any leg whose fallback it carried since its collection (R842).
 
-    static constexpr std::uint8_t RelayIntentKind = 12;
     static constexpr std::uint8_t PairData = 1;
     static constexpr std::uint8_t PairOffer = 2;
     static constexpr std::uint8_t PairAccept = 3;
     static constexpr std::uint8_t PairFallback = 4;
-    static constexpr std::uint8_t RelayBit = 4; ///< RelayGrant::told: bit 0, 1 the endpoints, this one the relay.
     using MemberPair = std::pair<MemberId, MemberId>; ///< (lower, higher)
 
     /// An introduced pair as the hub carries it: its frames are matched to the introduction (pair ID and term, both
@@ -766,6 +752,63 @@ struct CodeRoomHub::Impl {
         *last = sequence;
         return kind;
     }
+
+    static MemberPair Ordered(const MemberId& a, const MemberId& b) {
+        return a < b ? MemberPair{a, b} : MemberPair{b, a};
+    }
+
+    /// A member left: nothing observed of its pairs remains.
+    void ForgetObserved(const MemberId& gone) {
+        std::erase_if(observed,
+                      [&](const auto& entry) { return entry.first.first == gone || entry.first.second == gone; });
+    }
+
+    /// The room queued a pair frame from one seated member to another: read once, then each user of it.
+    void OnCarried(CodeRoomHub& hub, std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) {
+        const auto a = controls.find(from_seat);
+        const auto b = controls.find(to_seat);
+        if (a == controls.end() || b == controls.end()) {
+            return;
+        }
+        const auto from = IdOf(a->second.info);
+        const auto key = Ordered(from, IdOf(b->second.info));
+        const auto it = observed.find(key);
+        if (it == observed.end()) {
+            return;
+        }
+        const auto kind = Observe(it->second, from == key.second ? 1 : 0, frame);
+        if (!kind) {
+            return;
+        }
+#ifdef EDEN_P2P_ROOM_PLANNED
+        PlannedWitness(hub, key, *kind);
+#endif
+#ifdef EDEN_P2P_ROOM_RELAY
+        RelayObserved(hub, key, *kind);
+#endif
+    }
+#endif
+
+#ifdef EDEN_P2P_ROOM_RELAY
+    // --- participant relay, the coordinator (R797, R801, R804, R806, R812; E-R3) ---------------------------------
+    //
+    // One core pool per roster generation, for the roster every member's control was sealed with. A member's
+    // intent (EDMI 12) and route report (EDMI 15) are opened by the pool on that member's own control, each checked
+    // for its exact length first. A changed consent goes to every member as the core's snapshot (EDMI 13), ahead of
+    // any grant on the same control. A pair is stranded only by the hub's own observation (R812 i): it carried the
+    // pair's fallback (EDMT 4) and then its game data (EDMT 1); an accept (EDMT 3) ends both. A leg is proved only
+    // by the core's own reachability collection (R812 ii, R820, as SSC S6c): each new stranded observation opens one
+    // (EDAE 9 on EDMI 7; a newer one replaces the open one) when a stranded pair of seated members has a consenting
+    // candidate, and so does resumed game data of a pair still stranded without a grant, at most once per steady
+    // window (R828 item 6, R832, below); each member answers from its own pairs' direct evidence (EDAE 10), and every filed answer adds the
+    // core's mutual-edge graph. A proved leg goes with its own fallback, and with the pool (roster, term) or its
+    // consent. Candidates are the other consenting seated members with both legs proved; the core ranks them by the
+    // admitted reports (advisory only) and allocates (allocate_reported). The grant material (EDMI 14) goes to both
+    // endpoints and the relay. No candidate or no slot: the pair stays on the hub, the last resort. No framing,
+    // figure, timer or ceiling of our own: every frame here is one control frame on the room's existing channel.
+
+    static constexpr std::uint8_t RelayIntentKind = 12;
+    static constexpr std::uint8_t RelayBit = 4; ///< RelayGrant::told: bit 0, 1 the endpoints, this one the relay.
 
     /// One allocation and its grant distribution.
     struct RelayGrant {
@@ -821,10 +864,6 @@ struct CodeRoomHub::Impl {
     static constexpr std::uint64_t SteadyWindowMs = 60'000;
     bool wanted_by_resume = false;  ///< Log only: the wanted collection is a re-collection.
     std::optional<std::uint64_t> collection_opened_ms; ///< When this pool's last collection opened (any trigger).
-
-    static MemberPair Ordered(const MemberId& a, const MemberId& b) {
-        return a < b ? MemberPair{a, b} : MemberPair{b, a};
-    }
 
     std::optional<std::uint64_t> SeatOf(const MemberId& id) const {
         for (const auto& [seat, member] : controls) {
@@ -913,10 +952,9 @@ struct CodeRoomHub::Impl {
         relay_grants.clear();
     }
 
-    /// A member left: nothing observed or proved of its pairs remains.
+    /// A member left: nothing proved of its pairs remains (ForgetObserved drops what was observed).
     void ForgetRelayMember(const MemberId& gone) {
         const auto involves = [&](const MemberPair& pair) { return pair.first == gone || pair.second == gone; };
-        std::erase_if(observed, [&](const auto& entry) { return involves(entry.first); });
         std::erase_if(fallen, involves);
         std::erase_if(stranded, involves);
         std::erase_if(proved, involves);
@@ -1004,35 +1042,20 @@ struct CodeRoomHub::Impl {
         return true;
     }
 
-    /// The room queued a pair frame from one seated member to another (R812 i).
-    void OnCarried(CodeRoomHub& hub, std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) {
-        const auto a = controls.find(from_seat);
-        const auto b = controls.find(to_seat);
-        if (a == controls.end() || b == controls.end()) {
-            return;
-        }
-        const auto from = IdOf(a->second.info);
-        const auto key = Ordered(from, IdOf(b->second.info));
-        const auto it = observed.find(key);
-        if (it == observed.end()) {
-            return;
-        }
-        const auto kind = Observe(it->second, from == key.second ? 1 : 0, frame);
-        if (!kind) {
-            return;
-        }
-        if (*kind == PairFallback) {
+    /// A fresh frame of an introduced pair that the room carried between two seated members (R812 i).
+    void RelayObserved(CodeRoomHub& hub, const MemberPair& key, std::uint8_t kind) {
+        if (kind == PairFallback) {
             // The pair's own leg is no longer proved, and the open collection may not bring it back.
             fallen.insert(key);
             proved.erase(key);
             if (relay_asking) {
                 relay_asking->invalidated.insert(key);
             }
-        } else if (*kind == PairAccept) {
+        } else if (kind == PairAccept) {
             fallen.erase(key);
             stranded.erase(key);
             kept_on_hub.erase(key);
-        } else if (*kind == PairData && fallen.contains(key)) {
+        } else if (kind == PairData && fallen.contains(key)) {
             if (stranded.insert(key).second) {
                 collection_wanted = true; // a new observation of a pair without a direct path asks for a collection
                 wanted_by_resume = false;
@@ -1409,8 +1432,10 @@ struct CodeRoomHub::Impl {
     // After the same precheck as M3a, and only with the exact certified electorate live: freeze the collection on
     // this worker (admission and the code pause), seal the planned cohort (EDMI 10) on every live control, then the
     // frozen snapshot (EDMI 3), then the collection context (EDAE 9). Every survivor answers with its reachability
-    // report (EDAE 10), accepted before the generic opener. With every report in, seal the manifest (the adapter
-    // picks the candidate), prepare, and send the Prepare (EDAE 11: manifest then receipt). Before Retire anything
+    // report (EDAE 10), accepted before the generic opener. With every report in, the shared direct Leave qualifier
+    // must name a turn-zero candidate with a proved edge to every other survivor, less any leg whose fallback the hub
+    // carried since (R838, R842); none cancels before sealing. Then seal the manifest with the same eligibility,
+    // prepare, and send the Prepare (EDAE 11: manifest then receipt). Before Retire anything
     // that fails cancels: the adapter attempt is cancelled, the freeze lifted and the waiting permit restored, and
     // the room keeps its members and admits again (Cancelled). Retire is not reached in part 1.
 
@@ -1441,8 +1466,33 @@ struct CodeRoomHub::Impl {
         std::map<std::uint64_t, std::vector<std::uint8_t>> pending_retire;
         std::uint64_t started = 0;
         std::uint64_t deadline = 0;
+        std::set<MemberPair> fell;       ///< Survivor pairs whose fallback the hub carried since the collection.
+        std::optional<MemberId> winner;  ///< The direct Leave qualifier's candidate, sealed at turn zero.
     } planned;
     std::uint64_t planned_cancels = 0;
+
+    /// R842: the hub carried a survivor pair's fallback (EDMT 4) after the collection opened. Its sampled edge is
+    /// discarded before sealing (FinishCollection); after the Prepare, one at the candidate cancels before Retire.
+    void PlannedWitness(CodeRoomHub& hub, const MemberPair& key, std::uint8_t kind) {
+        const auto stage = hub.hand_over.load();
+        if (kind != PairFallback || !planned.frozen ||
+            (stage != HubHandOver::Collecting && stage != HubHandOver::Prepared)) {
+            return;
+        }
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        if (options.allow_loopback && options.test_blind_planned_witness && options.test_blind_planned_witness()) {
+            return;
+        }
+#endif
+        if (planned.fell.insert(key).second) {
+            Trace("planned: a survivor pair fell back since the collection");
+        }
+    }
+
+    bool PlannedLegFell(const MemberId& member) const {
+        return std::any_of(planned.fell.begin(), planned.fell.end(),
+                           [&](const MemberPair& pair) { return pair.first == member || pair.second == member; });
+    }
 
     void StopPlanned() {
         eden_room_m3b_installed_stop(planned.installed); // the collector may borrow the plan
@@ -1620,13 +1670,43 @@ struct CodeRoomHub::Impl {
         }
 #endif
         // Every guest of the frozen roster may be the candidate; the adapter picks by corroborated routes.
+        constexpr std::size_t places = std::extent_v<decltype(p.roster.members)>;
+        static_assert(places <= 8, "the eligibility mask is one byte");
         std::uint8_t eligible = 0;
-        for (std::size_t i = 0; i < std::size(p.roster.members) && i < 8; ++i) {
+        for (std::size_t i = 0; i < places; ++i) {
             const bool listed = std::any_of(std::begin(p.roster.members[i]), std::end(p.roster.members[i]),
                                             [](auto b) { return b != 0; });
             if (listed && !std::equal(creator_id.begin(), creator_id.end(), std::begin(p.roster.members[i]))) {
                 eligible = static_cast<std::uint8_t>(eligible | (1u << i));
             }
+        }
+        // R838/R842: turn zero must have a proved direct edge to every other survivor, on this exact Leave roster
+        // and this fresh collection; none cancels before sealing (the room, its creator and admission are kept).
+        // A candidate with a leg whose fallback the hub carried since the collection is not eligible: that edge is
+        // discarded, and the qualifier asked again with the mask the manifest is then sealed with. Each pass drops
+        // one place, so this ends.
+        std::array<std::uint8_t, 16> winner{};
+        while (true) {
+            if (eligible == 0 ||
+                eden_room_m3b_direct_leave_qualifier(p.reports, p.survivors, eligible, winner.data()) != EDEN_DHT_OK) {
+                CancelPlanned(hub, now, "no direct Leave qualifier");
+                return;
+            }
+            if (!PlannedLegFell(winner)) {
+                break;
+            }
+            std::size_t place = places;
+            for (std::size_t i = 0; i < places; ++i) {
+                if (std::equal(winner.begin(), winner.end(), std::begin(p.roster.members[i]))) {
+                    place = i;
+                }
+            }
+            if (place == places) {
+                CancelPlanned(hub, now, "qualifier outside the roster");
+                return;
+            }
+            Trace("planned: a candidate's witnessed fallback discards it");
+            eligible = static_cast<std::uint8_t>(eligible & ~(1u << place));
         }
         // A strict transfer binds the certified live electorate as its own prior (R784): survivors hold only that
         // one roster (EDMI 10). A distinct predecessor belongs to the private transfer (EDAE 8 first; not built).
@@ -1636,6 +1716,11 @@ struct CodeRoomHub::Impl {
             return;
         }
         p.sealed = true;
+        if (!std::equal(winner.begin(), winner.end(), std::begin(p.plan.candidate))) {
+            CancelPlanned(hub, now, "sealed candidate is not the qualifier's");
+            return;
+        }
+        p.winner = winner;
         if (eden_room_m3b_prepare(handle, &p.plan, chair, now, p.prepared.data()) != EDEN_DHT_OK) {
             CancelPlanned(hub, now, "not prepared");
             return;
@@ -1971,6 +2056,11 @@ struct CodeRoomHub::Impl {
             FinishCollection(hub, now);
             return;
         case HubHandOver::Prepared:
+            // A leg at the sealed candidate that fell back since the collection cancels before Retire (R842).
+            if (planned.winner && PlannedLegFell(*planned.winner)) {
+                CancelPlanned(hub, now, "a candidate's leg fell back");
+                return;
+            }
             // Every survivor's Installed report retires this term; short of that the window's end cancels.
             if (!controls.empty() && planned.installed_from.size() == controls.size()) {
                 FinishRetire(hub, now);
@@ -2821,6 +2911,9 @@ void CodeRoomHub::Release(std::uint64_t seat) {
         const auto departed = Impl::IdOf(it->second.info);
         std::erase_if(impl->introduced,
                       [&](const auto& pair) { return pair.first == departed || pair.second == departed; });
+#if defined(EDEN_P2P_ROOM_RELAY) || defined(EDEN_P2P_ROOM_PLANNED)
+        impl->ForgetObserved(departed);
+#endif
 #ifdef EDEN_P2P_ROOM_RELAY
         impl->ForgetRelayMember(departed);
 #endif
@@ -2905,6 +2998,9 @@ bool CodeRoomHub::Departing(std::uint64_t seat) {
     }
     const auto departed = Impl::IdOf(it->second.info);
     std::erase_if(d.introduced, [&](const auto& pair) { return pair.first == departed || pair.second == departed; });
+#if defined(EDEN_P2P_ROOM_RELAY) || defined(EDEN_P2P_ROOM_PLANNED)
+    d.ForgetObserved(departed);
+#endif
 #ifdef EDEN_P2P_ROOM_RELAY
     d.ForgetRelayMember(departed);
 #endif
@@ -3163,7 +3259,7 @@ void CodeRoomHub::RelayFailed(std::uint64_t seat) {
 }
 
 void CodeRoomHub::RelayCarried(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) {
-#ifdef EDEN_P2P_ROOM_RELAY
+#if defined(EDEN_P2P_ROOM_RELAY) || defined(EDEN_P2P_ROOM_PLANNED)
     impl->OnCarried(*this, from_seat, to_seat, frame);
 #else
     (void)from_seat;

@@ -1193,7 +1193,8 @@ private:
             }
             const bool leg = candidate || id == candidate_id;
             if (leg) {
-                if (!it->second.route) {
+                // A fallback keeps the last route and only marks the pair ended (Fallback): that leg is stale (E-P1).
+                if (!it->second.route || it->second.ended) {
                     Trace("stage refused: a leg's pair has no direct route");
                     return;
                 }

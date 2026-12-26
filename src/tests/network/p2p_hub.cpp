@@ -307,6 +307,53 @@ std::vector<std::uint8_t> Numbered(std::uint16_t n) {
     return {static_cast<std::uint8_t>(n >> 8), static_cast<std::uint8_t>(n), 0xD1};
 }
 
+/// Counts the room messages (proxy packets) a guest receives. The callback owns only the count.
+std::shared_ptr<std::atomic<std::size_t>> CountReceived(Network::RoomMember& guest) {
+    auto count = std::make_shared<std::atomic<std::size_t>>(0);
+    (void)guest.BindOnProxyPacketReceived([count](const Network::ProxyPacket&) { count->fetch_add(1); });
+    return count;
+}
+
+/// Game traffic as the product sends it: room messages from every guest to every other, which a proved pair carries
+/// direct. A pair's direct evidence is only its own authenticated direct data or ACK (5 s fresh; no keepalive), so a
+/// planned Leave tested on a warm room needs this shortly before. Returns once every message arrived.
+void Exchange(const std::vector<std::shared_ptr<Network::RoomMember>>& guests,
+              const std::vector<std::shared_ptr<std::atomic<std::size_t>>>& received) {
+    REQUIRE(guests.size() == received.size());
+    constexpr std::size_t Each = 4;
+    std::vector<std::size_t> before;
+    for (const auto& count : received) {
+        before.push_back(count->load());
+    }
+    Network::ProxyPacket packet{};
+    packet.protocol = Network::Protocol::UDP;
+    packet.broadcast = false;
+    for (std::size_t i = 0; i < guests.size(); ++i) {
+        for (std::size_t j = 0; j < guests.size(); ++j) {
+            if (i == j) {
+                continue;
+            }
+            packet.local_endpoint = {Network::Domain::INET, guests[i]->GetFakeIpAddress(), 7000};
+            packet.remote_endpoint = {Network::Domain::INET, guests[j]->GetFakeIpAddress(), 7001};
+            for (std::size_t k = 0; k < Each; ++k) {
+                packet.data = {static_cast<std::uint8_t>(i), static_cast<std::uint8_t>(j),
+                               static_cast<std::uint8_t>(k), 0xE1};
+                guests[i]->SendProxyPacket(packet);
+            }
+        }
+    }
+    REQUIRE(WaitFor(
+        [&] {
+            for (std::size_t j = 0; j < received.size(); ++j) {
+                if (received[j]->load() < before[j] + Each * (guests.size() - 1)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        std::chrono::seconds(5)));
+}
+
 } // namespace
 
 TEST_CASE("Hub: a room by code admits several guests by their seats' proofs", "[network][p2p][hub]") {
@@ -1041,6 +1088,8 @@ struct CarrierRig {
     std::shared_ptr<std::atomic<bool>> stale_abort = std::make_shared<std::atomic<bool>>(false);
     /// While set, the creator sends a nonce Abort and a digest Abort right after a verified Retire.
     std::shared_ptr<std::atomic<bool>> abort_after_retire = std::make_shared<std::atomic<bool>>(false);
+    /// Set before Open: the hub's test_pair_candidate, so guests on a PairWire can prove their pairs.
+    std::function<Endpoint(const Endpoint&)> pair_candidate;
     bool created = false;
 
     ~CarrierRig() {
@@ -1071,6 +1120,7 @@ struct CarrierRig {
             }
         };
         options.test_abort_after_retire = [after = abort_after_retire] { return after->load(); };
+        options.test_pair_candidate = pair_candidate;
         Outcome done;
         host = Session::Host(options, nullptr, done.Fn());
         REQUIRE(done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
@@ -1305,13 +1355,26 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
     // How the attempt ends before Retire: the host cancels it, or the window passes with no Installed report.
     const bool by_window = GENERATE(false, true);
     CAPTURE(by_window);
+    // The Leave needs a successor with a fresh proved direct edge to every other survivor (R842), so the guests'
+    // pairs prove over a wire (loopback has no direct candidate) and carry game traffic before each attempt. No
+    // standby transport is bound: a stage is refused, so no Installed report comes (as part 1 wants).
+    const std::vector<Endpoint> ends{{0x0A4D0001u, 41001}, {0x0A4D0002u, 41002}, {0x0A4D0003u, 41003}};
+    auto by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    auto by_port_mutex = std::make_shared<std::mutex>();
     CarrierRig rig;
+    rig.pair_candidate = [by_port, by_port_mutex](const Endpoint& seen) {
+        std::lock_guard lock{*by_port_mutex};
+        const auto it = by_port->find(seen.port);
+        return it == by_port->end() ? Endpoint{} : it->second;
+    };
     if (!rig.Open()) {
         SUCCEED("built without the certification calls");
         return;
     }
+    PairWire wire{ends}; // before the guests: their sinks send on it
     std::vector<std::unique_ptr<Session>> sessions;
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<std::atomic<std::size_t>>> received;
     const auto join = [&](std::size_t expected_keys) {
         const auto before = rig.Installed();
         auto options = Offline(rig.dht);
@@ -1326,14 +1389,21 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
         auto [joined, failure] = done.future.get();
         REQUIRE(failure == Failure::None);
         REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        const auto end = guests.size();
+        REQUIRE(end < ends.size());
+        {
+            std::lock_guard lock{*by_port_mutex};
+            (*by_port)[joined->local_port] = ends[end];
+        }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
-        AttachCodeRoomPairs(guest, joined->pairs, joined->peer);
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, end);
+        received.push_back(CountReceived(*guest));
         guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         guests.push_back(std::move(guest));
-        REQUIRE(joined->pairs != nullptr);
         planned_guests.push_back(joined->pairs);
         REQUIRE(WaitFor([&] { return rig.hub->VoterKeys() == expected_keys; }, std::chrono::seconds(5)));
         if (!WaitFor([&] { return rig.Installed() > before; }, std::chrono::seconds(5))) {
@@ -1342,6 +1412,9 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
     };
     join(1);
     join(2);
+    REQUIRE(WaitFor([&] { return planned_guests[0]->Count().proved == 1 && planned_guests[1]->Count().proved == 1; },
+                    std::chrono::seconds(10)));
+    Exchange(guests, received);
 
     REQUIRE(rig.hub->BeginHandOver(true));
     CHECK_FALSE(rig.hub->BeginHandOver()); // a losing legacy request must not switch the mode
@@ -1421,6 +1494,7 @@ TEST_CASE("Hub: a planned M3b attempt freezes, collects every report, prepares, 
         REQUIRE(WaitFor([&] { return aborted() + expired() == 2; }, std::chrono::seconds(5)));
     } else {
         // Supersede the first held (still verified) Prepare without a membership change or a new grant.
+        Exchange(guests, received);
         REQUIRE(rig.hub->BeginHandOver(true));
         REQUIRE(WaitFor([&] { return rig.guest_log->Count("prepare received") == 4; },
                         std::chrono::seconds(8)));
@@ -2601,6 +2675,7 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<decltype(creator.BindOnProxyPacketReceived({}))> handles;
+    std::vector<std::shared_ptr<std::atomic<std::size_t>>> received;
     // Runs on every exit, a failed REQUIRE or FAIL included, before the members, room and wire are destroyed.
     struct Teardown {
         std::function<void()> run;
@@ -2675,6 +2750,7 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
             std::lock_guard lock{log.mutex};
             log.payloads.push_back(packet.data);
         }));
+        received.push_back(CountReceived(*guest));
         guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
@@ -2692,6 +2768,8 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
                                [&](const auto& e) { return e->Count().proved == n - 1; });
         },
         std::chrono::seconds(10)));
+    // Game traffic just before the Leave: the qualifier needs fresh direct evidence on every survivor's edge (R842).
+    Exchange(guests, received);
 
     const auto count_all = [&](const std::string& part) {
         std::size_t total = 0;
@@ -2792,6 +2870,358 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
         }
     }
 }
+
+// --- E-P1: the Leave's successor by reachability (R838, R842) ---------------------------------------------------
+//
+// The planned Leave seals a successor only if the core's shared qualifier finds one with a fresh proved direct edge
+// to every other survivor, on the exact Leave roster and a fresh collection, less any edge whose fallback the hub
+// carried since. Otherwise it cancels before the Prepare: the room, the creator, every guest and admission stay.
+
+TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches directly, or cancels before the "
+          "Prepare and keeps the room (E-P1, R842)",
+          "[network][p2p][hub][m3b3b]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable() || !PlannedAvailable() ||
+        !PlannedVerifyAvailable()) {
+        SUCCEED("built without the planned verify calls");
+        return;
+    }
+    // Idle: two linked guests whose pair carried nothing for longer than the core's direct-evidence window (5 s),
+    //   at the product's own cadence (the test sends nothing): the Leave cancels. With game traffic it transfers.
+    // Chain4, Ring5: four guests linked 0-1-2-3, five in a ring: nobody reaches every other survivor directly.
+    // Star: three guests, 0-1 never direct; only guest 2 reaches both, and it is sealed and takes over.
+    // Witnessed: three linked guests; pair 0-1 falls back after the reports, before sealing: guest 2 is sealed.
+    // AllFell: every pair falls back after the reports: no successor is left, so the Leave cancels before the Prepare.
+    // StaleLeg: as AllFell, but the hub does not see the fallbacks: every survivor refuses its stale leg itself.
+    enum class Case { Idle, Chain4, Ring5, Star, Witnessed, AllFell, StaleLeg };
+    const Case which = GENERATE(Case::Idle, Case::Chain4, Case::Ring5, Case::Star, Case::Witnessed, Case::AllFell,
+                                Case::StaleLeg);
+    INFO("case " << static_cast<int>(which));
+    const std::size_t n = which == Case::Idle     ? 2
+                          : which == Case::Chain4 ? 4
+                          : which == Case::Ring5  ? 5
+                                                  : 3;
+    // The direct edges the wire lets prove; every other pair never proves and stays on the hub.
+    const auto linked = [which, n](std::size_t a, std::size_t b) {
+        const auto lo = std::min(a, b);
+        const auto hi = std::max(a, b);
+        switch (which) {
+        case Case::Chain4:
+            return hi == lo + 1;
+        case Case::Ring5:
+            return hi == lo + 1 || (lo == 0 && hi == n - 1);
+        case Case::Star:
+            return hi == 2;
+        default:
+            return true;
+        }
+    };
+    const auto degree = [&](std::size_t i) {
+        std::uint32_t d = 0;
+        for (std::size_t j = 0; j < n; ++j) {
+            d += j != i && linked(i, j) ? 1 : 0;
+        }
+        return d;
+    };
+
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+    std::vector<Endpoint> ends;
+    for (std::size_t i = 0; i < n; ++i) {
+        ends.push_back({0x0A4D0001u + static_cast<std::uint32_t>(i), static_cast<std::uint16_t>(41001 + i)});
+    }
+    std::vector<GuestLog> logs(n); // before the wire, as in the part 3b case
+    StandbyRig standby{ends};
+    PairWire wire{ends};
+    auto cut_pair = std::make_shared<std::atomic<bool>>(false); // pair 0-1 (Witnessed)
+    auto cut_all = std::make_shared<std::atomic<bool>>(false);  // every pair (AllFell, StaleLeg)
+    wire.SetPolicy([linked, cut_pair, cut_all](std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
+        const bool drop = !linked(from, to) || cut_all->load() ||
+                          (cut_pair->load() && std::min(from, to) == 0 && std::max(from, to) == 1);
+        return PairWire::Verdict{drop ? PairWire::Fate::Drop : PairWire::Fate::Deliver};
+    });
+
+    auto hold = std::make_shared<std::atomic<bool>>(false);
+    auto blind = std::make_shared<std::atomic<bool>>(false);
+    auto by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    auto by_port_mutex = std::make_shared<std::mutex>();
+    auto hub_log = std::make_shared<GuestLog>();
+    auto host_options = Offline(dht);
+    host_options.trace = [hub_log](const std::string& line) {
+        std::lock_guard lock{hub_log->mutex};
+        hub_log->traces.emplace_back(line, std::chrono::steady_clock::now());
+    };
+    host_options.test_pair_candidate = [by_port, by_port_mutex](const Endpoint& seen) {
+        std::lock_guard lock{*by_port_mutex};
+        const auto it = by_port->find(seen.port);
+        return it == by_port->end() ? Endpoint{} : it->second;
+    };
+    host_options.test_hold_collection = [hold] { return hold->load(); };
+    host_options.test_blind_planned_witness = [blind] { return blind->load(); };
+    Outcome host_done;
+    auto host = Session::Host(host_options, nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+    REQUIRE(opened->capacity > n);
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity, "Host",
+                        {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "", {},
+                 [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    if (hub_log->Count("certification start=genesis enabled=1") == 0) {
+        creator.Leave();
+        room.Destroy();
+        SUCCEED("built without the certification calls");
+        return;
+    }
+
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::shared_ptr<std::atomic<std::size_t>>> received;
+    struct Teardown {
+        std::function<void()> run;
+        ~Teardown() {
+            run();
+        }
+    } teardown{[&] {
+        for (auto& guest : guests) {
+            guest->Leave();
+        }
+        creator.Leave();
+        room.Destroy();
+    }};
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto installed = hub_log->Count("certification installed");
+        auto options = Offline(dht);
+        options.trace = [&log = logs[i]](const std::string& line) {
+            std::lock_guard lock{log.mutex};
+            log.traces.emplace_back(line, std::chrono::steady_clock::now());
+        };
+        Outcome done;
+        sessions.push_back(Session::Join(hub->Display().code, options, nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        {
+            std::lock_guard lock{*by_port_mutex};
+            (*by_port)[joined->local_port] = ends[i];
+        }
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, i);
+        {
+            // AttachOverWire's sink with this end's standby leg added.
+            auto sink = MemberSink(guest);
+            sink.datagram = [&wire, i](const Endpoint& to, std::vector<std::uint8_t> bytes,
+                                       std::function<void()> failed) {
+                wire.Send(i, to, std::move(bytes), std::move(failed));
+            };
+            sink.standby = standby.Factory(i);
+            joined->pairs->Bind(std::move(sink));
+        }
+        received.push_back(CountReceived(*guest));
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        engines.push_back(joined->pairs);
+        guests.push_back(std::move(guest));
+        REQUIRE(WaitFor([&] { return hub->VoterKeys() == i + 1; }, std::chrono::seconds(5)));
+        if (!WaitFor([&] { return hub_log->Count("certification installed") > installed; }, std::chrono::seconds(5))) {
+            FAIL("join not certified\n" << hub_log->Dump());
+        }
+    }
+    // Exactly the linked pairs proved.
+    REQUIRE(WaitFor(
+        [&] {
+            for (std::size_t i = 0; i < n; ++i) {
+                if (engines[i]->Count().proved != degree(i)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        std::chrono::seconds(10)));
+
+    const auto count_all = [&](const std::string& part) {
+        std::size_t total = 0;
+        for (auto& log : logs) {
+            total += log.Count(part);
+        }
+        return total;
+    };
+    const auto dump = [&] {
+        std::string all = hub_log->Dump();
+        for (std::size_t i = 0; i < n; ++i) {
+            all += "--- guest " + std::to_string(i) + "\n" + logs[i].Dump();
+        }
+        return all;
+    };
+    // Room messages from a to b, which a proved pair sends direct.
+    const auto send = [&](std::size_t a, std::size_t b) {
+        Network::ProxyPacket packet{};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = false;
+        packet.local_endpoint = {Network::Domain::INET, guests[a]->GetFakeIpAddress(), 7000};
+        packet.remote_endpoint = {Network::Domain::INET, guests[b]->GetFakeIpAddress(), 7001};
+        for (std::uint8_t k = 0; k < 8; ++k) {
+            packet.data = {static_cast<std::uint8_t>(a), static_cast<std::uint8_t>(b), k, 0xE2};
+            guests[a]->SendProxyPacket(packet);
+        }
+    };
+    const auto cancelled = [&] { return hub->HandOver() == HubHandOver::Cancelled; };
+    // Cancelled before the Prepare for `why`, with nothing of the room lost.
+    const auto kept = [&](const char* why) {
+        CHECK(hub_log->Count(why) == 1);
+        CHECK(hub_log->Count("planned prepare sent") == 0);
+        CHECK(count_all("prepare received") == 0);
+        CHECK(hub_log->Count("planned cancel adapter=1 waiting=1") >= 1);
+        CHECK(Admitted(creator));
+        for (const auto& guest : guests) {
+            CHECK(Admitted(*guest));
+        }
+        CHECK(hub->VoterKeys() == n);
+        CHECK(hub->CanHandOver());
+        CHECK(WaitFor([&] { return hub->Admission() == HubAdmission::Open; }, std::chrono::seconds(3)));
+    };
+    // A prompt cancel: the reports come at once and the qualifier finds nobody (no 20 s window).
+    const auto leave_cancels = [&](const char* why) {
+        const auto began = std::chrono::steady_clock::now();
+        REQUIRE(hub->BeginHandOver(true));
+        if (!WaitFor(cancelled, std::chrono::seconds(5))) {
+            FAIL("planned stage " << static_cast<int>(hub->HandOver()) << "\n" << dump());
+        }
+        CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(5));
+        CHECK(hub_log->Count("reachability report accepted count=" + std::to_string(n)) >= 1);
+        kept(why);
+    };
+    // Through Retire to every survivor's committed stage, with `candidate` sealed when it is given.
+    const auto transfers = [&](std::optional<std::size_t> candidate) {
+        if (!WaitFor([&] { return hub->HandOver() == HubHandOver::PlannedRetired; }, std::chrono::seconds(20))) {
+            FAIL("planned stage " << static_cast<int>(hub->HandOver()) << "\n" << dump());
+        }
+        const std::string all = std::to_string(n);
+        CHECK(hub_log->Count("planned prepare sent survivors=" + all) == 1);
+        CHECK(count_all("stage built role=candidate") == 1);
+        if (candidate) {
+            CHECK(logs[*candidate].Count("stage built role=candidate") == 1);
+        }
+        CHECK(count_all("stage built role=follower") == n - 1);
+        CHECK(hub_log->Count("planned retire sent survivors=" + all + "/" + all) == 1);
+        if (!WaitFor([&] { return count_all("retire verified") == n; }, std::chrono::seconds(3))) {
+            FAIL(dump());
+        }
+        if (!WaitFor([&] { return count_all("stage committed confirmed=1") == n; }, std::chrono::seconds(5))) {
+            FAIL(dump());
+        }
+        CHECK(count_all("stage refused") == 0);
+        CHECK(count_all("stage cancelled") == 0);
+    };
+    const auto reports_in = [&] {
+        if (!WaitFor([&] { return hub_log->Count("reachability report accepted count=" + std::to_string(n)) == 1; },
+                     std::chrono::seconds(2))) {
+            FAIL("reports\n" << dump());
+        }
+        CHECK(hub->HandOver() == HubHandOver::Collecting);
+    };
+
+    switch (which) {
+    case Case::Idle:
+        // Nothing on the proved pair for longer than DIRECT_EVIDENCE_MS: the room idling in a menu. Eden has no
+        // keepalive on a proved pair, so its edge is not fresh and nobody qualifies.
+        std::this_thread::sleep_for(std::chrono::milliseconds(6'000));
+        leave_cancels("no direct Leave qualifier");
+        Exchange(guests, received);
+        REQUIRE(hub->BeginHandOver(true));
+        transfers(std::nullopt);
+        break;
+    case Case::Chain4:
+    case Case::Ring5:
+        Exchange(guests, received);
+        leave_cancels("no direct Leave qualifier");
+        break;
+    case Case::Star:
+        Exchange(guests, received);
+        REQUIRE(hub->BeginHandOver(true));
+        transfers(2);
+        break;
+    case Case::Witnessed:
+        Exchange(guests, received);
+        hold->store(true);
+        REQUIRE(hub->BeginHandOver(true));
+        reports_in();
+        cut_pair->store(true);
+        send(0, 1);
+        send(1, 0);
+        if (!WaitFor([&] { return hub_log->Count("planned: a survivor pair fell back since the collection") == 1; },
+                     std::chrono::seconds(2))) {
+            FAIL("no fallback\n" << dump());
+        }
+        hold->store(false);
+        transfers(2);
+        break;
+    case Case::AllFell:
+    case Case::StaleLeg:
+        Exchange(guests, received);
+        blind->store(which == Case::StaleLeg);
+        hold->store(true);
+        REQUIRE(hub->BeginHandOver(true));
+        reports_in();
+        cut_all->store(true);
+        for (std::size_t a = 0; a < n; ++a) {
+            for (std::size_t b = 0; b < n; ++b) {
+                if (a != b) {
+                    send(a, b);
+                }
+            }
+        }
+        if (!WaitFor(
+                [&] {
+                    return std::all_of(engines.begin(), engines.end(),
+                                       [&](const auto& e) { return e->Count().fallbacks >= n - 1; });
+                },
+                std::chrono::seconds(2))) {
+            FAIL("no fallback\n" << dump());
+        }
+        hold->store(false);
+        if (which == Case::AllFell) {
+            CHECK(hub_log->Count("planned: a survivor pair fell back since the collection") == n * (n - 1) / 2);
+            if (!WaitFor(cancelled, std::chrono::seconds(2))) {
+                FAIL("planned stage " << static_cast<int>(hub->HandOver()) << "\n" << dump());
+            }
+            CHECK(hub_log->Count("planned: a candidate's witnessed fallback discards it") == n);
+            kept("no direct Leave qualifier");
+        } else {
+            // Sealed on the stale graph; each survivor refuses its leg (fallen, its old route kept), so no Installed
+            // report comes and the incumbent's window cancels with the room kept.
+            CHECK(hub_log->Count("planned: a survivor pair fell back since the collection") == 0);
+            if (!WaitFor(cancelled, std::chrono::seconds(25))) {
+                FAIL("planned stage " << static_cast<int>(hub->HandOver()) << "\n" << dump());
+            }
+            CHECK(count_all("stage refused: a leg's pair has no direct route") == n);
+            CHECK(count_all("stage built") == 0);
+            CHECK(hub_log->Count("planned retire sent") == 0);
+            CHECK(hub_log->Count("no Installed reports") == 1);
+            CHECK(hub->VoterKeys() == n);
+            CHECK(hub->CanHandOver());
+        }
+        break;
+    }
+}
+
 // --- Participant-relay consent (Ruling 797, E-R2) ----------------------------------------------------------------
 //
 // The player's setting reaches the engine through its consent source. Default Off sends nothing; turning it On sends

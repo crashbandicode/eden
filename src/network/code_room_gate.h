@@ -125,6 +125,13 @@ public:
     virtual void RelayFailed(std::uint64_t seat) {
         (void)seat;
     }
+    /// The room queued a member's `0x1b` pair frame (without the type byte and destination ID) from `from_seat` for
+    /// `to_seat`, as RelayTarget named it: the hub's own observation that it carries the pair.
+    virtual void RelayCarried(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) {
+        (void)from_seat;
+        (void)to_seat;
+        (void)frame;
+    }
     /// A committed member's own `0x1a` frame (without the type byte) on its seat's channel, e.g. its voting key.
     /// The hub opens it with that seat's control; framing alone grants nothing.
     virtual void ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) {

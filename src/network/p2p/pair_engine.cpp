@@ -120,6 +120,10 @@ constexpr std::uint8_t CertificationKind = 11; ///< The host's background certif
 #ifdef EDEN_P2P_ROOM_PLANNED
 constexpr std::uint8_t PlannedRosterKind = 10; ///< The planned flow's live cohort (EDMI 10), before the snapshot.
 #endif
+#ifdef EDEN_P2P_ROOM_RELAY
+constexpr std::uint8_t RelayConsentKind = 13; ///< The coordinator's relay consent snapshot (EDMI 13).
+constexpr std::uint8_t RelayGrantKind = 14;   ///< Relay grant material (EDMI 14).
+#endif
 /// A guest signs the creator's removal once its lease vote is no longer held (5 s), within this long.
 constexpr std::uint64_t RemovalWaitMs = 8'000;
 /// The successor turn rule (both products): a guest with a proved route to every other staying guest asks at
@@ -224,6 +228,9 @@ public:
         if (voter != nullptr) {
             eden_room_m3_voter_stop(voter);
         }
+#endif
+#ifdef EDEN_P2P_ROOM_RELAY
+        ClearRelayConsent();
 #endif
         if (control != nullptr) {
             eden_room_m2_control_stop(control);
@@ -401,6 +408,7 @@ public:
 #ifdef EDEN_P2P_ROOM_RELAY
         relay_pending.reset();
         relay_on_for.reset();
+        ClearRelayConsent(); // opened on the old control
 #endif
         voter_key.reset();
         returning = true;
@@ -674,6 +682,14 @@ private:
 #ifdef EDEN_P2P_ROOM_PLANNED
         case PlannedRosterKind:
             OnPlannedCohort(frame);
+            break;
+#endif
+#ifdef EDEN_P2P_ROOM_RELAY
+        case RelayConsentKind:
+            OnRelayConsent(frame);
+            break;
+        case RelayGrantKind:
+            OnRelayGrant(frame);
             break;
 #endif
         default:
@@ -1854,7 +1870,7 @@ private:
     // The player's setting rides this member's control as EDMI 12, sealed by the adapter (no framing here) and queued
     // behind any earlier reply. The coordinator's pool is built per roster generation and starts with nobody
     // consenting, so an On is sent once for each generation, and an Off only to withdraw an On sent for the current
-    // one. Default Off therefore sends nothing at all. Today's hub ignores the frame (the coordinator side is E-R3).
+    // one. Default Off therefore sends nothing at all. The hub records it in its pool (E-R3).
 
     void OfferRelayIntent(std::uint64_t now) {
         if (!relay_source || control == nullptr || roster_count == 0 || failed || departing || returning ||
@@ -1880,6 +1896,68 @@ private:
         relay_pending = RelayPending{roster.generation, want};
         outbox.push_back(std::move(frame));
         Trace(std::string{"relay intent queued permit="} + (want ? "1" : "0"));
+    }
+
+    // --- participant relay, the member (R797, R801, R804, R806; E-R3) ---------------------------------------------
+    //
+    // The coordinator's consent snapshot (EDMI 13) is opened on this member's control and kept for the current roster
+    // only. With it, this member offers its ROUTE REPORT (EDMI 15) on the control on each pass: per roster member
+    // the core's frozen direct-proof turnaround of their pair (eden_room_m3b_relay_leg_rtt_ms; 0 = no sample, then
+    // the coordinator ranks by reachability alone) and its spare forwarding (zero at once when the player's setting
+    // is Off; the core clamps it and zeroes it unless the snapshot allows this member). The core decides when one
+    // is due (2 s minimum interval, 5 ms / 1 KiB/s thresholds): nothing is sealed otherwise. Advisory ranking only:
+    // never shown, never latency in a row. Grant material (EDMI 14) is installed by the endpoint path and the
+    // forwarder (E-R4, E-R5); here it is only counted.
+
+    void ClearRelayConsent() {
+        eden_room_m3b_relay_consent_stop(relay_consent);
+        relay_consent = nullptr;
+    }
+
+    void OnRelayConsent(std::span<const std::uint8_t> frame) {
+        eden_room_m3b_relay_consent* opened = nullptr;
+        if (frame.size() != EDEN_ROOM_M3B_RELAY_CONSENT ||
+            (opened = eden_room_m3b_relay_open_consent(control, frame.data())) == nullptr) {
+            Trace("relay consent refused");
+            return;
+        }
+        ClearRelayConsent(); // a later snapshot supersedes an earlier one
+        relay_consent = opened;
+        ++counters.relay_consents;
+    }
+
+    void OnRelayGrant(std::span<const std::uint8_t> frame) {
+        if (frame.size() != EDEN_ROOM_M3B_RELAY_GRANT) {
+            Trace("relay grant refused");
+            return;
+        }
+        // E-R4 (endpoint path) and E-R5 (forwarder) open and install it; until then it is not used.
+        ++counters.relay_grants;
+        Trace("relay grant material held for installation");
+    }
+
+    void OfferRouteReport(std::uint64_t now) {
+        if (relay_consent == nullptr || control == nullptr || roster_count == 0 || failed || departing || returning ||
+            PlannedFenced() || voter_key || !outbox.empty()) {
+            return;
+        }
+        std::uint16_t rtt[8]{};
+        for (std::size_t i = 0; i < roster_count; ++i) {
+            MemberId id{};
+            std::copy(std::begin(roster.members[i]), std::end(roster.members[i]), id.begin());
+            const auto it = pairs.find(id);
+            if (id != self_id && it != pairs.end() && it->second.handle != nullptr) {
+                rtt[i] = eden_room_m3b_relay_leg_rtt_ms(it->second.handle);
+            }
+        }
+        const std::uint16_t spare = relay_source && relay_source() ? 0xFFFF : 0;
+        std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_ROUTE_REPORT);
+        if (eden_room_m3b_relay_report_seal(control, relay_consent, rtt, spare, now, frame.data()) != EDEN_DHT_OK) {
+            return; // not due: unchanged, or inside the 2 s interval
+        }
+        // Sealed: it keeps its control order whatever the sink does (the core counts it as said).
+        outbox.push_back(std::move(frame));
+        ++counters.route_reports;
     }
 #endif
 
@@ -1959,6 +2037,11 @@ private:
 #ifdef EDEN_P2P_ROOM_PLANNED
         if (roster.generation != opened.generation && !PlannedFenced()) {
             ClearPlanned();
+        }
+#endif
+#ifdef EDEN_P2P_ROOM_RELAY
+        if (roster.generation != opened.generation) {
+            ClearRelayConsent(); // a snapshot belongs to one roster; the new pool tells its own
         }
 #endif
         roster = opened;
@@ -2539,6 +2622,7 @@ private:
 #endif
 #ifdef EDEN_P2P_ROOM_RELAY
         OfferRelayIntent(now);
+        OfferRouteReport(now); // only onto an empty queue: never ahead of the intent
 #endif
         Flush();
         for (auto& [id, pair] : pairs) {
@@ -2682,6 +2766,7 @@ private:
     std::optional<std::uint64_t> relay_on_for; ///< Generation for which the sink accepted On.
     std::uint64_t relay_retry_ms = 0;
     bool relay_refusal_traced = false;
+    eden_room_m3b_relay_consent* relay_consent = nullptr; ///< The coordinator's snapshot for the current roster.
 #endif
     std::atomic<std::uint32_t> relaying{0}; ///< Players relayed for now; the forwarder (a later step) sets it.
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.

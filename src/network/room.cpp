@@ -1497,6 +1497,7 @@ void Room::RoomImpl::HandleCodeRoomRelay(const ENetEvent* event) {
     std::copy(from.begin(), from.end(), bytes.begin() + 1); // the hub's word for the sender, never the sender's
     ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
     if (packet != nullptr && enet_peer_send(destination->peer, 0, packet) == 0) {
+        code_gate->RelayCarried(code->seat, *target, std::span<const u8>{data + header, size - header});
         return;
     }
     if (packet != nullptr) {

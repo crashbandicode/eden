@@ -200,6 +200,8 @@ public:
     std::optional<std::uint64_t> RelayTarget(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
                                              std::array<std::uint8_t, 16>& from) override;
     void RelayFailed(std::uint64_t seat) override;
+    /// Participant relay (E-R3): the hub's own observation of a pair frame it carried, by its plain pair header.
+    void RelayCarried(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) override;
     // M3 (room service thread): a member's own control frame; the hub records its voting key (enrolment only:
     // an ordinary room seals no cohort, takes no lease and waits for no vote).
     void ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) override;
@@ -235,6 +237,35 @@ public:
         return returning.load();
     }
 
+    /// The participant relay coordinator's counts (E-R3; all zero in a build without the relay). Counts only: never
+    /// an ID, address, RTT or key, and nothing a player sees.
+    struct RelayCounts {
+        std::uint64_t intents = 0;          ///< EDMI 12 the pool recorded (changed or not).
+        std::uint64_t intents_refused = 0;  ///< EDMI 12 of the wrong length or that the pool did not record.
+        std::uint64_t consents_sent = 0;    ///< EDMI 13 snapshots queued for members.
+        std::uint64_t reports = 0;          ///< EDMI 15 route reports the pool took.
+        std::uint64_t reports_refused = 0;  ///< EDMI 15 of the wrong length, early, stale or malformed.
+        std::uint64_t stranded = 0;         ///< New observations of a fallen pair's data carried on the hub.
+        std::uint64_t allocations = 0;      ///< allocate_reported allocations.
+        std::uint64_t grants_sent = 0;      ///< EDMI 14 grant material queued (endpoints and relay).
+        std::uint64_t kept_on_hub = 0;      ///< Stranded pairs left on the hub: no candidate, or no allocation.
+        std::uint64_t release_due = 0;      ///< Grants whose evidence lapsed, held for the release (E-R6).
+    };
+    RelayCounts Relay() const {
+        RelayCounts c;
+        c.intents = relay_counts.intents.load();
+        c.intents_refused = relay_counts.intents_refused.load();
+        c.consents_sent = relay_counts.consents_sent.load();
+        c.reports = relay_counts.reports.load();
+        c.reports_refused = relay_counts.reports_refused.load();
+        c.stranded = relay_counts.stranded.load();
+        c.allocations = relay_counts.allocations.load();
+        c.grants_sent = relay_counts.grants_sent.load();
+        c.kept_on_hub = relay_counts.kept_on_hub.load();
+        c.release_due = relay_counts.release_due.load();
+        return c;
+    }
+
 private:
     struct Impl;
     explicit CodeRoomHub(std::unique_ptr<Impl> impl);
@@ -258,6 +289,10 @@ private:
     std::atomic<bool> planned_requested{false};
     std::atomic<bool> cancel_requested{false};
     std::atomic<std::size_t> returning{0};
+    struct {
+        std::atomic<std::uint64_t> intents{0}, intents_refused{0}, consents_sent{0}, reports{0}, reports_refused{0},
+            stranded{0}, allocations{0}, grants_sent{0}, kept_on_hub{0}, release_due{0};
+    } relay_counts; ///< Written on the room service thread only.
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.
     HubSeats seats;       ///< Guarded by snapshot_mutex.

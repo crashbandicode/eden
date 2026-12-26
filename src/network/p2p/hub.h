@@ -254,6 +254,8 @@ public:
         std::uint64_t asked = 0;            ///< Members asked a collection (EDAE 9 on EDMI 7).
         std::uint64_t reached = 0;          ///< Reachability reports the open collection filed (EDAE 10).
         std::uint64_t proved = 0;           ///< Proved legs held now (from the core's collection graph).
+        /// Of `collections`: re-collections for a pair still on the hub whose game data resumed (R828 item 6).
+        std::uint64_t recollections = 0;
     };
     RelayCounts Relay() const {
         RelayCounts c;
@@ -271,6 +273,7 @@ public:
         c.asked = relay_counts.asked.load();
         c.reached = relay_counts.reached.load();
         c.proved = relay_counts.proved.load();
+        c.recollections = relay_counts.recollections.load();
         return c;
     }
 
@@ -300,7 +303,7 @@ private:
     struct {
         std::atomic<std::uint64_t> intents{0}, intents_refused{0}, consents_sent{0}, reports{0}, reports_refused{0},
             stranded{0}, allocations{0}, grants_sent{0}, kept_on_hub{0}, release_due{0}, collections{0}, asked{0},
-            reached{0}, proved{0};
+            reached{0}, proved{0}, recollections{0};
     } relay_counts; ///< Written on the room service thread only.
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.

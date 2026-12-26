@@ -704,7 +704,8 @@ struct CodeRoomHub::Impl {
     // pair's fallback (EDMT 4) and then its game data (EDMT 1); an accept (EDMT 3) ends both. A leg is proved only
     // by the core's own reachability collection (R812 ii, R820, as SSC S6c): each new stranded observation opens one
     // (EDAE 9 on EDMI 7; a newer one replaces the open one) when a stranded pair of seated members has a consenting
-    // candidate; each member answers from its own pairs' direct evidence (EDAE 10), and every filed answer adds the
+    // candidate, and so does the game data of a pair left on the hub, at most once per evidence window (R828 item 6,
+    // below); each member answers from its own pairs' direct evidence (EDAE 10), and every filed answer adds the
     // core's mutual-edge graph. A proved leg goes with its own fallback, and with the pool (roster, term) or its
     // consent. Candidates are the other consenting seated members with both legs proved; the core ranks them by the
     // admitted reports (advisory only) and allocates (allocate_reported). The grant material (EDMI 14) goes to both
@@ -808,6 +809,17 @@ struct CodeRoomHub::Impl {
     std::optional<RelayAsking> relay_asking;
     bool collection_wanted = false; ///< A new stranded observation asks for a collection.
 
+    // Idle rooms have no keepalive (R828 item 6): a member answers a collection only from direct evidence of the
+    // last DIRECT_EVIDENCE_MS, so legs idle at the stranded pair's collection prove nothing then. When the game data
+    // of a pair left on the hub flows again, the pair is collected again, at most once per evidence window since
+    // the last collection opened. No traffic, no collection; and a window as spacing leaves no gap in the evidence
+    // the collections see, while never asking more often than the evidence can change.
+    /// The core's DIRECT_EVIDENCE_MS (reachability.rs), which the C ABI does not export.
+    static constexpr std::uint64_t DirectEvidenceMs = 5'000;
+    std::set<MemberPair> resumed;   ///< Pairs kept on the hub whose fresh game data the hub carried since then.
+    bool wanted_by_resume = false;  ///< Log only: the wanted collection is a re-collection.
+    std::optional<std::uint64_t> collection_opened_ms; ///< When the last collection opened (any trigger).
+
     static MemberPair Ordered(const MemberId& a, const MemberId& b) {
         return a < b ? MemberPair{a, b} : MemberPair{b, a};
     }
@@ -888,6 +900,7 @@ struct CodeRoomHub::Impl {
         kept_on_hub.clear();
         StopAsking();
         collection_wanted = false;
+        resumed.clear();
     }
 
     void StopRelay() {
@@ -937,6 +950,7 @@ struct CodeRoomHub::Impl {
                 kept_on_hub.clear();
                 StopAsking();
                 collection_wanted = false;
+                resumed.clear();
             }
             return;
         }
@@ -1015,10 +1029,15 @@ struct CodeRoomHub::Impl {
             fallen.erase(key);
             stranded.erase(key);
             kept_on_hub.erase(key);
-        } else if (*kind == PairData && fallen.contains(key) && stranded.insert(key).second) {
-            collection_wanted = true; // a new observation of a pair without a direct path asks for a collection
-            ++hub.relay_counts.stranded;
-            Trace("relay: a fallen pair's game data is on the hub");
+        } else if (*kind == PairData && fallen.contains(key)) {
+            if (stranded.insert(key).second) {
+                collection_wanted = true; // a new observation of a pair without a direct path asks for a collection
+                wanted_by_resume = false;
+                ++hub.relay_counts.stranded;
+                Trace("relay: a fallen pair's game data is on the hub");
+            } else if (kept_on_hub.contains(key)) {
+                resumed.insert(key); // its traffic flows: candidate legs may show fresh evidence (R828 item 6)
+            }
         }
     }
 
@@ -1041,8 +1060,16 @@ struct CodeRoomHub::Impl {
     /// the open one, but only when a stranded pair of seated members has a consenting candidate. A demand whose seats
     /// do not hold the snapshot yet is kept while the pool's roster could still meet it. Then the open collection
     /// to each seated member not yet asked, once.
-    void ServiceCollection(CodeRoomHub& hub, const std::set<MemberId>& seated) {
+    void ServiceCollection(CodeRoomHub& hub, const std::set<MemberId>& seated, std::uint64_t now) {
         auto& counts = hub.relay_counts;
+        // Only pairs still left on the hub count: a pair granted or returned meanwhile needs no collection.
+        std::erase_if(resumed, [&](const MemberPair& ends) { return !kept_on_hub.contains(ends); });
+        if (!resumed.empty() && !collection_wanted &&
+            (!collection_opened_ms || (now >= *collection_opened_ms && now - *collection_opened_ms >= DirectEvidenceMs))) {
+            resumed.clear();
+            collection_wanted = true; // the trigger and the replacement are the existing ones from here on
+            wanted_by_resume = true;
+        }
         if (collection_wanted) {
             bool hold = false;
 #ifdef EDEN_P2P_PLANNED_FIXTURES
@@ -1058,6 +1085,7 @@ struct CodeRoomHub::Impl {
                     }
                 }
                 collection_wanted = CollectionNeeded(listed);
+                wanted_by_resume = wanted_by_resume && collection_wanted;
             } else if (!hold && OsRandomBytes(context.data() + 32, 16)) {
                 // EDAE 9 context: room, term (BE64), roster generation (BE64), nonce.
                 std::copy(relay_room.begin(), relay_room.end(), context.begin());
@@ -1071,8 +1099,13 @@ struct CodeRoomHub::Impl {
                     relay_asking->reports = reports;
                     relay_asking->context = context;
                     collection_wanted = false;
+                    collection_opened_ms = now;
                     ++counts.collections;
-                    Trace("relay collection opened");
+                    if (wanted_by_resume) {
+                        ++counts.recollections;
+                    }
+                    Trace(wanted_by_resume ? "relay collection opened (traffic resumed)" : "relay collection opened");
+                    wanted_by_resume = false;
                 }
             }
         }
@@ -1129,7 +1162,7 @@ struct CodeRoomHub::Impl {
                 seated.insert(IdOf(it->second.info));
             }
         }
-        ServiceCollection(hub, seated);
+        ServiceCollection(hub, seated, now);
         const auto qualified = [&](const MemberPair& ends, const MemberId& relay) {
             return seated.contains(relay) && consenting.contains(relay) && proved.contains(Ordered(ends.first, relay)) &&
                    proved.contains(Ordered(ends.second, relay));

@@ -922,8 +922,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
                                 Case::LateSnapshot, Case::IdleLegs, Case::Carry, Case::RelayLost, Case::RelayOff,
                                 Case::Stream);
     INFO("case " << static_cast<int>(which));
-    const bool forwarding =
-        which == Case::Carry || which == Case::RelayLost || which == Case::RelayOff || which == Case::Stream;
+    const bool forwarding = which == Case::Carry || which == Case::RelayLost || which == Case::RelayOff ||
+                            which == Case::Stream || which == Case::IdleLegs;
 
     NetworkScope network;
     REQUIRE(network.ok);
@@ -1245,16 +1245,51 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(WaitFor([&] { return engines[0]->Count().fallbacks > 0; }, std::chrono::seconds(3)));
         send(0, 1, 2);
         REQUIRE(collected(1, 3, 3));
+        const auto first = hub_log.Traced("relay collection opened");
+        REQUIRE(first.has_value());
         REQUIRE(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return relay().kept_on_hub == 1; }, std::chrono::seconds(5)));
         CHECK(relay().proved == 0);
         CHECK(relay().grants_sent == 0);
-        // Later traffic can refresh both legs but is not a new stranded observation.
+        // R828 item 6. The pair's game data resumes within the evidence window of that collection: one
+        // re-collection, but not before DIRECT_EVIDENCE_MS (5 s) after the first opened. Its legs are still idle,
+        // so it proves nothing either.
+        send(0, 1, 2);
+        REQUIRE(WaitFor([&] { return relay().recollections == 1; }, std::chrono::seconds(8)));
+        const auto second = hub_log.Traced("relay collection opened (traffic resumed)");
+        REQUIRE(second.has_value());
+        CHECK(*second - *first >= std::chrono::milliseconds(5000));
+        CHECK(*second - *first <= std::chrono::milliseconds(6500));
+        REQUIRE(collected(2, 6, 6));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(relay().proved == 0);
+        // Idle: no traffic, no keepalive, and no collection, for longer than the spacing.
+        std::this_thread::sleep_for(std::chrono::seconds(6));
+        CHECK(relay().collections == 2);
+        CHECK(relay().recollections == 1);
+        CHECK(relay().stranded == 1); // the same stranded pair throughout: no new observation
+        // Traffic resumes everywhere: the live legs show fresh direct evidence, the pair's hub data re-collects
+        // them at once (the spacing has passed), the pair is granted the consenting guest 2, and its data then
+        // goes through the relay.
         warm();
         send(0, 1, 2);
-        REQUIRE(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
-        CHECK(relay().stranded == 1);
-        CHECK(relay().collections == 1);
-        CHECK(relay().allocations == 0);
+        REQUIRE(collected(3, 9, 9));
+        CHECK(relay().recollections == 2);
+        granted(1);
+        REQUIRE(WaitFor([&] { return engines[0]->Count().relay_proved == 1 && engines[1]->Count().relay_proved == 1; },
+                        std::chrono::seconds(10)));
+        in_order(0, 1);
+        const auto relayed_before = engines[0]->Count().sent_relay;
+        send(0, 1, 3);
+        in_order(0, 1);
+        CHECK(engines[0]->Count().sent_relay >= relayed_before + 3);
+        // Granted: the pair is no longer left on the hub, so its traffic asks for no further collection.
+        std::this_thread::sleep_for(std::chrono::seconds(6));
+        send(0, 1, 2);
+        in_order(0, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(relay().collections == 3);
+        CHECK(relay().recollections == 2);
         break;
     }
     case Case::Grant: {

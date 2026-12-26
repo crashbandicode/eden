@@ -249,7 +249,36 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); }, pairs.get());
     auto hook = pairs->MakeIntercept(room);
     wire.Install(end, hook);
-    member->SetRawIntercept(std::move(hook));
+    // The member loop's spare slot (recovery and the hand-over check, kind 19) sends physically: on this wire it must
+    // travel as end `end` too, or a check's challenge and echo go to the fake tuple on the real socket and are lost.
+    struct Link {
+        Network::RawIntercept inner;
+        PairWire& wire;
+        std::size_t end;
+    };
+    Network::RawIntercept outer;
+    outer.context = std::make_shared<Link>(Link{std::move(hook), wire, end});
+    outer.on_datagram = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                           std::size_t size, const std::uint8_t** reply, std::size_t* length) noexcept {
+        auto& inner = static_cast<Link*>(ctx)->inner;
+        return inner.on_datagram(inner.context.get(), ip, port, data, size, reply, length);
+    };
+    outer.on_idle = [](void* ctx) noexcept {
+        auto& inner = static_cast<Link*>(ctx)->inner;
+        inner.on_idle(inner.context.get());
+    };
+    outer.on_spare = [](void* ctx, Network::RawIntercept::Spare& out) noexcept {
+        auto& link = *static_cast<Link*>(ctx);
+        if (link.inner.on_spare) {
+            link.inner.on_spare(link.inner.context.get(), out);
+            if (out.size) {
+                link.wire.Send(link.end, Endpoint{out.ip, out.port},
+                               std::vector<std::uint8_t>(out.bytes.begin(), out.bytes.begin() + out.size), nullptr);
+                out.size = 0;
+            }
+        }
+    };
+    member->SetRawIntercept(std::move(outer));
 }
 
 bool IsKind(std::span<const std::uint8_t> bytes, const char (&magic)[6]) {

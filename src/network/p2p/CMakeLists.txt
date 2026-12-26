@@ -227,6 +227,20 @@ if (_p2p_lib OR _p2p_inc)
             if (NOT _p2p_m2_addresses EQUAL -1 AND NOT _p2p_m2_generation EQUAL -1)
                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_M2)
                 message(STATUS "P2P: direct pairs in code rooms available (eden_room_m2)")
+                # A fallen-back pair returns to its direct path with the core's recovery (pin 2358e7c2d, R797).
+                string(FIND "${_p2p_v3_header}" "eden_room_m3b_recovery_open" _p2p_m3b_recovery_open)
+                string(FIND "${_p2p_v3_header}" "eden_room_m3b_recovery_poll" _p2p_m3b_recovery_poll)
+                string(FIND "${_p2p_v3_header}" "eden_room_m3b_recovery_receive" _p2p_m3b_recovery_receive)
+                string(FIND "${_p2p_v3_header}" "eden_room_m3b_recovery_frame" _p2p_m3b_recovery_frame)
+                string(FIND "${_p2p_v3_header}" "eden_room_m3b_open_pair_packet" _p2p_m3b_open_pair_packet)
+                if (NOT _p2p_m3b_open_pair_packet EQUAL -1 AND
+                    NOT _p2p_m3b_recovery_open EQUAL -1 AND NOT _p2p_m3b_recovery_poll EQUAL -1 AND
+                    NOT _p2p_m3b_recovery_receive EQUAL -1 AND NOT _p2p_m3b_recovery_frame EQUAL -1)
+                    target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RECOVERY)
+                    message(STATUS "P2P: direct-path recovery available (eden_room_m3b_recovery)")
+                else()
+                    message(STATUS "P2P: adapter has no recovery calls; a pair that fell back stays on the hub")
+                endif()
                 # Planned hand-over (M3): voting keys, cohorts, the lease, the snapshot and the successor.
                 string(FIND "${_p2p_v3_header}" "eden_room_m3_open_successor" _p2p_m3_successor)
                 string(FIND "${_p2p_v3_header}" "eden_room_m3_seal_voter_key" _p2p_m3_voter_key)

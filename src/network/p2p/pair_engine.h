@@ -9,8 +9,16 @@
 // and oversized messages, and messages for the host, stay on the room.
 //
 // Fallback: a full direct window (the ninth unacknowledged frame), a hard send failure, or 250 ms without delivery
-// progress while frames wait. The pair then resends its unacknowledged frames in order through the hub and stays
-// there.
+// progress while frames wait. The pair then resends its unacknowledged frames in order through the hub.
+//
+// Recovery (R797, adapters with eden_room_m3b_recovery): a pair that fell back returns to direct with the core's
+// recovery, on the core's own schedule (1/3/7/15/31 s, then 30-60 s). One recovery owner serves the member's
+// socket. Its datagrams (`EDMP\x02`) travel raw on that socket, are classified with eden_room_m3b_recovery_frame
+// in the raw intercept and dispatched to their pair; they are sent only from the idle pass, after the pairs' own
+// sends, one at a time as the core grants a slot. When a pair proves a route again the same reliable switch as the
+// first time (offer and accept on the hub) carries the cutover, and the core keeps order and acknowledgement. The
+// hub stays the carrier until then and the last resort after any later fallback. A participant relay would sit
+// between the two (CarryFallback); none exists yet.
 //
 // Privacy: traces carry counts and kinds only, never an ID, address, port or key.
 
@@ -34,6 +42,8 @@ namespace Network::P2P {
 
 /// True when this build links the pair calls (an adapter with eden_room_m2).
 bool PairsAvailable();
+/// True when this build also links the core's direct-path recovery (eden_room_m3b_recovery).
+bool RecoveryAvailable();
 
 class CodeRoomPairs {
 public:
@@ -56,7 +66,10 @@ public:
         std::uint32_t pairs = 0;     ///< Introduced pairs alive now.
         std::uint32_t proved = 0;    ///< Pairs with a proved direct route (ever).
         std::uint32_t direct = 0;    ///< Pairs whose outgoing direct path became active (ever).
-        std::uint32_t fallbacks = 0; ///< Pairs that fell back to the hub (ever).
+        std::uint32_t fallbacks = 0; ///< Falls back to the hub (ever, each time).
+        std::uint32_t recovered = 0; ///< Returns to the direct path after a fallback (ever, each time).
+        std::uint64_t recovery_sent = 0;     ///< Recovery datagrams this engine put on the socket.
+        std::uint64_t recovery_received = 0; ///< Recovery datagrams a pair authenticated.
         std::uint64_t sent_direct = 0;
         std::uint64_t sent_hub = 0;
         std::uint64_t delivered = 0;

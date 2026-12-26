@@ -9,6 +9,9 @@ namespace Network::P2P {
 bool PairsAvailable() {
     return false;
 }
+bool RecoveryAvailable() {
+    return false;
+}
 bool HandOverAvailable() {
     return false;
 }
@@ -44,6 +47,14 @@ namespace Network::P2P {
 
 bool PairsAvailable() {
     return true;
+}
+
+bool RecoveryAvailable() {
+#ifdef EDEN_P2P_ROOM_RECOVERY
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool HandOverAvailable() {
@@ -289,6 +300,11 @@ public:
         seed.self_address = own->second;
         seed.request_digest = ask_digest;
         seed.socket = socket;
+#ifdef EDEN_P2P_ROOM_RECOVERY
+        if (RecoveryOwner() != nullptr) {
+            seed.recovery = recovery_owner; // the socket's one owner moves on with the socket
+        }
+#endif
         auto hub = CodeRoomHub::Restore(options, std::move(timeline), seed, failure);
         if (!hub) {
             Trace("successor room not restored");
@@ -447,6 +463,9 @@ public:
         Network::RawIntercept hook;
         hook.on_datagram = &GuestPairs::OnDatagram;
         hook.on_idle = &GuestPairs::OnIdle;
+#ifdef EDEN_P2P_ROOM_RECOVERY
+        hook.on_spare = &GuestPairs::OnSpare;
+#endif
         hook.context = shared_from_this();
         return hook;
     }
@@ -467,7 +486,7 @@ private:
         // opaque switch envelope and authenticate it through the adapter after proof.
         std::optional<std::array<std::uint8_t, EDEN_ROOM_M2_PAIR_OVERHEAD + 16>> early_offer;
         bool direct = false;           ///< Our outgoing direct path is active.
-        bool ended = false;            ///< Fell back to the hub for good.
+        bool ended = false;            ///< On fallback until both cutovers complete.
         bool ack_due = false;
         /// Our proof ended by answering with the final EDMP flight (Confirmed), which may still be on its way.
         /// We offer only once the peer's offer arrives, so our offer never reaches an end that has not proved
@@ -475,6 +494,16 @@ private:
         bool offer_deferred = false;
         bool stall_seen = false;    ///< The stall deadline passed on the last pass; decide on the next one.
         bool relay_blocked = false; ///< A fallback frame could not be queued; the drain resumes from it.
+        bool fallback_told = false; ///< The peer has (or was sent) the fallback control for this fallback.
+        /// Recovery after the fallback (reset at each fallback). The core owns the proof and the switch; these only
+        /// mirror its two cutover events, which end the fallback when both have happened.
+        struct Recovery {
+            bool replay_due = false;
+            bool armed = false;     ///< An authenticated recovery flight went by since the fallback.
+            bool accepted = false;  ///< We accepted the peer's offer: its frames may come direct.
+            bool activated = false; ///< The peer accepted ours: our frames go direct.
+            std::uint64_t sent = 0; ///< Log only: recovery datagrams sent for this pair since the fallback.
+        } recovery;
         /// The socket refused a direct frame (set on the network thread, after the datagram left this engine).
         std::shared_ptr<std::atomic<bool>> send_failed = std::make_shared<std::atomic<bool>>(false);
         std::uint64_t watermark = 0;  ///< The peer's highest cumulative delivery acknowledgement.
@@ -505,7 +534,7 @@ private:
               " sent_direct=" + std::to_string(pair.sent_direct) + " sent_hub=" + std::to_string(pair.sent_hub) +
               " delivered=" + std::to_string(pair.delivered) +
               " delivered_direct=" + std::to_string(pair.delivered_direct) +
-              " max_gap_ms=" + std::to_string(pair.max_gap_ms));
+              " max_gap_ms=" + std::to_string(pair.max_gap_ms) + " recovery_sent=" + std::to_string(pair.recovery.sent));
         pair.max_gap_ms = 0;
     }
 
@@ -1955,7 +1984,7 @@ private:
             Datagram(FromAbi(result.endpoint), frame.data(), result.bytes, &pair);
             ++counters.sent_direct;
             ++pair.sent_direct;
-        } else if (Relay(other, frame.data(), result.bytes)) {
+        } else if (CarryFallback(other, frame.data(), result.bytes)) {
             ++counters.sent_hub;
             ++pair.sent_hub;
         } else {
@@ -1964,22 +1993,41 @@ private:
         }
     }
 
-    void Offer(const MemberId& other, Pair& pair) {
+    /// The carrier of a pair's data frames while its direct path is not active. Today that is the hub; a participant
+    /// relay (E-R4) would be tried here, ahead of the hub, and the hub stays the last resort. Control frames (offer,
+    /// accept, fallback) and acknowledgements on the hub never go through here.
+    bool CarryFallback(const MemberId& other, const std::uint8_t* frame, std::size_t size) {
+        return Relay(other, frame, size);
+    }
+
+    /// True when the core wrote an offer (queued or not: it keeps that one as pending until its route fails).
+    bool Offer(const MemberId& other, Pair& pair) {
         std::uint8_t offer[512];
         const auto n = eden_room_m2_switch(pair.handle, 0, 0, 0, offer, sizeof(offer));
         if (n != 0 && !Relay(other, offer, n)) {
             Trace("offer not queued");
         }
+        return n != 0;
     }
 
-    /// Ends the direct path: tells the peer, then queues every unacknowledged frame on the hub in order.
+    /// Ends the direct path: tells the peer, then queues every unacknowledged frame on the hub in order. A pair that
+    /// already fell back and told its peer is not told again: a second control would end the recovery under way.
     void Fallback(const MemberId& other, Pair& pair, const char* why) {
+        if (pair.ended && pair.fallback_told && !pair.recovery.activated && !pair.recovery.accepted) {
+            DrainRelay(other, pair);
+            return;
+        }
         std::uint8_t control_frame[512];
         const auto n = eden_room_m2_switch(pair.handle, 2, 0, 0, control_frame, sizeof(control_frame));
         if (n != 0 && !Relay(other, control_frame, n)) {
             Trace("fallback control not queued");
+        } else if (n != 0) {
+            pair.fallback_told = true;
         }
         DrainRelay(other, pair);
+        pair.direct = false;
+        pair.recovery = {};
+        pair.early_offer.reset();
         if (!pair.ended) {
             pair.ended = true;
             ++counters.fallbacks;
@@ -1991,7 +2039,7 @@ private:
         std::array<std::uint8_t, FrameMax> frame{};
         eden_room_m2_result result{};
         while (eden_room_m2_relay_peek(pair.handle, frame.data(), frame.size(), &result) == EDEN_DHT_OK) {
-            if (!Relay(other, frame.data(), result.bytes)) {
+            if (!CarryFallback(other, frame.data(), result.bytes)) {
                 pair.relay_blocked = true; // reported queued only once it is; retried from this frame
                 return;
             }
@@ -2025,8 +2073,24 @@ private:
         if (direct != nullptr) {
             source = ToAbi(*direct);
         }
-        if (eden_room_m2_open_packet(pair.handle, direct != nullptr ? &source : nullptr, frame.data(), frame.size(),
-                                     plain.data(), plain.size(), &result) != EDEN_DHT_OK) {
+#ifdef EDEN_P2P_ROOM_RECOVERY
+        const auto opened = eden_room_m3b_open_pair_packet(pair.handle, direct != nullptr ? &source : nullptr,
+                                                          frame.data(), frame.size(), plain.data(), plain.size(),
+                                                          &result, SteadyMs());
+#else
+        const auto opened = eden_room_m2_open_packet(pair.handle, direct != nullptr ? &source : nullptr,
+                                                    frame.data(), frame.size(), plain.data(), plain.size(), &result);
+#endif
+        if (opened != EDEN_DHT_OK) {
+#ifdef EDEN_P2P_ROOM_RECOVERY
+            // The peer's offer for the returning route can pass its last recovery flight on the hub. The core
+            // refuses it until this end has proved the route and keeps no copy: hold one and retry it on the next
+            // recovery progress (RecoveryStep).
+            if (!direct && pair.ended && frame.size() == EDEN_ROOM_M2_PAIR_OVERHEAD + 16 && frame[5] == 2) {
+                auto& pending = pair.early_offer.emplace();
+                std::copy(frame.begin(), frame.end(), pending.begin());
+            }
+#endif
             return;
         }
         const auto now = SteadyMs();
@@ -2063,9 +2127,25 @@ private:
                 pair.offer_deferred = false; // the peer has proved the route: our offer can no longer arrive early
                 Offer(from, pair);
             }
+#ifdef EDEN_P2P_ROOM_RECOVERY
+            if (pair.ended && n != 0) {
+                pair.recovery.accepted = true; // the core sealed the accept: the peer's frames may come direct
+                RecoveryStep(from, pair, deliveries, false);
+                RecoveryComplete(pair, now);
+            }
+#endif
             break;
         }
         case 3: // our offer was accepted: our next frames go direct
+#ifdef EDEN_P2P_ROOM_RECOVERY
+            if (pair.ended) {
+                pair.progress_ms = now;
+                pair.stall_seen = false;
+                pair.recovery.activated = true; // a returning route: the fallback ends with the peer's side too
+                RecoveryComplete(pair, now);
+                break;
+            }
+#endif
             pair.direct = true;
             pair.progress_ms = now;
             pair.stall_seen = false;
@@ -2074,6 +2154,9 @@ private:
         case 4: // the peer fell back: so do we, and our unacknowledged frames follow on the hub
             pair.direct = false;
             DrainRelay(from, pair);
+            pair.recovery = {}; // a recovery under way ended with the peer's route
+            pair.early_offer.reset();
+            pair.fallback_told = true; // the peer knows
             if (!pair.ended) {
                 pair.ended = true;
                 ++counters.fallbacks;
@@ -2125,6 +2208,14 @@ private:
             if (self->departing && from != self->room) {
                 return true; // no probes, pair data or authority over a departed member
             }
+#ifdef EDEN_P2P_ROOM_RECOVERY
+            if (size == EDEN_ROOM_M2_PROBE_BYTES && eden_room_m3b_recovery_frame(data, size) != 0) {
+                if (from != self->room) {
+                    self->OnRecovery(from, data);
+                }
+                return true;
+            }
+#endif
             if (from == self->room) {
                 // The guest demux: late rendezvous (EDP3, EDMC) and KRPC never reach ENet.
                 consumed = (size >= 4 && (std::memcmp(data, "EDP3", 4) == 0 || std::memcmp(data, "EDMC", 4) == 0)) ||
@@ -2187,6 +2278,149 @@ private:
         }
     }
 
+#ifdef EDEN_P2P_ROOM_RECOVERY
+    // --- direct-path recovery (the core's; this engine adds no schedule, timer or framing) ------------------------
+
+    /// The one recovery owner of this member's physical socket, opened on first use and kept for as long as the
+    /// engine (and, after a hand-over, the successor's room) lives.
+    eden_room_m3b_recovery* RecoveryOwner() {
+        if (!recovery_owner) {
+            eden_room_m3b_recovery* opened = nullptr;
+            if (eden_room_m3b_recovery_open(&opened) != EDEN_DHT_OK || opened == nullptr) {
+                return nullptr;
+            }
+            recovery_owner = std::shared_ptr<eden_room_m3b_recovery>{
+                opened, [](eden_room_m3b_recovery* owner) { eden_room_m3b_recovery_stop(owner); }};
+        }
+        return recovery_owner.get();
+    }
+
+    /// A recovery datagram from a peer. The core authenticates it on the matching pair (a frame is for one pair
+    /// only); receiving never sends: any answer is the pair's next poll in the idle pass.
+    void OnRecovery(const Endpoint& from, const std::uint8_t* data) {
+#ifdef EDEN_P2P_ROOM_PLANNED
+        if (planned_live || PlannedFenced()) {
+            return;
+        }
+#endif
+        const auto first = from.ip >> 24;
+        if (from.port == 0 || first == 0 || first == 127 || first >= 224 || (from.ip >> 16) == 0xA9FEu) {
+            return; // the same source scope as the first proof
+        }
+        const auto now = SteadyMs();
+        for (auto& [id, pair] : pairs) {
+            if (!pair.ended ||
+                eden_room_m3b_recovery_receive(pair.handle, ToAbi(from), data, now, &RoomAbi::OsEntropy, nullptr) !=
+                    EDEN_DHT_OK) {
+                continue;
+            }
+            ++counters.recovery_received;
+            pair.route = from; // the tuple its direct frames will come from; the core checks it again
+            pair.recovery.armed = true;
+            pair.recovery.replay_due = true; // even switch controls wait for the service pass
+            return;
+        }
+    }
+
+    /// After recovery progress or a switch event on a fallen-back pair: retry a held offer (replay) and offer our own
+    /// path. The core refuses the offer until it holds a proved route and, for the second side, our accept, so
+    /// calling this is always safe; an offer it already wrote stays pending and is not written twice.
+    void RecoveryStep(const MemberId& id, Pair& pair, std::vector<std::vector<std::uint8_t>>& deliveries,
+                      bool replay) {
+        if (!pair.ended) {
+            return;
+        }
+        if (replay && pair.early_offer) {
+            const auto pending = *pair.early_offer;
+            pair.early_offer.reset();
+            OnPairFrame(id, nullptr, pending, deliveries); // holds it again when the core still refuses
+        }
+        if (pair.ended && !pair.recovery.activated) {
+            (void)Offer(id, pair);
+        }
+    }
+
+    /// Both cutovers happened (the core ended the fallback on the second): the pair is direct again.
+    void RecoveryComplete(Pair& pair, std::uint64_t now) {
+        if (!pair.ended || !pair.recovery.accepted || !pair.recovery.activated) {
+            return;
+        }
+        pair.ended = false;
+        pair.direct = true;
+        pair.fallback_told = false;
+        pair.recovery = {};
+        pair.early_offer.reset();
+        pair.progress_ms = now;
+        pair.stall_seen = false;
+        ++counters.recovered;
+        Trace("recovery returned to direct");
+    }
+
+    /// The idle pass, after the pairs' own sends: offers a pair still owes, then one recovery poll in a fair order
+    /// (starting after the pair that last used the slot). The core grants at most one physical send per slot across
+    /// all pairs; the datagram is attempted at once and a refused one still spends it.
+    static void OnSpare(void* context, Network::RawIntercept::Spare& send) noexcept {
+        auto* self = static_cast<GuestPairs*>(context);
+        std::lock_guard lock{self->mutex};
+        if (self->departing) {
+            return;
+        }
+#ifdef EDEN_P2P_ROOM_PLANNED
+        if (self->planned_live || self->PlannedFenced()) {
+            return;
+        }
+#endif
+        self->RecoveryTick(SteadyMs(), send);
+    }
+
+    void RecoveryTick(std::uint64_t now, Network::RawIntercept::Spare& send) {
+        if (failed || !sink.datagram || std::none_of(pairs.begin(), pairs.end(), [](const auto& entry) {
+                return entry.second.ended;
+            })) {
+            return;
+        }
+        auto* owner = RecoveryOwner();
+        if (owner == nullptr) {
+            return;
+        }
+        std::vector<std::vector<std::uint8_t>> none;
+        for (auto& [id, pair] : pairs) {
+            if (pair.ended && pair.recovery.armed) {
+                const bool replay = pair.recovery.replay_due;
+                pair.recovery.replay_due = false;
+                RecoveryStep(id, pair, none, replay);
+            }
+        }
+        const auto count = pairs.size();
+        for (std::size_t n = 0; n < count; ++n) {
+            auto it = pairs.begin();
+            std::advance(it, static_cast<std::ptrdiff_t>((recovery_cursor + n) % count));
+            auto& [id, pair] = *it;
+            if (!pair.ended) {
+                continue;
+            }
+            eden_dht_endpoint endpoint{};
+            std::uint8_t out[EDEN_ROOM_M2_PROBE_BYTES];
+            if (eden_room_m3b_recovery_poll(pair.handle, owner, nullptr, now, &RoomAbi::OsEntropy, nullptr, &endpoint,
+                                            out) != EDEN_DHT_OK) {
+                continue;
+            }
+            static_assert(sizeof(out) <= std::tuple_size_v<decltype(send.bytes)>);
+            const auto to = FromAbi(endpoint);
+            send.ip = to.ip;
+            send.port = to.port;
+            std::memcpy(send.bytes.data(), out, sizeof(out));
+            send.size = sizeof(out);
+            ++counters.recovery_sent;
+            ++pair.recovery.sent;
+            pair.recovery.armed = true;
+            RecoveryStep(id, pair, none, true);
+            recovery_cursor = (recovery_cursor + n + 1) % count;
+            return;
+        }
+    }
+#endif
+
     static void OnIdle(void* context) noexcept {
         auto* self = static_cast<GuestPairs*>(context);
         std::lock_guard lock{self->mutex};
@@ -2234,13 +2468,14 @@ private:
             if (pair.relay_blocked) {
                 DrainRelay(id, pair);
             }
-            if (pair.send_failed->exchange(false) && pair.direct && !pair.ended) {
+            if (pair.send_failed->exchange(false) && (pair.direct || pair.recovery.activated)) {
                 pair.direct = false;
                 Fallback(id, pair, "send");
             }
             // 250 ms or more without a higher watermark while frames wait. The idle hook runs before the socket is
             // read: decide on the pass after the deadline, so an advancing ACK already queued wins.
-            bool stalled = pair.direct && !pair.ended && eden_room_m2_awaiting_delivery(pair.handle) != 0 &&
+            bool stalled = (pair.direct || pair.recovery.activated) &&
+                           eden_room_m2_awaiting_delivery(pair.handle) != 0 &&
                            now >= pair.progress_ms && now - pair.progress_ms >= StallMs;
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
             // The drain owns delivery progress until install or cancellation (SSC): no stall fallback meanwhile.
@@ -2361,6 +2596,10 @@ private:
     std::size_t roster_count = 0;
     std::map<MemberId, std::array<std::uint8_t, 4>> addresses; ///< From the latest map, members on the roster.
     std::map<MemberId, Pair> pairs;
+#ifdef EDEN_P2P_ROOM_RECOVERY
+    std::shared_ptr<eden_room_m3b_recovery> recovery_owner; ///< One per physical room socket, across role changes.
+    std::size_t recovery_cursor = 0;                        ///< Fair polling: the next pair to try first.
+#endif
     Counters counters;
     std::uint64_t next_counts_ms = 0; ///< Log only: when the next periodic counts lines are due.
 };

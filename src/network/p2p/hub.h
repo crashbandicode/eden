@@ -56,6 +56,9 @@ struct SuccessorSeed {
     std::array<std::uint8_t, 4> self_address{};   ///< This guest's room address, kept.
     std::array<std::uint8_t, 32> request_digest{}; ///< Of the lease request the followers voted for.
     AdoptedSocket::Native socket = AdoptedSocket::Invalid;
+    /// The guest's recovery owner (eden_room_m3b_recovery), one per physical socket: the new room keeps it so the
+    /// socket's recovery send spacing survives the role change. Opaque here; null without recovery.
+    std::shared_ptr<void> recovery;
 };
 
 /// True when this build links the multi-member code room (an adapter with the eden_room_m1 calls).

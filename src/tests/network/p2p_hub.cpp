@@ -3531,25 +3531,31 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             REQUIRE(a_back.has_value());
             REQUIRE(b_back.has_value());
             CHECK(count_all("pairs carried=1") == n - 1); // each follower carries exactly its pair with the other
-            // The same handle (instance) and incarnation, installed in the next term, past the commit, both returns
-            // and the activation; and never a different instance on that route before its introduction replaced it.
+            // Recorded at the events themselves, not sampled: each follower kept exactly its pair at PrepareReturn
+            // (retained, with an incarnation), and that same handle (instance) and incarnation, still retained, is
+            // what the successor's introduction replaced, after the commit, both returns and the activation.
             const auto after = std::max({*activated, *a_back, *b_back});
-            std::size_t carried_samples = 0;
+            for (const auto f : {a, b}) {
+                INFO("follower " << f);
+                CHECK(logs[f].Count("carried pair kept retained=1 incarnation_set=1") == 1);
+                CHECK(logs[f].Count("carried pair kept") == 1);
+                REQUIRE(WaitFor([&] { return logs[f].Count("carried pair replaced by its introduction") == 1; },
+                                std::chrono::seconds(5)));
+                CHECK(logs[f].Count(
+                          "carried pair replaced by its introduction same_instance=1 same_incarnation=1 retained=1") == 1);
+                const auto replaced = first_at(logs[f], "carried pair replaced by its introduction");
+                REQUIRE(replaced.has_value());
+                CHECK(*replaced >= after);
+            }
+            // And never a different instance on that route before the activation (the sampled views, which can only
+            // miss a short window, never show one).
             std::size_t other_instances = 0;
             for (const auto& [at, seen] : samples[a]) {
                 const auto view = on_route(seen);
-                if (!view) {
-                    continue;
-                }
-                if (view->instance == original->instance) {
-                    if (at >= after && view->retained && view->incarnation == original->incarnation) {
-                        ++carried_samples;
-                    }
-                } else if (at < after) {
+                if (view && view->instance != original->instance && at < after) {
                     ++other_instances;
                 }
             }
-            CHECK(carried_samples > 0);
             CHECK(other_instances == 0);
             CHECK(count_all("carried pairs ended") == 0);
             // Messages across the swap: the exchanges before and after it all arrived, and no pair message was

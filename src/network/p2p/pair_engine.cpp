@@ -480,8 +480,13 @@ public:
         StopHandOverAsk(); // before the admitted control it was opened on retires
 #endif
         std::size_t kept = 0;
+        carried_marks.clear();
         for (auto it = pairs.begin(); it != pairs.end();) {
             if (carried(it->first, it->second)) {
+                // Recorded at the event: the pair as kept, for the equality traced when an introduction replaces it.
+                carried_marks[it->first] = {it->second.instance, it->second.incarnation};
+                Trace(std::string{"carried pair kept retained="} + (it->second.retained ? "1" : "0") +
+                      " incarnation_set=" + (it->second.incarnation != 0 ? "1" : "0"));
                 ++kept;
                 ++it;
                 continue;
@@ -1041,6 +1046,7 @@ private:
         }
         eden_room_m3b_pairs_stop(retained_pairs);
         retained_pairs = nullptr;
+        carried_marks.clear();
         Trace(std::string{"carried pairs ended "} + why + " pairs=" + std::to_string(ended));
     }
 #endif
@@ -1488,6 +1494,7 @@ private:
                     if (const auto it = pairs.find(id); it != pairs.end()) {
                         eden_room_m2_pair_stop(it->second.handle);
                         pairs.erase(it);
+                        carried_marks.erase(id);
                     }
                 }
                 Trace(std::string{"stage committed confirmed="} + (confirmed ? "1" : "0") +
@@ -2949,6 +2956,7 @@ private:
                 (void)eden_room_m3b_pairs_remove(retained_pairs, it->first.data());
             }
 #endif
+            carried_marks.erase(it->first);
             eden_room_m2_pair_stop(it->second.handle);
             it = pairs.erase(it);
         }
@@ -2985,6 +2993,15 @@ private:
                 }
             }
 #endif
+            if (const auto mark = carried_marks.find(other); mark != carried_marks.end()) {
+                // The carried pair as it is when the successor's introduction replaces it: equality with the pair kept
+                // at PrepareReturn only (no IDs or serials).
+                Trace(std::string{"carried pair replaced by its introduction same_instance="} +
+                      (old->second.instance == mark->second.first ? "1" : "0") +
+                      " same_incarnation=" + (old->second.incarnation == mark->second.second ? "1" : "0") +
+                      " retained=" + (old->second.retained ? "1" : "0"));
+                carried_marks.erase(mark);
+            }
             TracePair(static_cast<std::size_t>(std::distance(pairs.begin(), old)) + 1, old->second, "replaced");
 #ifdef EDEN_P2P_ROOM_RELAY
             ForgetRelayMember(other);
@@ -3857,6 +3874,9 @@ private:
     bool failed = false;
     eden_room_timing timing{}; ///< The core's timing (PairTiming); unused once `failed` without it.
     std::uint64_t pair_instances = 0; ///< Serial of the last introduction opened (Pair::instance).
+    /// Each pair carried past the last planned hand-over, as kept at PrepareReturn (instance, incarnation), until an
+    /// introduction replaces it or the carried set ends. Read only for the replacement's equality trace.
+    std::map<MemberId, std::pair<std::uint64_t, std::uint64_t>> carried_marks;
 #ifdef EDEN_P2P_ROOM_M3
     eden_room_m3_voter* voter = nullptr;
     eden_room_m3_roster* cohort = nullptr;      ///< The creator's live cohort, pinned at a hand-over.

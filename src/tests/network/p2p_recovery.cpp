@@ -920,15 +920,18 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         NeverDirect,
         NeverDirectNoConsent,
         NeverDirectReturn,
+        DirectBeatsProof,
     };
     const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::EndpointConsents, Case::ConsentChange,
                                 Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
                                 Case::LateSnapshot, Case::IdleLegs, Case::Carry, Case::RelayLost, Case::RelayOff,
-                                Case::Stream, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn);
+                                Case::Stream, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn,
+                                Case::DirectBeatsProof);
+    const bool race = which == Case::DirectBeatsProof;
     INFO("case " << static_cast<int>(which));
     const bool never_direct =
-        which == Case::NeverDirect || which == Case::NeverDirectNoConsent || which == Case::NeverDirectReturn;
-    const bool forwarding = which == Case::Carry || which == Case::RelayLost || which == Case::RelayOff ||
+        race || which == Case::NeverDirect || which == Case::NeverDirectNoConsent || which == Case::NeverDirectReturn;
+    const bool forwarding = race || which == Case::Carry || which == Case::RelayLost || which == Case::RelayOff ||
                             which == Case::Stream || which == Case::IdleLegs || which == Case::NeverDirect ||
                             which == Case::NeverDirectReturn;
 
@@ -960,7 +963,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         std::size_t to;
     };
     auto openings = std::make_shared<std::vector<Opening>>();
-    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples, openings](std::size_t from, std::size_t to,
+    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples, openings, race](std::size_t from, std::size_t to,
                                                                           std::span<const std::uint8_t> bytes) {
         std::lock_guard lock{*blocked_mutex};
         if (IsKind(bytes, "EDMP\x02") && bytes.size() > 5) {
@@ -970,6 +973,9 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             Envelope seen{from, bytes[6], {}};
             std::copy(bytes.begin() + 8, bytes.begin() + 24, seen.nonce.begin());
             envelopes->push_back(seen);
+            if (race && seen.kind == 1) {
+                return PairWire::Fate::Drop;
+            }
             if (from == 2 && to == 0 && (seen.kind == 1 || seen.kind == 3)) {
                 auto& sample = (*samples)[seen.kind == 1 ? 0 : 1];
                 sample.assign(bytes.begin(), bytes.end());
@@ -1772,6 +1778,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         break;
     }
     case Case::NeverDirect:
+    case Case::DirectBeatsProof:
     case Case::NeverDirectReturn:
     case Case::NeverDirectNoConsent: {
         // R835 (as SSC 14ead90): the pair 0-1 never proves direct. Its probes go unanswered, and at the
@@ -1871,6 +1878,29 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         CHECK(relay().proved >= 2); // 0-2 and 1-2, never 0-1
         REQUIRE(WaitFor([&] { return engines[0]->Count().relay_routes == 1 && engines[1]->Count().relay_routes == 1; },
                         std::chrono::seconds(5)));
+        if (race) {
+            REQUIRE(WaitFor([&] {
+                std::lock_guard lock{*blocked_mutex};
+                return !envelopes->empty();
+            }, std::chrono::seconds(2)));
+            block(0, 1, false);
+            REQUIRE(WaitFor([&] {
+                return engines[0]->Count().recovered == 1 && engines[1]->Count().recovered == 1;
+            }, std::chrono::seconds(40)));
+            // Drain packets already submitted before cutover, then observe the raw
+            // wire, not just the gameplay counters (proofs bypass those counters).
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            {
+                std::lock_guard lock{*blocked_mutex};
+                envelopes->clear();
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            CHECK(engines[0]->Count().relay_proved == 0);
+            CHECK(engines[1]->Count().relay_proved == 0);
+            std::lock_guard lock{*blocked_mutex};
+            CHECK(envelopes->empty());
+            break;
+        }
         const bool proved = WaitFor(
             [&] { return engines[0]->Count().relay_proved == 1 && engines[1]->Count().relay_proved == 1; },
             std::chrono::seconds(10));

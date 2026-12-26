@@ -2235,7 +2235,9 @@ private:
         auto& pair = far->second;
         const auto state = RelayState();
         if (!route.proved) {
-            if (now < route.next_proof_ms) {
+            // Direct recovery can beat the relay proof. Keep the grant for E-R6,
+            // but stop opening once both direct cutovers have completed.
+            if ((!pair.ended && pair.direct) || now < route.next_proof_ms) {
                 return;
             }
             route.next_proof_ms = now + ProbeEveryMs; // the pairs' existing probe interval
@@ -2313,6 +2315,9 @@ private:
         const auto now = SteadyMs();
         eden_room_m3b_relay_output out{};
         if (bytes[6] == EDEN_ROOM_M3B_RELAY_PROOF) {
+            if (!far->second.ended && far->second.direct) {
+                return; // No proof replies after the return, including delayed first flights.
+            }
             std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> reply{};
             if (eden_room_m3b_relay_receive_proof(route.path, leg->second.handle, &state, source, bytes.data(),
                                                   bytes.size(), now, reply.data(), &out) != EDEN_DHT_OK) {

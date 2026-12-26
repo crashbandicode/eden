@@ -12,8 +12,8 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <map>
 #include <memory>
+#include <random>
 #include <span>
 #include <thread>
 #include <utility>
@@ -61,9 +61,6 @@ struct End {
     std::vector<std::pair<StandbyMember, std::vector<std::uint8_t>>> heard;
     std::uint64_t not_mine = 0;
     std::uint64_t received = 0;
-    /// Datagrams received per sender port: a loss pattern counted per direction cannot phase-lock onto one sender
-    /// the way one count over all senders can.
-    std::map<std::uint16_t, std::uint64_t> received_from;
 
     End() {
         socket = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
@@ -131,8 +128,7 @@ void Pass(std::span<End* const> ends, const Drop& drop = {}, int copies = 1) {
             if (length <= 0) {
                 break;
             }
-            ++end->received;
-            const std::uint64_t nth = end->received_from[from.port]++; // the nth from this sender (one direction)
+            const std::uint64_t nth = end->received++;
             if (drop && drop(*end, nth)) {
                 continue;
             }
@@ -382,8 +378,13 @@ TEST_CASE("Standby leg: frames arrive once and in order through loss and duplica
     Room room;
     room.TurnAll();
     REQUIRE(room.Connect());
-    // Every third datagram to any end is lost; each delivered one is offered twice.
-    const Drop lossy = [](const End&, std::uint64_t nth) { return nth % 3 == 2; };
+    // A fifth of the datagrams are lost, drawn from a fixed seed; each delivered one is offered twice. Not a
+    // periodic pattern: counted over all senders or per sender, "every Nth" phase-locks with ENet's regular
+    // retransmissions and can starve one direction (seen in repeats), which is not the loss this case is about.
+    auto random = std::make_shared<std::mt19937>(0x5EEDu);
+    const Drop lossy = [random](const End&, std::uint64_t) {
+        return std::uniform_int_distribution<int>{0, 4}(*random) == 0;
+    };
     for (std::uint8_t i = 0; i < 6; ++i) {
         CHECK(room.a.leg->SendLeg(C, std::vector<std::uint8_t>{i}));
     }

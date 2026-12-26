@@ -37,6 +37,7 @@
 #include "network/p2p/pair_engine.h"
 #include "network/p2p/session.h"
 
+import common.settings;
 import network;
 
 using namespace Network::P2P;
@@ -2681,4 +2682,189 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
             CHECK(forwarded == 4);
         }
     }
+}
+// --- Participant-relay consent (Ruling 797, E-R2) ----------------------------------------------------------------
+//
+// The player's setting reaches the engine through its consent source. Default Off sends nothing; turning it On sends
+// exactly one EDMI 12 intent, sealed by the adapter, on the admitted member control; today's hub (no coordinator
+// side yet) neither answers nor disconnects nor changes any state for it.
+
+namespace {
+
+/// One guest on a CarrierRig whose control sink counts the relay intents (EDMI 12) that it hands to the member.
+struct RelayGuest {
+    std::shared_ptr<std::atomic<bool>> block = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> blocked = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> consent = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<std::uint32_t>> intents = std::make_shared<std::atomic<std::uint32_t>>(0);
+    std::shared_ptr<CodeRoomPairs> pairs;
+
+    void Join(CarrierRig& rig) {
+        Outcome done;
+        rig.session = Session::Join(rig.code, Offline(rig.dht), nullptr, done.Fn());
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        pairs = joined->pairs;
+        rig.guest = std::make_shared<Network::RoomMember>();
+        rig.guest->SetCodeRoomProver(joined->prover);
+        AttachCodeRoomPairs(rig.guest, pairs, joined->peer);
+        auto sink = MemberSink(rig.guest);
+        sink.control = [weak = std::weak_ptr<Network::RoomMember>{rig.guest},
+                        count = intents, stop = block, hit = blocked](std::span<const std::uint8_t> frame) {
+            if (stop->load() && frame.size() == 49 && IsKind(frame, "EDMI\x01") && frame[5] == 12) {
+                hit->store(true);
+                return false;
+            }
+            auto member = weak.lock();
+            const bool sent = member && member->SendCodeRoomControl(frame);
+            if (sent && frame.size() == 49 && IsKind(frame, "EDMI\x01") && frame[5] == 12) {
+                count->fetch_add(1);
+            }
+            return sent;
+        };
+        pairs->Bind(std::move(sink));
+        pairs->SetRelayConsentSource([on = consent] { return on->load(); });
+        rig.guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                        Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*rig.guest); }, std::chrono::seconds(10)));
+        REQUIRE(WaitFor([&] { return rig.hub->VoterKeys() == 1; }, std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return rig.hub->Seats().members == 2; }, std::chrono::seconds(5)));
+    }
+};
+
+bool RelayBuild() {
+    return HubAvailable() && PairsAvailable() && HandOverAvailable() && RelayIntentAvailable();
+}
+
+/// The room as the hub holds it: the member admitted, its key kept, nothing opened, refused or ignored.
+struct RoomView {
+    std::size_t members;
+    std::size_t voter_keys;
+    HubAdmission admission;
+    HubHandOver hand_over;
+    std::size_t refused;
+    std::size_t ignored;
+    bool operator==(const RoomView&) const = default;
+};
+
+RoomView ViewOf(CarrierRig& rig) {
+    return {rig.hub->Seats().members, rig.hub->VoterKeys(), rig.hub->Admission(), rig.hub->HandOver(),
+            rig.hub_log->Count("authority frame refused") + rig.hub_log->Count("voting key refused"),
+            rig.hub_log->Count("authority message ignored")};
+}
+
+} // namespace
+
+TEST_CASE("Hub: relay consent is off by default and sends no intent", "[network][p2p][hub][relay]") {
+    if (!RelayBuild()) {
+        SUCCEED("built without the relay intent call");
+        return;
+    }
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    RelayGuest guest;
+    guest.Join(rig);
+    // Many service passes with a roster and no consent: nothing is sealed or sent.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    CHECK(guest.intents->load() == 0);
+    CHECK(guest.pairs->RelayingFor() == 0);
+    CHECK(Admitted(*rig.guest));
+    CHECK(rig.guest_log->Count("relay intent") == 0);
+}
+
+TEST_CASE("Hub: turning relay consent on sends one intent that today's hub ignores", "[network][p2p][hub][relay]") {
+    if (!RelayBuild()) {
+        SUCCEED("built without the relay intent call");
+        return;
+    }
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    RelayGuest guest;
+    guest.Join(rig);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    REQUIRE(guest.intents->load() == 0);
+    const auto before = ViewOf(rig);
+    CHECK(before.members == 2);
+    CHECK(before.voter_keys == 1);
+    CHECK(before.admission == HubAdmission::Open);
+    CHECK(before.hand_over == HubHandOver::None);
+    CHECK(before.refused == 0);
+    CHECK(before.ignored == 0);
+
+    guest.consent->store(true);
+    REQUIRE(WaitFor([&] { return guest.intents->load() >= 1; }, std::chrono::seconds(5)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    CHECK(guest.intents->load() == 1); // exactly one, however many passes ran
+    CHECK(guest.pairs->RelayingFor() == 0);
+
+    // The hub neither answered, refused, counted nor dropped anything: the room is as it was, the member in it.
+    CHECK(ViewOf(rig) == before);
+    CHECK(Admitted(*rig.guest));
+    CHECK(rig.room.GetRoomMemberList().size() == 2);
+    CHECK(rig.creator.GetMemberCount() == 2);
+
+    // Withdrawing after an On is an explicit Off: one more frame, again ignored. Off again changes nothing.
+    guest.consent->store(false);
+    REQUIRE(WaitFor([&] { return guest.intents->load() >= 2; }, std::chrono::seconds(5)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    CHECK(guest.intents->load() == 2);
+    CHECK(ViewOf(rig) == before);
+    CHECK(Admitted(*rig.guest));
+    CHECK(rig.guest_log->Count("not sealed") == 0);
+}
+
+TEST_CASE("Relay consent publishes both front-end and registry writes", "[network][p2p][hub][relay]") {
+    Settings::Linkage registry;
+    Settings::RelayConsentSetting consent{registry};
+    CHECK_FALSE(consent.Published());
+    consent = true;
+    CHECK(consent.Published());
+    auto* entry = registry.by_key.at("p2p_relay_consent");
+    entry->LoadString("false");
+    CHECK_FALSE(consent.Published());
+    entry->LoadString("true");
+    CHECK(consent.Published());
+    entry->LoadString("");
+    CHECK_FALSE(consent.Published());
+}
+
+TEST_CASE("Hub: revoked relay On never escapes a blocked sink", "[network][p2p][hub][relay]") {
+    if (!RelayBuild()) {
+        SUCCEED("built without the relay intent call");
+        return;
+    }
+    CarrierRig rig;
+    if (!rig.Open()) {
+        SUCCEED("built without the certification calls");
+        return;
+    }
+    RelayGuest guest;
+    guest.Join(rig);
+    guest.block->store(true);
+    guest.consent->store(true);
+    REQUIRE(WaitFor([&] { return guest.blocked->load(); }, std::chrono::seconds(5)));
+    // Serialize revocation with any in-flight service pass before reopening the sink.
+    guest.consent->store(false);
+    const auto reads = std::make_shared<std::atomic<unsigned>>(0);
+    guest.pairs->SetRelayConsentSource([on = guest.consent, reads] {
+        reads->fetch_add(1);
+        return on->load();
+    });
+    guest.block->store(false);
+    const auto baseline = reads->load();
+    REQUIRE(WaitFor([&] { return reads->load() >= baseline + 2; }, std::chrono::seconds(5)));
+    CHECK(guest.intents->load() == 0);
+    guest.consent->store(true);
+    REQUIRE(WaitFor([&] { return guest.intents->load() >= 1; }, std::chrono::seconds(5)));
+    CHECK(guest.intents->load() == 1);
+    CHECK(Admitted(*rig.guest));
 }

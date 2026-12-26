@@ -92,6 +92,17 @@ public:
     virtual bool VoterKeySent() const {
         return false;
     }
+    /// Participant-relay consent (Ruling 763, default off): where the engine reads the player's setting. The member's
+    /// service thread asks on each pass and, once it has a roster, sends its relay intent (EDMI 12) on its control
+    /// when the answer is on, and again when it changes after an on for the same roster. Never asked when unset.
+    /// The function must be thread-safe and quick. Any thread; ignored by an engine without the relay calls.
+    virtual void SetRelayConsentSource(std::function<bool()> source) {
+        (void)source;
+    }
+    /// Players this member currently relays for. Any thread. Zero until the forwarder exists (a later step).
+    virtual std::uint32_t RelayingFor() const {
+        return 0;
+    }
     /// Graceful leave, on the member's network thread under its lock: true when this member carries its departure
     /// vote on its current control (it certifies and no hand-over runs). From then on it answers only the
     /// electorate proposal, as a leaver; nothing else it sends matters any more.
@@ -164,6 +175,8 @@ bool PlannedAvailable();
 bool PlannedAbortAvailable();
 /// True when a survivor verifies the Prepare (manifest_open with the derived survivors roster; pin 2358e7c2d).
 bool PlannedVerifyAvailable();
+/// True when this build links the participant-relay intent call (eden_room_m3b_relay_intent; pin 2358e7c2d).
+bool RelayIntentAvailable();
 
 /// The engine's outputs through `member` (held weakly). A hand-over's commit points the engine at the bound member
 /// with this (RoomMember::CommitNext), after the shadow joined with AttachCodeRoomPairs.

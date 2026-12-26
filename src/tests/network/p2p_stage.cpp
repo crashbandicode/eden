@@ -443,6 +443,24 @@ TEST_CASE("M3b stage: cancel before Retire keeps the old term; Retire needs the 
     CHECK_FALSE(a.Commit());
 }
 
+TEST_CASE("M3b stage: a verified Retire fences even when retention fails", "[p2p][m3b][stage]") {
+    Room room;
+    for (int i = 0; i < 20 && !room.AllReported(); ++i) {
+        room.Pass();
+    }
+    REQUIRE(room.AllReported());
+    Member& a = room.Of(A);
+    CHECK_FALSE(a.stage->Retire(false));
+    REQUIRE(a.stage->Retired());
+    a.stage->Cancel();
+    CHECK_FALSE(a.keep->ends[B].cancelled);
+    CHECK_FALSE(a.stage->Retire(true));
+    CHECK_FALSE(a.stage->Commit());
+    CHECK(a.stage->KeepData().size() == 2);
+    CHECK_FALSE(a.keep->ends[B].installed);
+    CHECK_FALSE(a.stage->Draining(B));
+}
+
 TEST_CASE("M3b stage: a member that left is revoked; a pair the retained set refuses uses the room route",
           "[p2p][m3b][stage]") {
     Room room;

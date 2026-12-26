@@ -385,15 +385,21 @@ public:
         return staged ? staged->leg.get() : nullptr;
     }
 
-    /// The incumbent's verified Retire of this plan (the retained set accepted it): the stage is fenced.
+    /// Verified Retire fences this stage. Return whether the retained set accepted it too.
     bool Retire(bool retained_accepted) {
-        retired = reported && retained_accepted;
-        return retired;
+        // Called only after receipt verification. Failure of local retention
+        // means room route, never permission to go back to the old term.
+        if (!reported || retired) {
+            return false;
+        }
+        retired = true;
+        retain_pairs = retained_accepted;
+        return retain_pairs;
     }
 
     /// Only after the follower / successor checks of the old term: every begun pair moves into the next term.
     bool Commit() {
-        if (!retired || committed || !Confirmed()) {
+        if (!retired || !retain_pairs || committed || !Confirmed()) {
             return false;
         }
         if (std::any_of(pairs.begin(), pairs.end(),
@@ -412,7 +418,7 @@ public:
             return lost;
         }
         for (const auto& pair : pairs) {
-            if (pair.began && keep->Has(pair.member) && !(retired && keep->Install(pair.member))) {
+            if (pair.began && keep->Has(pair.member) && !(retired && retain_pairs && keep->Install(pair.member))) {
                 lost.push_back(pair.member);
             }
         }
@@ -422,6 +428,9 @@ public:
 
     /// The attempt was cancelled before retirement: every pair that began stays in its old term.
     void Cancel() {
+        if (retired) {
+            return;
+        }
         for (auto& pair : pairs) {
             if (!pair.began) {
                 continue;
@@ -482,6 +491,7 @@ private:
     std::unique_ptr<Keep> keep;
     std::vector<Pair> pairs;
     bool retired = false;
+    bool retain_pairs = false;
     bool bounded = true;
     bool declined = false;
 };

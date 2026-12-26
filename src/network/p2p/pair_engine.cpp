@@ -1100,6 +1100,15 @@ private:
             return;
         }
         const bool had = stage != nullptr;
+        // Installed was sealed on an empty outbox. A local cancellation must
+        // invalidate that head before Tick's Flush can hand it to the creator.
+        if (stage && stage->reported && planned_report_pending) {
+            if (!outbox.empty()) {
+                outbox.pop_front();
+            }
+            planned_report_pending = false;
+            planned_installed_sent = false;
+        }
         if (stage) {
             stage->Cancel();
             stage.reset();
@@ -1151,6 +1160,14 @@ private:
             if (!stage->committed && (stage->Confirmed() || now >= planned_until)) {
                 const bool confirmed = stage->Confirmed();
                 const auto lost = stage->KeepData();
+                // Never send held traffic under a retired key or leave an
+                // unusable pair intercepting the replacement room's traffic.
+                for (const auto& id : lost) {
+                    if (const auto it = pairs.find(id); it != pairs.end()) {
+                        eden_room_m2_pair_stop(it->second.handle);
+                        pairs.erase(it);
+                    }
+                }
                 Trace(std::string{"stage committed confirmed="} + (confirmed ? "1" : "0") +
                       " room_route=" + std::to_string(lost.size()));
                 ReleaseHeld();
@@ -1162,7 +1179,12 @@ private:
         }
         for (const auto& peer : stage->Peers()) {
             if (standby->State(peer) == Network::StandbyLeg::LegState::Failed) {
-                CancelStage("standby leg failed");
+                // A report already accepted by the old control cannot be recalled.
+                // Keep the exact boundary for a possible in-flight Retire. Only
+                // Abort, replacement or expiry can release this attempt locally.
+                if (!stage->reported || planned_report_pending) {
+                    CancelStage("standby leg failed");
+                }
                 return;
             }
         }
@@ -1234,7 +1256,8 @@ private:
     /// The incumbent's Retire (EDAE 14, the 144 B receipt): verified with Prepare against our snapshot and plan,
     /// then our pair retention is marked retired. From here the attempt is never rolled back.
     void OnRetire(std::span<const std::uint8_t> body) {
-        if (!PlannedCurrent(SteadyMs()) || !planned_verified || !planned_installed_sent || planned_retired ||
+        if (!PlannedCurrent(SteadyMs()) || !planned_verified || !planned_installed_sent ||
+            planned_report_pending || planned_retired ||
             body.size() != EDEN_ROOM_M3B_RECEIPT_BYTES) {
             Trace("retire ignored");
             return;
@@ -1261,8 +1284,8 @@ private:
         }
         // Even if local pair installation fails, a valid Retire is irreversible.
         planned_retired = true;
-        if (stage && !stage->Retire(installed)) {
-            Trace("stage not retired: pairs stay on their old term until the room route");
+        if (stage) {
+            (void)stage->Retire(installed);
         }
         Trace(installed ? "retire verified" : "retire fenced: pair retirement failed");
     }

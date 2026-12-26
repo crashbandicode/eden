@@ -15,6 +15,7 @@
 
 #include <enet/enet.h>
 
+#include "network/code_room_gate.h"
 #include "network/enet_adopt.h"
 #include "network/standby_leg_enet.h"
 
@@ -36,8 +37,8 @@ public:
         if (size == 0 || size > SlotBytes) {
             return false;
         }
-        std::lock_guard lock{mutex};
-        if (closed || count == Capacity) {
+        std::unique_lock lock{mutex, std::try_to_lock};
+        if (!lock || closed || count == Capacity) {
             return false;
         }
         auto& slot = (*slots)[(head + count) % Capacity];
@@ -51,7 +52,8 @@ public:
     template <typename Fn>
     void Drain(Fn&& fn) {
         std::array<std::uint8_t, SlotBytes> copy;
-        for (;;) {
+        // The reader may refill concurrently. Yield at the room's existing pass bound.
+        for (std::size_t i = 0; i < CodeRoomReceiveBudget; ++i) {
             std::size_t size = 0;
             std::size_t from = 0;
             {
@@ -109,6 +111,11 @@ public:
         : host{host_}, candidate{candidate_}, peers{std::move(peers_)},
           deadline{std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)} {
         legs.resize(peers.size());
+        // Reject oversized fragment totals before ENet allocates reassembly
+        // storage. The largest legal packet is a tagged shadow on a leg.
+        // Restore room limits before promoting this standby host in part 5.
+        static_assert(sizeof(StandbyMember) + StandbyDrainFrame <= StandbyCarried);
+        host->maximumPacketSize = 1 + StandbyCarried;
         host->noReceive = 1; // the member's room socket has one reader: it offers this leg's datagrams
         if (!candidate) {
             const ENetAddress to = ToEnet(peers[0].route);
@@ -157,7 +164,7 @@ public:
             }
         });
         ENetEvent event{};
-        while (enet_host_service(host, &event, 0) > 0) {
+        for (std::size_t i = 0; i < CodeRoomReceiveBudget && enet_host_service(host, &event, 0) > 0; ++i) {
             switch (event.type) {
             case ENET_EVENT_TYPE_CONNECT:
                 OnConnect(event.peer);

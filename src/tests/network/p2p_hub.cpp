@@ -2191,6 +2191,9 @@ namespace {
 /// leg there (as a member's raw intercept does), through a per-datagram policy: how many copies (0 drops it).
 class StandbyRig {
 public:
+    std::atomic<bool> hold_installed{false};
+    std::atomic<bool> lost_after_report{false};
+    std::atomic<bool> retried_after_loss{false};
     using Policy = std::function<int(std::size_t from, std::size_t to)>;
 
     explicit StandbyRig(std::vector<Endpoint> fakes_) : fakes{std::move(fakes_)}, ends(fakes.size()) {
@@ -2314,6 +2317,10 @@ private:
             return inner->SendRelay(to, drain);
         }
         LegState State(const Network::StandbyMember& peer) const override {
+            if (i == 0 && rig->hold_installed.load()) {
+                rig->lost_after_report = true;
+                return LegState::Failed;
+            }
             return inner->State(peer);
         }
         bool AllConnected() const override {
@@ -2409,8 +2416,8 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
     // Three: a 3-member room (two guests survive). Four: three guests, a follower-to-follower drain through the
     // candidate, with standby datagrams lost and duplicated. Blocked: a 3-member room whose one standby leg never
     // connects: the attempt cancels with the room kept.
-    enum class Case { Three, FourLossy, Blocked };
-    const Case which = GENERATE(Case::Three, Case::FourLossy, Case::Blocked);
+    enum class Case { Three, FourLossy, Blocked, LostBeforeFlush };
+    const Case which = GENERATE(Case::Three, Case::FourLossy, Case::Blocked, Case::LostBeforeFlush);
     INFO("case " << static_cast<int>(which));
     const std::size_t n = which == Case::FourLossy ? 3 : 2;
 
@@ -2537,7 +2544,17 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
                 auto m = weak.lock();
                 return m && m->DeliverCodeRoomMessage(message);
             };
-            sink.control = [weak](std::span<const std::uint8_t> frame) {
+            sink.control = [weak, i, which, &standby, &log = logs[i]](std::span<const std::uint8_t> frame) {
+                // Refuse the first survivor's report until the service pass
+                // observes a failed leg. From then on the sink is writable.
+                if (which == Case::LostBeforeFlush && i == 0 && frame.size() > 5 && frame[5] == 7 &&
+                    log.Count("stage built") != 0) {
+                    standby.hold_installed = true;
+                    if (!standby.lost_after_report.load()) {
+                        return false;
+                    }
+                    standby.retried_after_loss = true;
+                }
                 auto m = weak.lock();
                 return m && m->SendCodeRoomControl(frame);
             };
@@ -2606,7 +2623,14 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
 
     began = std::chrono::steady_clock::now();
     REQUIRE(hub->BeginHandOver(true));
-    if (which == Case::Blocked) {
+    if (which == Case::LostBeforeFlush) {
+        REQUIRE(WaitFor([&] { return standby.lost_after_report.load(); }, std::chrono::seconds(15)));
+        REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Cancelled; }, std::chrono::seconds(30)));
+        CHECK_FALSE(standby.retried_after_loss.load());
+        CHECK(hub_log->Count("planned retire sent") == 0);
+        CHECK(count_all("retire verified") == 0);
+        CHECK(hub->CanHandOver());
+    } else if (which == Case::Blocked) {
         // The blocked leg fails at its connect deadline; its ends cancel their stage before any Installed, so the
         // incumbent's window ends the attempt with the room kept.
         if (!WaitFor([&] { return hub->HandOver() == HubHandOver::Cancelled; }, std::chrono::seconds(30))) {

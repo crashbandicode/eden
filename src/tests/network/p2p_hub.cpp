@@ -2462,6 +2462,22 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<decltype(creator.BindOnProxyPacketReceived({}))> handles;
+    // Runs on every exit, a failed REQUIRE or FAIL included, before the members, room and wire are destroyed.
+    struct Teardown {
+        std::function<void()> run;
+        ~Teardown() {
+            run();
+        }
+    } teardown{[&] {
+        for (std::size_t i = 0; i < std::min(handles.size(), guests.size()); ++i) {
+            guests[i]->Unbind(handles[i]);
+        }
+        for (auto& guest : guests) {
+            guest->Leave();
+        }
+        creator.Leave();
+        room.Destroy();
+    }};
     for (std::size_t i = 0; i < n; ++i) {
         const auto installed = hub_log->Count("certification installed");
         auto options = Offline(dht);
@@ -2595,13 +2611,4 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
             CHECK(forwarded == 4);
         }
     }
-
-    for (std::size_t i = 0; i < guests.size(); ++i) {
-        guests[i]->Unbind(handles[i]);
-    }
-    for (auto& guest : guests) {
-        guest->Leave();
-    }
-    creator.Leave();
-    room.Destroy();
 }

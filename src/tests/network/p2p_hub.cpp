@@ -2261,6 +2261,18 @@ public:
     std::uint64_t Duplicated() const {
         return duplicated.load();
     }
+    /// Per direction (from end -> to end; from = ends.size() for an unknown sender): received, dropped by the
+    /// policy, and received while end `to` had no leg.
+    std::string Directions() {
+        std::lock_guard lock{mutex};
+        std::string all;
+        for (const auto& [key, d] : directions) {
+            all += std::to_string(key.first) + "->" + std::to_string(key.second) + " received=" +
+                   std::to_string(d[0]) + " policy_dropped=" + std::to_string(d[1]) +
+                   " no_leg=" + std::to_string(d[2]) + "\n";
+        }
+        return all;
+    }
 
 private:
     struct End {
@@ -2356,6 +2368,13 @@ private:
                     } else if (copies > 1) {
                         ++duplicated;
                     }
+                    {
+                        std::lock_guard lock{mutex};
+                        auto& d = directions[{from_end, to}];
+                        ++d[0];
+                        d[1] += copies == 0 ? 1 : 0;
+                        d[2] += (copies != 0 && !leg) ? 1 : 0;
+                    }
                     for (int c = 0; leg && c < copies; ++c) {
                         (void)leg->Offer(sender, data.data(), static_cast<std::size_t>(length));
                     }
@@ -2374,6 +2393,7 @@ private:
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> dropped{0};
     std::atomic<std::uint64_t> duplicated{0};
+    std::map<std::pair<std::size_t, std::size_t>, std::array<std::uint64_t, 3>> directions;
     std::thread reader;
 };
 
@@ -2578,7 +2598,7 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
             }
         }
         all += "rig dropped=" + std::to_string(standby.Dropped()) +
-               " duplicated=" + std::to_string(standby.Duplicated()) + "\n";
+               " duplicated=" + std::to_string(standby.Duplicated()) + "\n" + standby.Directions();
         return all;
     };
 

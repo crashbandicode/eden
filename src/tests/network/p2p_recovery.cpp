@@ -930,7 +930,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     LocalDht dht;
     REQUIRE(!dht.address.empty());
 
-    const std::size_t count = which == Case::RosterChange ? 4 : 3;
+    const std::size_t count = which == Case::RosterChange || which == Case::IdleLegs ? 4 : 3;
     std::array<GuestLog, 4> logs;
     GuestLog hub_log;
     std::array<ControlLog, 4> sent;
@@ -983,6 +983,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     };
     host_options.test_hold_relay_collection = [hold_collection] { return hold_collection->load(); };
     host_options.test_hold_relay_consent = [hold_consent] { return hold_consent->load(); };
+    auto collection_aged = std::make_shared<std::atomic<bool>>(false);
+    host_options.test_relay_collection_aged = [collection_aged] { return collection_aged->load(); };
     host_options.trace = [&hub_log](const std::string& line) {
         std::lock_guard lock{hub_log.mutex};
         hub_log.traces.emplace_back(line, std::chrono::steady_clock::now());
@@ -1251,31 +1253,76 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(WaitFor([&] { return relay().kept_on_hub == 1; }, std::chrono::seconds(5)));
         CHECK(relay().proved == 0);
         CHECK(relay().grants_sent == 0);
-        // R828 item 6. The pair's game data resumes within the evidence window of that collection: one
-        // re-collection, but not before DIRECT_EVIDENCE_MS (5 s) after the first opened. Its legs are still idle,
-        // so it proves nothing either.
+        // R828 item 6 (R832, as SSC 614e9ae): a repeat collection needs the pair still stranded and carried on the
+        // hub with no grant, fresh carried data, and the last collection at least a steady window (60 s) old. The
+        // fixture's `collection_aged` stands in for those 60 s; nothing else about the room's time changes.
+        const auto opened_at = [&] {
+            std::vector<std::chrono::steady_clock::time_point> at;
+            std::lock_guard lock{hub_log.mutex};
+            for (const auto& [text, when] : hub_log.traces) {
+                if (text.find("relay collection opened") != std::string::npos) {
+                    at.push_back(when);
+                }
+            }
+            return at;
+        };
+        // 1. Traffic resumes within 60 s of that collection, on every live leg and on the pair: no repeat.
+        warm();
+        const auto warmed = std::chrono::steady_clock::now();
         send(0, 1, 2);
-        REQUIRE(WaitFor([&] { return relay().recollections == 1; }, std::chrono::seconds(8)));
-        const auto second = hub_log.Traced("relay collection opened (traffic resumed)");
-        REQUIRE(second.has_value());
-        CHECK(*second - *first >= std::chrono::milliseconds(5000));
-        CHECK(*second - *first <= std::chrono::milliseconds(6500));
-        REQUIRE(collected(2, 6, 6));
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        REQUIRE(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        CHECK(relay().collections == 1);
+        CHECK(relay().recollections == 0);
+        // 2. Idle with the window passed: nothing is sent. No collection, no ask, no answer, no consent snapshot.
+        collection_aged->store(true);
+        const auto idle_before = relay();
+        std::array<std::size_t, 3> authority_before{};
+        std::array<std::uint32_t, 3> answers_before{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            authority_before[i] = sent[i].Authority();
+            answers_before[i] = engines[i]->Count().relay_answers;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        CHECK(relay().collections == idle_before.collections);
+        CHECK(relay().asked == idle_before.asked);
+        CHECK(relay().reached == idle_before.reached);
+        CHECK(relay().consents_sent == idle_before.consents_sent);
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK(sent[i].Authority() == authority_before[i]);
+            CHECK(engines[i]->Count().relay_answers == answers_before[i]);
+        }
+        collection_aged->store(false);
+        // 3. A roster change: a new pool, with no collection time. Its first collection is not delayed, although
+        //    the last one is under 60 s old: the pair's next hub data is a new observation there. Its candidate's
+        //    legs are idle again (over 5 s since step 1), so it proves nothing.
+        const auto intents = relay().intents;
+        join(3);
+        REQUIRE(WaitFor([&] { return relay().intents > intents && snapshots_held(); }, std::chrono::seconds(10)));
+        std::this_thread::sleep_until(warmed + std::chrono::seconds(6));
+        send(0, 1, 2);
+        REQUIRE(WaitFor([&] { return relay().stranded == 2; }, std::chrono::seconds(5)));
+        REQUIRE(collected(2, 7, 7));
+        {
+            const auto at = opened_at();
+            REQUIRE(at.size() == 2);
+            CHECK(at[1] - at[0] < std::chrono::seconds(60));
+        }
+        CHECK(relay().recollections == 0);
+        REQUIRE(WaitFor([&] { return relay().kept_on_hub >= 2; }, std::chrono::seconds(5)));
         CHECK(relay().proved == 0);
-        // Idle: no traffic, no keepalive, and no collection, for longer than the spacing.
-        std::this_thread::sleep_for(std::chrono::seconds(6));
-        CHECK(relay().collections == 2);
-        CHECK(relay().recollections == 1);
-        CHECK(relay().stranded == 1); // the same stranded pair throughout: no new observation
-        // Traffic resumes everywhere: the live legs show fresh direct evidence, the pair's hub data re-collects
-        // them at once (the spacing has passed), the pair is granted the consenting guest 2, and its data then
-        // goes through the relay.
+        CHECK(relay().grants_sent == 0);
+        // 4. Traffic resumes once that collection is a steady window old: the pair's fresh hub data asks again,
+        //    the live legs are proved, the pair is granted the consenting guest 2, and its data goes by relay.
+        collection_aged->store(true);
         warm();
         send(0, 1, 2);
-        REQUIRE(collected(3, 9, 9));
-        CHECK(relay().recollections == 2);
+        REQUIRE(collected(3, 11, 11));
+        CHECK(relay().recollections == 1);
+        CHECK(hub_log.Traced("relay collection opened (traffic resumed)").has_value());
+        CHECK(relay().stranded == 2); // a repeat, not a new observation
         granted(1);
+        CHECK(grants(3) == 0);
         REQUIRE(WaitFor([&] { return engines[0]->Count().relay_proved == 1 && engines[1]->Count().relay_proved == 1; },
                         std::chrono::seconds(10)));
         in_order(0, 1);
@@ -1283,13 +1330,12 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         send(0, 1, 3);
         in_order(0, 1);
         CHECK(engines[0]->Count().sent_relay >= relayed_before + 3);
-        // Granted: the pair is no longer left on the hub, so its traffic asks for no further collection.
-        std::this_thread::sleep_for(std::chrono::seconds(6));
+        // 5. Granted: whatever its traffic, and with the window still counted as passed, no further collection.
         send(0, 1, 2);
         in_order(0, 1);
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
         CHECK(relay().collections == 3);
-        CHECK(relay().recollections == 2);
+        CHECK(relay().recollections == 1);
         break;
     }
     case Case::Grant: {

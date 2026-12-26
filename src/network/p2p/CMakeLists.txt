@@ -271,11 +271,26 @@ if (_p2p_lib OR _p2p_inc)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_PLANNED_VERIFY)
                                 message(STATUS "P2P: M3b survivors verify the Prepare (eden_room_m3b_planned_survivors_roster)")
                             endif()
-                            # Optional participant relay: a member's consent intent (EDMI 12) on its control.
-                            string(FIND "${_p2p_v3_header}" "eden_room_m3b_relay_intent" _p2p_m3b_relay_intent)
-                            if (NOT _p2p_m3b_relay_intent EQUAL -1)
+                            # Optional participant relay (pin b0f3394, R797/R804/R806/R816): intent, consent and
+                            # grant (EDMI 12/13/14), the route report (EDMI 15), allocation from reported rows,
+                            # the core's leg RTT and the coordinator release. No backward compatibility (R763):
+                            # an adapter without all of them builds without the relay.
+                            set(_p2p_relay_ok ON)
+                            foreach (_p2p_relay_call eden_room_m3b_relay_intent eden_room_m3b_relay_pool_receive
+                                     eden_room_m3b_relay_seal_consent eden_room_m3b_relay_open_consent
+                                     eden_room_m3b_relay_allocate_reported eden_room_m3b_relay_grant
+                                     eden_room_m3b_relay_report_seal eden_room_m3b_relay_report_accept
+                                     eden_room_m3b_relay_leg_rtt_ms eden_room_m3b_relay_release_with_notice)
+                                string(FIND "${_p2p_v3_header}" "${_p2p_relay_call}" _p2p_relay_at)
+                                if (_p2p_relay_at EQUAL -1)
+                                    set(_p2p_relay_ok OFF)
+                                endif()
+                            endforeach()
+                            if (_p2p_relay_ok)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY)
-                                message(STATUS "P2P: participant relay intent available (eden_room_m3b_relay_intent)")
+                                message(STATUS "P2P: participant relay consent and grants available (pin b0f3394)")
+                            else()
+                                message(STATUS "P2P: adapter older than pin b0f3394; no participant relay")
                             endif()
                         endif()
                     else()

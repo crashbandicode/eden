@@ -2402,8 +2402,11 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
     for (std::size_t i = 0; i < n; ++i) {
         ends.push_back({0x0A4D0001u + static_cast<std::uint32_t>(i), static_cast<std::uint16_t>(41001 + i)});
     }
-    PairWire wire{ends};
+    // Declared before the wire: its intercepts hold the last reference to each guest engine, whose destructor still
+    // traces into these logs and releases its standby leg into the rig.
+    std::vector<GuestLog> logs(n);
     StandbyRig standby{ends};
+    PairWire wire{ends};
     if (which == Case::FourLossy) {
         // Every fifth standby datagram is lost and every seventh arrives twice, in both directions on every leg.
         auto count = std::make_shared<std::uint64_t>(0);
@@ -2455,7 +2458,6 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
         return;
     }
 
-    std::vector<GuestLog> logs(n);
     std::vector<std::unique_ptr<Session>> sessions;
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;

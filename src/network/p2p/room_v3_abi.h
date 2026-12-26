@@ -10,6 +10,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 
 #include "eden_room_v3.h"
 #include "network/p2p/dht_node.h"
@@ -30,6 +31,22 @@ inline std::uint64_t SteadyMs() {
                                           std::chrono::steady_clock::now().time_since_epoch())
                                           .count());
 }
+
+#ifdef EDEN_P2P_ROOM_M2
+/// The pairs' existing setup profile (a probe every 200 ms, introductions for 10 s) with the core's fixed caller
+/// windows, as the core states them (Ruling 855). Empty when the core refuses the profile: there are no fallback
+/// figures, and the pair engine and the hub's introductions do not run.
+inline const std::optional<eden_room_timing>& PairTiming() {
+    static const std::optional<eden_room_timing> timing = []() -> std::optional<eden_room_timing> {
+        eden_room_timing out{};
+        if (eden_room_timing_config(200, 10'000, &out) != EDEN_DHT_OK) {
+            return std::nullopt;
+        }
+        return out;
+    }();
+    return timing;
+}
+#endif
 
 inline std::uint64_t UtcSeconds() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(

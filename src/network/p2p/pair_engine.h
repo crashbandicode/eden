@@ -211,8 +211,10 @@ bool PlannedAvailable();
 bool PlannedAbortAvailable();
 /// True when a survivor verifies the Prepare (manifest_open with the derived survivors roster; pin 2358e7c2d).
 bool PlannedVerifyAvailable();
+/// True when the planned collection's on-demand check of each proved leg is built (kind 19, pin 692daa4, R854).
+bool HandOverCheckAvailable();
 /// True when this build links the participant-relay calls (intent, consent, grant, route report and the collection's
-/// graph; API of df8d372, pinned to 22961ce).
+/// graph; API of df8d372, pinned to e571aa5).
 bool RelayIntentAvailable();
 
 /// The engine's outputs through `member` (held weakly). A hand-over's commit points the engine at the bound member

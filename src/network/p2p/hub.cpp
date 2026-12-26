@@ -184,8 +184,6 @@ using RoomAbi::ToAbi;
 using RoomAbi::UtcSeconds;
 
 constexpr std::uint32_t LoopbackIpv4 = 0x7F000001u;
-/// How long a pair introduction stays valid for its guests (the adapter's limit is 12 s).
-constexpr std::uint32_t IntroLifetimeMs = 10'000;
 
 /// A creator tuple as one nonzero word (CodeRoomHub::creator_tuple).
 constexpr std::uint64_t CreatorKey(std::uint32_t ip, std::uint16_t port) {
@@ -630,6 +628,12 @@ struct CodeRoomHub::Impl {
         if (link == nullptr || joined == controls.end() || !joined->second.mapped) {
             return;
         }
+        // The introduction lifetime is the core's (PairTiming, Ruling 855); none without it, and no fallback figure.
+        const auto& timing = RoomAbi::PairTiming();
+        if (!timing) {
+            Trace("introduction: core timing refused");
+            return;
+        }
         std::uint64_t generation = 0;
         if (eden_room_m2_roster_generation(handle, &generation) != EDEN_DHT_OK) {
             return;
@@ -659,7 +663,7 @@ struct CodeRoomHub::Impl {
             }
             std::copy(a.begin(), a.end(), intro.members[0]);
             std::copy(b.begin(), b.end(), intro.members[1]);
-            intro.lifetime_ms = IntroLifetimeMs;
+            intro.lifetime_ms = timing->introduction_lifetime_ms;
             std::uint8_t secret[32]{};
             if (!OsRandomBytes(intro.pair, sizeof(intro.pair)) || !OsRandomBytes(secret, sizeof(secret))) {
                 Trace("introduction: no randomness");
@@ -859,9 +863,8 @@ struct CodeRoomHub::Impl {
     // is at least a steady window old. So at most one extra collection per window for the pool, and none while the
     // room is idle: only carried data asks. A new pool starts with no time, so its first collection is not delayed;
     // a new stranded observation still opens one at once, as before.
-    /// The core's STEADY_WINDOW_MS (secure/recovery.rs:12 at 7fe46da), private there and not in the C ABI; SSC
-    /// 614e9ae mirrors the same figure for the same rule (participant/allocate.rs). Not a new figure.
-    static constexpr std::uint64_t SteadyWindowMs = 60'000;
+    // The steady window is the core's STEADY_WINDOW_MS, from its timing (PairTiming, Ruling 855); SSC 614e9ae uses
+    // the same figure for the same rule (participant/allocate.rs).
     bool wanted_by_resume = false;  ///< Log only: the wanted collection is a re-collection.
     std::optional<std::uint64_t> collection_opened_ms; ///< When this pool's last collection opened (any trigger).
 
@@ -1069,7 +1072,7 @@ struct CodeRoomHub::Impl {
     }
 
     /// R828 item 6 (R832, as SSC 614e9ae): fresh hub data of a pair already stranded asks for one more collection
-    /// when no grant names either member and this pool's last collection is at least SteadyWindowMs old.
+    /// when no grant names either member and this pool's last collection is at least the steady window old.
     bool RecollectionDue(const MemberPair& ends) const {
         if (!collection_opened_ms || std::any_of(relay_grants.begin(), relay_grants.end(), [&](const RelayGrant& g) {
                 return g.endpoints.first == ends.first || g.endpoints.first == ends.second ||
@@ -1082,8 +1085,9 @@ struct CodeRoomHub::Impl {
             return true;
         }
 #endif
+        const auto& timing = RoomAbi::PairTiming();
         const auto now = clock();
-        return now >= *collection_opened_ms && now - *collection_opened_ms >= SteadyWindowMs;
+        return timing && now >= *collection_opened_ms && now - *collection_opened_ms >= timing->steady_window_ms;
     }
 
     /// Whether some stranded pair of `seated` members has a consenting candidate: another of `seated`.
@@ -1647,7 +1651,23 @@ struct CodeRoomHub::Impl {
                 CancelPlanned(hub, now, "planned cohort not sent");
                 return;
             }
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+            // Ruling 854: right after the matching EDMI 10, the kind-19 ask (once per control): every survivor
+            // checks its proved legs now, so the collection takes fresh direct evidence, not the last 5 s of traffic.
+            std::uint8_t ask[EDEN_ROOM_M3B_HANDOVER_ASK_BYTES];
+            const bool asked = eden_room_m3b_handover_ask_seal(handle, member.control, p.collection.data(), now, ask) ==
+                                   EDEN_DHT_OK &&
+                               SendPlanned(seat, ask, sizeof(ask));
+            crypto_wipe(ask, sizeof(ask));
+            if (!asked) {
+                CancelPlanned(hub, now, "hand-over check not asked");
+                return;
+            }
+#endif
         }
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        Trace("hand-over check asked survivors=" + std::to_string(controls.size()));
+#endif
         const auto utc_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                            std::chrono::system_clock::now().time_since_epoch())
                                                            .count());

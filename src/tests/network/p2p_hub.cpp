@@ -3185,8 +3185,21 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     switch (which) {
     case Case::Idle:
         // Nothing on the proved pair for longer than DIRECT_EVIDENCE_MS: the room idling in a menu. Eden has no
-        // keepalive on a proved pair, so its edge is not fresh and nobody qualifies.
+        // keepalive on a proved pair, so its last traffic is stale evidence.
         std::this_thread::sleep_for(std::chrono::milliseconds(6'000));
+        if (HandOverCheckAvailable()) {
+            // R854: the incumbent's kind-19 ask has each survivor check its stale leg on demand; the echo is the
+            // collection's fresh evidence, so the idle room's Leave transfers with no game data at all.
+            REQUIRE(hub->BeginHandOver(true));
+            transfers(std::nullopt);
+            CHECK(hub_log->Count("hand-over check asked survivors=" + std::to_string(n)) == 1);
+            CHECK(count_all("hand-over check armed pairs=1") == n);
+            // A report waits only if its check had not been echoed when the collection came; each wait ends.
+            CHECK(count_all("hand-over check done sent=") ==
+                  count_all("reachability report waits for the hand-over check"));
+            CHECK(hub_log->Count("no direct Leave qualifier") == 0);
+            break;
+        }
         leave_cancels("no direct Leave qualifier");
         Exchange(guests, received);
         REQUIRE(hub->BeginHandOver(true));

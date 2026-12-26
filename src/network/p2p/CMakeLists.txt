@@ -224,7 +224,9 @@ if (_p2p_lib OR _p2p_inc)
             # stays on the hub.
             string(FIND "${_p2p_v3_header}" "eden_room_m2_seal_addresses" _p2p_m2_addresses)
             string(FIND "${_p2p_v3_header}" "eden_room_m2_roster_generation" _p2p_m2_generation)
-            if (NOT _p2p_m2_addresses EQUAL -1 AND NOT _p2p_m2_generation EQUAL -1)
+            # The pairs' timing comes from the core (eden_room_timing_config, pin e571aa5, Ruling 855); no fallback.
+            string(FIND "${_p2p_v3_header}" "eden_room_timing_config" _p2p_timing)
+            if (NOT _p2p_m2_addresses EQUAL -1 AND NOT _p2p_m2_generation EQUAL -1 AND NOT _p2p_timing EQUAL -1)
                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_M2)
                 message(STATUS "P2P: direct pairs in code rooms available (eden_room_m2)")
                 # A fallen-back pair returns to its direct path with the core's recovery (pin 2358e7c2d, R797).
@@ -274,9 +276,21 @@ if (_p2p_lib OR _p2p_inc)
                             if (NOT _p2p_m3b_survivors EQUAL -1)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_PLANNED_VERIFY)
                                 message(STATUS "P2P: M3b survivors verify the Prepare (eden_room_m3b_planned_survivors_roster)")
+                                # The on-demand check (kind 19, pin 692daa4, Ruling 854): the incumbent asks after
+                                # EDMI 10 and each survivor checks its proved legs at once, on the recovery allowance.
+                                string(FIND "${_p2p_v3_header}" "eden_room_m3b_handover_ask_seal" _p2p_m3b_ask)
+                                string(FIND "${_p2p_v3_header}" "eden_room_m3b_handover_check_pending" _p2p_m3b_check)
+                                if (NOT _p2p_m3b_ask EQUAL -1 AND NOT _p2p_m3b_check EQUAL -1 AND
+                                    NOT _p2p_m3b_recovery_open EQUAL -1 AND NOT _p2p_m3b_recovery_poll EQUAL -1 AND
+                                    NOT _p2p_m3b_recovery_receive EQUAL -1 AND NOT _p2p_m3b_recovery_frame EQUAL -1)
+                                    target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_HANDOVER_CHECK)
+                                    message(STATUS "P2P: M3b on-demand hand-over check (eden_room_m3b_handover_ask)")
+                                endif()
                             endif()
-                            # Pinned to core 22961ce (R844/R845/R847: standby assignment 23ba641, collection dispatch
-                            # fix adcab7c, R1 wire view; additive declarations only, none used here yet), on cb478e8
+                            # Pinned to core e571aa5 (R855/R856: the timing config, additive), on 692daa4 (R854: the
+                            # on-demand hand-over check, additive), 87d284a (R850: seat reservation fixes; headers
+                            # byte-identical to 22961ce), 22961ce (R844/R845/R847: standby assignment 23ba641,
+                            # collection dispatch fix adcab7c, R1 wire view; additive declarations only), cb478e8
                             # (R842: the direct Leave qualifier, additive) and 7fe46da (R831).
                             # df8d372 introduced every call checked below; later pins changed none of them.
                             # Optional participant relay (API of df8d372, R797/R804/R806/R816/R821): intent, consent and
@@ -299,7 +313,7 @@ if (_p2p_lib OR _p2p_inc)
                             endforeach()
                             if (_p2p_relay_ok)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY)
-                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin 22961ce)")
+                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin e571aa5)")
                             else()
                                 message(STATUS "P2P: adapter older than pin df8d372; no participant relay")
                             endif()

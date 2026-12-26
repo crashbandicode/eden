@@ -24,6 +24,9 @@ bool PlannedAbortAvailable() {
 bool PlannedVerifyAvailable() {
     return false;
 }
+bool HandOverCheckAvailable() {
+    return false;
+}
 bool RelayIntentAvailable() {
     return false;
 }
@@ -92,6 +95,14 @@ bool PlannedVerifyAvailable() {
 #endif
 }
 
+bool HandOverCheckAvailable() {
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+    return true;
+#else
+    return false;
+#endif
+}
+
 bool RelayIntentAvailable() {
 #ifdef EDEN_P2P_ROOM_RELAY
     return true;
@@ -127,25 +138,20 @@ constexpr std::uint8_t RelayGrantKind = 14;   ///< Relay grant material (EDMI 14
 /// A guest signs the creator's removal once its lease vote is no longer held (5 s), within this long.
 constexpr std::uint64_t RemovalWaitMs = 8'000;
 /// The successor turn rule (both products): a guest with a proved route to every other staying guest asks at
-/// installed + place x 1 s, asks again with the next sequence after 2 s without a majority, and the room ends when
-/// nobody has a lease 20 s after the removal.
-constexpr std::uint64_t TurnMs = 1'000;
-constexpr std::uint64_t AskAgainMs = 2'000;
+/// installed + place x the core's successor turn (1 s), asks again with the next sequence after its ask-again window
+/// (2 s) without a majority, and the room ends when nobody has a lease 20 s after the removal. The turn and the
+/// ask-again window come from the core's timing (PairTiming).
 constexpr std::uint64_t SuccessionMs = 20'000;
 #endif
 
 constexpr std::size_t PayloadMax = EDEN_ROOM_M2_PAIR_PAYLOAD_MAX;
 constexpr std::size_t FrameMax = PayloadMax + EDEN_ROOM_M2_PAIR_OVERHEAD;
-constexpr std::uint64_t ProbeEveryMs = 200;
 constexpr std::uint64_t CountsEveryMs = 30'000; ///< Log only: the per-pair counts lines.
-constexpr std::uint64_t StallMs = 250;
-/// ACK_STRIKES = 2, mirrored from the SSC candidate cand/pair-direct-hold 1732284 (pairs.rs, R828 item 1a): the
-/// first ACK-wait timeout of a direct path copies its unacknowledged frames on the hub and keeps the route; the
-/// second consecutive one without direct evidence falls back. No timer of its own: the timeout is StallMs.
-constexpr std::uint8_t AckStrikes = 2;
-/// The core's DIRECT_WINDOW (pair_delivery.rs), which the C ABI does not export: it seals a direct frame only while
-/// fewer than this many await acknowledgement, so the engine's copies of them never exceed it.
-constexpr std::size_t DirectWindow = 8;
+// From the core's timing (PairTiming, Ruling 855), read once per engine: the probe interval (200 ms); the ACK wait
+// (250 ms, the stall timeout); ack_strikes (2, R828 item 1a: the first ACK-wait timeout of a direct path copies its
+// unacknowledged frames on the hub and keeps the route, the second consecutive one without direct evidence falls
+// back; no timer of its own); and direct_window (8: the core seals a direct frame only while fewer than this many
+// await acknowledgement, so the engine's copies of them never exceed it).
 
 // An IdProxyPacket room message: type, local (family, ip[4], port), remote (family, ip[4], port), protocol,
 // broadcast, then the u32 length of the data and the data.
@@ -211,7 +217,15 @@ private:
 class GuestPairs final : public CodeRoomPairs, public std::enable_shared_from_this<GuestPairs> {
 public:
     GuestPairs(TakeGuestControl take_, std::function<void(const std::string&)> trace_)
-        : take{std::move(take_)}, trace{std::move(trace_)} {}
+        : take{std::move(take_)}, trace{std::move(trace_)} {
+        // Fatal for the engine without the core's timing (Ruling 855): this guest stays on the hub.
+        if (const auto& core = RoomAbi::PairTiming()) {
+            timing = *core;
+        } else {
+            failed = true;
+            Trace("core timing refused; this guest stays on the hub");
+        }
+    }
 
     ~GuestPairs() override {
         TraceCounts("end");
@@ -446,6 +460,9 @@ public:
         StopTestForwarder();
 #endif
 #endif
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        StopHandOverAsk(); // before the admitted control it was opened on retires
+#endif
         for (auto& [id, pair] : pairs) {
             eden_room_m2_pair_stop(pair.handle);
         }
@@ -618,7 +635,7 @@ private:
         std::uint64_t progress_ms = 0; ///< Start of the current ACK interval, including a held interval.
         /// R828 item 1a. The exact sealed bytes of the direct frames not yet acknowledged, oldest first: the core
         /// retains them too but shows them (relay_peek) only once the direct path ended. Since the last fallback only,
-        /// so of the current traffic term; at most DirectWindow.
+        /// so of the current traffic term; at most timing.direct_window.
         std::deque<std::vector<std::uint8_t>> unacked;
         std::uint8_t strikes = 0; ///< Consecutive ACK timeouts on the direct path.
         std::uint64_t hedged = 0; ///< The highest sequence the last hold copied on the hub (the watermark if none).
@@ -919,6 +936,9 @@ private:
     // keeps the certified electorate and its vote state. The adapter checks every frame; framing grants nothing.
 
     void ClearPlanned() {
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        StopHandOverAsk(); // a matched Abort, expiry, replacement or the end of the attempt
+#endif
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
         // Rollback before Retire (inbox 342571): every begun pair back to its old term, legs and standby closed,
         // queued frames dropped; the held game data goes on. Before the retained set it uses.
@@ -1036,6 +1056,19 @@ private:
             Trace("collection ignored");
             return;
         }
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        // The report waits while a checked leg still waits for its echo (bounded by the ask's own window); Tick
+        // files it then, with the fresh proof the core takes for this collection.
+        if (HandOverCheckPending(SteadyMs())) {
+            if (!collection_waiting) {
+                collection_waiting.emplace();
+                std::copy(context.begin(), context.end(), collection_waiting->begin());
+                Trace("reachability report waits for the hand-over check");
+            }
+            return;
+        }
+        collection_waiting.reset();
+#endif
         // Direct evidence from this member's pairs (at most seven), in no particular order.
         std::vector<const eden_room_m2_pair*> handles;
         for (const auto& [id, pair] : pairs) {
@@ -1066,6 +1099,9 @@ private:
         }
         prepare_message.emplace();
         std::copy(body.begin(), body.end(), prepare_message->begin());
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        StopHandOverAsk(); // the collection is over
+#endif
         Trace("prepare received");
     }
 
@@ -1488,6 +1524,9 @@ private:
         }
         // Even if local pair installation fails, a valid Retire is irreversible.
         planned_retired = true;
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        StopHandOverAsk();
+#endif
         if (stage) {
             (void)stage->Retire(installed);
         }
@@ -1527,6 +1566,13 @@ private:
 #endif
 
     void OnAuthority(std::span<const std::uint8_t> frame) {
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        // The incumbent's kind-19 ask opens before the general handler, which refuses that kind without spending
+        // the control's sequence; any other frame of the same size falls through.
+        if (frame.size() == EDEN_ROOM_M3B_HANDOVER_ASK_BYTES && OnHandOverAsk(frame)) {
+            return;
+        }
+#endif
         std::uint8_t plain[EDEN_ROOM_M3_AUTHORITY_MAX]{};
         std::size_t length = 0;
         if (eden_room_m3_control_open(control, frame.data(), frame.size(), plain, &length) != EDEN_DHT_OK ||
@@ -1850,7 +1896,7 @@ private:
         if (asking != nullptr) {
             if (ask_ballots.size() >= SuccessionQuorum()) {
                 CloseAsk(now);
-            } else if (now >= ask_started + AskAgainMs) {
+            } else if (now >= ask_started + timing.successor_ask_again_ms) {
                 eden_room_m3_lease_attempt_stop(asking);
                 asking = nullptr;
                 if (planned_removal || RoutesToAllStaying()) {
@@ -1864,7 +1910,8 @@ private:
             // The plan named its one successor (the direct Leave qualifier's candidate, sealed before Retire): only
             // it asks, with no turn order, once each staged leg confirmed Installed (a sole survivor has none).
             const bool staged = stage ? stage->Confirmed() : staying.empty();
-            if (!PlannedCandidate() || !staged || (view.asked && now < ask_started + AskAgainMs)) {
+            if (!PlannedCandidate() || !staged ||
+                (view.asked && now < ask_started + timing.successor_ask_again_ms)) {
                 return;
             }
             Ask(now);
@@ -1872,8 +1919,8 @@ private:
         }
 #endif
         // A member that voted for another asker stays quiet; the adapter would refuse it anyway.
-        if (voted_for || now < installed_ms + place * TurnMs ||
-            (view.asked && now < ask_started + AskAgainMs) || !RoutesToAllStaying()) {
+        if (voted_for || now < installed_ms + place * timing.successor_turn_ms ||
+            (view.asked && now < ask_started + timing.successor_ask_again_ms) || !RoutesToAllStaying()) {
             return;
         }
         Ask(now);
@@ -2402,7 +2449,7 @@ private:
             if ((!pair.ended && pair.direct) || now < route.next_proof_ms) {
                 return;
             }
-            route.next_proof_ms = now + ProbeEveryMs; // the pairs' existing probe interval
+            route.next_proof_ms = now + timing.probe_interval_ms; // the pairs' existing probe interval
             std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> frame{};
             // The core takes the proof only on the grant's relay leg, and only while that leg is direct both ways.
             for (auto& [id, leg] : pairs) {
@@ -2435,7 +2482,7 @@ private:
         } else if (route.waiting) {
             if (pair.watermark > route.waiting->second) {
                 route.waiting = std::pair{now, pair.watermark};
-            } else if (now >= route.waiting->first && now - route.waiting->first >= StallMs) {
+            } else if (now >= route.waiting->first && now - route.waiting->first >= timing.ack_wait_ms) {
                 route.waiting.reset();
                 eden_room_m3b_relay_lost(pair.handle);
                 DrainRelay(route.far, pair);
@@ -2912,7 +2959,7 @@ private:
             Datagram(FromAbi(result.endpoint), frame.data(), result.bytes, &pair);
             ++counters.sent_direct;
             ++pair.sent_direct;
-            if (pair.unacked.size() == DirectWindow) {
+            if (pair.unacked.size() == timing.direct_window) {
                 pair.unacked.pop_front(); // unreachable while the core keeps its window: never more than it retains
             }
             pair.unacked.emplace_back(frame.begin(), frame.begin() + static_cast<std::ptrdiff_t>(result.bytes));
@@ -2994,7 +3041,7 @@ private:
     // evidence that the direct path delivers and clears the strike: data the peer sends direct is not, since it
     // says nothing of this direction. A second consecutive timeout falls back exactly as before. A copy can never
     // be delivered twice or out of order: the receiver takes only the next sequence after its contiguous watermark
-    // (pair_delivery.rs receive) and acknowledges a duplicate without data. Its cost: at most DirectWindow copies
+    // (pair_delivery.rs receive) and acknowledges a duplicate without data. Its cost: at most direct_window copies
     // per timeout, and one hold between two fallbacks or two pieces of evidence.
 
     static std::uint64_t SequenceOf(const std::vector<std::uint8_t>& frame) {
@@ -3017,7 +3064,7 @@ private:
         ++pair.strikes;
         pair.hedged = pair.watermark;
         // Anchor the second timeout to the first deadline, even on a late service pass.
-        pair.progress_ms += StallMs;
+        pair.progress_ms += timing.ack_wait_ms;
         pair.stall_seen = false;
         std::size_t copied = 0;
         for (const auto& copy : pair.unacked) {
@@ -3217,6 +3264,14 @@ private:
                 return true;
             }
 #endif
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+            if (size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x03")) {
+                if (from != self->room) {
+                    self->OnHandOverCheck(from, data);
+                }
+                return true;
+            }
+#endif
 #ifdef EDEN_P2P_ROOM_RELAY
             // Relay envelopes (`EDMR\x01`) never reach the room transport, whoever sent them.
             if (eden_room_m3b_relay_frame(data, size) != 0) {
@@ -3378,6 +3433,9 @@ private:
         }
 #ifdef EDEN_P2P_ROOM_PLANNED
         if (self->planned_live || self->PlannedFenced()) {
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+            self->HandOverCheckTick(SteadyMs(), send); // the attempt's check only; no recovery during it
+#endif
             return;
         }
 #endif
@@ -3439,6 +3497,137 @@ private:
             return;
         }
     }
+
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+    // --- the planned collection's on-demand check (kind 19, pin 692daa4, Ruling 854) ------------------------------
+    //
+    // The incumbent asks right after the planned cohort (EDMI 10). This member then arms the core's check on every
+    // pair it has with another survivor (the candidate is chosen from the reports, so every proved leg may be its
+    // leg). A leg whose direct evidence is fresh only answers its peer; a stale one sends one challenge on the same
+    // physical allowance as recovery, and the report waits for its echo. The core takes the echo as this
+    // collection's direct evidence, so an idle room's proved legs qualify again (the idle-Leave cancel). No figure,
+    // timer or framing of Eden's: the ask's window and the send slots are the core's.
+
+    bool OnHandOverAsk(std::span<const std::uint8_t> frame) {
+        if (control == nullptr || PlannedFenced()) {
+            return false;
+        }
+        const auto now = SteadyMs();
+        std::uint8_t collection[EDEN_ROOM_M3B_COLLECTION_LEN]{};
+        eden_room_m3b_handover_ask* opened = nullptr;
+        if (eden_room_m3b_handover_ask_open(control, frame.data(), frame.size(), now, collection, &opened) !=
+                EDEN_DHT_OK ||
+            opened == nullptr) {
+            return false;
+        }
+        StopHandOverAsk();
+        handover_ask = opened;
+        std::size_t armed = 0;
+        for (auto& [id, pair] : pairs) {
+            if (pair.handle != nullptr &&
+                eden_room_m3b_handover_check_arm(pair.handle, handover_ask, now, &RoomAbi::OsEntropy, nullptr) ==
+                    EDEN_DHT_OK) {
+                ++armed;
+            }
+        }
+        Trace("hand-over check armed pairs=" + std::to_string(armed));
+        // Challenges that came before this ask; the core authenticates each against this collection or drops it.
+        auto early = std::move(early_checks);
+        early_checks.clear();
+        for (const auto& [from, challenge] : early) {
+            OnHandOverCheck(from, challenge.data());
+        }
+        return true;
+    }
+
+    bool HandOverCheckPending(std::uint64_t now) const {
+        if (handover_ask == nullptr) {
+            return false;
+        }
+        return std::any_of(pairs.begin(), pairs.end(), [&](const auto& entry) {
+            return entry.second.handle != nullptr &&
+                   eden_room_m3b_handover_check_pending(entry.second.handle, handover_ask, now) == EDEN_DHT_OK;
+        });
+    }
+
+    /// Ends the ask: on a matched Abort, at the Prepare (the collection is over), at Retire, before the old control
+    /// ends, and with the attempt. Dropping it disarms every check opened for it.
+    void StopHandOverAsk() {
+        eden_room_m3b_handover_ask_stop(handover_ask);
+        handover_ask = nullptr;
+        collection_waiting.reset();
+    }
+
+    /// A check datagram (EDMP 3) from a pair's proved tuple: the core authenticates and queues; nothing is sent here.
+    void OnHandOverCheck(const Endpoint& from, const std::uint8_t* data) {
+        if (handover_ask == nullptr) {
+            // A peer's challenge can come before our own ask does (the incumbent asks each control in turn, and the
+            // core never sends it twice): keep the latest one per pair tuple, unread, for when ours arms.
+            if (std::any_of(pairs.begin(), pairs.end(),
+                            [&](const auto& entry) { return entry.second.route && *entry.second.route == from; })) {
+                auto slot = std::find_if(early_checks.begin(), early_checks.end(),
+                                         [&](const auto& entry) { return entry.first == from; });
+                if (slot == early_checks.end()) {
+                    slot = early_checks.emplace(early_checks.end());
+                    slot->first = from;
+                }
+                std::copy_n(data, EDEN_ROOM_M2_PROBE_BYTES, slot->second.begin());
+            }
+            return;
+        }
+        const auto now = SteadyMs();
+        for (auto& [id, pair] : pairs) {
+            if (pair.route && *pair.route == from &&
+                eden_room_m3b_handover_check_receive(pair.handle, ToAbi(from), data, EDEN_ROOM_M2_PROBE_BYTES, now) ==
+                    EDEN_DHT_OK) {
+                ++handover_check_received;
+                return;
+            }
+        }
+    }
+
+    /// The spare slot during a planned attempt: one check datagram, fair across pairs, attempted once.
+    void HandOverCheckTick(std::uint64_t now, Network::RawIntercept::Spare& send) {
+        if (handover_ask == nullptr || pairs.empty() || !sink.datagram) {
+            return;
+        }
+        auto* owner = RecoveryOwner();
+        if (owner == nullptr) {
+            return;
+        }
+        const auto count = pairs.size();
+        for (std::size_t n = 0; n < count; ++n) {
+            auto it = pairs.begin();
+            std::advance(it, static_cast<std::ptrdiff_t>((recovery_cursor + n) % count));
+            eden_dht_endpoint endpoint{};
+            std::uint8_t out[EDEN_ROOM_M2_PROBE_BYTES];
+            if (it->second.handle == nullptr ||
+                eden_room_m3b_handover_check_poll(it->second.handle, owner, now, &endpoint, out) != EDEN_DHT_OK) {
+                continue;
+            }
+            const auto to = FromAbi(endpoint);
+            send.ip = to.ip;
+            send.port = to.port;
+            std::memcpy(send.bytes.data(), out, sizeof(out));
+            send.size = sizeof(out);
+            ++handover_check_sent;
+            recovery_cursor = (recovery_cursor + n + 1) % count;
+            return;
+        }
+    }
+
+    /// Files a report that waited for the check, once no checked leg waits any more.
+    void FileWaitingReport(std::uint64_t now) {
+        if (!collection_waiting || HandOverCheckPending(now)) {
+            return;
+        }
+        const auto context = *collection_waiting;
+        collection_waiting.reset();
+        Trace("hand-over check done sent=" + std::to_string(handover_check_sent) +
+              " received=" + std::to_string(handover_check_received));
+        OnCollection(context);
+    }
+#endif
 #endif
 
     static void OnIdle(void* context) noexcept {
@@ -3461,6 +3650,9 @@ private:
         OfferVoterKey();
 #ifdef EDEN_P2P_ROOM_PLANNED
         PlannedCurrent(now);
+#endif
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        FileWaitingReport(now);
 #endif
 #ifdef EDEN_P2P_ROOM_M3
 #ifdef EDEN_P2P_ROOM_PLANNED
@@ -3488,7 +3680,7 @@ private:
 #endif
         for (auto& [id, pair] : pairs) {
             if (!pair.route && !pair.ended && now >= pair.next_probe_ms) {
-                pair.next_probe_ms = now + ProbeEveryMs;
+                pair.next_probe_ms = now + timing.probe_interval_ms;
                 std::uint8_t probe[EDEN_ROOM_M2_PROBE_BYTES];
                 if (eden_room_m2_probe(pair.handle, now, probe) == EDEN_DHT_OK) {
                     for (const auto& candidate : pair.candidates) {
@@ -3517,7 +3709,7 @@ private:
             // read: decide on the pass after the deadline, so an advancing ACK already queued wins.
             bool stalled = (pair.direct || pair.recovery.activated) &&
                            (pair.strikes != 0 || eden_room_m2_awaiting_delivery(pair.handle) != 0) &&
-                           now >= pair.progress_ms && now - pair.progress_ms >= StallMs;
+                           now >= pair.progress_ms && now - pair.progress_ms >= timing.ack_wait_ms;
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
             // The drain owns delivery progress until install or cancellation (SSC): no stall fallback meanwhile.
             stalled = stalled && !(stage && stage->Draining(id));
@@ -3526,7 +3718,8 @@ private:
                 pair.stall_seen = false;
             } else if (!pair.stall_seen) {
                 pair.stall_seen = true;
-            } else if (pair.strikes + 1 < AckStrikes && now - pair.progress_ms < AckStrikes * StallMs) {
+            } else if (pair.strikes + 1u < timing.ack_strikes &&
+                       now - pair.progress_ms < std::uint64_t{timing.ack_strikes} * timing.ack_wait_ms) {
                 Hold(id, pair); // the first timeout: copies on the hub, the route stays (R828 item 1a)
             } else {
                 pair.direct = false;
@@ -3569,6 +3762,7 @@ private:
     eden_room_m2_control* control = nullptr;
     eden_room_m2_member_info grant{};
     bool failed = false;
+    eden_room_timing timing{}; ///< The core's timing (PairTiming); unused once `failed` without it.
 #ifdef EDEN_P2P_ROOM_M3
     eden_room_m3_voter* voter = nullptr;
     eden_room_m3_roster* cohort = nullptr;      ///< The creator's live cohort, pinned at a hand-over.
@@ -3590,6 +3784,15 @@ private:
     bool verifying_prepare = false;
     bool planned_verified = false; ///< manifest_open accepted the held Prepare.
     eden_room_m3b_retained_pairs* planned_retained = nullptr; ///< pairs_prepare's owner for this attempt.
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+    eden_room_m3b_handover_ask* handover_ask = nullptr; ///< The incumbent's kind-19 ask, until the collection ends.
+    /// A planned collection whose report waits for the check's echoes (filed by Tick).
+    std::optional<std::array<std::uint8_t, EDEN_ROOM_M3B_COLLECTION_LEN>> collection_waiting;
+    /// A peer's check datagram that came before this member's ask, latest per pair tuple (at most one per pair).
+    std::vector<std::pair<Endpoint, std::array<std::uint8_t, EDEN_ROOM_M2_PROBE_BYTES>>> early_checks;
+    std::uint32_t handover_check_sent = 0;     ///< Log only.
+    std::uint32_t handover_check_received = 0; ///< Log only.
+#endif
     bool planned_installed_sent = false;                     ///< Our Installed report (EDAE 13) is queued.
     /// Retire (EDAE 14) verified against our snapshot and plan: from here nothing rolls this attempt back.
     bool verifying_retire = false;

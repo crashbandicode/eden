@@ -107,7 +107,9 @@ struct SessionOptions {
     /// Tests only (R828 item 6), with allow_loopback, built with EDEN_P2P_PLANNED_FIXTURES: while it returns true,
     /// the coordinator's last reachability collection counts as a steady window (60 s) old, so a fixture need not
     /// wait for it in real time. Only that age: a re-collection still needs a collection before, fresh carried data
-    /// and no grant. (clock_ms would move every room timer.) Empty: real time.
+    /// and no grant. It ages every collection while set, the one a repeat just opened too, so a fixture clears it
+    /// once its repeat opened. (clock_ms would move every room timer.) Empty: real time. Like every hook here the
+    /// field stays in all builds (SessionOptions keeps one layout for every consumer); its effect is compiled out.
     std::function<bool()> test_relay_collection_aged;
 
     /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process

@@ -17,8 +17,15 @@
 // in the raw intercept and dispatched to their pair; they are sent only from the idle pass, after the pairs' own
 // sends, one at a time as the core grants a slot. When a pair proves a route again the same reliable switch as the
 // first time (offer and accept on the hub) carries the cutover, and the core keeps order and acknowledgement. The
-// hub stays the carrier until then and the last resort after any later fallback. A participant relay would sit
-// between the two (CarryFallback); none exists yet.
+// hub stays the carrier until then and the last resort after any later fallback.
+//
+// Participant relay, the endpoint (R797 item 4, R808; E-R4): a pair on the hub path whose two members hold a grant
+// (EDMI 14) for a consenting third member proves the path through it and then carries its data there, before the
+// hub: direct, then the consenting relay, then the creator's hub. The pair seals each frame end to end and keeps it
+// until acknowledged (eden_room_m3b_relay_stage); the core wraps it for the one hop (relay_wrap) and opens what the
+// relay forwards (relay_open). Relay datagrams (`EDMR\x01`) travel raw on the room socket and are classified with
+// eden_room_m3b_relay_frame in the raw intercept, before the room transport. A lost route, or no delivery progress
+// through it for the stall time, rewinds the unacknowledged frames (relay_lost) onto the hub in order.
 //
 // Privacy: traces carry counts and kinds only, never an ID, address, port or key.
 
@@ -78,6 +85,16 @@ public:
         std::uint32_t relay_grants = 0;   ///< Relay grant material (EDMI 14) received for installation (E-R4/E-R5).
         std::uint32_t route_reports = 0;  ///< Route reports (EDMI 15) sealed and queued for the coordinator.
         std::uint32_t relay_answers = 0;  ///< Answers (EDAE 10) to the coordinator's relay collections, queued.
+        /// E-R4, the endpoint path. Routes installed from grant material for one of this member's pairs, each only
+        /// once the core gave its EDMR nonce at install (R808).
+        std::uint32_t relay_routes = 0;
+        std::uint32_t relay_proved = 0;  ///< Routes whose path proof through the relay completed.
+        std::uint32_t relay_lost = 0;    ///< Routes dropped (leg, refusal, consent, roster, member, replacement).
+        std::uint32_t relay_rewound = 0; ///< No progress through the relay: its unacknowledged frames went to the hub.
+        std::uint64_t sent_relay = 0;      ///< Pair data frames handed to the socket for the relay.
+        std::uint64_t delivered_relay = 0; ///< Room messages delivered that arrived through a relay.
+        std::uint64_t relay_rejected = 0;  ///< Envelopes under this member's route nonce that did not open.
+        std::uint64_t forwarded = 0;       ///< Tests only: envelopes the fixture forwarder dispatched.
     };
 
     virtual ~CodeRoomPairs() = default;
@@ -107,6 +124,10 @@ public:
     virtual std::uint32_t RelayingFor() const {
         return 0;
     }
+    /// Tests only (builds with the planned fixtures): this member forwards for a grant that names it as the relay,
+    /// over the core's own forwarder, while its consent source says On (read on every use). The loopback rig's
+    /// stand-in until the product forwarder (E-R5). A no-op elsewhere.
+    virtual void EnableTestRelayForwarder() {}
     /// Graceful leave, on the member's network thread under its lock: true when this member carries its departure
     /// vote on its current control (it certifies and no hand-over runs). From then on it answers only the
     /// electorate proposal, as a leaver; nothing else it sends matters any more.

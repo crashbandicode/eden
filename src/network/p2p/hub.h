@@ -38,6 +38,8 @@ struct eden_room_m3_lease;
 struct eden_room_m3_roster;
 struct eden_room_m3_snapshot;
 struct eden_room_m3_voter;
+struct eden_room_m3b_plan;
+struct eden_room_m3b_shadow;
 
 namespace Network::P2P {
 
@@ -59,6 +61,13 @@ struct SuccessorSeed {
     /// The guest's recovery owner (eden_room_m3b_recovery), one per physical socket: the new room keeps it so the
     /// socket's recovery send spacing survives the role change. Opaque here; null without recovery.
     std::shared_ptr<void> recovery;
+    /// A planned Leave (M3b part 5, E-P1): the verified plan, both receipts and the candidate's staged legs (one
+    /// per follower, confirmed Installed) take the place of `pairs`, which stays empty. All borrowed. Null plan: the
+    /// leased flow (tests only).
+    const eden_room_m3b_plan* plan = nullptr;
+    const std::uint8_t* prepared = nullptr; ///< The Prepare receipt (EDEN_ROOM_M3B_RECEIPT_BYTES).
+    const std::uint8_t* retired = nullptr;  ///< The Retire receipt (EDEN_ROOM_M3B_RECEIPT_BYTES).
+    std::vector<const eden_room_m3b_shadow*> shadows;
 };
 
 /// True when this build links the multi-member code room (an adapter with the eden_room_m1 calls).

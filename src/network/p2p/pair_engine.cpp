@@ -325,24 +325,47 @@ public:
         std::lock_guard lock{mutex};
         failure = Failure::None;
 #ifdef EDEN_P2P_ROOM_PLANNED
-        if (PlannedFenced()) {
+        if (PlannedFenced() && !PlannedSuccession()) {
             failure = Failure::Busy;
             return nullptr;
         }
 #endif
         const auto own = addresses.find(self_id);
-        if (!view.leased || view.restored || successor_lease == nullptr || snapshot == nullptr ||
+        if (!view.leased || view.restored || successor_lease == nullptr || SuccessionSnapshot() == nullptr ||
             own == addresses.end()) {
             failure = Failure::Busy;
             return nullptr;
         }
         SuccessorSeed seed;
-        seed.snapshot = snapshot;
+        seed.snapshot = SuccessionSnapshot();
         seed.voter = voter;
-        seed.roster = next_cohort;
+        seed.roster = RemovalTo();
         seed.lease = &successor_lease;
         seed.term = next_term;
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        if (planned_removal) {
+            // Part 5: the staged successor opens on its confirmed legs, one per follower, before its stage commits.
+            if (stage && stage->committed) {
+                failure = Failure::Busy;
+                return nullptr;
+            }
+            seed.plan = &planned_plan;
+            seed.prepared = planned_prepared.data();
+            seed.retired = planned_retire.data();
+            for (const auto& id : staying) {
+                const auto leg = planned_shadows.find(id);
+                if (leg == planned_shadows.end()) {
+                    failure = Failure::NoDirectRoute;
+                    return nullptr;
+                }
+                seed.shadows.push_back(leg->second);
+            }
+        }
+#endif
         for (const auto& id : staying) {
+            if (planned_removal) {
+                break; // the staged legs above stand for the pairs
+            }
             const auto it = pairs.find(id);
             if (it == pairs.end()) {
                 failure = Failure::NoDirectRoute;
@@ -373,7 +396,7 @@ public:
     bool ReportInstalled() override {
         std::lock_guard lock{mutex};
 #ifdef EDEN_P2P_ROOM_PLANNED
-        if (PlannedFenced()) {
+        if (PlannedFenced() && !PlannedSuccession()) {
             return false;
         }
 #endif
@@ -397,13 +420,27 @@ public:
     bool PrepareReturn() override {
         std::lock_guard lock{mutex};
 #ifdef EDEN_P2P_ROOM_PLANNED
-        if (PlannedFenced()) {
+        if (PlannedFenced() && !PlannedSuccession()) {
             return false;
         }
 #endif
         if (!view.followed || follow_control == nullptr || !successor_route || returning) {
             return false;
         }
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        if (planned_removal) {
+            // The retired stage ends here: its legs and standby leg, then (below) the pairs it kept. Held game data
+            // went on at the commit. The successor introduces every two members again, as in the leased flow.
+            planned_shadows.clear();
+            stage.reset();
+            if (standby) {
+                standby->Close();
+                standby.reset();
+            }
+            counters.refused += held.size(); // its pairs end below, as every pair does here
+            held.clear();
+        }
+#endif
         // The links lived by the old creator's channels: they end with them. The successor introduces every two
         // members again under the new term once both are back.
         TraceCounts("handover");
@@ -895,6 +932,7 @@ private:
         planned_retained = nullptr;
         planned_installed_sent = false;
         planned_retired = false;
+        planned_removal = false;
         crypto_wipe(planned_retire.data(), planned_retire.size());
         planned_verified = false;
         planned_plan = {};
@@ -922,6 +960,28 @@ private:
         return false;
 #endif
     }
+
+    /// After a verified Retire the old term's only work is the planned joint removal (EDAE 4-6 on the old control)
+    /// and the survivors' lease on their pairs (EDAE 1-3); nothing else reopens (E-P1 parts 4 and 5).
+    bool PlannedSuccession() const {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        return planned_retired && !verifying_retire;
+#else
+        return false;
+#endif
+    }
+
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+    /// The verified plan's candidate.
+    MemberId PlannedCandidateId() const {
+        MemberId id{};
+        std::copy_n(planned_plan.candidate, id.size(), id.begin());
+        return id;
+    }
+    bool PlannedCandidate() const {
+        return planned_verified && PlannedCandidateId() == self_id;
+    }
+#endif
 
     // Local retention ceiling only. The incumbent's original freeze deadline governs Retire.
     bool PlannedCurrent(std::uint64_t now) {
@@ -1180,6 +1240,7 @@ private:
         std::vector<std::pair<M3b::Id, std::unique_ptr<M3b::Leg>>> legs;
         std::vector<M3b::Stage::PairSpec> specs;
         std::vector<Network::StandbyPeer> peers;
+        std::map<MemberId, const eden_room_m3b_shadow*> shadows;
         for (std::size_t i = 0; i < roster_count; ++i) {
             MemberId id{};
             std::copy(std::begin(roster.members[i]), std::end(roster.members[i]), id.begin());
@@ -1208,6 +1269,7 @@ private:
                     Trace("stage refused: shadow");
                     return;
                 }
+                shadows[id] = shadow;
                 legs.emplace_back(id, std::make_unique<ShadowLeg>(shadow));
                 peers.push_back({id, {it->second.route->ip, it->second.route->port}});
             }
@@ -1227,6 +1289,7 @@ private:
             return;
         }
         stage = std::make_unique<M3b::Stage>(std::move(legs), std::make_unique<PairKeep>(*this), specs);
+        planned_shadows = std::move(shadows);
         Trace(std::string{"stage built role="} + (candidate ? "candidate" : "follower") +
               " legs=" + std::to_string(stage->Peers().size()) + " pairs=" + std::to_string(specs.size()));
     }
@@ -1247,6 +1310,7 @@ private:
             planned_report_pending = false;
             planned_installed_sent = false;
         }
+        planned_shadows.clear(); // owned by the stage's legs
         if (stage) {
             stage->Cancel();
             stage.reset();
@@ -1295,7 +1359,11 @@ private:
             return;
         }
         if (stage->Retired()) {
-            if (!stage->committed && (stage->Confirmed() || now >= planned_until)) {
+            // E-P1 part 5: the staged successor opens, and a follower follows, on the pairs and legs as they are
+            // at Retire (follow_staged binds the pair's old identity): the commit waits for that, or the room's end,
+            // and the held game data with it. The attempt's window still bounds it.
+            const bool succeeded = view.restored || view.followed || view.ended;
+            if (!stage->committed && ((stage->Confirmed() && succeeded) || now >= planned_until)) {
                 const bool confirmed = stage->Confirmed();
                 const auto lost = stage->KeepData();
                 // Never send held traffic under a retired key or leave an
@@ -1472,7 +1540,9 @@ private:
         const std::span<const std::uint8_t> body{plain + EDEN_ROOM_M3_AUTHORITY_HEADER,
                                                  length - EDEN_ROOM_M3_AUTHORITY_HEADER};
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
-        if (PlannedFenced() && kind != EDEN_ROOM_M3B_PLANNED_ABORT) {
+        // After a verified Retire only the planned joint removal goes on (E-P1 part 4); an Abort is refused there.
+        const bool removal = kind == EDEN_ROOM_M3_TRANSITION_PROPOSAL || kind == EDEN_ROOM_M3_TRANSITION_CERTIFICATE;
+        if (PlannedFenced() && kind != EDEN_ROOM_M3B_PLANNED_ABORT && !(removal && PlannedSuccession())) {
             crypto_wipe(plain, sizeof(plain));
             return;
         }
@@ -1580,9 +1650,43 @@ private:
         view.voted = Queue(EDEN_ROOM_M3_LEASE_VOTE, reply) || view.voted;
     }
 
+    /// The removal's two cohorts: the leased flow's pinned cohort and proposed one, or the planned flow's live
+    /// cohort and the verified plan's survivors.
+    eden_room_m3_roster* RemovalFrom() const {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        if (planned_removal) {
+            return planned_live.get();
+        }
+#endif
+        return cohort;
+    }
+    eden_room_m3_roster* RemovalTo() const {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        if (planned_removal) {
+            return planned_survivors;
+        }
+#endif
+        return next_cohort;
+    }
+    const eden_room_m3_snapshot* SuccessionSnapshot() const {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        if (planned_removal) {
+            return planned_snapshot.get();
+        }
+#endif
+        return snapshot;
+    }
+
     void OnRemovalProposal(std::span<const std::uint8_t> body) {
-        // Only from a creator that was leased: this member pinned its cohort and holds its live snapshot.
-        if (cohort == nullptr || snapshot == nullptr || next_cohort != nullptr || body.size() < 9) {
+        bool planned = false;
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        // After a verified Retire the incumbent proposes the plan's survivors from the planned live cohort.
+        planned = PlannedSuccession();
+#endif
+        // Only from a creator that was leased (this member pinned its cohort and holds its live snapshot), or that
+        // retired a verified plan.
+        const bool pinned = planned ? !planned_removal : (cohort != nullptr && snapshot != nullptr);
+        if (!pinned || next_cohort != nullptr || !next_members.empty() || body.size() < 9) {
             Trace("removal proposal ignored");
             return;
         }
@@ -1591,7 +1695,9 @@ private:
             prior = (prior << 8) | body[i];
         }
         const std::size_t count = body[8];
-        if (prior != cohort_generation || count + 1 != roster_count || count == 0 || count > 8 || body.size() != 9 + 48 * count) {
+        const std::uint64_t expected = planned ? roster.generation : cohort_generation;
+        if (prior != expected || count + 1 != roster_count || count == 0 || count > 8 ||
+            body.size() != 9 + 48 * count) {
             Trace("removal proposal refused");
             return;
         }
@@ -1612,8 +1718,20 @@ private:
             next_members.push_back(id);
         }
         std::sort(next_members.begin(), next_members.end());
-        if (!self_listed || eden_room_m3_roster_open(grant.room, prior + 1, next.data(), next.size(), &next_cohort) !=
-                                EDEN_DHT_OK) {
+        if (planned) {
+            // The plan's survivors are already this member's verified roster: the proposal must name exactly them
+            // (every guest, distinct); the joint removal is then between the two rosters the plan binds.
+            const bool distinct = std::adjacent_find(next_members.begin(), next_members.end()) == next_members.end();
+            if (!self_listed || !distinct || RemovalTo() == nullptr) {
+                next_members.clear();
+                Trace("removal proposal refused");
+                return;
+            }
+            planned_removal = true;
+            Trace("planned removal proposed survivors=" + std::to_string(count));
+        } else if (!self_listed ||
+                   eden_room_m3_roster_open(grant.room, prior + 1, next.data(), next.size(), &next_cohort) !=
+                       EDEN_DHT_OK) {
             next_cohort = nullptr;
             next_members.clear();
             Trace("removal proposal refused");
@@ -1630,7 +1748,7 @@ private:
             return;
         }
         std::array<std::uint8_t, 32 + EDEN_ROOM_M3_BALLOT_LEN> reply{};
-        if (eden_room_m3_transition_vote(voter, cohort, next_cohort, now, reply.data() + 32) != EDEN_DHT_OK) {
+        if (eden_room_m3_transition_vote(voter, RemovalFrom(), RemovalTo(), now, reply.data() + 32) != EDEN_DHT_OK) {
             if (now >= removal_until) {
                 removal_pending = false;
                 Trace("removal not signed");
@@ -1638,7 +1756,7 @@ private:
             return;
         }
         removal_pending = false;
-        if (eden_room_m3_transition_reference(cohort, next_cohort, removal_digest.data()) != EDEN_DHT_OK) {
+        if (eden_room_m3_transition_reference(RemovalFrom(), RemovalTo(), removal_digest.data()) != EDEN_DHT_OK) {
             Trace("removal has no reference");
             return;
         }
@@ -1666,8 +1784,9 @@ private:
         if (removal_old.empty() || removal_new.empty()) {
             return;
         }
-        if (eden_room_m3_transition_commit(voter, cohort, next_cohort, reinterpret_cast<Ballots>(removal_old.data()),
-                                           removal_old.size(), reinterpret_cast<Ballots>(removal_new.data()),
+        if (eden_room_m3_transition_commit(voter, RemovalFrom(), RemovalTo(),
+                                           reinterpret_cast<Ballots>(removal_old.data()), removal_old.size(),
+                                           reinterpret_cast<Ballots>(removal_new.data()),
                                            removal_new.size()) == EDEN_DHT_OK) {
             view.removal_committed = true;
             StartSuccession(SteadyMs());
@@ -1731,12 +1850,24 @@ private:
             } else if (now >= ask_started + AskAgainMs) {
                 eden_room_m3_lease_attempt_stop(asking);
                 asking = nullptr;
-                if (RoutesToAllStaying()) {
+                if (planned_removal || RoutesToAllStaying()) {
                     Ask(now);
                 }
             }
             return;
         }
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        if (planned_removal) {
+            // The plan named its one successor (the direct Leave qualifier's candidate, sealed before Retire): only
+            // it asks, with no turn order, once each staged leg confirmed Installed (a sole survivor has none).
+            const bool staged = stage ? stage->Confirmed() : staying.empty();
+            if (!PlannedCandidate() || !staged || (view.asked && now < ask_started + AskAgainMs)) {
+                return;
+            }
+            Ask(now);
+            return;
+        }
+#endif
         // A member that voted for another asker stays quiet; the adapter would refuse it anyway.
         if (voted_for || now < installed_ms + place * TurnMs ||
             (view.asked && now < ask_started + AskAgainMs) || !RoutesToAllStaying()) {
@@ -1748,14 +1879,14 @@ private:
     void Ask(std::uint64_t now) {
         const auto sequence = ask_sequence + 1;
         std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN> own{};
-        if (eden_room_m3_lease_begin(voter, next_cohort, next_term, sequence, now, &RoomAbi::OsEntropy, nullptr,
+        if (eden_room_m3_lease_begin(voter, RemovalTo(), next_term, sequence, now, &RoomAbi::OsEntropy, nullptr,
                                      &asking, ask_request.data()) != EDEN_DHT_OK ||
             asking == nullptr) {
             asking = nullptr; // still held by an earlier vote: eligible again on a later pass
             return;
         }
         if (eden_room_m3_lease_reference(ask_request.data(), ask_digest.data()) != EDEN_DHT_OK ||
-            eden_room_m3_lease_vote(voter, next_cohort, now, ask_request.data(), own.data()) != EDEN_DHT_OK) {
+            eden_room_m3_lease_vote(voter, RemovalTo(), now, ask_request.data(), own.data()) != EDEN_DHT_OK) {
             eden_room_m3_lease_attempt_stop(asking);
             asking = nullptr;
             return;
@@ -1779,7 +1910,7 @@ private:
         for (const auto& [id, ballot] : ask_ballots) {
             ballots.push_back(ballot);
         }
-        if (eden_room_m3_lease_finish(&asking, next_cohort, now, reinterpret_cast<Ballots>(ballots.data()),
+        if (eden_room_m3_lease_finish(&asking, RemovalTo(), now, reinterpret_cast<Ballots>(ballots.data()),
                                       ballots.size(), &successor_lease) != EDEN_DHT_OK ||
             successor_lease == nullptr) {
             asking = nullptr; // consumed; asked again with the next sequence after the re-ask delay
@@ -1838,9 +1969,13 @@ private:
     /// A staying guest asks for the next term: vote if the adapter lets us, and answer on the same pair.
     void VoteNext(const MemberId& from, std::span<const std::uint8_t> request) {
         std::array<std::uint8_t, 32 + EDEN_ROOM_M3_BALLOT_LEN> reply{};
-        if (!RequestFrom(request, from.data(), next_term) ||
+        bool named = true;
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        named = !planned_removal || from == PlannedCandidateId(); // only the plan's successor is voted for
+#endif
+        if (!named || !RequestFrom(request, from.data(), next_term) ||
             eden_room_m3_lease_reference(request.data(), reply.data()) != EDEN_DHT_OK ||
-            eden_room_m3_lease_vote(voter, next_cohort, SteadyMs(), request.data(), reply.data() + 32) !=
+            eden_room_m3_lease_vote(voter, RemovalTo(), SteadyMs(), request.data(), reply.data() + 32) !=
                 EDEN_DHT_OK) {
             Trace("next term vote refused");
             return;
@@ -1854,7 +1989,7 @@ private:
 
     void OnPairAuthority(const MemberId& from, Pair& pair, std::span<const std::uint8_t> message) {
 #ifdef EDEN_P2P_ROOM_PLANNED
-        if (PlannedFenced()) {
+        if (PlannedFenced() && !PlannedSuccession()) {
             return;
         }
 #endif
@@ -1868,7 +2003,7 @@ private:
         }
         if (!view.removal_committed) {
             // An asker whose removal committed first: keep its latest request until ours commits.
-            if (kind == EDEN_ROOM_M3_REQUEST && next_cohort != nullptr &&
+            if (kind == EDEN_ROOM_M3_REQUEST && RemovalTo() != nullptr && !next_members.empty() &&
                 RequestFrom(body, from.data(), grant.coordinator_generation + 1) &&
                 std::find(next_members.begin(), next_members.end(), from) != next_members.end()) {
                 auto& early = early_request.emplace();
@@ -1905,10 +2040,24 @@ private:
                 Trace("next term certificate ignored");
                 return;
             }
-            if (eden_room_m3_follow(snapshot, voter, next_cohort, pair.handle, now, voted_for->second.data(),
-                                    reinterpret_cast<Ballots>(body.data() + 33), count,
-                                    &follow_control) != EDEN_DHT_OK ||
-                follow_control == nullptr) {
+            std::uint32_t followed = EDEN_DHT_INVALID;
+            if (!planned_removal) {
+                followed = eden_room_m3_follow(snapshot, voter, next_cohort, pair.handle, now,
+                                               voted_for->second.data(), reinterpret_cast<Ballots>(body.data() + 33),
+                                               count, &follow_control);
+            }
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+            // Part 5: a follower follows the staged successor on its one leg, before its stage commits (the pair
+            // still has the identity that leg was staged on).
+            else if (const auto leg = planned_shadows.find(from); leg != planned_shadows.end() && stage &&
+                                                                  !stage->committed) {
+                followed = eden_room_m3b_follow_staged(
+                    planned_snapshot.get(), voter, pair.handle, &planned_plan, planned_prepared.data(),
+                    planned_retire.data(), leg->second, now, voted_for->second.data(),
+                    reinterpret_cast<Ballots>(body.data() + 33), count, &follow_control);
+            }
+#endif
+            if (followed != EDEN_DHT_OK || follow_control == nullptr) {
                 follow_control = nullptr;
                 Trace("next term certificate refused");
                 return;
@@ -3303,7 +3452,7 @@ private:
 #endif
 #ifdef EDEN_P2P_ROOM_M3
 #ifdef EDEN_P2P_ROOM_PLANNED
-        if (!PlannedFenced())
+        if (!PlannedFenced() || PlannedSuccession())
 #endif
         {
             TrySignRemoval(now);
@@ -3439,10 +3588,16 @@ private:
     std::unique_ptr<M3b::Stage> stage;            ///< Its make-before-break with other survivors.
     std::deque<std::pair<MemberId, std::vector<std::uint8_t>>> held; ///< Game data for draining pairs, in order.
     std::uint64_t held_dropped = 0;
+    /// Each staged leg's shadow, by its peer (borrowed from `stage`): the successor opens on them, a follower
+    /// follows on its one leg (E-P1 part 5).
+    std::map<MemberId, const eden_room_m3b_shadow*> planned_shadows;
 #endif
     std::uint64_t reports_queued = 0;
 #endif
     std::uint64_t cohort_generation = 0;
+    /// The proposal is the planned joint removal after a verified Retire: from the planned live cohort to the
+    /// plan's survivors (both held since the Prepare), not from a leased cohort (E-P1 part 4).
+    bool planned_removal = false;
     bool removal_pending = false; ///< A proposal awaits this member's signature.
     std::uint64_t removal_until = 0;
     std::array<std::uint8_t, 32> removal_digest{};

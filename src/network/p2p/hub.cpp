@@ -1360,6 +1360,11 @@ struct CodeRoomHub::Impl {
         std::array<std::uint8_t, 32> successor_digest{}; ///< The next term's request, as a staying guest reported it.
         std::uint64_t deadline = 0;
         std::uint64_t started = 0; ///< The freeze; the whole hand-over has 20 s from here.
+        /// The planned flow's joint removal after Retire: the rosters are planned's (not stopped here), and the
+        /// removal steps are kept in `step` while the hub stays PlannedRetired (fenced) until a survivor attaches.
+        bool planned = false;
+        bool borrowed_rosters = false;
+        HubHandOver step = HubHandOver::None;
     } hand_over;
 
     static bool Before(const eden_room_m3_voter_info& a, const eden_room_m3_voter_info& b) {
@@ -1406,6 +1411,17 @@ struct CodeRoomHub::Impl {
         Trace(std::string{"hand-over "} + StageName(stage) + (why != nullptr ? std::string{": "} + why : ""));
     }
 
+    /// A removal step: the hub's stage for the leased flow; for the planned flow only `hand_over.step`, as the hub
+    /// stays PlannedRetired (fenced, no admission) until a staying survivor reports the successor.
+    void Step(CodeRoomHub& hub, HubHandOver next) {
+        if (!hand_over.planned) {
+            Stage(hub, next);
+            return;
+        }
+        hand_over.step = next;
+        Trace(std::string{"planned hand-over step "} + StageName(next));
+    }
+
     /// After the freeze nothing is undone: the room stays fenced (no admission) and its members stay.
     void Fail(CodeRoomHub& hub, const char* why) {
         eden_room_m3_lease_attempt_stop(hand_over.attempt);
@@ -1415,8 +1431,10 @@ struct CodeRoomHub::Impl {
 
     void StopHandOver() {
         eden_room_m3_lease_attempt_stop(hand_over.attempt);
-        eden_room_m3_roster_stop(hand_over.next);
-        eden_room_m3_roster_stop(hand_over.cohort);
+        if (!hand_over.borrowed_rosters) {
+            eden_room_m3_roster_stop(hand_over.next);
+            eden_room_m3_roster_stop(hand_over.cohort);
+        }
         if (hand_over.voter != nullptr && !hand_over.borrowed_voter) {
             eden_room_m3_voter_stop(hand_over.voter);
         }
@@ -1764,6 +1782,29 @@ struct CodeRoomHub::Impl {
         }
         crypto_wipe(retired.data(), retired.size());
         Trace("planned retire sent survivors=" + std::to_string(sent) + "/" + std::to_string(controls.size()));
+        // The joint removal (old cohort to the survivors) reuses M3a's EDAE 4-6 on the planned rosters: the chair
+        // votes from the certified live electorate, so the survivors' successor lease is eligible on the smaller
+        // roster. The hub stays PlannedRetired (fenced) throughout.
+        hand_over = HandOver{}; // unused by the planned flow so far; ServiceHandOver checked `controls` non-empty
+        auto& h = hand_over;
+        const auto& first = controls.begin()->second.info;
+        std::copy(std::begin(first.room), std::end(first.room), h.room.begin());
+        h.term = first.coordinator_generation;
+        h.generation = p.roster.generation;
+        for (const auto& [seat, member] : controls) {
+            h.guests.push_back(*member.voter);
+        }
+        std::sort(h.guests.begin(), h.guests.end(), Before);
+        h.voters = h.guests.size() + 1;
+        h.voter = chair;
+        h.borrowed_voter = true;
+        h.cohort = p.live;
+        h.next = p.survivors;
+        h.borrowed_rosters = true;
+        h.planned = true;
+        h.step = HubHandOver::Retired;
+        h.started = p.started;
+        h.deadline = now + RemovalWaitMs;
         Stage(hub, HubHandOver::PlannedRetired);
 #if defined(EDEN_ROOM_M3B_PLANNED_ABORT) && defined(EDEN_P2P_PLANNED_FIXTURES)
         // Tests only: a faulty incumbent's Abort after Retire, by nonce and by digest; survivors must refuse both.
@@ -2078,7 +2119,23 @@ struct CodeRoomHub::Impl {
                 }
             }
             planned.pending_retire.clear();
-            return; // fenced; the joint removal and the successor's lease follow (parts 4 and 5)
+            // Fenced; the joint removal, then the survivors' own lease and a staying survivor's report (EDAE 7).
+            switch (hand_over.step) {
+            case HubHandOver::Retired:
+                ProposeRemoval(hub, now);
+                break;
+            case HubHandOver::Removing:
+                FinishRemoval(hub, now);
+                break;
+            case HubHandOver::Removed:
+                if (now >= hand_over.started + HandOverWindowMs) {
+                    Stage(hub, HubHandOver::Failed, "no successor attached");
+                }
+                break;
+            default:
+                break;
+            }
+            return;
         default:
             break;
         }
@@ -2319,7 +2376,7 @@ struct CodeRoomHub::Impl {
             }
         }
         h.deadline = now + RemovalWaitMs;
-        Stage(hub, HubHandOver::Removing);
+        Step(hub, HubHandOver::Removing);
     }
 
     void FinishRemoval(CodeRoomHub& hub, std::uint64_t now) {
@@ -2361,7 +2418,7 @@ struct CodeRoomHub::Impl {
                 return;
             }
         }
-        Stage(hub, HubHandOver::Removed);
+        Step(hub, HubHandOver::Removed);
     }
 
     /// A guest's EDAE message on its own control: a ballot counts only from the member that signed it, for the
@@ -2404,7 +2461,11 @@ struct CodeRoomHub::Impl {
         const auto id = IdOf(member.info);
         const bool signed_by_sender = body.size() == 32 + EDEN_ROOM_M3_BALLOT_LEN &&
                                       std::equal(id.begin(), id.end(), body.begin() + 32);
-        const auto stage = hub.hand_over.load();
+        auto stage = hub.hand_over.load();
+        const bool planned_removal = stage == HubHandOver::PlannedRetired && hand_over.planned;
+        if (planned_removal) {
+            stage = hand_over.step; // the planned joint removal runs on M3a's messages while the hub stays fenced
+        }
         const auto take = [&](const std::array<std::uint8_t, 32>& digest, std::map<MemberId, Ballot>& into) {
             if (!signed_by_sender || !std::equal(digest.begin(), digest.end(), body.begin()) || into.contains(id)) {
                 return false;
@@ -2424,6 +2485,13 @@ struct CodeRoomHub::Impl {
             // Only a member that stays reports it: the next term's request digest, which grants nothing here.
             std::copy(body.begin(), body.end(), hand_over.successor_digest.begin());
             taken = true;
+#ifdef EDEN_P2P_ROOM_PLANNED
+            if (planned_removal) {
+                // The successor activated and a survivor followed it: this worker's retired control may end.
+                const auto finished = eden_room_m3b_finish_retired_control(handle);
+                Trace("planned retired control finished rc=" + std::to_string(finished));
+            }
+#endif
             Stage(hub, HubHandOver::Attached);
         }
         if (!taken) {
@@ -3161,9 +3229,29 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
             .count());
     std::array<eden_room_m3_restored_route, 7> routes{};
-    const auto rc = eden_room_m3_open_successor(&config, nullptr, 0, seed.snapshot, seed.voter, seed.roster,
-                                                seed.lease, seed.term, utc_ms, now, seed.pairs.data(),
-                                                seed.pairs.size(), routes.data(), &impl->handle);
+    std::uint32_t rc = EDEN_DHT_INVALID;
+    const bool planned = seed.plan != nullptr;
+    if (!planned) {
+        rc = eden_room_m3_open_successor(&config, nullptr, 0, seed.snapshot, seed.voter, seed.roster, seed.lease,
+                                         seed.term, utc_ms, now, seed.pairs.data(), seed.pairs.size(), routes.data(),
+                                         &impl->handle);
+    }
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+    // Part 5 (E-P1): the planned successor authorizes on its staged legs (a sole survivor has none, and the core
+    // has a separate call for it); the receipts bind the room to the retired term.
+    else if (seed.prepared == nullptr || seed.retired == nullptr || seed.shadows.size() > routes.size()) {
+        rc = EDEN_DHT_INVALID;
+    } else if (seed.shadows.empty()) {
+        rc = eden_room_m3b_open_successor(&config, nullptr, 0, seed.snapshot, seed.voter, seed.plan, seed.prepared,
+                                          seed.retired, seed.lease, seed.term, utc_ms, now, nullptr, 0,
+                                          routes.data(), &impl->handle);
+    } else {
+        rc = eden_room_m3b_open_staged_successor(&config, nullptr, 0, seed.snapshot, seed.voter, seed.plan,
+                                                 seed.prepared, seed.retired, seed.lease, seed.term, utc_ms, now,
+                                                 seed.shadows.data(), seed.shadows.size(), routes.data(),
+                                                 &impl->handle);
+    }
+#endif
     if (rc != EDEN_DHT_OK || impl->handle == nullptr) {
         impl->Trace("successor not restored rc=" + std::to_string(rc));
         impl->handle = nullptr;
@@ -3173,9 +3261,13 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     }
     // Returning members only (Ruling 710, as SSC's pause_admission): before the first tick, the adapter drops the
     // installed lease and pauses admission, which disables publication and cancels provisional seats. The restored
-    // routes and their controls stay. The hub's own checks below refuse any new seat as well.
-    if (const auto paused = eden_room_m3_suspend(impl->handle, now); paused != EDEN_DHT_OK) {
-        impl->Trace("successor: admission not paused rc=" + std::to_string(paused));
+    // routes and their controls stay. The hub's own checks below refuse any new seat as well. A planned successor
+    // has no live lease to drop: it is activated below on its restored seats, and the core admits nobody until a
+    // fresh waiting observation, which this room never gives (Ruling 710 still holds for it).
+    if (!planned) {
+        if (const auto paused = eden_room_m3_suspend(impl->handle, now); paused != EDEN_DHT_OK) {
+            impl->Trace("successor: admission not paused rc=" + std::to_string(paused));
+        }
     }
     std::uint64_t generation = 0;
     (void)eden_room_m2_roster_generation(impl->handle, &generation);
@@ -3200,6 +3292,28 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
         impl->returning_members.emplace(route.seat, member);
         ++count;
     }
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+    if (planned) {
+        // The old chair is fenced since its Retire. The staged room becomes the authority on exactly the seats its
+        // staged legs restored (the core fixture's activate_planned order).
+        std::vector<std::uint64_t> installed;
+        for (const auto& route : routes) {
+            if (route.seat != 0) {
+                installed.push_back(route.seat);
+            }
+        }
+        const auto activated = eden_room_m3b_activate(impl->handle, seed.plan->manifest,
+                                                      installed.empty() ? nullptr : installed.data(),
+                                                      installed.size(), now);
+        if (activated != EDEN_DHT_OK) {
+            impl->Trace("planned successor not activated rc=" + std::to_string(activated));
+            impl->native = InvalidNative; // still the guest's; the impl closes the handle and restored controls
+            failure = Failure::SocketError;
+            return nullptr;
+        }
+        impl->Trace("planned successor activated seats=" + std::to_string(installed.size()));
+    }
+#endif
     impl->return_deadline = now + Impl::HandOverWindowMs;
     timeline->MarkAt("successor_open", impl->open_offset, "caller");
     impl->DrainMarks();

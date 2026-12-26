@@ -2293,7 +2293,8 @@ private:
             std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> reply{};
             if (eden_room_m3b_relay_receive_proof(route.path, leg->second.handle, &state, source, bytes.data(),
                                                   bytes.size(), now, reply.data(), &out) != EDEN_DHT_OK) {
-                ++counters.relay_rejected;
+                // Not counted as rejected: both ends probe, so a flight can still arrive after this end proved the
+                // route (a second Confirmed), and the core declines it as its exchange intends.
                 return;
             }
             route.relay = leg->first;

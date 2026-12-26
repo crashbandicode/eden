@@ -1369,9 +1369,16 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     }
     case Case::Carry: {
         relayed();
+        // What the pair sent before (some of it through the relay once it proved) is delivered and acknowledged first.
+        in_order(0, 1); // waits for them, then 100 ms for the acknowledgements
         const auto before = std::array{engines[0]->Count(), engines[1]->Count()};
-        send(0, 1, 10);
-        send(1, 0, 10);
+        // Paced, as game traffic is: the core retains at most 8 unacknowledged frames per pair (its direct window,
+        // which relay_stage shares), and a ninth goes to the hub with the whole unacknowledged prefix, by design.
+        for (int k = 0; k < 10; ++k) {
+            send(0, 1, 1);
+            send(1, 0, 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
         in_order(0, 1);
         in_order(1, 0);
         for (std::size_t i = 0; i < 2; ++i) {

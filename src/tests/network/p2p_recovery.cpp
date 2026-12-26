@@ -4,7 +4,8 @@
 // Direct-path recovery of a code-room guest pair (R797, E-R1): two guests prove a direct route, the route is blocked
 // (the in-memory wire drops every datagram, as a dead path would) so the pair falls back to the hub, and the core's
 // recovery brings it back once the path is open again. The block lives in the test's wire only; the product has no
-// fault switch. Builds without the adapter's recovery calls skip.
+// fault switch. Builds without the adapter's recovery calls skip. The same rig strands a pair on the hub for the
+// participant-relay selection (E-R3), further down.
 
 #include <algorithm>
 #include <array>
@@ -207,9 +208,12 @@ private:
     std::thread pump;
 };
 
+/// Sees each control frame the engine handed to its member and the member took.
+using ControlTap = std::function<void(std::span<const std::uint8_t> frame)>;
+
 /// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`.
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
-                    const Endpoint& room, PairWire& wire, std::size_t end) {
+                    const Endpoint& room, PairWire& wire, std::size_t end, ControlTap tap = {}) {
     std::weak_ptr<Network::RoomMember> weak = member;
     CodeRoomPairs::Sink sink;
     sink.relay = [weak, &wire](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
@@ -229,9 +233,13 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         auto m = weak.lock();
         return m && m->DeliverCodeRoomMessage(message);
     };
-    sink.control = [weak](std::span<const std::uint8_t> frame) {
+    sink.control = [weak, tap = std::move(tap)](std::span<const std::uint8_t> frame) {
         auto m = weak.lock();
-        return m && m->SendCodeRoomControl(frame);
+        const bool sent = m && m->SendCodeRoomControl(frame);
+        if (sent && tap) {
+            tap(frame);
+        }
+        return sent;
     };
     pairs->Bind(std::move(sink));
     member->SetNextCodeRoomHooks(
@@ -683,4 +691,341 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
     creator.Leave();
     room.Destroy();
     CHECK_FALSE(wire.sent_in_receive.load());
+}
+
+// --- Participant relay selection (R797, R801, R804, R812; E-R3) ---------------------------------------------------
+//
+// Guests over the in-memory wire. The pair 0-1 proves its direct path and then loses it (the wire drops 0<->1), so
+// it falls back and its game data goes on the hub: the hub's own observation strands it (R812 i). The direct legs
+// 0-2 and 1-2 are "proved" by the fixture hook, which stands in for the core's reachability graph (R812 ii: the
+// adapter does not expose it yet, so a product build proves nothing and keeps every pair on the hub). Guest 2 is the
+// only member whose player consents.
+
+namespace {
+
+constexpr std::size_t RouteReportSize = 74; ///< EDMI 15, exactly (R801).
+
+bool RelayBuild() {
+    return HubAvailable() && PairsAvailable() && HandOverAvailable() && RelayIntentAvailable();
+}
+
+/// The route reports (EDMI 15) one guest's member took: length and time only.
+struct ReportTap {
+    std::mutex mutex;
+    std::vector<std::pair<std::size_t, std::chrono::steady_clock::time_point>> sent;
+
+    void Add(std::span<const std::uint8_t> frame) {
+        if (frame.size() >= 6 && IsKind(frame, "EDMI\x01") && frame[5] == 15) {
+            std::lock_guard lock{mutex};
+            sent.emplace_back(frame.size(), std::chrono::steady_clock::now());
+        }
+    }
+    std::vector<std::pair<std::size_t, std::chrono::steady_clock::time_point>> Sent() {
+        std::lock_guard lock{mutex};
+        return sent;
+    }
+};
+
+} // namespace
+
+TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with proved legs (R797, R812)",
+          "[network][p2p][hub][relay]") {
+    if (!RelayBuild()) {
+        SUCCEED("built without the relay calls");
+        return;
+    }
+    enum class Case { Grant, NoConsent, NotProved, ConsentChange, RosterChange, Reports };
+    const Case which =
+        GENERATE(Case::Grant, Case::NoConsent, Case::NotProved, Case::ConsentChange, Case::RosterChange, Case::Reports);
+    INFO("case " << static_cast<int>(which));
+
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+
+    const std::size_t count = which == Case::RosterChange ? 4 : 3;
+    std::array<GuestLog, 4> logs;
+    GuestLog hub_log;
+    std::array<ReportTap, 4> taps;
+    const std::vector<Endpoint> ends{
+        {0x0A4D0001u, 41001}, {0x0A4D0002u, 41002}, {0x0A4D0003u, 41003}, {0x0A4D0004u, 41004}};
+    PairWire wire{ends};
+    auto blocked = std::make_shared<std::atomic<bool>>(false);
+    wire.SetPolicy([blocked](std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
+        return blocked->load() && from < 2 && to < 2 ? PairWire::Fate::Drop : PairWire::Fate::Deliver;
+    });
+
+    // Room addresses of the guests in join order, for the leg-proof stand-in: only 0-2 and 1-2 are proved.
+    auto addresses = std::make_shared<std::vector<std::array<std::uint8_t, 4>>>();
+    auto addresses_mutex = std::make_shared<std::mutex>();
+    const bool prove = which != Case::NotProved;
+    auto by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    auto by_port_mutex = std::make_shared<std::mutex>();
+    auto host_options = Offline(dht);
+    host_options.test_pair_candidate = [by_port, by_port_mutex](const Endpoint& seen) {
+        std::lock_guard lock{*by_port_mutex};
+        const auto it = by_port->find(seen.port);
+        return it == by_port->end() ? Endpoint{} : it->second;
+    };
+    host_options.test_relay_leg_proved = [addresses, addresses_mutex, prove](const std::array<std::uint8_t, 4>& a,
+                                                                             const std::array<std::uint8_t, 4>& b) {
+        std::lock_guard lock{*addresses_mutex};
+        const auto index = [&](const std::array<std::uint8_t, 4>& address) {
+            return static_cast<std::size_t>(std::find(addresses->begin(), addresses->end(), address) -
+                                            addresses->begin());
+        };
+        const auto x = std::min(index(a), index(b));
+        const auto y = std::max(index(a), index(b));
+        return prove && x < 2 && y == 2;
+    };
+    host_options.trace = [&hub_log](const std::string& line) {
+        std::lock_guard lock{hub_log.mutex};
+        hub_log.traces.emplace_back(line, std::chrono::steady_clock::now());
+    };
+
+    Outcome host_done;
+    auto host = Session::Host(host_options, nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity, "Host",
+                        {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "", {},
+                 [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    const std::string code = hub->Display().code;
+
+    // Every guest has a setting; only guest 2's is On (except where the case says otherwise).
+    std::array<std::shared_ptr<std::atomic<bool>>, 4> consent;
+    for (std::size_t i = 0; i < consent.size(); ++i) {
+        consent[i] = std::make_shared<std::atomic<bool>>(i == 2 && which != Case::NoConsent);
+    }
+
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::unique_ptr<Session>> sessions;
+    const auto join = [&](std::size_t i) {
+        auto options = Offline(dht);
+        options.trace = [&log = logs[i]](const std::string& line) {
+            std::lock_guard lock{log.mutex};
+            log.traces.emplace_back(line, std::chrono::steady_clock::now());
+        };
+        Outcome done;
+        sessions.push_back(Session::Join(code, options, nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        {
+            std::lock_guard lock{*by_port_mutex};
+            (*by_port)[joined->local_port] = ends[i];
+        }
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, i,
+                       [&tap = taps[i]](std::span<const std::uint8_t> frame) { tap.Add(frame); });
+        joined->pairs->SetRelayConsentSource([on = consent[i]] { return on->load(); });
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        {
+            std::lock_guard lock{*addresses_mutex};
+            addresses->push_back(guest->GetFakeIpAddress());
+        }
+        engines.push_back(joined->pairs);
+        guests.push_back(std::move(guest));
+    };
+    for (std::size_t i = 0; i < 3; ++i) {
+        join(i);
+    }
+    REQUIRE(WaitFor(
+        [&] {
+            return std::all_of(engines.begin(), engines.end(), [](const auto& e) { return e->Count().direct == 2; });
+        },
+        std::chrono::seconds(10)));
+
+    const auto send = [&](std::size_t from, std::size_t to, std::uint16_t first, std::uint16_t n) {
+        Network::ProxyPacket packet{};
+        packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
+        packet.remote_endpoint = {Network::Domain::INET, guests[to]->GetFakeIpAddress(), 7001};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = false;
+        for (std::uint16_t k = first; k < first + n; ++k) {
+            packet.data = Numbered(k);
+            guests[from]->SendProxyPacket(packet);
+        }
+    };
+    const auto relay = [&] { return hub->Relay(); };
+    const auto grants = [&](std::size_t i) { return engines[i]->Count().relay_grants; };
+    const auto snapshots_held = [&] {
+        return std::all_of(engines.begin(), engines.end(), [](const auto& e) { return e->Count().relay_consents > 0; });
+    };
+    if (which != Case::NoConsent) {
+        // Consent On -> the pool records guest 2's intent and every member opens the snapshot.
+        REQUIRE(WaitFor([&] { return relay().intents >= 1 && relay().consents_sent >= 1 && snapshots_held(); },
+                        std::chrono::seconds(10)));
+        CHECK(relay().intents_refused == 0);
+    }
+
+    // Strand 0-1: its direct path dies with data awaiting delivery; it falls back; its later data goes on the hub.
+    std::uint16_t next = 0;
+    const auto hub_data = [&](std::uint16_t n) {
+        send(0, 1, next, n);
+        next = static_cast<std::uint16_t>(next + n);
+    };
+    const auto strand = [&](std::uint64_t times) {
+        hub_data(2);
+        REQUIRE(WaitFor([&] { return relay().stranded == times; }, std::chrono::seconds(5)));
+    };
+    blocked->store(true);
+    hub_data(3);
+    REQUIRE(WaitFor([&] { return logs[0].Traced("fallback stall").has_value(); }, std::chrono::seconds(3)));
+    strand(1);
+
+    // The consenting guest 2 is granted: material to both endpoints and to it, each once.
+    const auto granted = [&](std::uint32_t times) {
+        REQUIRE(WaitFor(
+            [&] {
+                return relay().grants_sent == 3u * times && grants(0) == times && grants(1) == times &&
+                       grants(2) == times;
+            },
+            std::chrono::seconds(10)));
+        CHECK(relay().allocations == times);
+    };
+
+    switch (which) {
+    case Case::Grant: {
+        granted(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500)); // later passes add nothing
+        const auto c = relay();
+        CHECK(c.allocations == 1);
+        CHECK(c.grants_sent == 3);
+        CHECK(c.kept_on_hub == 0);
+        CHECK(c.release_due == 0);
+        CHECK(c.stranded == 1);
+        CHECK(hub_log.Traced("relay grant material sent to both endpoints and the relay").has_value());
+        break;
+    }
+    case Case::NoConsent:
+    case Case::NotProved: {
+        // No consenting candidate, or no proved legs: the pair stays on the hub, the last resort.
+        REQUIRE(WaitFor([&] { return relay().kept_on_hub == 1; }, std::chrono::seconds(5)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const auto c = relay();
+        CHECK(c.kept_on_hub == 1); // counted once per pair, not per pass
+        CHECK(c.allocations == 0);
+        CHECK(c.grants_sent == 0);
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK(grants(i) == 0);
+        }
+        if (which == Case::NoConsent) {
+            // Default Off everywhere: no intent, so no snapshot, no consent held and no report.
+            CHECK(c.intents == 0);
+            CHECK(c.consents_sent == 0);
+            CHECK(c.reports == 0);
+            for (std::size_t i = 0; i < 3; ++i) {
+                CHECK(engines[i]->Count().relay_consents == 0);
+                CHECK(engines[i]->Count().route_reports == 0);
+            }
+            CHECK(hub_log.Traced("the pair stays on the hub (no allocation)").has_value());
+        } else {
+            CHECK(hub_log.Traced("the pair stays on the hub (no proved candidate)").has_value());
+        }
+        // Its data still arrives, on the hub.
+        CHECK(WaitFor([&] { return engines[1]->Count().delivered == next; }, std::chrono::seconds(5)));
+        break;
+    }
+    case Case::ConsentChange: {
+        granted(1);
+        // Off: the core drops the allocation with the old consent; the next hub data finds no candidate.
+        const auto intents = relay().intents;
+        consent[2]->store(false);
+        REQUIRE(WaitFor([&] { return relay().intents == intents + 1; }, std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return hub_log.Traced("relay consent changed; grants dropped=1").has_value(); },
+                        std::chrono::seconds(5)));
+        strand(2);
+        REQUIRE(WaitFor([&] { return relay().kept_on_hub == 1; }, std::chrono::seconds(5)));
+        CHECK(relay().allocations == 1);
+        // On again: reselected, and granted afresh.
+        consent[2]->store(true);
+        REQUIRE(WaitFor([&] { return relay().intents == intents + 2; }, std::chrono::seconds(5)));
+        strand(3);
+        granted(2);
+        CHECK(relay().kept_on_hub == 1);
+        break;
+    }
+    case Case::RosterChange: {
+        granted(1);
+        // A new member: a new roster, a new pool; the grant stays with the old one (its release is E-R6's).
+        const auto intents = relay().intents;
+        join(3);
+        REQUIRE(WaitFor([&] { return hub_log.Traced("relay grants left with the old roster=1").has_value(); },
+                        std::chrono::seconds(5)));
+        // Guest 2 tells the new pool its consent; the pair is stranded again by its next hub data and reselected.
+        REQUIRE(WaitFor([&] { return relay().intents > intents; }, std::chrono::seconds(10)));
+        strand(2);
+        granted(2);
+        CHECK(grants(3) == 0);
+        CHECK(relay().kept_on_hub == 0);
+        break;
+    }
+    case Case::Reports: {
+        granted(1);
+        // Every report a member took is exactly 74 bytes, at least the core's 2 s apart per member.
+        std::this_thread::sleep_for(std::chrono::milliseconds(4500));
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto sent = taps[i].Sent();
+            CHECK(!sent.empty()); // each holds the snapshot, so each said its first report
+            CHECK(sent.size() == engines[i]->Count().route_reports);
+            for (std::size_t k = 0; k < sent.size(); ++k) {
+                CHECK(sent[k].first == RouteReportSize);
+                if (k > 0) {
+                    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(sent[k].second - sent[k - 1].second)
+                              .count() >= 1990);
+                }
+            }
+            total += sent.size();
+        }
+        REQUIRE(WaitFor([&] { return relay().reports + relay().reports_refused == total; }, std::chrono::seconds(5)));
+        CHECK(relay().reports >= 1);
+
+        // A kind-15 frame of the wrong length is checked at dispatch: refused, nothing else changes.
+        const auto before = relay();
+        std::vector<std::uint8_t> wrong(RouteReportSize - 1, 0);
+        std::copy_n("EDMI\x01", 5, wrong.begin());
+        wrong[5] = 15;
+        REQUIRE(guests[0]->SendCodeRoomControl(wrong));
+        REQUIRE(WaitFor([&] { return relay().reports_refused >= before.reports_refused + 1; },
+                        std::chrono::seconds(5)));
+        CHECK(relay().allocations == before.allocations);
+        CHECK(relay().intents_refused == before.intents_refused);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(Admitted(*guests[0]));
+        CHECK(room.GetRoomMemberList().size() == 4);
+        break;
+    }
+    }
+
+    for (std::size_t i = 0; i < guests.size(); ++i) {
+        CHECK(Admitted(*guests[i]));
+    }
+    CHECK(guests.size() == count);
+    for (auto& guest : guests) {
+        guest->Leave();
+    }
+    creator.Leave();
+    room.Destroy();
 }

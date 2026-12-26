@@ -2686,8 +2686,8 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
 // --- Participant-relay consent (Ruling 797, E-R2) ----------------------------------------------------------------
 //
 // The player's setting reaches the engine through its consent source. Default Off sends nothing; turning it On sends
-// exactly one EDMI 12 intent, sealed by the adapter, on the admitted member control; today's hub (no coordinator
-// side yet) neither answers nor disconnects nor changes any state for it.
+// exactly one EDMI 12 intent, sealed by the adapter, on the admitted member control. The hub records it in its relay
+// pool (E-R3) and changes no admission, seat, key or hand-over state for it.
 
 namespace {
 
@@ -2778,7 +2778,7 @@ TEST_CASE("Hub: relay consent is off by default and sends no intent", "[network]
     CHECK(rig.guest_log->Count("relay intent") == 0);
 }
 
-TEST_CASE("Hub: turning relay consent on sends one intent that today's hub ignores", "[network][p2p][hub][relay]") {
+TEST_CASE("Hub: turning relay consent on sends one intent that the hub records", "[network][p2p][hub][relay]") {
     if (!RelayBuild()) {
         SUCCEED("built without the relay intent call");
         return;
@@ -2806,17 +2806,20 @@ TEST_CASE("Hub: turning relay consent on sends one intent that today's hub ignor
     CHECK(guest.intents->load() == 1); // exactly one, however many passes ran
     CHECK(guest.pairs->RelayingFor() == 0);
 
-    // The hub neither answered, refused, counted nor dropped anything: the room is as it was, the member in it.
+    // The pool took it, and nothing else changed: the room is as it was, the member in it.
+    CHECK(rig.hub->Relay().intents == 1);
+    CHECK(rig.hub->Relay().intents_refused == 0);
     CHECK(ViewOf(rig) == before);
     CHECK(Admitted(*rig.guest));
     CHECK(rig.room.GetRoomMemberList().size() == 2);
     CHECK(rig.creator.GetMemberCount() == 2);
 
-    // Withdrawing after an On is an explicit Off: one more frame, again ignored. Off again changes nothing.
+    // Withdrawing after an On is an explicit Off: one more frame, recorded too. Off again changes nothing.
     guest.consent->store(false);
     REQUIRE(WaitFor([&] { return guest.intents->load() >= 2; }, std::chrono::seconds(5)));
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
     CHECK(guest.intents->load() == 2);
+    CHECK(rig.hub->Relay().intents == 2);
     CHECK(ViewOf(rig) == before);
     CHECK(Admitted(*rig.guest));
     CHECK(rig.guest_log->Count("not sealed") == 0);

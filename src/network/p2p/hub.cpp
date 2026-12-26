@@ -682,10 +682,10 @@ struct CodeRoomHub::Impl {
                 introduced.emplace(a, b);
 #ifdef EDEN_P2P_ROOM_RELAY
                 // What the hub later carries for this pair is read against this introduction only.
-                ObservedPair seen;
-                std::copy(std::begin(intro.pair), std::end(intro.pair), seen.pair.begin());
-                seen.term = intro.coordinator_generation;
-                observed.insert_or_assign(std::pair{a, b}, seen);
+                ObservedPair observation;
+                std::copy(std::begin(intro.pair), std::end(intro.pair), observation.pair.begin());
+                observation.term = intro.coordinator_generation;
+                observed.insert_or_assign(std::pair{a, b}, observation);
 #endif
             } else {
                 Trace("introduction not sent");
@@ -999,30 +999,30 @@ struct CodeRoomHub::Impl {
             if (!seated(ends.first) || !seated(ends.second)) {
                 continue;
             }
-            std::vector<eden_room_m3b_relay_option> options;
+            std::vector<eden_room_m3b_relay_option> ranked;
             std::vector<MemberId> candidates;
             for (const auto& [seat, member] : controls) {
                 const auto id = IdOf(member.info);
-                if (id == ends.first || id == ends.second || options.size() == 8 || !qualified(ends, id)) {
+                if (id == ends.first || id == ends.second || ranked.size() == 8 || !qualified(ends, id)) {
                     continue;
                 }
                 // Only the relay's ID counts: the core ranks by its admitted reports, not by these fields.
                 eden_room_m3b_relay_option option{};
                 std::copy(id.begin(), id.end(), option.relay);
-                options.push_back(option);
+                ranked.push_back(option);
                 candidates.push_back(id);
             }
             std::uint8_t endpoints[2][16];
             std::copy(ends.first.begin(), ends.first.end(), endpoints[0]);
             std::copy(ends.second.begin(), ends.second.end(), endpoints[1]);
             eden_room_m3b_relay_choice choice{};
-            if (options.empty() ||
-                eden_room_m3b_relay_allocate_reported(relay_pool, endpoints, options.data(), options.size(), nullptr,
+            if (ranked.empty() ||
+                eden_room_m3b_relay_allocate_reported(relay_pool, endpoints, ranked.data(), ranked.size(), nullptr,
                                                       now, &RoomAbi::OsEntropy, nullptr, &choice) != EDEN_DHT_OK) {
                 if (kept_on_hub.insert(ends).second) {
                     ++counts.kept_on_hub;
                     Trace(std::string{"relay: the pair stays on the hub ("} +
-                          (options.empty() ? "no proved candidate" : "no allocation") + ")");
+                          (ranked.empty() ? "no proved candidate" : "no allocation") + ")");
                 }
                 continue;
             }

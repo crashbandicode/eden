@@ -233,11 +233,11 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         auto m = weak.lock();
         return m && m->DeliverCodeRoomMessage(message);
     };
-    sink.control = [weak, tap = std::move(tap)](std::span<const std::uint8_t> frame) {
+    sink.control = [weak, on_control = std::move(tap)](std::span<const std::uint8_t> frame) {
         auto m = weak.lock();
         const bool sent = m && m->SendCodeRoomControl(frame);
-        if (sent && tap) {
-            tap(frame);
+        if (sent && on_control) {
+            on_control(frame);
         }
         return sent;
     };

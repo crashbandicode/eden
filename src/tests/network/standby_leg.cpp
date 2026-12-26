@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <span>
 #include <thread>
@@ -60,6 +61,9 @@ struct End {
     std::vector<std::pair<StandbyMember, std::vector<std::uint8_t>>> heard;
     std::uint64_t not_mine = 0;
     std::uint64_t received = 0;
+    /// Datagrams received per sender port: a loss pattern counted per direction cannot phase-lock onto one sender
+    /// the way one count over all senders can.
+    std::map<std::uint16_t, std::uint64_t> received_from;
 
     End() {
         socket = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
@@ -127,7 +131,8 @@ void Pass(std::span<End* const> ends, const Drop& drop = {}, int copies = 1) {
             if (length <= 0) {
                 break;
             }
-            const std::uint64_t nth = end->received++;
+            ++end->received;
+            const std::uint64_t nth = end->received_from[from.port]++; // the nth from this sender (one direction)
             if (drop && drop(*end, nth)) {
                 continue;
             }

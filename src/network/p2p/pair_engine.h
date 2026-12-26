@@ -93,9 +93,9 @@ public:
         std::uint32_t relay_rewound = 0; ///< No progress through the relay: its unacknowledged frames went to the hub.
         std::uint64_t sent_relay = 0;      ///< Pair data frames handed to the socket for the relay.
         std::uint64_t delivered_relay = 0; ///< Room messages delivered that arrived through a relay.
-        /// Data and control envelopes under this member's route nonce that did not open (proof flights the core
-        /// declines are not counted: a late duplicate flight is part of the proof exchange).
+        /// Failed opens under our route nonce, including proof declines (late flights and bad tags alike).
         std::uint64_t relay_rejected = 0;
+        std::uint64_t relay_proof_rejected = 0; ///< Subset declined by the proof opener.
         std::uint64_t forwarded = 0;       ///< Tests only: envelopes the fixture forwarder dispatched.
     };
 

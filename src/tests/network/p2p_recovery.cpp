@@ -843,13 +843,18 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     auto blocked_mutex = std::make_shared<std::mutex>();
     // Every relay envelope the wire saw, delivered or not: sender, class byte and the routing nonce (bytes 8..24).
     auto envelopes = std::make_shared<std::vector<Envelope>>();
-    wire.SetPolicy([blocked, blocked_mutex, envelopes](std::size_t from, std::size_t to,
-                                                       std::span<const std::uint8_t> bytes) {
+    auto samples = std::make_shared<std::array<std::vector<std::uint8_t>, 2>>();
+    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples](std::size_t from, std::size_t to,
+                                                                std::span<const std::uint8_t> bytes) {
         std::lock_guard lock{*blocked_mutex};
         if (IsKind(bytes, "EDMR\x01") && bytes.size() >= 24) {
             Envelope seen{from, bytes[6], {}};
             std::copy(bytes.begin() + 8, bytes.begin() + 24, seen.nonce.begin());
             envelopes->push_back(seen);
+            if (from == 2 && to == 0 && (seen.kind == 1 || seen.kind == 3)) {
+                auto& sample = (*samples)[seen.kind == 1 ? 0 : 1];
+                sample.assign(bytes.begin(), bytes.end());
+            }
         }
         return blocked->contains({std::min(from, to), std::max(from, to)}) ? PairWire::Fate::Drop
                                                                            : PairWire::Fate::Deliver;
@@ -1386,7 +1391,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             CHECK(c.sent_relay >= before[i].sent_relay + 10);
             CHECK(c.sent_hub == before[i].sent_hub); // all of it through the relay, none on the hub
             CHECK(c.delivered_relay >= 10);
-            CHECK(c.relay_rejected == 0);
+            CHECK(c.relay_rejected == c.relay_proof_rejected);
             CHECK(c.relay_lost == 0);
             CHECK(c.relay_rewound == 0);
             CHECK(c.refused == 0);
@@ -1401,6 +1406,25 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
                 CHECK(std::any_of(envelopes->begin(), envelopes->end(), [i](const Envelope& e) { return e.from == i; }));
             }
         }
+        // Keep the real forwarding tuple and grant nonce. Corrupt one forwarded proof and
+        // one data envelope. Both failures must count, and neither may deliver anything.
+        std::array<std::vector<std::uint8_t>, 2> bad;
+        {
+            std::lock_guard lock{*blocked_mutex};
+            bad = *samples;
+        }
+        const auto clean = engines[0]->Count();
+        for (auto& frame : bad) {
+            REQUIRE(!frame.empty());
+            frame.back() ^= 1;
+            wire.Send(2, ends[0], std::move(frame));
+        }
+        REQUIRE(WaitFor([&] {
+            const auto c = engines[0]->Count();
+            return c.relay_proof_rejected > clean.relay_proof_rejected &&
+                   c.relay_rejected - c.relay_proof_rejected > clean.relay_rejected - clean.relay_proof_rejected;
+        }, std::chrono::seconds(3)));
+        in_order(1, 0);
         break;
     }
     case Case::RelayLost: {
@@ -1422,7 +1446,11 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         // Guest 0's own data on that leg makes the leg fall back: the route is lost at guest 0, and the pair is on the
         // hub alone from there.
         const auto falls = engines[0]->Count().fallbacks;
-        send(0, 2, 3);
+        // Lose a relay frame, exhaust the leg's direct window and send again immediately,
+        // without waiting for the next idle pass to notice the lost leg.
+        send(0, 1, 1);
+        send(0, 2, 9);
+        send(0, 1, 1);
         REQUIRE(WaitFor([&] { return engines[0]->Count().fallbacks > falls; }, std::chrono::seconds(3)));
         REQUIRE(WaitFor([&] { return engines[0]->Count().relay_lost == 1; }, std::chrono::seconds(3)));
         CHECK(logs[0].Traced("relay route lost: leg").has_value());

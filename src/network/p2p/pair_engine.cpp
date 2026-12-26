@@ -2133,21 +2133,24 @@ private:
     /// A room message for a pair on the hub path whose route is proved (SSC `via`). nullopt leaves it to the hub.
     std::optional<bool> SendByRelay(const MemberId& other, Pair& pair, std::span<const std::uint8_t> message) {
         Pair* leg = RelayCarrying(other, pair);
-        if (leg == nullptr) {
-            return std::nullopt;
-        }
         std::uint64_t sequence = 0;
-        if (eden_room_m3b_relay_stage(pair.handle, message.data(), message.size(), &sequence) != EDEN_DHT_OK) {
-            // The next hub frame is not retained: the whole unacknowledged prefix goes on the same ordered hub first.
+        if (leg && eden_room_m3b_relay_stage(pair.handle, message.data(), message.size(), &sequence) == EDEN_DHT_OK) {
+            RelayFlush(other, pair, *leg, SteadyMs());
+            return true;
+        }
+        // A leg can fall back between two sends, before RelayTurn runs. A new hub frame isn't
+        // retained, so put its entire missing prefix on that same ordered queue first.
+        if (OnHubPath(pair) && relay_route && relay_route->far == other && (leg || relay_route->waiting)) {
             if (relay_route->waiting) {
                 relay_route->waiting.reset();
                 eden_room_m3b_relay_lost(pair.handle);
             }
             DrainRelay(other, pair);
-            return std::nullopt;
+            if (pair.relay_blocked) {
+                return false;
+            }
         }
-        RelayFlush(other, pair, *leg, SteadyMs());
-        return true;
+        return std::nullopt;
     }
 
     /// The pair's frames sealed for the relay and not handed on yet, oldest first, through the relay (SSC
@@ -2279,7 +2282,8 @@ private:
         const auto far = pairs.find(route.far);
         // The leg is the pair whose proved tuple sent it; the core checks that it is the grant's relay.
         auto leg = std::find_if(pairs.begin(), pairs.end(), [&](const auto& entry) {
-            return entry.first != route.far && entry.second.route && *entry.second.route == from;
+            return entry.first != route.far && (!route.relay || entry.first == *route.relay) &&
+                   entry.second.route && *entry.second.route == from;
         });
         if (far == pairs.end() || leg == pairs.end()) {
             ++counters.relay_rejected;
@@ -2293,8 +2297,9 @@ private:
             std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> reply{};
             if (eden_room_m3b_relay_receive_proof(route.path, leg->second.handle, &state, source, bytes.data(),
                                                   bytes.size(), now, reply.data(), &out) != EDEN_DHT_OK) {
-                // Not counted as rejected: both ends probe, so a flight can still arrive after this end proved the
-                // route (a second Confirmed), and the core declines it as its exchange intends.
+                // The core does not distinguish a late proof flight from a failed authentication here.
+                ++counters.relay_rejected;
+                ++counters.relay_proof_rejected;
                 return;
             }
             route.relay = leg->first;
@@ -2678,6 +2683,10 @@ private:
         eden_room_m2_result result{};
         if (pair.relay_blocked) {
             DrainRelay(other, pair);
+            if (pair.relay_blocked) {
+                ++counters.refused;
+                return;
+            }
         }
 #ifdef EDEN_P2P_ROOM_RELAY
         // On the hub path with a proved relay route: the relay before the hub (direct, relay, hub).
@@ -2873,6 +2882,13 @@ private:
                 pair.progress_ms = now;
                 pair.stall_seen = false;
                 pair.recovery.activated = true; // a returning route: the fallback ends with the peer's side too
+#ifdef EDEN_P2P_ROOM_RELAY
+                // A fallback can also precede the next RelayTurn. Preserve the prefix immediately.
+                if (relay_route && relay_route->far == from && relay_route->waiting) {
+                    relay_route->waiting.reset();
+                    eden_room_m3b_relay_lost(pair.handle);
+                }
+#endif
                 RecoveryComplete(pair, now);
                 break;
             }

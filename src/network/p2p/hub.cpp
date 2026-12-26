@@ -779,7 +779,6 @@ struct CodeRoomHub::Impl {
         std::vector<MemberId> candidates; ///< The core chose among these.
         std::optional<MemberId> relay;    ///< Known once the core sealed its material (it names the relay only so).
         std::uint8_t told = 0;
-        bool release_due = false; ///< Its evidence lapsed: held for the release with notices (E-R6), never reused.
     };
 
     /// The open reachability collection: its core reports, which seats were asked, and the legs that fell back
@@ -877,7 +876,8 @@ struct CodeRoomHub::Impl {
             return;
         }
         if (!relay_grants.empty()) {
-            // Their pool goes with its roster; the release with notices is E-R6's (R816).
+            // Their pool, and every slot in it, goes with its roster. No notice can follow: the core seals one only on
+            // a control still on the issuing roster, and the members' paths no longer authorize on the new one.
             Trace("relay grants left with the old roster=" + std::to_string(relay_grants.size()));
         }
         eden_room_m3b_relay_pool_stop(relay_pool);
@@ -923,7 +923,81 @@ struct CodeRoomHub::Impl {
         std::erase_if(kept_on_hub, involves);
     }
 
-    /// EDMI 12 (intent), 15 (route report) and 16 (release; E-R6's) on a member's own control.
+    /// One EDMI 16 notice per admitted participant of a released grant, sealed and sent in control order; the receipt
+    /// is freed after. The core seals nothing for a non-participant, the requester, a repeat or another scope, and
+    /// spends nothing then, so offering every control is exact. Returns the members told.
+    std::set<MemberId> NotifyRelease(CodeRoomHub& hub, eden_room_m3b_relay_release_receipt* receipt) {
+        std::set<MemberId> told;
+        std::uint8_t notice[EDEN_ROOM_M3B_RELAY_RELEASE];
+        for (auto& [seat, member] : controls) {
+            if (eden_room_m3b_relay_release_notice_seal(receipt, member.control, notice) != EDEN_DHT_OK) {
+                continue;
+            }
+            told.insert(IdOf(member.info));
+            if (Send(seat, notice, sizeof(notice))) {
+                ++hub.relay_counts.release_notices;
+            }
+        }
+        crypto_wipe(notice, sizeof(notice));
+        eden_room_m3b_relay_release_receipt_stop(receipt);
+        return told;
+    }
+
+    /// E-R6 (R816): frees `grant`'s pool slot by its exact serial in its issuing pool's scope and tells its
+    /// participants. NO_RESULT means the slot is already free (a member's release, or a pool that dropped it with a
+    /// consent change): nothing to tell then.
+    void ReleaseGrant(CodeRoomHub& hub, const RelayGrant& grant, const char* why) {
+        eden_room_m3b_relay_release_receipt* receipt = nullptr;
+        if (eden_room_m3b_relay_release_with_notice(relay_pool, grant.room.data(), grant.term, grant.roster_generation,
+                                                    grant.serial, &receipt) != EDEN_DHT_OK ||
+            receipt == nullptr) {
+            Trace(std::string{"relay grant already free: "} + why);
+            return;
+        }
+        (void)NotifyRelease(hub, receipt);
+        ++hub.relay_counts.released;
+        Trace(std::string{"relay grant released: "} + why);
+    }
+
+    /// A member's EDMI 16 freed its exact grant: the other participants are told once, and the hub's record of that
+    /// grant goes. Endpoint pairs never share a grant here (allocation skips any pair either of whose members a grant
+    /// names), so the grant both of whose endpoints the release reached is the one; failing that, the only grant
+    /// naming the requester. With neither, the record stays and its own release finds the slot already free.
+    void OnRelayRelease(CodeRoomHub& hub, MemberControl& member, std::span<const std::uint8_t> frame) {
+        auto& counts = hub.relay_counts;
+        eden_room_m3b_relay_release_receipt* receipt = nullptr;
+        if (relay_pool == nullptr || frame.size() != EDEN_ROOM_M3B_RELAY_RELEASE ||
+            eden_room_m3b_relay_release_accept(relay_pool, member.control, frame.data(), clock(), &receipt) !=
+                EDEN_DHT_OK ||
+            receipt == nullptr) {
+            ++counts.releases_refused; // wrong length, stale, repeated, or inside the core's release window
+            Trace("relay release refused");
+            return;
+        }
+        ++counts.releases_taken;
+        const auto requester = IdOf(member.info);
+        auto reached = NotifyRelease(hub, receipt);
+        reached.insert(requester);
+        const auto names = [&](const RelayGrant& grant, const MemberId& id) {
+            return grant.endpoints.first == id || grant.endpoints.second == id || grant.relay == id;
+        };
+        auto it = std::find_if(relay_grants.begin(), relay_grants.end(), [&](const RelayGrant& grant) {
+            return names(grant, requester) && reached.contains(grant.endpoints.first) &&
+                   reached.contains(grant.endpoints.second);
+        });
+        if (it == relay_grants.end() &&
+            std::count_if(relay_grants.begin(), relay_grants.end(),
+                          [&](const RelayGrant& grant) { return names(grant, requester); }) == 1) {
+            it = std::find_if(relay_grants.begin(), relay_grants.end(),
+                              [&](const RelayGrant& grant) { return names(grant, requester); });
+        }
+        if (it != relay_grants.end()) {
+            relay_grants.erase(it);
+        }
+        Trace("relay release taken");
+    }
+
+    /// EDMI 12 (intent), 15 (route report) and 16 (release, E-R6) on a member's own control.
     void OnRelayControl(CodeRoomHub& hub, MemberControl& member, std::span<const std::uint8_t> frame) {
         auto& counts = hub.relay_counts;
         if (frame[5] == RelayIntentKind) {
@@ -964,8 +1038,11 @@ struct CodeRoomHub::Impl {
             } else {
                 ++counts.reports_refused; // wrong length, early (the core keeps the latest for its slot), or stale
             }
+            return;
         }
-        // EDMI 16 (release) is left unopened until E-R6 handles it.
+        if (frame[5] == EDEN_ROOM_M3B_RELAY_RELEASE_KIND) {
+            OnRelayRelease(hub, member, frame);
+        }
     }
 
     /// A member's EDAE 10 for the open collection (EDMI 7). The core checks the kind before it spends the control's
@@ -1181,10 +1258,13 @@ struct CodeRoomHub::Impl {
             return seated.contains(relay) && consenting.contains(relay) && proved.contains(Ordered(ends.first, relay)) &&
                    proved.contains(Ordered(ends.second, relay));
         };
-        for (auto& grant : relay_grants) {
-            if (grant.release_due) {
-                continue;
-            }
+        // E-R6: an unused grant never holds a pool slot. One whose evidence lapsed (a party left its seat or consent,
+        // or a leg is no longer proved), or whose pair is no longer stranded (it is direct again, or it ended), is
+        // released here with its notices, before any allocation below, so the notices precede replacement material on
+        // every control (R816) and both endpoints are free for it at once. A grant never proved before the path's own
+        // proof window is released only through these two lapses (no Eden figure; the core does not expose that
+        // deadline at this pin).
+        std::erase_if(relay_grants, [&](const RelayGrant& grant) {
             bool holds = seated.contains(grant.endpoints.first) && seated.contains(grant.endpoints.second);
             if (holds && grant.relay) {
                 holds = qualified(grant.endpoints, *grant.relay);
@@ -1194,11 +1274,16 @@ struct CodeRoomHub::Impl {
                                     [&](const MemberId& relay) { return qualified(grant.endpoints, relay); });
             }
             if (!holds) {
-                grant.release_due = true;
                 ++counts.release_due;
-                Trace("relay grant evidence lapsed; held for its release");
+                ReleaseGrant(hub, grant, "evidence lapsed");
+                return true;
             }
-        }
+            if (!stranded.contains(grant.endpoints)) {
+                ReleaseGrant(hub, grant, "pair no longer stranded");
+                return true;
+            }
+            return false;
+        });
         counts.proved = proved.size();
         if (consenting.empty()) {
             return; // an all-Off room grants nothing
@@ -1271,7 +1356,7 @@ struct CodeRoomHub::Impl {
         };
         for (auto& grant : relay_grants) {
             constexpr std::uint8_t All = 1 | 2 | RelayBit;
-            if (grant.release_due || grant.told == All) {
+            if (grant.told == All) {
                 continue;
             }
             if ((grant.told & 1) == 0) {

@@ -249,13 +249,18 @@ public:
         std::uint64_t allocations = 0;      ///< allocate_reported allocations.
         std::uint64_t grants_sent = 0;      ///< EDMI 14 grant material queued (endpoints and relay).
         std::uint64_t kept_on_hub = 0;      ///< Stranded pairs left on the hub: no candidate, or no allocation.
-        std::uint64_t release_due = 0;      ///< Grants whose evidence lapsed, held for the release (E-R6).
+        std::uint64_t release_due = 0;      ///< Grants whose evidence lapsed (each is then released, E-R6).
         std::uint64_t collections = 0;      ///< Reachability collections opened (EDAE 9), one per new stranded need.
         std::uint64_t asked = 0;            ///< Members asked a collection (EDAE 9 on EDMI 7).
         std::uint64_t reached = 0;          ///< Reachability reports the open collection filed (EDAE 10).
         std::uint64_t proved = 0;           ///< Proved legs held now (from the core's collection graph).
         /// Of `collections`: re-collections for a pair still on the hub whose game data resumed (R828 item 6).
         std::uint64_t recollections = 0;
+        /// E-R6: grants the hub released with notices (evidence lapsed, or the pair is no longer stranded).
+        std::uint64_t released = 0;
+        std::uint64_t releases_taken = 0;   ///< EDMI 16 from a member that freed its exact grant.
+        std::uint64_t releases_refused = 0; ///< EDMI 16 of the wrong length, stale, repeated or throttled.
+        std::uint64_t release_notices = 0;  ///< EDMI 16 notices queued for the other grant participants.
     };
     RelayCounts Relay() const {
         RelayCounts c;
@@ -274,6 +279,10 @@ public:
         c.reached = relay_counts.reached.load();
         c.proved = relay_counts.proved.load();
         c.recollections = relay_counts.recollections.load();
+        c.released = relay_counts.released.load();
+        c.releases_taken = relay_counts.releases_taken.load();
+        c.releases_refused = relay_counts.releases_refused.load();
+        c.release_notices = relay_counts.release_notices.load();
         return c;
     }
 
@@ -303,7 +312,8 @@ private:
     struct {
         std::atomic<std::uint64_t> intents{0}, intents_refused{0}, consents_sent{0}, reports{0}, reports_refused{0},
             stranded{0}, allocations{0}, grants_sent{0}, kept_on_hub{0}, release_due{0}, collections{0}, asked{0},
-            reached{0}, proved{0}, recollections{0};
+            reached{0}, proved{0}, recollections{0}, released{0}, releases_taken{0}, releases_refused{0},
+            release_notices{0};
     } relay_counts; ///< Written on the room service thread only.
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.

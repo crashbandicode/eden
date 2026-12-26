@@ -727,6 +727,39 @@ bool RelayBuild() {
     return HubAvailable() && PairsAvailable() && HandOverAvailable() && RelayIntentAvailable();
 }
 
+/// A relay envelope (EDMR) on the wire: its sender, class (1 proof, 2 control, 3 data) and routing nonce.
+struct Envelope {
+    std::size_t from;
+    std::uint8_t kind;
+    std::array<std::uint8_t, 16> nonce;
+};
+
+/// The numbered room messages one guest received, with each sender's room address.
+struct Inbox {
+    std::mutex mutex;
+    std::vector<std::pair<std::array<std::uint8_t, 4>, std::uint16_t>> got;
+
+    void Add(const Network::ProxyPacket& packet) {
+        if (packet.data.size() != 3 || packet.data[2] != 0xD1) {
+            return;
+        }
+        std::array<std::uint8_t, 4> from{};
+        std::copy(packet.local_endpoint.ip.begin(), packet.local_endpoint.ip.end(), from.begin());
+        std::lock_guard lock{mutex};
+        got.emplace_back(from, static_cast<std::uint16_t>(packet.data[0] << 8 | packet.data[1]));
+    }
+    std::vector<std::uint16_t> From(const std::array<std::uint8_t, 4>& sender) {
+        std::lock_guard lock{mutex};
+        std::vector<std::uint16_t> numbers;
+        for (const auto& [from, n] : got) {
+            if (from == sender) {
+                numbers.push_back(n);
+            }
+        }
+        return numbers;
+    }
+};
+
 /// The control frames one guest's member took: route reports (EDMI 15, length and time) and authority messages
 /// (EDMI 7, here only answers to a collection).
 struct ControlLog {
@@ -757,7 +790,8 @@ struct ControlLog {
 
 } // namespace
 
-TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collected legs (R797, R812, R820)",
+TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collected legs and carries its data there "
+          "(R797, R808, R812, R820)",
           "[network][p2p][hub][relay]") {
     if (!RelayBuild()) {
         SUCCEED("built without the relay calls");
@@ -774,11 +808,19 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         LostDuring,
         LateSnapshot,
         IdleLegs,
+        // E-R4, the endpoint path: guests forward over the fixture forwarder (the product forwarder is E-R5).
+        Carry,
+        RelayLost,
+        RelayOff,
+        Stream,
     };
     const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::EndpointConsents, Case::ConsentChange,
                                 Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
-                                Case::LateSnapshot, Case::IdleLegs);
+                                Case::LateSnapshot, Case::IdleLegs, Case::Carry, Case::RelayLost, Case::RelayOff,
+                                Case::Stream);
     INFO("case " << static_cast<int>(which));
+    const bool forwarding =
+        which == Case::Carry || which == Case::RelayLost || which == Case::RelayOff || which == Case::Stream;
 
     NetworkScope network;
     REQUIRE(network.ok);
@@ -799,8 +841,16 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     // The wire drops every datagram between the guests of a blocked pair (either way).
     auto blocked = std::make_shared<std::set<std::pair<std::size_t, std::size_t>>>();
     auto blocked_mutex = std::make_shared<std::mutex>();
-    wire.SetPolicy([blocked, blocked_mutex](std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
+    // Every relay envelope the wire saw, delivered or not: sender, class byte and the routing nonce (bytes 8..24).
+    auto envelopes = std::make_shared<std::vector<Envelope>>();
+    wire.SetPolicy([blocked, blocked_mutex, envelopes](std::size_t from, std::size_t to,
+                                                       std::span<const std::uint8_t> bytes) {
         std::lock_guard lock{*blocked_mutex};
+        if (IsKind(bytes, "EDMR\x01") && bytes.size() >= 24) {
+            Envelope seen{from, bytes[6], {}};
+            std::copy(bytes.begin() + 8, bytes.begin() + 24, seen.nonce.begin());
+            envelopes->push_back(seen);
+        }
         return blocked->contains({std::min(from, to), std::max(from, to)}) ? PairWire::Fate::Drop
                                                                            : PairWire::Fate::Deliver;
     });
@@ -864,6 +914,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<std::unique_ptr<Session>> sessions;
+    std::array<Inbox, 4> inboxes;
+    std::vector<decltype(guests[0]->BindOnProxyPacketReceived({}))> handles;
     // Runs on every exit, a failed REQUIRE included, before the members, room and wire are destroyed: a failing case
     // fails fast and never hangs in teardown.
     struct Teardown {
@@ -874,6 +926,9 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             }
         }
     } teardown{[&] {
+        for (std::size_t i = 0; i < std::min(handles.size(), guests.size()); ++i) {
+            guests[i]->Unbind(handles[i]);
+        }
         for (auto& guest : guests) {
             guest->Leave();
         }
@@ -904,6 +959,11 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             guest, joined->pairs, joined->peer, wire, i,
             [&control_log = sent[i]](std::span<const std::uint8_t> frame) { control_log.Add(frame); }, holds[i]);
         joined->pairs->SetRelayConsentSource([on = consent[i]] { return on->load(); });
+        if (forwarding) {
+            joined->pairs->EnableTestRelayForwarder();
+        }
+        handles.push_back(guest->BindOnProxyPacketReceived(
+            [&inbox = inboxes[i]](const Network::ProxyPacket& packet) { inbox.Add(packet); }));
         guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
@@ -920,6 +980,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
 
     std::uint16_t next = 0;
     std::array<std::uint64_t, 4> sent_to{}; ///< Room packets sent to each guest.
+    std::map<std::pair<std::size_t, std::size_t>, std::vector<std::uint16_t>> numbered; ///< Sent, per direction.
     const auto send = [&](std::size_t from, std::size_t to, std::uint16_t n) {
         Network::ProxyPacket packet{};
         packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
@@ -927,10 +988,26 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         packet.protocol = Network::Protocol::UDP;
         packet.broadcast = false;
         for (std::uint16_t k = 0; k < n; ++k) {
+            numbered[{from, to}].push_back(next);
             packet.data = Numbered(next++);
             guests[from]->SendProxyPacket(packet);
             ++sent_to[to];
         }
+    };
+    // Every numbered message `from` sent to `to` so far arrived at `to` once and in order, whichever carrier took it
+    // (a late duplicate gets 100 ms to show).
+    const auto in_order = [&](std::size_t from, std::size_t to) {
+        std::array<std::uint8_t, 4> sender{};
+        const auto address = guests[from]->GetFakeIpAddress();
+        std::copy(address.begin(), address.end(), sender.begin());
+        const auto& want = numbered[{from, to}];
+        const bool arrived =
+            WaitFor([&] { return inboxes[to].From(sender).size() >= want.size(); }, std::chrono::seconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        INFO("from " << from << " to " << to << " sent " << want.size() << " received "
+                     << inboxes[to].From(sender).size());
+        REQUIRE(arrived);
+        CHECK(inboxes[to].From(sender) == want);
     };
     // Game traffic both ways on every open leg, as in a match. The core counts a leg as direct evidence for a
     // collection only for 5 s after its last authenticated direct receipt (DIRECT_EVIDENCE_MS); an idle leg is not
@@ -1006,6 +1083,39 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         }
         return done;
     };
+    // Every relay envelope so far carries one nonzero routing nonce: the single grant's, which each endpoint read at
+    // install (R808) and the relay's forwarder kept.
+    const auto one_nonce = [&] {
+        std::lock_guard lock{*blocked_mutex};
+        REQUIRE(!envelopes->empty());
+        const auto first = envelopes->front().nonce;
+        CHECK(std::any_of(first.begin(), first.end(), [](std::uint8_t b) { return b != 0; }));
+        CHECK(std::all_of(envelopes->begin(), envelopes->end(), [&](const Envelope& e) { return e.nonce == first; }));
+    };
+    // E-R4: the stranded pair 0-1 is granted guest 2. Both endpoints install the route with its nonce, prove the path
+    // through guest 2's forwarder (proof envelopes before any data), and from then on the relay carries the pair.
+    const auto relayed = [&] {
+        fall(0, 1, 1);
+        REQUIRE(collected(1, 3, 3));
+        granted(1);
+        REQUIRE(WaitFor([&] { return engines[0]->Count().relay_routes == 1 && engines[1]->Count().relay_routes == 1; },
+                        std::chrono::seconds(5)));
+        CHECK(engines[2]->Count().relay_routes == 0); // the relay is no endpoint of it
+        const bool proved = WaitFor(
+            [&] { return engines[0]->Count().relay_proved == 1 && engines[1]->Count().relay_proved == 1; },
+            std::chrono::seconds(10));
+        if (!proved) {
+            UNSCOPED_INFO(summary() << "\n" << logs[0].Dump() << "-- guest 1\n" << logs[1].Dump() << "-- guest 2\n"
+                                    << logs[2].Dump());
+        }
+        REQUIRE(proved);
+        {
+            std::lock_guard lock{*blocked_mutex};
+            REQUIRE(!envelopes->empty());
+            CHECK(envelopes->front().kind == 1);
+        }
+        one_nonce();
+    };
 
     if (which != Case::NoConsent && which != Case::LateSnapshot) {
         // Consent On -> the pool records the intent and every member opens the snapshot.
@@ -1060,6 +1170,18 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             CHECK(engines[i]->Count().relay_answers == 1);
         }
         CHECK(hub_log.Traced("relay grant material sent to both endpoints and the relay").has_value());
+        // E-R4: both endpoints install the route with its nonce at once; the relay is no endpoint. Nobody forwards in
+        // this case, so the path never proves and the pair stays on the hub: its data all arrives, nothing by relay.
+        REQUIRE(WaitFor([&] { return engines[0]->Count().relay_routes == 1 && engines[1]->Count().relay_routes == 1; },
+                        std::chrono::seconds(5)));
+        CHECK(engines[2]->Count().relay_routes == 0);
+        send(0, 1, 3);
+        in_order(0, 1);
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK(engines[i]->Count().relay_proved == 0);
+            CHECK(engines[i]->Count().sent_relay == 0);
+            CHECK(engines[i]->Count().forwarded == 0);
+        }
         break;
     }
     case Case::NoConsent: {
@@ -1079,9 +1201,12 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             CHECK(engines[i]->Count().relay_consents == 0);
             CHECK(engines[i]->Count().relay_answers == 0);
             CHECK(engines[i]->Count().route_reports == 0);
+            CHECK(engines[i]->Count().relay_routes == 0); // no grant: no route (E-R4)
+            CHECK(engines[i]->Count().sent_relay == 0);
         }
-        // Its data still arrives, on the hub.
+        // Its data still arrives, on the hub, once and in order.
         CHECK(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
+        in_order(0, 1);
         break;
     }
     case Case::EndpointConsents: {
@@ -1240,6 +1365,149 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         hold_consent->store(false);
         REQUIRE(collected(1, 3, 3));
         granted(1);
+        break;
+    }
+    case Case::Carry: {
+        relayed();
+        const auto before = std::array{engines[0]->Count(), engines[1]->Count()};
+        send(0, 1, 10);
+        send(1, 0, 10);
+        in_order(0, 1);
+        in_order(1, 0);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto c = engines[i]->Count();
+            CHECK(c.sent_relay >= before[i].sent_relay + 10);
+            CHECK(c.sent_hub == before[i].sent_hub); // all of it through the relay, none on the hub
+            CHECK(c.delivered_relay >= 10);
+            CHECK(c.relay_rejected == 0);
+            CHECK(c.relay_lost == 0);
+            CHECK(c.relay_rewound == 0);
+            CHECK(c.refused == 0);
+        }
+        CHECK(engines[2]->Count().forwarded >= 20);
+        CHECK(engines[2]->RelayingFor() == 2);
+        CHECK(relay().stranded == 1); // nothing more of the pair on the hub: no new observation
+        one_nonce();
+        {
+            std::lock_guard lock{*blocked_mutex};
+            for (std::size_t i = 0; i < 3; ++i) {
+                CHECK(std::any_of(envelopes->begin(), envelopes->end(), [i](const Envelope& e) { return e.from == i; }));
+            }
+        }
+        break;
+    }
+    case Case::RelayLost: {
+        relayed();
+        send(0, 1, 3);
+        send(1, 0, 3);
+        in_order(0, 1);
+        in_order(1, 0);
+        // The relay's leg to guest 0 goes dead: what either end hands the relay now gets no acknowledgement, and after
+        // the stall time it goes to the hub, in order, once.
+        const auto rewound = std::array{engines[0]->Count().relay_rewound, engines[1]->Count().relay_rewound};
+        block(0, 2, true);
+        send(0, 1, 3);
+        send(1, 0, 3);
+        in_order(0, 1);
+        in_order(1, 0);
+        CHECK(engines[0]->Count().relay_rewound > rewound[0]);
+        CHECK(engines[1]->Count().relay_rewound > rewound[1]);
+        // Guest 0's own data on that leg makes the leg fall back: the route is lost at guest 0, and the pair is on the
+        // hub alone from there.
+        const auto falls = engines[0]->Count().fallbacks;
+        send(0, 2, 3);
+        REQUIRE(WaitFor([&] { return engines[0]->Count().fallbacks > falls; }, std::chrono::seconds(3)));
+        REQUIRE(WaitFor([&] { return engines[0]->Count().relay_lost == 1; }, std::chrono::seconds(3)));
+        CHECK(logs[0].Traced("relay route lost: leg").has_value());
+        const auto relayed_before = engines[0]->Count().sent_relay;
+        const auto hub_before = engines[0]->Count().sent_hub;
+        send(0, 1, 5);
+        send(1, 0, 5);
+        in_order(0, 1);
+        in_order(1, 0);
+        in_order(0, 2);
+        CHECK(engines[0]->Count().sent_relay == relayed_before);
+        CHECK(engines[0]->Count().sent_hub >= hub_before + 5);
+        for (std::size_t i = 0; i < 2; ++i) {
+            CHECK(engines[i]->Count().refused == 0);
+        }
+        break;
+    }
+    case Case::RelayOff: {
+        relayed();
+        send(0, 1, 3);
+        in_order(0, 1);
+        // The relay's player turns relaying Off: its forwarder stops at once (local Off), its intent changes the
+        // room's consent, and the new snapshot ends both endpoints' routes. Data sent across it arrives once, in
+        // order; afterwards it is on the hub.
+        const auto intents = relay().intents;
+        consent[2]->store(false);
+        send(0, 1, 3);
+        send(1, 0, 3);
+        REQUIRE(WaitFor([&] { return relay().intents == intents + 1; }, std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return engines[0]->Count().relay_lost == 1 && engines[1]->Count().relay_lost == 1; },
+                        std::chrono::seconds(5)));
+        CHECK(logs[0].Traced("relay route lost: consent").has_value());
+        CHECK(engines[2]->RelayingFor() == 0);
+        in_order(0, 1);
+        in_order(1, 0);
+        const auto relayed_before = std::array{engines[0]->Count().sent_relay, engines[1]->Count().sent_relay};
+        const auto forwarded = engines[2]->Count().forwarded;
+        send(0, 1, 5);
+        send(1, 0, 5);
+        in_order(0, 1);
+        in_order(1, 0);
+        CHECK(engines[0]->Count().sent_relay == relayed_before[0]);
+        CHECK(engines[1]->Count().sent_relay == relayed_before[1]);
+        CHECK(engines[2]->Count().forwarded == forwarded);
+        break;
+    }
+    case Case::Stream: {
+        // Numbered messages both ways every 15 ms across the fallback, the grant, the switch to the relay and the
+        // relay's Off: each arrives once and in order, whichever carrier took it.
+        const auto step = [&] {
+            send(0, 1, 1);
+            send(1, 0, 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        };
+        const auto run_until = [&](const std::function<bool()>& done, std::chrono::seconds limit) {
+            const auto until = std::chrono::steady_clock::now() + limit;
+            while (!done() && std::chrono::steady_clock::now() < until) {
+                step();
+            }
+            return done();
+        };
+        for (int i = 0; i < 10; ++i) {
+            step();
+        }
+        warm(); // the legs 0-2 and 1-2 are evidence for the collection the stranding opens
+        block(0, 1, true);
+        REQUIRE(run_until([&] { return relay().stranded == 1; }, std::chrono::seconds(5)));
+        const bool proved = run_until(
+            [&] { return engines[0]->Count().relay_proved == 1 && engines[1]->Count().relay_proved == 1; },
+            std::chrono::seconds(10));
+        if (!proved) {
+            UNSCOPED_INFO(summary() << "\n" << logs[0].Dump() << "-- guest 1\n" << logs[1].Dump());
+        }
+        REQUIRE(proved);
+        for (int i = 0; i < 30; ++i) {
+            step();
+        }
+        CHECK(engines[0]->Count().sent_relay > 0);
+        CHECK(engines[1]->Count().sent_relay > 0);
+        consent[2]->store(false);
+        REQUIRE(run_until(
+            [&] { return engines[0]->Count().relay_lost == 1 && engines[1]->Count().relay_lost == 1; },
+            std::chrono::seconds(5)));
+        for (int i = 0; i < 30; ++i) {
+            step();
+        }
+        in_order(0, 1);
+        in_order(1, 0);
+        for (std::size_t i = 0; i < 2; ++i) {
+            CHECK(engines[i]->Count().delivered_relay > 0);
+            CHECK(engines[i]->Count().refused == 0);
+        }
         break;
     }
     }

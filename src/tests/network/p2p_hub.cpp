@@ -1631,6 +1631,11 @@ TEST_CASE("Hub: a guest's failed succession names SSC's reason", "[network][p2p]
     view.followed = false;
     view.leased = true;
     CHECK_FALSE(UnfinishedSuccession(view, true));
+    // The planned flow (E-P1) pins no leased cohort and keeps its frozen snapshot apart: its removal vote stands in.
+    CodeRoomPairs::HandOverView planned;
+    planned.removal_voted = true;
+    CHECK(std::string{SuccessionFailureReason(planned)} == "change");
+    CHECK(UnfinishedSuccession(planned, true));
 }
 
 // The direct path at run time: a creator and two guests, whose pair datagrams travel between two non-loopback test
@@ -2316,7 +2321,10 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             });
         }
         const std::shared_ptr<Network::RoomMember> creator_ref{std::shared_ptr<void>{}, &creator};
-        const auto result = HandOverRoom(hub, creator_ref, logger(2), shower(2));
+        // The M3a leased flow, which production no longer reaches (R837 2(c)): kept here for its own coverage. The
+        // planned flow's production entry has its own case (E-P1, "hands a planned Leave over on the production
+        // entry point").
+        const auto result = HandOverRoom(hub, creator_ref, logger(2), shower(2), HandOverFlow::LeasedTestsOnly);
         for (auto& thread : followers) {
             thread.join();
         }
@@ -2892,9 +2900,14 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     // Witnessed: three linked guests; pair 0-1 falls back after the reports, before sealing: guest 2 is sealed.
     // AllFell: every pair falls back after the reports: no successor is left, so the Leave cancels before the Prepare.
     // StaleLeg: as AllFell, but the hub does not see the fallbacks: every survivor refuses its stale leg itself.
-    enum class Case { Idle, Chain4, Ring5, Star, Witnessed, AllFell, StaleLeg };
+    // Production: three linked guests, on the production entry point (R837 2(c)): the creator's HandOverRoom (planned
+    //   by default) and each guest's FollowHandOver, nothing else driving it. The sealed candidate takes the room
+    //   over on its staged legs, the others follow it on theirs, and every survivor's messages reach every other
+    //   under the new host.
+    // ProductionCancelled: three guests and no direct edge: HandOverRoom returns Cancelled and the room carries on.
+    enum class Case { Idle, Chain4, Ring5, Star, Witnessed, AllFell, StaleLeg, Production, ProductionCancelled };
     const Case which = GENERATE(Case::Idle, Case::Chain4, Case::Ring5, Case::Star, Case::Witnessed, Case::AllFell,
-                                Case::StaleLeg);
+                                Case::StaleLeg, Case::Production, Case::ProductionCancelled);
     INFO("case " << static_cast<int>(which));
     const std::size_t n = which == Case::Idle     ? 2
                           : which == Case::Chain4 ? 4
@@ -2911,6 +2924,8 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             return hi == lo + 1 || (lo == 0 && hi == n - 1);
         case Case::Star:
             return hi == 2;
+        case Case::ProductionCancelled:
+            return false;
         default:
             return true;
         }
@@ -2989,7 +3004,13 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     std::vector<std::unique_ptr<Session>> sessions;
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::shared_ptr<StepTimeline>> timelines;
     std::vector<std::shared_ptr<std::atomic<std::size_t>>> received;
+    // Production: each guest's room, should it be the one that takes over (destroyed after every member left).
+    std::vector<std::unique_ptr<Network::Room>> successor_rooms;
+    for (std::size_t i = 0; i < n; ++i) {
+        successor_rooms.push_back(std::make_unique<Network::Room>());
+    }
     struct Teardown {
         std::function<void()> run;
         ~Teardown() {
@@ -3001,6 +3022,9 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         }
         creator.Leave();
         room.Destroy();
+        for (auto& next : successor_rooms) {
+            next->Destroy();
+        }
     }};
     for (std::size_t i = 0; i < n; ++i) {
         const auto installed = hub_log->Count("certification installed");
@@ -3038,6 +3062,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         engines.push_back(joined->pairs);
+        timelines.push_back(joined->timeline);
         guests.push_back(std::move(guest));
         REQUIRE(WaitFor([&] { return hub->VoterKeys() == i + 1; }, std::chrono::seconds(5)));
         if (!WaitFor([&] { return hub_log->Count("certification installed") > installed; }, std::chrono::seconds(5))) {
@@ -3219,6 +3244,111 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             CHECK(hub->CanHandOver());
         }
         break;
+    case Case::Production:
+    case Case::ProductionCancelled: {
+        Exchange(guests, received);
+        auto run_options = Offline(dht);
+        run_options.trace = [hub_log](const std::string& line) {
+            std::lock_guard lock{hub_log->mutex};
+            hub_log->traces.emplace_back("next " + line, std::chrono::steady_clock::now());
+        };
+        run_options.test_room_tuple = [by_port, by_port_mutex](const Endpoint& proved) {
+            std::lock_guard lock{*by_port_mutex};
+            for (const auto& [port, end] : *by_port) {
+                if (end == proved) {
+                    return Endpoint{0x7F000001u, port};
+                }
+            }
+            return proved;
+        };
+        struct Said {
+            std::mutex mutex;
+            std::vector<std::string> lines;
+            std::vector<HandOverText> texts;
+        };
+        std::vector<Said> said(n + 1); // each guest, then the creator
+        const auto logger = [&said](std::size_t who) {
+            return [&said, who](const std::string& line) {
+                std::lock_guard lock{said[who].mutex};
+                said[who].lines.push_back(line);
+            };
+        };
+        const auto shower = [&said](std::size_t who) {
+            return [&said, who](HandOverText text) {
+                std::lock_guard lock{said[who].mutex};
+                said[who].texts.push_back(text);
+            };
+        };
+        const auto lines = [&said](std::size_t who) {
+            std::lock_guard lock{said[who].mutex};
+            std::string text;
+            for (const auto& line : said[who].lines) {
+                text += line + "\n";
+            }
+            return text;
+        };
+        const std::shared_ptr<Network::RoomMember> creator_ref{std::shared_ptr<void>{}, &creator};
+        if (which == Case::ProductionCancelled) {
+            // Nobody reaches every other survivor directly: the front end's call returns Cancelled, which keeps the
+            // room (the frontends then neither leave nor destroy it), and its members carry on in it.
+            const auto result = HandOverRoom(hub, creator_ref, logger(n), shower(n));
+            INFO("creator:\n" << lines(n) << dump());
+            CHECK(result == CreatorHandOver::Cancelled);
+            CHECK(said[n].texts == std::vector<HandOverText>{HandOverText::Running, HandOverText::NotReady});
+            REQUIRE(said[n].lines.size() == 3);
+            CHECK(said[n].lines[2].starts_with("p2p handover state=cancelled ms="));
+            kept("no direct Leave qualifier");
+            CHECK(creator.GetMemberCount() == n + 1);
+            Exchange(guests, received);
+            break;
+        }
+        std::vector<std::thread> followers;
+        for (std::size_t i = 0; i < n; ++i) {
+            followers.emplace_back([&, i] {
+                FollowHandOver(*successor_rooms[i], guests[i], engines[i], run_options, timelines[i], "Guest",
+                               logger(i), shower(i));
+            });
+        }
+        const auto result = HandOverRoom(hub, creator_ref, logger(n), shower(n)); // planned: the production default
+        for (auto& thread : followers) {
+            thread.join();
+        }
+        std::string all_lines = "creator:\n" + lines(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            all_lines += "guest " + std::to_string(i) + ":\n" + lines(i);
+        }
+        INFO(all_lines << dump());
+        CHECK(result == CreatorHandOver::Done);
+        CHECK(said[n].texts == std::vector<HandOverText>{HandOverText::Running, HandOverText::Done});
+        CHECK(hub_log->Count("planned hand-over step removed") == 1);
+        CHECK(hub_log->Count("planned retired control finished rc=0") == 1);
+        CHECK(hub->HandOver() == HubHandOver::Attached);
+        CHECK(count_all("planned removal proposed survivors=" + std::to_string(n)) == n);
+        CHECK(count_all("holds the next term") == 1);
+        CHECK(count_all("follows the successor") == n - 1);
+        CHECK(hub_log->Count("next planned successor activated seats=" + std::to_string(n - 1)) == 1);
+        std::optional<std::size_t> successor;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (engines[i]->HandOver().leased) {
+                successor = i;
+            }
+        }
+        REQUIRE(successor.has_value());
+        CHECK(logs[*successor].Count("stage built role=candidate") == 1);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (i == *successor) {
+                CHECK(said[i].texts == std::vector<HandOverText>{HandOverText::YouHost});
+            } else {
+                CHECK(said[i].texts == std::vector<HandOverText>{HandOverText::NewHost});
+            }
+            REQUIRE(Admitted(*guests[i]));
+        }
+        CHECK(creator.GetMemberCount() == 1);
+        REQUIRE(WaitFor([&] { return guests[*successor]->GetMemberCount() == n; }, std::chrono::seconds(5)));
+        // Every survivor's room messages reach every other, both ways, under the new host.
+        Exchange(guests, received);
+        break;
+    }
     }
 }
 

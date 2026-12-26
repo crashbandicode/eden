@@ -125,6 +125,8 @@ std::optional<std::chrono::steady_clock::time_point> g_hand_over_until;
 /// A creator's hand-over runs on a helper thread (the control or a leave); the control is offered once.
 std::atomic<bool> g_handing_over{false};
 std::atomic<bool> g_room_closing{false};
+/// The last hand-over cancelled before Retire (CreatorHandOver::Cancelled): the room and its creator stay.
+std::atomic<bool> g_hand_over_kept{false};
 
 void HandOverLogLine(const std::string& line) {
     LOG_INFO(Network, "{}", line);
@@ -447,18 +449,28 @@ bool HandOverOnLeave(std::function<void()> close) {
     ++g_closing; // a new room waits until this one is closed
     try {
         std::thread([hub, member, startable, finish = std::move(close)] {
+            bool kept = false;
             if (startable && !g_handing_over.exchange(true)) {
-                (void)P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText);
+                kept = P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText) ==
+                       P2P::CreatorHandOver::Cancelled;
+                g_hand_over_kept.store(kept);
                 g_handing_over.store(false);
-            } else {
+            } else if (g_handing_over.load()) {
                 // The control's hand-over is under way: the leave waits for it, at most the window.
                 const auto until = std::chrono::steady_clock::now() + P2P::HandOverWindow;
                 while (g_handing_over.load() && std::chrono::steady_clock::now() < until) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
+                kept = !g_handing_over.load() && g_hand_over_kept.load();
             }
-            finish();
-            ClearHandOverText();
+            // A planned hand-over cancelled before Retire keeps the room: its guests stay and the creator keeps
+            // hosting (R837 2(c)); only a hand-over that did not cancel ends in the leave and close.
+            if (kept) {
+                LOG_INFO(Network, "Kept the room by code after a cancelled hand-over");
+            } else {
+                finish();
+                ClearHandOverText();
+            }
             --g_closing;
             g_room_closing.store(false);
         }).detach();
@@ -484,7 +496,8 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     }
     try {
         std::thread([hub, member] {
-            (void)P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText);
+            g_hand_over_kept.store(P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText) ==
+                                   P2P::CreatorHandOver::Cancelled);
             g_handing_over.store(false);
         }).detach();
     } catch (const std::system_error&) {

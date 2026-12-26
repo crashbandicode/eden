@@ -344,11 +344,7 @@ public:
         seed.term = next_term;
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
         if (planned_removal) {
-            // Part 5: the staged successor opens on its confirmed legs, one per follower, before its stage commits.
-            if (stage && stage->committed) {
-                failure = Failure::Busy;
-                return nullptr;
-            }
+            // Part 5: the staged successor opens on its confirmed legs, one per follower.
             seed.plan = &planned_plan;
             seed.prepared = planned_prepared.data();
             seed.retired = planned_retire.data();
@@ -1359,10 +1355,12 @@ private:
             return;
         }
         if (stage->Retired()) {
-            // E-P1 part 5: the staged successor opens, and a follower follows, on the pairs and legs as they are
-            // at Retire (follow_staged binds the pair's old identity): the commit waits for that, or the room's end,
-            // and the held game data with it. The attempt's window still bounds it.
-            const bool succeeded = view.restored || view.followed || view.ended;
+            // E-P1 part 5: the survivors' lease runs on the pairs' old-term authority keys, and a follower follows
+            // on its pair as it was at Retire (follow_staged binds the pair's old identity). So the commit, and the
+            // held game data with it, waits until this member holds the lease (its certificate is sealed by then),
+            // follows, or the room ended. The attempt's window still bounds it. The successor's staged legs do not
+            // depend on the pairs' term, so it opens its room after its commit.
+            const bool succeeded = view.leased || view.followed || view.ended;
             if (!stage->committed && ((stage->Confirmed() && succeeded) || now >= planned_until)) {
                 const bool confirmed = stage->Confirmed();
                 const auto lost = stage->KeepData();

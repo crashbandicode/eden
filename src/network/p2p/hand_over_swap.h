@@ -228,7 +228,7 @@ inline const char* HandOverTextOf(HandOverText text) {
 /// for another asker that got no majority; its vote holds it), votes (it asked itself and got no majority), route
 /// (nobody it could follow asked: no proved route to every staying guest).
 inline const char* SuccessionFailureReason(const CodeRoomPairs::HandOverView& view) {
-    if (!view.snapshot) {
+    if (!view.snapshot && !view.removal_voted) { // the planned flow holds its frozen snapshot apart from `snapshot`
         return "state";
     }
     if (!view.removal_committed) {
@@ -242,7 +242,7 @@ inline const char* SuccessionFailureReason(const CodeRoomPairs::HandOverView& vi
 
 /// A remote close can beat the guest timeout. Local Leave and reuse revoke the visit first.
 inline bool UnfinishedSuccession(const CodeRoomPairs::HandOverView& view, bool same_visit) {
-    return same_visit && view.cohort && !view.leased && !view.followed;
+    return same_visit && (view.cohort || view.removal_voted) && !view.leased && !view.followed;
 }
 
 /// One log line (SSC's events.log wording; no identities) and one status text, on any thread.
@@ -256,17 +256,34 @@ enum class CreatorHandOver : std::uint8_t {
     NotReady,   ///< The precheck refused; nothing froze and the room carries on.
     Done,       ///< The successor reported installation. Follower joins are scored separately.
     Failed,     ///< Fenced since the freeze, without a successor in time: the room should close.
+    /// The planned flow cancelled before Retire (no direct Leave qualifier, a fallen leg, a roster change, no
+    /// reports in time): the room, its members and admission are kept and the creator stays. Do not close it.
+    Cancelled,
 };
 
-/// Creator: asks for the hand-over and waits until it is done or failed, at most the window. Blocks; call it off the
-/// GUI and network threads. The caller then leaves and closes the room as before (after NotReady it may stay).
+/// Which hand-over HandOverRoom asks for. Production uses the planned flow (R837 2(c)); the M3a leased flow, which
+/// ends a room when nobody qualifies, stays only for the tests that cover it.
+enum class HandOverFlow : std::uint8_t {
+    Planned,
+    LeasedTestsOnly,
+};
+
+/// Creator: asks for the hand-over and waits until it is done, failed or cancelled, at most the window. Blocks; call
+/// it off the GUI and network threads. The caller then leaves and closes the room as before, except after NotReady
+/// (it may stay) and Cancelled (it must stay: the room carries on).
 template <typename Member>
 CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std::shared_ptr<Member>& creator,
-                             const HandOverLog& log, const HandOverStatus& status) {
+                             const HandOverLog& log, const HandOverStatus& status,
+                             HandOverFlow flow = HandOverFlow::Planned) {
     using namespace std::chrono;
     const auto begun = steady_clock::now();
     const auto members = creator ? creator->GetMemberCount() : 0;
-    if (!hub || members < 2 || !hub->BeginHandOver()) {
+    const bool planned = flow == HandOverFlow::Planned;
+    // A build without the verified planned flow has no production hand-over: the leased flow is never its fallback.
+    if (planned && (!PlannedAvailable() || !PlannedVerifyAvailable())) {
+        return CreatorHandOver::NotStarted;
+    }
+    if (!hub || members < 2 || !hub->BeginHandOver(planned)) {
         return CreatorHandOver::NotStarted;
     }
     const auto ms = [&] {
@@ -284,12 +301,18 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
     log("p2p handover begun=1 members=" + std::to_string(members));
     status(HandOverText::Running);
     log("p2p handover state=running ms=" + ms());
-    auto last = HubHandOver::Leasing;
+    auto last = planned ? HubHandOver::Collecting : HubHandOver::Leasing;
     bool reported = false;
     while (steady_clock::now() - begun < HandOverWindow) {
         const auto stage = hub->HandOver();
         if (stage == HubHandOver::Failed) {
             break;
+        }
+        if (stage == HubHandOver::Cancelled) {
+            // Before Retire: the hub lifted the freeze and restored admission; the creator keeps hosting.
+            status(HandOverText::NotReady);
+            log("p2p handover state=cancelled ms=" + ms());
+            return CreatorHandOver::Cancelled;
         }
         last = stage;
         // Progress is the taker's install report alone. Keep the old paths alive for the bounded drain.
@@ -308,7 +331,24 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
     if (reported) {
         return CreatorHandOver::Done;
     }
-    const char* at = last == HubHandOver::Leasing ? "lease" : last == HubHandOver::Removed ? "taker" : "change";
+    const char* at = "change";
+    switch (last) {
+    case HubHandOver::Leasing:
+        at = "lease";
+        break;
+    case HubHandOver::Removed:
+        at = "taker";
+        break;
+    case HubHandOver::Collecting:
+    case HubHandOver::Prepared:
+        at = "prepare"; // a cancellation that was not confirmed: fenced
+        break;
+    case HubHandOver::PlannedRetired:
+        at = "retired"; // the joint removal or the successor's lease, after Retire
+        break;
+    default:
+        break;
+    }
     status(HandOverText::NotFinished);
     log(std::string{"p2p handover state=failed at="} + at + " ms=" + ms());
     return CreatorHandOver::Failed;
@@ -337,13 +377,15 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
     if (!pairs || !wait([&] { return current() && in_room(); }, seconds(60))) {
         return;
     }
-    std::optional<steady_clock::time_point> began; // when this member first saw the creator's cohort
+    // When this member first saw the creator's cohort (leased flow) or the planned removal (planned flow).
+    std::optional<steady_clock::time_point> began;
     const auto ms = [&] {
-        return std::to_string(duration_cast<milliseconds>(steady_clock::now() - *began).count());
+        return began ? std::to_string(duration_cast<milliseconds>(steady_clock::now() - *began).count())
+                     : std::string{"0"};
     };
     while (current() && member->IsConnected()) {
         const auto view = pairs->HandOver();
-        if (view.cohort && !began) {
+        if ((view.cohort || view.removal_voted || view.leased || view.followed) && !began) {
             began = steady_clock::now();
         }
         if (view.leased) {
@@ -387,8 +429,7 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
     // Score either exit once, even if the retired creator closed before view.ended.
     const auto final_view = pairs->HandOver();
     if (UnfinishedSuccession(final_view, current())) {
-        log("p2p succession state=failed reason=" + std::string{SuccessionFailureReason(final_view)} + " ms=" +
-            (began ? ms() : std::string{"0"}));
+        log("p2p succession state=failed reason=" + std::string{SuccessionFailureReason(final_view)} + " ms=" + ms());
     }
 }
 

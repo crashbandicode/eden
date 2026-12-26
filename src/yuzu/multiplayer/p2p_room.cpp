@@ -64,6 +64,8 @@ QString g_hand_over_text;
 /// A creator's hand-over runs on a helper thread (the control or a close); the control is offered once.
 std::atomic<bool> g_handing_over{false};
 std::atomic<bool> g_room_closing{false};
+/// The last hand-over cancelled before Retire (CreatorHandOver::Cancelled): the room and its creator stay.
+std::atomic<bool> g_hand_over_kept{false};
 /// The pair engine of the room by code this process has joined as a guest (GUI thread only); the relay status reads it.
 std::weak_ptr<P2P::CodeRoomPairs> g_guest_pairs;
 
@@ -433,8 +435,9 @@ void P2PRoomWindow::StartHandOver() {
     QPointer<QWidget> owner{parentWidget()};
     try {
         std::thread([hub, member, owner] {
-            (void)P2P::HandOverRoom(hub, member, HandOverLogLine,
-                                    [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
+            const auto result = P2P::HandOverRoom(hub, member, HandOverLogLine,
+                                                  [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
+            g_hand_over_kept.store(result == P2P::CreatorHandOver::Cancelled);
             g_handing_over.store(false);
         }).detach();
     } catch (const std::system_error&) {
@@ -460,28 +463,42 @@ bool P2PRoomWindow::HandOverOnClose(QWidget* state) {
     QPointer<QWidget> owner{state};
     try {
         std::thread([hub, member, room, owner, startable] {
+            bool kept = false;
             if (startable && !g_handing_over.exchange(true)) {
-                (void)P2P::HandOverRoom(hub, member, HandOverLogLine,
-                                        [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
+                const auto result = P2P::HandOverRoom(
+                    hub, member, HandOverLogLine, [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
+                kept = result == P2P::CreatorHandOver::Cancelled;
+                g_hand_over_kept.store(kept);
                 g_handing_over.store(false);
-            } else {
+            } else if (g_handing_over.load()) {
                 // The control's hand-over is under way: the close waits for it, at most the window.
                 const auto until = std::chrono::steady_clock::now() + P2P::HandOverWindow;
                 while (g_handing_over.load() && std::chrono::steady_clock::now() < until) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
+                kept = !g_handing_over.load() && g_hand_over_kept.load();
             }
-            member->Leave();
-            if (room->GetState() == Network::Room::State::Open) {
-                room->Destroy();
+            // A planned hand-over cancelled before Retire keeps the room: its guests stay and the creator keeps
+            // hosting (R837 2(c)); only a hand-over that did not cancel ends in the close.
+            if (!kept) {
+                member->Leave();
+                if (room->GetState() == Network::Room::State::Open) {
+                    room->Destroy();
+                }
             }
             QMetaObject::invokeMethod(
                 QCoreApplication::instance(),
-                [owner] {
-                    g_hand_over_text.clear();
+                [owner, kept] {
+                    if (!kept) {
+                        g_hand_over_text.clear(); // a kept room shows the "not ready" text until its next status
+                    }
                     --g_closing;
                     g_room_closing.store(false);
-                    LOG_DEBUG(Frontend, "Closed the room by code after its hand-over");
+                    if (kept) {
+                        LOG_DEBUG(Frontend, "Kept the room by code after a cancelled hand-over");
+                    } else {
+                        LOG_DEBUG(Frontend, "Closed the room by code after its hand-over");
+                    }
                     if (auto* multiplayer = qobject_cast<MultiplayerState*>(owner.data())) {
                         multiplayer->UpdateNotificationStatus();
                     }

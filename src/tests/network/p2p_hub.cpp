@@ -3639,7 +3639,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             CHECK(engines[b]->Count().delivered == b_delivered);
             CHECK(received[b]->load() == b_received);
-            WARN("carried: samples=" << carried_samples << " refused_b=" << engines[b]->Count().refused
+            WARN("carried: refused_b=" << engines[b]->Count().refused
                                      << " pairs_b=" << engines[b]->Count().pairs);
             break;
         }

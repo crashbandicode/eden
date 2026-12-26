@@ -8,8 +8,10 @@
 // sealed for the pair: directly once the route is active, through the hub before that or after a fallback. Broadcast
 // and oversized messages, and messages for the host, stay on the room.
 //
-// Fallback: a full direct window (the ninth unacknowledged frame), a hard send failure, or 250 ms without delivery
-// progress while frames wait. The pair then resends its unacknowledged frames in order through the hub.
+// Fallback: a full direct window (the ninth unacknowledged frame), a hard send failure, or a second consecutive
+// 250 ms without delivery progress while frames wait. The pair then resends its unacknowledged frames in order
+// through the hub. The first such timeout holds the route (R828 item 1a, as SSC): the waiting frames go once more,
+// the same sealed bytes, through the hub, and only direct evidence (an ACK past them, or a repeated ACK) clears it.
 //
 // Recovery (R797, adapters with eden_room_m3b_recovery): a pair that fell back returns to direct with the core's
 // recovery, on the core's own schedule (1/3/7/15/31 s, then 30-60 s). One recovery owner serves the member's
@@ -75,6 +77,9 @@ public:
         std::uint32_t direct = 0;    ///< Pairs whose outgoing direct path became active (ever).
         std::uint32_t fallbacks = 0; ///< Falls back to the hub (ever, each time).
         std::uint32_t recovered = 0; ///< Returns to the direct path after a fallback (ever, each time).
+        /// R828 item 1a: ACK timeouts a direct path was held through (its unacknowledged frames copied on the hub).
+        std::uint32_t holds = 0;
+        std::uint64_t sent_hold = 0; ///< Copies of direct frames those holds put on the hub (not in sent_hub).
         std::uint64_t recovery_sent = 0;     ///< Recovery datagrams this engine put on the socket.
         std::uint64_t recovery_received = 0; ///< Recovery datagrams a pair authenticated.
         std::uint64_t sent_direct = 0;

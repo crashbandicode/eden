@@ -139,6 +139,13 @@ constexpr std::size_t FrameMax = PayloadMax + EDEN_ROOM_M2_PAIR_OVERHEAD;
 constexpr std::uint64_t ProbeEveryMs = 200;
 constexpr std::uint64_t CountsEveryMs = 30'000; ///< Log only: the per-pair counts lines.
 constexpr std::uint64_t StallMs = 250;
+/// ACK_STRIKES = 2, mirrored from the SSC candidate cand/pair-direct-hold 1732284 (pairs.rs, R828 item 1a): the
+/// first ACK-wait timeout of a direct path copies its unacknowledged frames on the hub and keeps the route; the
+/// second consecutive one without direct evidence falls back. No timer of its own: the timeout is StallMs.
+constexpr std::uint8_t AckStrikes = 2;
+/// The core's DIRECT_WINDOW (pair_delivery.rs), which the C ABI does not export: it seals a direct frame only while
+/// fewer than this many await acknowledgement, so the engine's copies of them never exceed it.
+constexpr std::size_t DirectWindow = 8;
 
 // An IdProxyPacket room message: type, local (family, ip[4], port), remote (family, ip[4], port), protocol,
 // broadcast, then the u32 length of the data and the data.
@@ -570,6 +577,12 @@ private:
         std::uint64_t watermark = 0;  ///< The peer's highest cumulative delivery acknowledgement.
         std::uint64_t next_probe_ms = 0;
         std::uint64_t progress_ms = 0; ///< Last strict delivery progress (or when frames started waiting).
+        /// R828 item 1a. The exact sealed bytes of the direct frames not yet acknowledged, oldest first: the core
+        /// retains them too but shows them (relay_peek) only once the direct path ended. Since the last fallback only,
+        /// so of the current traffic term; at most DirectWindow.
+        std::deque<std::vector<std::uint8_t>> unacked;
+        std::uint8_t strikes = 0; ///< Consecutive ACK timeouts on the direct path.
+        std::uint64_t hedged = 0; ///< The highest sequence the last hold copied on the hub (the watermark if none).
         // Log only: this pair's frames by path (the engine-wide Counters stay as they are).
         std::uint64_t sent_direct = 0;
         std::uint64_t sent_hub = 0;
@@ -2723,6 +2736,10 @@ private:
             Datagram(FromAbi(result.endpoint), frame.data(), result.bytes, &pair);
             ++counters.sent_direct;
             ++pair.sent_direct;
+            if (pair.unacked.size() == DirectWindow) {
+                pair.unacked.pop_front(); // unreachable while the core keeps its window: never more than it retains
+            }
+            pair.unacked.emplace_back(frame.begin(), frame.begin() + static_cast<std::ptrdiff_t>(result.bytes));
         } else if (CarryFallback(other, frame.data(), result.bytes)) {
             ++counters.sent_hub;
             ++pair.sent_hub;
@@ -2753,6 +2770,7 @@ private:
     /// Ends the direct path: tells the peer, then queues every unacknowledged frame on the hub in order. A pair that
     /// already fell back and told its peer is not told again: a second control would end the recovery under way.
     void Fallback(const MemberId& other, Pair& pair, const char* why) {
+        Unstrike(pair, true); // the core's drain below carries every unacknowledged frame now
         if (pair.ended && pair.fallback_told && !pair.recovery.activated && !pair.recovery.accepted) {
             DrainRelay(other, pair);
             return;
@@ -2790,6 +2808,53 @@ private:
             ++pair.sent_hub;
         }
         pair.relay_blocked = false;
+    }
+
+    // --- the direct-path hold (R828 item 1a, mirrored from SSC 1732284) ------------------------------------------
+    //
+    // The first ACK timeout of a direct path does not end it: the frames it still waits for go once more, the same
+    // sealed bytes, on the hub, oldest first, and the route stays direct. Only an acknowledgement past what the hub
+    // also carried, or a repeated one (the peer acknowledges an authenticated duplicate or gap without data), is
+    // evidence that the direct path delivers and clears the strike: data the peer sends direct is not, since it
+    // says nothing of this direction. A second consecutive timeout falls back exactly as before. A copy can never
+    // be delivered twice or out of order: the receiver takes only the next sequence after its contiguous watermark
+    // (pair_delivery.rs receive) and acknowledges a duplicate without data. Its cost: at most DirectWindow copies
+    // per timeout, and one hold between two fallbacks or two pieces of evidence.
+
+    static std::uint64_t SequenceOf(const std::vector<std::uint8_t>& frame) {
+        std::uint64_t value = 0;
+        for (std::size_t i = 24; i < 32 && i < frame.size(); ++i) { // EDMT 2: sequence (BE64) in the clear header
+            value = (value << 8) | frame[i];
+        }
+        return value;
+    }
+
+    static void Unstrike(Pair& pair, bool copies) {
+        pair.strikes = 0;
+        pair.hedged = 0;
+        if (copies) {
+            pair.unacked.clear();
+        }
+    }
+
+    /// The first ACK timeout: copy every frame past the watermark on the hub, stopping at the first the hub queue
+    /// refuses (the core still retains it for the fallback), and wait one more StallMs.
+    void Hold(const MemberId& other, Pair& pair, std::uint64_t now) {
+        ++pair.strikes;
+        pair.hedged = pair.watermark;
+        pair.progress_ms = now;
+        pair.stall_seen = false;
+        std::size_t copied = 0;
+        for (const auto& copy : pair.unacked) {
+            if (!CarryFallback(other, copy.data(), copy.size())) {
+                break;
+            }
+            pair.hedged = SequenceOf(copy);
+            ++copied;
+        }
+        ++counters.holds;
+        counters.sent_hold += copied;
+        Trace("hold ack timeout copies=" + std::to_string(copied));
     }
 
     /// A pair frame from the hub (direct == nullptr) or from the proved direct tuple.
@@ -2900,6 +2965,7 @@ private:
             break;
         case 4: // the peer fell back: so do we, and our unacknowledged frames follow on the hub
             pair.direct = false;
+            Unstrike(pair, true);
             DrainRelay(from, pair);
             pair.recovery = {}; // a recovery under way ended with the peer's route
             pair.early_offer.reset();
@@ -2909,11 +2975,19 @@ private:
                 ++counters.fallbacks;
             }
             break;
-        case 5: // only a strictly higher watermark is progress; an equal one is valid but changes nothing
+        case 5: // only a strictly higher watermark is progress; an equal (repeated) one is evidence, not progress
             if (result.first_sequence > pair.watermark) {
                 pair.watermark = result.first_sequence;
                 pair.progress_ms = now;
                 pair.stall_seen = false;
+                while (!pair.unacked.empty() && SequenceOf(pair.unacked.front()) <= pair.watermark) {
+                    pair.unacked.pop_front();
+                }
+                if (pair.watermark > pair.hedged) {
+                    pair.strikes = 0; // past what the hub also carried: the direct path delivered (R828 item 1a)
+                }
+            } else if (result.first_sequence == pair.watermark) {
+                pair.strikes = 0; // the peer acknowledged a duplicate or a gap: our direct frames reach it
             }
             break;
 #ifdef EDEN_P2P_ROOM_M3
@@ -3107,6 +3181,8 @@ private:
         pair.early_offer.reset();
         pair.progress_ms = now;
         pair.stall_seen = false;
+        // The copies are all of frames sealed direct since the peer accepted our offer: keep them for a hold.
+        Unstrike(pair, false);
         ++counters.recovered;
         Trace("recovery returned to direct");
     }
@@ -3244,6 +3320,8 @@ private:
                 pair.stall_seen = false;
             } else if (!pair.stall_seen) {
                 pair.stall_seen = true;
+            } else if (pair.strikes + 1 < AckStrikes) {
+                Hold(id, pair, now); // the first timeout: copies on the hub, the route stays (R828 item 1a)
             } else {
                 pair.direct = false;
                 Fallback(id, pair, "stall");

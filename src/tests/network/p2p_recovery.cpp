@@ -336,8 +336,8 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
         SUCCEED("built without the adapter's recovery calls");
         return;
     }
-    enum class Case { Return, Stream, Blocked, Again };
-    const Case which = GENERATE(Case::Return, Case::Stream, Case::Blocked, Case::Again);
+    enum class Case { Return, Stream, Blocked, Again, Flap };
+    const Case which = GENERATE(Case::Return, Case::Stream, Case::Blocked, Case::Again, Case::Flap);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -702,6 +702,109 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
         CHECK(c.recovery_sent == 3);
         CHECK(engines[1]->Count().recovered == 0);
         CHECK(engines[1]->Count().delivered == 6);
+        break;
+    }
+    case Case::Flap: {
+        // R828 condition: a flapping link neither probes excessively nor makes the route ping-pong. Five times the
+        // path goes down for 1.5 s and up for 3 s, under paced traffic both ways (one message each way per 100 ms,
+        // so the 8-frame window outlasts two ACK timeouts and the hold takes part). The bound, from existing
+        // figures only:
+        // - recovery datagrams per end: the core's 12-send fast budget, then at most 6 per rolling 60 s (its steady
+        //   rounds), at least the 200 ms worker spacing apart: at most 18 in this run (under a minute);
+        // - each down phase costs at most one hold (8 copies at most) and one fallback: no hold or fallback
+        //   without a loss, and none outside a down phase (plus the two stall times a late timeout can take);
+        // - each return needs both cutovers after a recovery proof over the live path, so there are no more returns
+        //   than fallbacks, none while the path is down, and no fallback while it is up.
+        using Clock = std::chrono::steady_clock;
+        constexpr int Cycles = 5;
+        const auto down_for = std::chrono::milliseconds(1500);
+        const auto up_for = std::chrono::milliseconds(3000);
+        std::uint16_t next = 0;
+        const auto step = [&] {
+            send(0, next, 1);
+            send(1, next, 1);
+            ++next;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        };
+        const auto run_for = [&](std::chrono::milliseconds span) {
+            const auto until = Clock::now() + span;
+            while (Clock::now() < until) {
+                step();
+            }
+        };
+        run_for(std::chrono::milliseconds(500));
+        const auto began = Clock::now();
+        std::vector<std::pair<Clock::time_point, Clock::time_point>> downs;
+        for (int i = 0; i < Cycles; ++i) {
+            const auto from = Clock::now();
+            blocked->store(true);
+            run_for(down_for);
+            blocked->store(false);
+            downs.emplace_back(from, Clock::now());
+            run_for(up_for);
+        }
+        INFO(logs[0].Dump() << "-- guest 1\n" << logs[1].Dump());
+        expect_numbered(1, next);
+        expect_numbered(0, next);
+        const auto ended = Clock::now();
+        REQUIRE(ended - began < std::chrono::seconds(60)); // the bound below is the first minute's
+        const auto at = [&](std::size_t end, const std::string& part) {
+            std::vector<Clock::time_point> times;
+            std::lock_guard lock{logs[end].mutex};
+            for (const auto& [text, when] : logs[end].traces) {
+                if (text.find(part) != std::string::npos) {
+                    times.push_back(when);
+                }
+            }
+            return times;
+        };
+        const auto in_down = [&](Clock::time_point t) {
+            return std::any_of(downs.begin(), downs.end(), [&](const auto& down) {
+                return t >= down.first && t <= down.second + std::chrono::milliseconds(1000);
+            });
+        };
+        for (std::size_t end = 0; end < 2; ++end) {
+            INFO("end " << end);
+            const auto c = engines[end]->Count();
+            CHECK(c.holds <= static_cast<std::uint32_t>(Cycles));
+            CHECK(c.sent_hold <= std::uint64_t{8} * c.holds);
+            CHECK(c.fallbacks <= static_cast<std::uint32_t>(Cycles));
+            CHECK(c.recovered <= c.fallbacks);
+            CHECK(c.refused == 0);
+            CHECK(c.delivered == next);
+            // Probing: the core's fast budget plus one minute's steady rounds, never closer than the spacing.
+            std::vector<Clock::time_point> sent;
+            {
+                std::lock_guard lock{*flights_mutex};
+                for (const auto& flight : *flights) {
+                    if (flight.from == end) {
+                        sent.push_back(flight.at);
+                    }
+                }
+            }
+            CHECK(sent.size() <= 18);
+            CHECK(c.recovery_sent <= 18);
+            for (std::size_t k = 1; k < sent.size(); ++k) {
+                CHECK(sent[k] - sent[k - 1] >= std::chrono::milliseconds(180));
+            }
+            // No route change without a loss: every hold and fallback falls in a down phase.
+            for (const auto t : at(end, "hold ack timeout")) {
+                CHECK(in_down(t));
+            }
+            const auto fell = at(end, "fallback ");
+            for (const auto t : fell) {
+                CHECK(in_down(t));
+            }
+            // No ping-pong: a return needs a recovery proof, so it happens only while the path is up, and a returned
+            // route does not fall back again while it stays up (checked above): at most two route changes per flap.
+            for (const auto t : at(end, "recovery returned to direct")) {
+                CHECK(std::none_of(downs.begin(), downs.end(), [&](const auto& down) {
+                    // A proof finished just before the block may still complete its cutovers on the hub.
+                    return t >= down.first + std::chrono::milliseconds(200) && t <= down.second;
+                }));
+            }
+        }
+        CHECK(engines[0]->Count().fallbacks + engines[1]->Count().fallbacks >= 1); // the run did lose the path
         break;
     }
     }

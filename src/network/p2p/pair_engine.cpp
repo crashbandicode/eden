@@ -576,7 +576,7 @@ private:
         std::shared_ptr<std::atomic<bool>> send_failed = std::make_shared<std::atomic<bool>>(false);
         std::uint64_t watermark = 0;  ///< The peer's highest cumulative delivery acknowledgement.
         std::uint64_t next_probe_ms = 0;
-        std::uint64_t progress_ms = 0; ///< Last strict delivery progress (or when frames started waiting).
+        std::uint64_t progress_ms = 0; ///< Start of the current ACK interval, including a held interval.
         /// R828 item 1a. The exact sealed bytes of the direct frames not yet acknowledged, oldest first: the core
         /// retains them too but shows them (relay_peek) only once the direct path ended. Since the last fallback only,
         /// so of the current traffic term; at most DirectWindow.
@@ -2729,7 +2729,7 @@ private:
             return;
         }
         if (result.kind == 1) {
-            if (!was_waiting) {
+            if (!was_waiting && pair.strikes == 0) {
                 pair.progress_ms = SteadyMs();
                 pair.stall_seen = false;
             }
@@ -2770,7 +2770,7 @@ private:
     /// Ends the direct path: tells the peer, then queues every unacknowledged frame on the hub in order. A pair that
     /// already fell back and told its peer is not told again: a second control would end the recovery under way.
     void Fallback(const MemberId& other, Pair& pair, const char* why) {
-        Unstrike(pair, true); // the core's drain below carries every unacknowledged frame now
+        Unstrike(pair); // the core's drain below carries every unacknowledged frame now
         if (pair.ended && pair.fallback_told && !pair.recovery.activated && !pair.recovery.accepted) {
             DrainRelay(other, pair);
             return;
@@ -2814,7 +2814,7 @@ private:
     //
     // The first ACK timeout of a direct path does not end it: the frames it still waits for go once more, the same
     // sealed bytes, on the hub, oldest first, and the route stays direct. Only an acknowledgement past what the hub
-    // also carried, or a repeated one (the peer acknowledges an authenticated duplicate or gap without data), is
+    // also carried, or a repeat at the full copied prefix (a duplicate or gap), is
     // evidence that the direct path delivers and clears the strike: data the peer sends direct is not, since it
     // says nothing of this direction. A second consecutive timeout falls back exactly as before. A copy can never
     // be delivered twice or out of order: the receiver takes only the next sequence after its contiguous watermark
@@ -2829,20 +2829,19 @@ private:
         return value;
     }
 
-    static void Unstrike(Pair& pair, bool copies) {
+    static void Unstrike(Pair& pair) {
         pair.strikes = 0;
         pair.hedged = 0;
-        if (copies) {
-            pair.unacked.clear();
-        }
+        pair.unacked.clear();
     }
 
     /// The first ACK timeout: copy every frame past the watermark on the hub, stopping at the first the hub queue
-    /// refuses (the core still retains it for the fallback), and wait one more StallMs.
-    void Hold(const MemberId& other, Pair& pair, std::uint64_t now) {
+    /// refuses (the core still retains it for the fallback), and keep the original second deadline.
+    void Hold(const MemberId& other, Pair& pair) {
         ++pair.strikes;
         pair.hedged = pair.watermark;
-        pair.progress_ms = now;
+        // Anchor the second timeout to the first deadline, even on a late service pass.
+        pair.progress_ms += StallMs;
         pair.stall_seen = false;
         std::size_t copied = 0;
         for (const auto& copy : pair.unacked) {
@@ -2936,7 +2935,7 @@ private:
             if (pair.ended && n != 0) {
                 pair.recovery.accepted = true; // the core sealed the accept: the peer's frames may come direct
                 RecoveryStep(from, pair, deliveries, false);
-                RecoveryComplete(pair, now);
+                RecoveryComplete(pair);
             }
 #endif
             break;
@@ -2954,7 +2953,7 @@ private:
                     eden_room_m3b_relay_lost(pair.handle);
                 }
 #endif
-                RecoveryComplete(pair, now);
+                RecoveryComplete(pair);
                 break;
             }
 #endif
@@ -2965,7 +2964,7 @@ private:
             break;
         case 4: // the peer fell back: so do we, and our unacknowledged frames follow on the hub
             pair.direct = false;
-            Unstrike(pair, true);
+            Unstrike(pair);
             DrainRelay(from, pair);
             pair.recovery = {}; // a recovery under way ended with the peer's route
             pair.early_offer.reset();
@@ -2978,15 +2977,20 @@ private:
         case 5: // only a strictly higher watermark is progress; an equal (repeated) one is evidence, not progress
             if (result.first_sequence > pair.watermark) {
                 pair.watermark = result.first_sequence;
-                pair.progress_ms = now;
-                pair.stall_seen = false;
                 while (!pair.unacked.empty() && SequenceOf(pair.unacked.front()) <= pair.watermark) {
                     pair.unacked.pop_front();
                 }
                 if (pair.watermark > pair.hedged) {
                     pair.strikes = 0; // past what the hub also carried: the direct path delivered (R828 item 1a)
                 }
-            } else if (result.first_sequence == pair.watermark) {
+                // A hub-only ACK retires copies but cannot move the second deadline,
+                // even if it empties the window and no new game data follows.
+                if (pair.strikes == 0) {
+                    pair.progress_ms = now;
+                    pair.stall_seen = false;
+                }
+            } else if (pair.strikes != 0 && result.first_sequence == pair.watermark &&
+                       pair.watermark == pair.hedged) {
                 pair.strikes = 0; // the peer acknowledged a duplicate or a gap: our direct frames reach it
             }
             break;
@@ -3170,7 +3174,7 @@ private:
     }
 
     /// Both cutovers happened (the core ended the fallback on the second): the pair is direct again.
-    void RecoveryComplete(Pair& pair, std::uint64_t now) {
+    void RecoveryComplete(Pair& pair) {
         if (!pair.ended || !pair.recovery.accepted || !pair.recovery.activated) {
             return;
         }
@@ -3179,10 +3183,8 @@ private:
         pair.fallback_told = false;
         pair.recovery = {};
         pair.early_offer.reset();
-        pair.progress_ms = now;
-        pair.stall_seen = false;
-        // The copies are all of frames sealed direct since the peer accepted our offer: keep them for a hold.
-        Unstrike(pair, false);
+        // Our send leg went direct at acceptance of our offer. Completing the reverse
+        // cutover is not delivery evidence and must preserve its copies and deadline.
         ++counters.recovered;
         Trace("recovery returned to direct");
     }
@@ -3307,10 +3309,10 @@ private:
                 pair.direct = false;
                 Fallback(id, pair, "send");
             }
-            // 250 ms or more without a higher watermark while frames wait. The idle hook runs before the socket is
+            // Wait for progress, then for direct evidence during a hold. The idle hook runs before the socket is
             // read: decide on the pass after the deadline, so an advancing ACK already queued wins.
             bool stalled = (pair.direct || pair.recovery.activated) &&
-                           eden_room_m2_awaiting_delivery(pair.handle) != 0 &&
+                           (pair.strikes != 0 || eden_room_m2_awaiting_delivery(pair.handle) != 0) &&
                            now >= pair.progress_ms && now - pair.progress_ms >= StallMs;
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
             // The drain owns delivery progress until install or cancellation (SSC): no stall fallback meanwhile.
@@ -3320,8 +3322,8 @@ private:
                 pair.stall_seen = false;
             } else if (!pair.stall_seen) {
                 pair.stall_seen = true;
-            } else if (pair.strikes + 1 < AckStrikes) {
-                Hold(id, pair, now); // the first timeout: copies on the hub, the route stays (R828 item 1a)
+            } else if (pair.strikes + 1 < AckStrikes && now - pair.progress_ms < AckStrikes * StallMs) {
+                Hold(id, pair); // the first timeout: copies on the hub, the route stays (R828 item 1a)
             } else {
                 pair.direct = false;
                 Fallback(id, pair, "stall");

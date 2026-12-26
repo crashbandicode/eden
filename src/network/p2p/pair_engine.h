@@ -9,9 +9,9 @@
 // and oversized messages, and messages for the host, stay on the room.
 //
 // Fallback: a full direct window (the ninth unacknowledged frame), a hard send failure, or a second consecutive
-// 250 ms without delivery progress while frames wait. The pair then resends its unacknowledged frames in order
+// 250 ms without direct evidence after the first timeout, even if the hub emptied the window. The pair then resends its unacknowledged frames in order
 // through the hub. The first such timeout holds the route (R828 item 1a, as SSC): the waiting frames go once more,
-// the same sealed bytes, through the hub, and only direct evidence (an ACK past them, or a repeated ACK) clears it.
+// the same sealed bytes, through the hub, and only direct evidence (an ACK past them, or a repeat at their end) clears it.
 //
 // Recovery (R797, adapters with eden_room_m3b_recovery): a pair that fell back returns to direct with the core's
 // recovery, on the core's own schedule (1/3/7/15/31 s, then 30-60 s). One recovery owner serves the member's

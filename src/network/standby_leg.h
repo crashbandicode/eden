@@ -85,6 +85,8 @@ public:
         std::uint64_t forwarded = 0;      ///< Candidate: relayed drains queued for their second leg.
         std::uint64_t forward_capped = 0; ///< Candidate: relayed drains over the per-pair cap.
         std::uint64_t sent = 0;           ///< Frames ENet accepted on the reliable channel.
+        std::uint64_t timed_out = 0;      ///< Legs that did not connect by the deadline.
+        std::uint64_t lost = 0;           ///< Legs whose ENet peer disconnected (connected or not).
     };
 
     virtual ~StandbyLeg() = default;

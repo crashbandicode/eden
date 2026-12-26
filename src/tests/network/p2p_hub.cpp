@@ -2551,14 +2551,38 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
         }
         return total;
     };
+    std::chrono::steady_clock::time_point began{};
+    // Each end's stage lines with their time from BeginHandOver, then every standby leg's counts.
     const auto dump = [&] {
         std::string all = hub_log->Dump();
         for (std::size_t i = 0; i < n; ++i) {
-            all += "--- guest " + std::to_string(i) + "\n" + logs[i].Dump();
+            all += "--- guest " + std::to_string(i) + "\n";
+            {
+                std::lock_guard lock{logs[i].mutex};
+                for (const auto& [text, at] : logs[i].traces) {
+                    if (at >= began) {
+                        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(at - began).count();
+                        all += "+" + std::to_string(ms) + "ms " + text + "\n";
+                    }
+                }
+            }
+            for (const auto& leg : standby.Made(i)) {
+                const auto c = leg->Count();
+                all += std::string{"leg candidate="} + (leg->Candidate() ? "1" : "0") +
+                       " all_connected=" + (leg->AllConnected() ? "1" : "0") +
+                       " offered=" + std::to_string(c.offered) + " dropped=" + std::to_string(c.dropped) +
+                       " injected_bad=" + std::to_string(c.injected_bad) + " heard=" + std::to_string(c.heard) +
+                       " refused=" + std::to_string(c.refused) + " forwarded=" + std::to_string(c.forwarded) +
+                       " sent=" + std::to_string(c.sent) + " timed_out=" + std::to_string(c.timed_out) +
+                       " lost=" + std::to_string(c.lost) + "\n";
+            }
         }
+        all += "rig dropped=" + std::to_string(standby.Dropped()) +
+               " duplicated=" + std::to_string(standby.Duplicated()) + "\n";
         return all;
     };
 
+    began = std::chrono::steady_clock::now();
     REQUIRE(hub->BeginHandOver(true));
     if (which == Case::Blocked) {
         // The blocked leg fails at its connect deadline; its ends cancel their stage before any Installed, so the

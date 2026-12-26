@@ -176,6 +176,7 @@ public:
         const auto now = std::chrono::steady_clock::now();
         for (auto& leg : legs) {
             if (leg.state == LegState::Connecting && now >= deadline) {
+                ++counts.timed_out;
                 leg.state = LegState::Failed; // no reconnect: the plan fails closed or cancels
                 if (leg.peer != nullptr) {
                     enet_peer_reset(leg.peer);
@@ -316,6 +317,7 @@ private:
 
     void OnDisconnect(ENetPeer* peer) {
         if (const auto index = IndexOf(peer)) {
+            ++counts.lost;
             legs[*index].peer = nullptr;
             legs[*index].state = LegState::Failed; // no reconnect
         }

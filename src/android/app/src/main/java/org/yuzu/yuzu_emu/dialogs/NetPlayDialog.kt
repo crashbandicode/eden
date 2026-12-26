@@ -72,8 +72,24 @@ class NetPlayDialog(context: Context) : BottomSheetDialog(context) {
                     listMultiplayer.adapter = adapter
                     adapter.loadMultiplayerMenu()
                     btnLeave.setOnClickListener {
-                        NetPlayManager.netPlayLeaveRoom()
-                        dismiss()
+                        if (!NetPlayManager.netPlayLeaveRoom()) {
+                            dismiss()
+                            return@setOnClickListener
+                        }
+                        // A room by code is handed over first (Ruling 704). The lobby closes only once this
+                        // device has left; a cancelled hand-over keeps the room, and the lobby with it (Ruling 851).
+                        btnLeave.isEnabled = false
+                        val handler = Handler(Looper.getMainLooper())
+                        lateinit var check: Runnable
+                        check = Runnable {
+                            when {
+                                !isShowing -> Unit
+                                NetPlayManager.netPlayLeavePending() -> handler.postDelayed(check, 250)
+                                NetPlayManager.netPlayIsJoined() -> btnLeave.isEnabled = true
+                                else -> dismiss()
+                            }
+                        }
+                        handler.postDelayed(check, 250)
                     }
                     btnChat.setOnClickListener {
                         ChatDialog(context).show()

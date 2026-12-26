@@ -62,7 +62,7 @@ public:
     void AddNetPlayMessage(int status, const std::string& msg);
     void AddNetPlayMessage(jint type, jstring msg);
 
-    void ClearChat();
+    static void ClearChat();
 
     NetPlayStatus NetPlayCreateRoom(const std::string &ipaddress, int port,
                                     const std::string &username, const std::string &preferredGameName,
@@ -86,7 +86,8 @@ public:
 
     void NetPlayBanUser(const std::string &username);
 
-    void NetPlayLeaveRoom();
+    /// True when a room-by-code hand-over took the leave over; it finishes (or keeps the room) later.
+    bool NetPlayLeaveRoom();
 
     static void NetworkShutdown();
 

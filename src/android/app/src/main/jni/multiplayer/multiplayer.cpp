@@ -341,19 +341,20 @@ bool AndroidMultiplayer::NetPlayIsHostedRoom() {
     return false;
 }
 
-void AndroidMultiplayer::NetPlayLeaveRoom() {
+bool AndroidMultiplayer::NetPlayLeaveRoom() {
     // The creator of a room by code with guests hands it over first, then leaves and closes it on a helper thread
-    // (Ruling 704); the chat is cleared here, on the caller's thread.
+    // (Ruling 704). A cancelled hand-over keeps the room (Ruling 851): the helper skips `close`, so the chat is
+    // cleared only there, with the leave.
     if (AndroidP2P::HandOverOnLeave([] {
             if (auto member = Network::GetRoomMember().lock()) {
                 member->Leave();
             }
+            ClearChat();
             if (auto room = Network::GetRoom().lock(); room && room->GetState() == Network::Room::State::Open) {
                 room->Destroy();
             }
         })) {
-        ClearChat();
-        return;
+        return true;
     }
     if (auto room = Network::GetRoom().lock()) {
         // if you are in a room, leave it
@@ -368,6 +369,7 @@ void AndroidMultiplayer::NetPlayLeaveRoom() {
             room->Destroy();
         }
     }
+    return false;
 }
 
 void AndroidMultiplayer::NetworkShutdown() {

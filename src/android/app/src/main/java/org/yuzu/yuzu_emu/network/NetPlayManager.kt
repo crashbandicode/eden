@@ -43,7 +43,11 @@ object NetPlayManager {
     external fun netPlayIsHostedRoom(): Boolean
     external fun netPlaySendMessage(msg: String)
     external fun netPlayKickUser(username: String)
-    external fun netPlayLeaveRoom()
+    /** True when a room-by-code hand-over took the leave over; see netPlayLeavePending. */
+    external fun netPlayLeaveRoom(): Boolean
+
+    /** True until a leave taken over by a hand-over finishes: it left, or a cancelled hand-over kept the room. */
+    external fun netPlayLeavePending(): Boolean
     external fun netPlayIsModerator(): Boolean
     external fun netPlayGetBanList(): Array<String>
     external fun netPlayBanUser(username: String)

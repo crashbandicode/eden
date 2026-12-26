@@ -507,6 +507,13 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     return JNI_TRUE;
 }
 
+/// True while a leave taken over by a hand-over (netPlayLeaveRoom returned true) has not finished: it then either
+/// left and closed the room or, after a cancelled hand-over, kept it (Ruling 851).
+JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayLeavePending(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return g_room_closing.load() ? JNI_TRUE : JNI_FALSE;
+}
+
 /// Whether the hosted room offers the "Hand over room" control now (creator with guests, not handed over yet).
 JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PHandOverOffered(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {

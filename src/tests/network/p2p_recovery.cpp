@@ -398,6 +398,24 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<std::unique_ptr<Session>> sessions;
     std::vector<decltype(guests[0]->BindOnProxyPacketReceived({}))> handles;
+    // Runs on every exit, a failed REQUIRE included, before the members, room and wire are destroyed.
+    struct Teardown {
+        std::function<void()> run;
+        ~Teardown() {
+            if (run) {
+                run();
+            }
+        }
+    } teardown{[&] {
+        for (std::size_t i = 0; i < std::min(handles.size(), guests.size()); ++i) {
+            guests[i]->Unbind(handles[i]);
+        }
+        for (auto& guest : guests) {
+            guest->Leave();
+        }
+        creator.Leave();
+        room.Destroy();
+    }};
     const auto join = [&](std::size_t i) {
         auto options = Offline(dht);
         options.trace = [&log = logs[i]](const std::string& line) {
@@ -417,6 +435,7 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
         }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
+        guests.push_back(guest); // left by the teardown from here on, whatever follows
         AttachOverWire(guest, joined->pairs, joined->peer, wire, i);
         handles.push_back(guest->BindOnProxyPacketReceived([&log = logs[i]](const Network::ProxyPacket& packet) {
             std::lock_guard lock{log.mutex};
@@ -426,7 +445,6 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         engines.push_back(joined->pairs);
-        guests.push_back(std::move(guest));
     };
     join(0);
     join(1);
@@ -688,14 +706,7 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
     }
     }
 
-    for (std::size_t i = 0; i < guests.size(); ++i) {
-        guests[i]->Unbind(handles[i]);
-    }
-    for (auto& guest : guests) {
-        guest->Leave();
-    }
-    creator.Leave();
-    room.Destroy();
+    std::exchange(teardown.run, {})(); // everything is down before the last check
     CHECK_FALSE(wire.sent_in_receive.load());
 }
 
@@ -852,6 +863,22 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<std::unique_ptr<Session>> sessions;
+    // Runs on every exit, a failed REQUIRE included, before the members, room and wire are destroyed: a failing case
+    // fails fast and never hangs in teardown.
+    struct Teardown {
+        std::function<void()> run;
+        ~Teardown() {
+            if (run) {
+                run();
+            }
+        }
+    } teardown{[&] {
+        for (auto& guest : guests) {
+            guest->Leave();
+        }
+        creator.Leave();
+        room.Destroy();
+    }};
     const auto join = [&](std::size_t i) {
         auto options = Offline(dht);
         options.trace = [&log = logs[i]](const std::string& line) {
@@ -871,6 +898,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
+        guests.push_back(guest); // left by the teardown from here on, whatever follows
         AttachOverWire(
             guest, joined->pairs, joined->peer, wire, i,
             [&control_log = sent[i]](std::span<const std::uint8_t> frame) { control_log.Add(frame); }, holds[i]);
@@ -879,7 +907,6 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         engines.push_back(joined->pairs);
-        guests.push_back(std::move(guest));
     };
     for (std::size_t i = 0; i < 3; ++i) {
         join(i);
@@ -891,6 +918,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         std::chrono::seconds(10)));
 
     std::uint16_t next = 0;
+    std::array<std::uint64_t, 4> sent_to{}; ///< Room packets sent to each guest.
     const auto send = [&](std::size_t from, std::size_t to, std::uint16_t n) {
         Network::ProxyPacket packet{};
         packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
@@ -900,7 +928,26 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         for (std::uint16_t k = 0; k < n; ++k) {
             packet.data = Numbered(next++);
             guests[from]->SendProxyPacket(packet);
+            ++sent_to[to];
         }
+    };
+    // Game traffic both ways on every open leg, as in a match. The core counts a leg as direct evidence for a
+    // collection only for 5 s after its last authenticated direct receipt (DIRECT_EVIDENCE_MS); an idle leg is not
+    // proved. Run before each collection, so the answers carry the legs that are live.
+    const auto warm = [&] {
+        for (std::size_t a = 0; a < guests.size(); ++a) {
+            for (std::size_t b = 0; b < guests.size(); ++b) {
+                bool open = a != b;
+                if (open) {
+                    std::lock_guard lock{*blocked_mutex};
+                    open = !blocked->contains({std::min(a, b), std::max(a, b)});
+                }
+                if (open) {
+                    send(a, b, 1);
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
     };
     const auto relay = [&] { return hub->Relay(); };
     const auto grants = [&](std::size_t i) { return engines[i]->Count().relay_grants; };
@@ -909,6 +956,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     };
     // The hub carries more of the pair's data: a new stranded observation if the pair is not stranded already.
     const auto strand = [&](std::size_t from, std::size_t to, std::uint64_t stranded) {
+        warm();
         send(from, to, 2);
         REQUIRE(WaitFor([&] { return relay().stranded == stranded; }, std::chrono::seconds(5)));
     };
@@ -921,23 +969,41 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         strand(from, to, stranded);
     };
     // The consenting guest 2 is granted: material to both endpoints and to it, each once.
+    // Counts only (never an ID or address): what the coordinator did, for a failure's message.
+    const auto summary = [&] {
+        const auto c = relay();
+        std::string text = "stranded=" + std::to_string(c.stranded) + " collections=" + std::to_string(c.collections) +
+                           " asked=" + std::to_string(c.asked) + " reached=" + std::to_string(c.reached) +
+                           " proved=" + std::to_string(c.proved) + " allocations=" + std::to_string(c.allocations) +
+                           " grants_sent=" + std::to_string(c.grants_sent) + " kept=" + std::to_string(c.kept_on_hub);
+        for (std::size_t i = 0; i < engines.size(); ++i) {
+            text += " g" + std::to_string(i) + "=" + std::to_string(engines[i]->Count().relay_grants);
+        }
+        return text;
+    };
     const auto granted = [&](std::uint32_t times) {
-        REQUIRE(WaitFor(
+        const bool done = WaitFor(
             [&] {
                 return relay().grants_sent == 3u * times && grants(0) == times && grants(1) == times &&
                        grants(2) == times;
             },
-            std::chrono::seconds(10)));
+            std::chrono::seconds(10));
+        INFO(summary());
+        REQUIRE(done);
         CHECK(relay().allocations == times);
     };
     // (collections opened, members asked, answers the core filed).
     const auto collected = [&](std::uint64_t collections, std::uint64_t asked, std::uint64_t reached) {
-        return WaitFor(
+        const bool done = WaitFor(
             [&] {
                 const auto c = relay();
                 return c.collections == collections && c.asked == asked && c.reached == reached;
             },
             std::chrono::seconds(5));
+        if (!done) {
+            UNSCOPED_INFO(summary()); // shown with the caller's failed REQUIRE
+        }
+        return done;
     };
 
     if (which != Case::NoConsent && which != Case::LateSnapshot) {
@@ -992,7 +1058,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             CHECK(engines[i]->Count().route_reports == 0);
         }
         // Its data still arrives, on the hub.
-        CHECK(WaitFor([&] { return engines[1]->Count().delivered == next; }, std::chrono::seconds(5)));
+        CHECK(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
         break;
     }
     case Case::EndpointConsents: {
@@ -1008,7 +1074,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         CHECK(c.grants_sent == 0);
         CHECK(c.kept_on_hub == 1); // counted once per pair, not per pass
         CHECK(hub_log.Traced("the pair stays on the hub (no proved candidate)").has_value());
-        CHECK(WaitFor([&] { return engines[1]->Count().delivered == next; }, std::chrono::seconds(5)));
+        CHECK(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
         break;
     }
     case Case::ConsentChange: {
@@ -1131,6 +1197,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
                         std::chrono::seconds(20)));
         CHECK(relay().proved == 1);
         CHECK(relay().allocations == 0);
+        warm();
         hold_collection->store(false);
         REQUIRE(collected(2, 6, 6));
         granted(1);
@@ -1146,6 +1213,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         CHECK(relay().consents_sent == 0);
         CHECK(relay().collections == 0);
+        warm();
         hold_consent->store(false);
         REQUIRE(collected(1, 3, 3));
         granted(1);
@@ -1157,9 +1225,4 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         CHECK(Admitted(*guests[i]));
     }
     CHECK(guests.size() == count);
-    for (auto& guest : guests) {
-        guest->Leave();
-    }
-    creator.Leave();
-    room.Destroy();
 }

@@ -550,6 +550,12 @@ private:
         eden_room_m2_pair* handle = nullptr;
         std::array<eden_dht_endpoint, 4> candidates{};
         std::optional<Endpoint> route; ///< The proved direct tuple.
+        /// R835: the first proof's deadline, the introduction's own (open_intro's now + lifetime_ms): from then on the
+        /// core takes no first-flight datagram for this pair, so a proof not complete by then never completes.
+        std::uint64_t proof_until_ms = 0;
+        /// The core holds a direct endpoint for this pair: its first proof completed (OnProbe) or a recovery returned
+        /// it to direct. Until then its recovery openings go to the introduction's candidate (R835).
+        bool proved_direct = false;
         // A reliable OFFER may arrive before the last raw EDMP flight. Hold only one
         // opaque switch envelope and authenticate it through the adapter after proof.
         std::optional<std::array<std::uint8_t, EDEN_ROOM_M2_PAIR_OVERHEAD + 16>> early_offer;
@@ -2653,7 +2659,8 @@ private:
         }
         eden_room_m2_intro_info info{};
         eden_room_m2_pair* handle = nullptr;
-        const auto rc = eden_room_m2_open_intro(control, frame.data(), frame.size(), SteadyMs(), challenge, &info,
+        const auto opened_ms = SteadyMs();
+        const auto rc = eden_room_m2_open_intro(control, frame.data(), frame.size(), opened_ms, challenge, &info,
                                                 &handle);
         crypto_wipe(challenge, sizeof(challenge));
         if (rc != EDEN_DHT_OK || handle == nullptr) {
@@ -2684,6 +2691,8 @@ private:
         }
         Pair pair;
         pair.handle = handle;
+        // The core wrote lifetime_ms = the introduction's until_ms - opened_ms: the RouteProof deadline it keeps.
+        pair.proof_until_ms = opened_ms + info.lifetime_ms;
         std::copy(std::begin(info.candidates), std::end(info.candidates), pair.candidates.begin());
         crypto_wipe(&info, sizeof(info));
         pairs.emplace(other, pair);
@@ -3095,6 +3104,7 @@ private:
             }
             if (result.kind == 1 && !pair.route) {
                 pair.route = FromAbi(result.endpoint);
+                pair.proved_direct = true;
                 ++counters.proved;
                 if (result.bytes != 0) {
                     pair.offer_deferred = true; // our Confirmed is the peer's last proof flight
@@ -3180,6 +3190,7 @@ private:
         }
         pair.ended = false;
         pair.direct = true;
+        pair.proved_direct = true; // the core keeps this route as the pair's last direct endpoint
         pair.fallback_told = false;
         pair.recovery = {};
         pair.early_offer.reset();
@@ -3232,10 +3243,19 @@ private:
             if (!pair.ended) {
                 continue;
             }
+            // The core opens toward the pair's last direct endpoint. A pair that never had one (R835: never direct)
+            // opens toward the introduction's first candidate, as its first flight did; otherwise no candidate, so
+            // the core's own endpoint is never overridden.
+            const eden_dht_endpoint* candidate = nullptr;
+            if (!pair.proved_direct) {
+                const auto first = std::find_if(pair.candidates.begin(), pair.candidates.end(),
+                                                [](const eden_dht_endpoint& entry) { return FromAbi(entry).port != 0; });
+                candidate = first != pair.candidates.end() ? &*first : nullptr;
+            }
             eden_dht_endpoint endpoint{};
             std::uint8_t out[EDEN_ROOM_M2_PROBE_BYTES];
-            if (eden_room_m3b_recovery_poll(pair.handle, owner, nullptr, now, &RoomAbi::OsEntropy, nullptr, &endpoint,
-                                            out) != EDEN_DHT_OK) {
+            if (eden_room_m3b_recovery_poll(pair.handle, owner, candidate, now, &RoomAbi::OsEntropy, nullptr,
+                                            &endpoint, out) != EDEN_DHT_OK) {
                 continue;
             }
             static_assert(sizeof(out) <= std::tuple_size_v<decltype(send.bytes)>);
@@ -3292,6 +3312,13 @@ private:
         OfferRouteReport(now); // only onto an empty queue: never ahead of the intent
 #endif
         Flush();
+#if defined(EDEN_P2P_ROOM_RECOVERY) && defined(EDEN_P2P_ROOM_RELAY)
+        // The same fence as the recovery pass (OnSpare): no new fallback while a planned hand-over holds it.
+        bool recovery_held = false;
+#ifdef EDEN_P2P_ROOM_PLANNED
+        recovery_held = planned_live || PlannedFenced();
+#endif
+#endif
         for (auto& [id, pair] : pairs) {
             if (!pair.route && !pair.ended && now >= pair.next_probe_ms) {
                 pair.next_probe_ms = now + ProbeEveryMs;
@@ -3302,6 +3329,16 @@ private:
                     }
                 }
             }
+#if defined(EDEN_P2P_ROOM_RECOVERY) && defined(EDEN_P2P_ROOM_RELAY)
+            // R835 (never-direct pairs, as SSC 14ead90): a pair whose first proof has not completed by its deadline
+            // can no longer complete it (the core takes no first flight from then on). It gives the direct route up
+            // as a route that failed does: the same FALLBACK on the hub, whose observation strands the pair, so it is
+            // collected and relayed like a fallen pair under the existing consent and budgets, while the core's
+            // recovery schedule keeps trying the direct path. A proof that completed in time never comes here.
+            if (!recovery_held && !pair.proved_direct && !pair.ended && now >= pair.proof_until_ms) {
+                Fallback(id, pair, "never direct");
+            }
+#endif
             if (pair.relay_blocked) {
                 DrainRelay(id, pair);
             }

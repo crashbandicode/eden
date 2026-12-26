@@ -916,14 +916,21 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         RelayLost,
         RelayOff,
         Stream,
+        // E-R4c (R835): the pair 0-1 is blocked from the start, so it never proves direct.
+        NeverDirect,
+        NeverDirectNoConsent,
+        NeverDirectReturn,
     };
     const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::EndpointConsents, Case::ConsentChange,
                                 Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
                                 Case::LateSnapshot, Case::IdleLegs, Case::Carry, Case::RelayLost, Case::RelayOff,
-                                Case::Stream);
+                                Case::Stream, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn);
     INFO("case " << static_cast<int>(which));
+    const bool never_direct =
+        which == Case::NeverDirect || which == Case::NeverDirectNoConsent || which == Case::NeverDirectReturn;
     const bool forwarding = which == Case::Carry || which == Case::RelayLost || which == Case::RelayOff ||
-                            which == Case::Stream || which == Case::IdleLegs;
+                            which == Case::Stream || which == Case::IdleLegs || which == Case::NeverDirect ||
+                            which == Case::NeverDirectReturn;
 
     NetworkScope network;
     REQUIRE(network.ok);
@@ -947,9 +954,18 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     // Every relay envelope the wire saw, delivered or not: sender, class byte and the routing nonce (bytes 8..24).
     auto envelopes = std::make_shared<std::vector<Envelope>>();
     auto samples = std::make_shared<std::array<std::vector<std::uint8_t>, 2>>();
-    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples](std::size_t from, std::size_t to,
-                                                                std::span<const std::uint8_t> bytes) {
+    // Every recovery datagram (EDMP 2) the wire saw, delivered or not, with its destination end.
+    struct Opening {
+        Flight flight;
+        std::size_t to;
+    };
+    auto openings = std::make_shared<std::vector<Opening>>();
+    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples, openings](std::size_t from, std::size_t to,
+                                                                          std::span<const std::uint8_t> bytes) {
         std::lock_guard lock{*blocked_mutex};
+        if (IsKind(bytes, "EDMP\x02") && bytes.size() > 5) {
+            openings->push_back({{from, bytes[5], std::chrono::steady_clock::now()}, to});
+        }
         if (IsKind(bytes, "EDMR\x01") && bytes.size() >= 24) {
             Envelope seen{from, bytes[6], {}};
             std::copy(bytes.begin() + 8, bytes.begin() + 24, seen.nonce.begin());
@@ -1015,9 +1031,10 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     // Every guest has a setting; which are On depends on the case.
     std::array<std::shared_ptr<std::atomic<bool>>, 4> consent;
     for (std::size_t i = 0; i < consent.size(); ++i) {
-        const bool on = which == Case::EndpointConsents ? i == 0
-                                                        : i == 2 && which != Case::NoConsent &&
-                                                              which != Case::LateSnapshot;
+        const bool on = which == Case::EndpointConsents
+                            ? i == 0
+                            : i == 2 && which != Case::NoConsent && which != Case::LateSnapshot &&
+                                  which != Case::NeverDirectNoConsent;
         consent[i] = std::make_shared<std::atomic<bool>>(on);
     }
 
@@ -1079,12 +1096,29 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         engines.push_back(joined->pairs);
     };
+    if (never_direct) {
+        block(0, 1, true); // before the pair is introduced: its first proof never completes
+    }
+    // The hub introduces the pair 0-1 once, when guest 1 takes its seat.
+    std::chrono::steady_clock::time_point introducing{};
+    std::chrono::steady_clock::time_point introduced{};
     for (std::size_t i = 0; i < 3; ++i) {
+        if (i == 1) {
+            introducing = std::chrono::steady_clock::now();
+        }
         join(i);
+        if (i == 1) {
+            introduced = std::chrono::steady_clock::now();
+        }
     }
     REQUIRE(WaitFor(
         [&] {
-            return std::all_of(engines.begin(), engines.end(), [](const auto& e) { return e->Count().direct == 2; });
+            for (std::size_t i = 0; i < engines.size(); ++i) {
+                if (engines[i]->Count().direct != (never_direct && i < 2 ? 1u : 2u)) {
+                    return false;
+                }
+            }
+            return true;
         },
         std::chrono::seconds(10)));
 
@@ -1227,7 +1261,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         one_nonce();
     };
 
-    if (which != Case::NoConsent && which != Case::LateSnapshot) {
+    if (which != Case::NoConsent && which != Case::LateSnapshot && which != Case::NeverDirectNoConsent) {
         // Consent On -> the pool records the intent and every member opens the snapshot.
         REQUIRE(WaitFor([&] { return relay().intents >= 1 && relay().consents_sent >= 1 && snapshots_held(); },
                         std::chrono::seconds(10)));
@@ -1734,6 +1768,167 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         for (std::size_t i = 0; i < 2; ++i) {
             CHECK(engines[i]->Count().delivered_relay > 0);
             CHECK(engines[i]->Count().refused == 0);
+        }
+        break;
+    }
+    case Case::NeverDirect:
+    case Case::NeverDirectReturn:
+    case Case::NeverDirectNoConsent: {
+        // R835 (as SSC 14ead90): the pair 0-1 never proves direct. Its probes go unanswered, and at the
+        // introduction's own deadline (the hub's 10 s lifetime, after which the core takes no first flight) both ends
+        // give the direct route up with the ordinary fallback. The pairs that proved in time are never marked.
+        using Clock = std::chrono::steady_clock;
+        const auto ms = [](Clock::time_point from, Clock::time_point to) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
+        };
+        const bool fell_back = WaitFor(
+            [&] {
+                return logs[0].Traced("fallback never direct").has_value() ||
+                       logs[1].Traced("fallback never direct").has_value();
+            },
+            std::chrono::seconds(15));
+        if (!fell_back) {
+            UNSCOPED_INFO(logs[0].Dump() << "-- guest 1\n" << logs[1].Dump());
+        }
+        REQUIRE(fell_back);
+        REQUIRE(WaitFor([&] { return engines[0]->Count().fallbacks == 1 && engines[1]->Count().fallbacks == 1; },
+                        std::chrono::seconds(3)));
+        auto fell = Clock::time_point::max();
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (const auto at = logs[i].Traced("fallback never direct")) {
+                fell = std::min(fell, *at);
+            }
+        }
+        CHECK(ms(introducing, fell) >= 9900); // not before the deadline (1 ms clock rounding at most)
+        CHECK(ms(introduced, fell) <= 12000); // the deadline plus the introduction's delivery and one idle pass
+        CHECK(engines[0]->Count().proved == 1); // 0-2 only
+        CHECK(engines[1]->Count().proved == 1); // 1-2 only
+        CHECK(engines[2]->Count().proved == 2);
+        CHECK(engines[2]->Count().fallbacks == 0);
+        CHECK(!logs[2].Traced("pairs fallback ").has_value());
+        if (which == Case::NeverDirectNoConsent) {
+            // Every player Off (the default): the pair stays on the hub, its data arriving there once and in order,
+            // and nothing is collected or granted.
+            send(0, 1, 3);
+            send(1, 0, 3);
+            REQUIRE(WaitFor([&] { return relay().stranded == 1; }, std::chrono::seconds(5)));
+            in_order(0, 1);
+            in_order(1, 0);
+            // Its ends keep trying the direct path on the core's recovery schedule, toward the introduction's
+            // candidate (the other end; it has no proved endpoint): watch past the fast phase's fifth opening, 31 s
+            // after the first poll. The bound, from the core's figures only: its 12-send fast budget, then at most 6
+            // per rolling 60 s, never closer than the 200 ms worker spacing: at most 18 within this first minute.
+            std::this_thread::sleep_until(fell + std::chrono::seconds(34));
+            const auto c = relay();
+            CHECK(c.intents == 0);
+            CHECK(c.consents_sent == 0);
+            CHECK(c.collections == 0);
+            CHECK(c.asked == 0);
+            CHECK(c.allocations == 0);
+            CHECK(c.grants_sent == 0);
+            for (std::size_t end = 0; end < 2; ++end) {
+                INFO("end " << end);
+                const auto e = engines[end]->Count();
+                CHECK(e.relay_routes == 0);
+                CHECK(e.sent_relay == 0);
+                CHECK(e.recovered == 0);
+                CHECK(e.fallbacks == 1);
+                std::vector<Clock::time_point> at;
+                {
+                    std::lock_guard lock{*blocked_mutex};
+                    for (const auto& opening : *openings) {
+                        if (opening.flight.from == end) {
+                            CHECK(opening.to == 1 - end);         // the introduction's candidate: the other end
+                            CHECK(opening.flight.flight == 1);    // nothing is answered on a dead path
+                            at.push_back(opening.flight.at);
+                        }
+                    }
+                }
+                CHECK(at.size() == e.recovery_sent);
+                REQUIRE(at.size() >= 4); // openings 1, 3, 7 and 15 s after the first poll at least
+                CHECK(at.size() <= 18);
+                CHECK(ms(fell, at[0]) >= 900);
+                CHECK(ms(fell, at[0]) <= 1600);
+                CHECK(ms(at[0], at[1]) >= 1990);
+                CHECK(ms(at[0], at[1]) <= 2400);
+                CHECK(ms(at[1], at[2]) >= 3990);
+                CHECK(ms(at[1], at[2]) <= 4500);
+                for (std::size_t k = 1; k < at.size(); ++k) {
+                    CHECK(ms(at[k - 1], at[k]) >= 180);
+                }
+            }
+            for (std::size_t i = 0; i < 3; ++i) {
+                CHECK(engines[i]->Count().relay_consents == 0);
+                CHECK(engines[i]->Count().relay_answers == 0);
+            }
+            break;
+        }
+        // A consenting member (guest 2): the hub's observation strands the pair, it is collected and granted, and
+        // its data goes by relay.
+        strand(0, 1, 1);
+        REQUIRE(collected(1, 3, 3));
+        granted(1);
+        CHECK(relay().proved >= 2); // 0-2 and 1-2, never 0-1
+        REQUIRE(WaitFor([&] { return engines[0]->Count().relay_routes == 1 && engines[1]->Count().relay_routes == 1; },
+                        std::chrono::seconds(5)));
+        const bool proved = WaitFor(
+            [&] { return engines[0]->Count().relay_proved == 1 && engines[1]->Count().relay_proved == 1; },
+            std::chrono::seconds(10));
+        if (!proved) {
+            UNSCOPED_INFO(summary() << "\n" << logs[0].Dump() << "-- guest 1\n" << logs[1].Dump());
+        }
+        REQUIRE(proved);
+        in_order(0, 1);
+        in_order(1, 0);
+        const auto relayed_before = std::array{engines[0]->Count().sent_relay, engines[1]->Count().sent_relay};
+        send(0, 1, 3);
+        send(1, 0, 3);
+        in_order(0, 1);
+        in_order(1, 0);
+        CHECK(engines[0]->Count().sent_relay >= relayed_before[0] + 3);
+        CHECK(engines[1]->Count().sent_relay >= relayed_before[1] + 3);
+        CHECK(engines[2]->Count().forwarded >= 6);
+        one_nonce();
+        if (which == Case::NeverDirect) {
+            break;
+        }
+        // The block lifts: the core's recovery, still opening toward the introduction's candidate, proves the path
+        // and both cutovers return the pair to direct (by its fifth fast opening, 31 s after the first poll, at the
+        // latest). Its data then goes direct and the relay carries none of it (the grant's release is E-R6's).
+        // A returned pair is not marked again: it now has a proved endpoint.
+        block(0, 1, false);
+        const bool back = WaitFor([&] { return engines[0]->Count().recovered == 1 && engines[1]->Count().recovered == 1; },
+                                  std::chrono::seconds(40));
+        if (!back) {
+            UNSCOPED_INFO(summary() << "\n" << logs[0].Dump() << "-- guest 1\n" << logs[1].Dump());
+        }
+        REQUIRE(back);
+        CHECK(logs[0].Traced("recovery returned to direct").has_value());
+        in_order(0, 1);
+        in_order(1, 0);
+        const auto before = std::array{engines[0]->Count(), engines[1]->Count()};
+        const auto forwarded = engines[2]->Count().forwarded;
+        send(0, 1, 3);
+        send(1, 0, 3);
+        in_order(0, 1);
+        in_order(1, 0);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        for (std::size_t i = 0; i < 2; ++i) {
+            INFO("end " << i);
+            const auto c = engines[i]->Count();
+            CHECK(c.sent_direct >= before[i].sent_direct + 3);
+            CHECK(c.sent_relay == before[i].sent_relay);
+            CHECK(c.sent_hub == before[i].sent_hub);
+            CHECK(c.fallbacks == 1); // no ping-pong
+            CHECK(c.recovered == 1);
+            CHECK(c.refused == 0);
+        }
+        CHECK(engines[2]->Count().forwarded == forwarded);
+        {
+            std::lock_guard lock{*blocked_mutex};
+            for (const auto& opening : *openings) {
+                CHECK(opening.to == 1 - opening.flight.from); // only the pair 0-1 recovered
+            }
         }
         break;
     }

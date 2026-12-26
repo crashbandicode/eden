@@ -2428,10 +2428,12 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
     StandbyRig standby{ends};
     PairWire wire{ends};
     if (which == Case::FourLossy) {
-        // Every fifth standby datagram is lost and every seventh arrives twice, in both directions on every leg.
-        auto count = std::make_shared<std::uint64_t>(0);
-        standby.SetPolicy([count](std::size_t, std::size_t) {
-            const auto k = ++*count;
+        // On every leg, in each direction, every fifth standby datagram is lost and every seventh arrives twice.
+        // Counted per direction: one count over all of them phase-locks with the legs' regular interleaving and can
+        // drop most of a quiet direction's datagrams (seen: 3 of 4), which is not the loss this case is about.
+        auto counts = std::make_shared<std::map<std::pair<std::size_t, std::size_t>, std::uint64_t>>();
+        standby.SetPolicy([counts](std::size_t from, std::size_t to) {
+            const auto k = ++(*counts)[{from, to}];
             return k % 5 == 0 ? 0 : (k % 7 == 0 ? 2 : 1);
         });
     } else if (which == Case::Blocked) {

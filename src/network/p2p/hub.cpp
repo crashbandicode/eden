@@ -1160,12 +1160,10 @@ struct CodeRoomHub::Impl {
             if (proved.contains(ends) || !seated.contains(ends.first) || !seated.contains(ends.second)) {
                 continue;
             }
-            // One current carrier per endpoint; a grant held for its release still holds its pair.
+            // Both endpoints stay occupied until release notices precede replacement material (R816).
             if (std::any_of(relay_grants.begin(), relay_grants.end(), [&](const RelayGrant& grant) {
-                    return grant.endpoints == ends ||
-                           (!grant.release_due &&
-                            (grant.endpoints.first == ends.first || grant.endpoints.first == ends.second ||
-                             grant.endpoints.second == ends.first || grant.endpoints.second == ends.second));
+                    return grant.endpoints.first == ends.first || grant.endpoints.first == ends.second ||
+                           grant.endpoints.second == ends.first || grant.endpoints.second == ends.second;
                 })) {
                 continue;
             }

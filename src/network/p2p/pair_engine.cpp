@@ -909,7 +909,15 @@ private:
         // Even if the voter refuses registration, no previous attempt can survive it.
         ClearPlanned();
 #ifdef EDEN_P2P_ROOM_RELAY
-        DiscardRelayQueued(); // the creator hands the room over: no unsent measurement crosses it
+        DiscardRelayQueued();
+        // The planned collection needs an empty outbox. A blocked intent still owns the
+        // head and has never reached the sink. Re-evaluate the setting after cancellation.
+        if (relay_pending) {
+            if (!outbox.empty()) {
+                outbox.pop_front();
+            }
+            relay_pending.reset();
+        }
 #endif
         if (eden_room_m3b_voter_register_planned(voter, opened) != EDEN_DHT_OK) {
             eden_room_m3_roster_stop(opened);
@@ -1888,7 +1896,7 @@ private:
 
     void OfferRelayIntent(std::uint64_t now) {
         if (!relay_source || control == nullptr || roster_count == 0 || failed || departing || returning ||
-            PlannedFenced() || now < relay_retry_ms || voter_key || !outbox.empty()) {
+            planned_live || PlannedFenced() || now < relay_retry_ms || voter_key || !outbox.empty()) {
             return;
         }
         const bool want = relay_source();
@@ -1953,7 +1961,7 @@ private:
 
     void OfferRouteReport(std::uint64_t now) {
         if (relay_consent == nullptr || control == nullptr || roster_count == 0 || failed || departing || returning ||
-            PlannedFenced() || voter_key || !outbox.empty()) {
+            planned_live || PlannedFenced() || voter_key || !outbox.empty()) {
             return;
         }
         std::uint16_t rtt[8]{};
@@ -2000,8 +2008,8 @@ private:
     }
 
     void AnswerRelayCollection(std::span<const std::uint8_t> context) {
-        if (control == nullptr || roster_count == 0 || failed || departing || returning || PlannedFenced() ||
-            context.size() != EDEN_ROOM_M3B_COLLECTION_LEN) {
+        if (control == nullptr || roster_count == 0 || failed || departing || returning || planned_live ||
+            PlannedFenced() || context.size() != EDEN_ROOM_M3B_COLLECTION_LEN) {
             Trace("collection ignored");
             return;
         }

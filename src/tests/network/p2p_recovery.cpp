@@ -773,10 +773,11 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         Replace,
         LostDuring,
         LateSnapshot,
+        IdleLegs,
     };
     const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::EndpointConsents, Case::ConsentChange,
                                 Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
-                                Case::LateSnapshot);
+                                Case::LateSnapshot, Case::IdleLegs);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -1016,6 +1017,28 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     CHECK(relay().collections == 0);
 
     switch (which) {
+    case Case::IdleLegs: {
+        // No synthetic traffic to the consenting member. Run the real idle hooks
+        // beyond DIRECT_EVIDENCE_MS, then send only on the pair which falls back.
+        std::this_thread::sleep_for(std::chrono::seconds(6));
+        REQUIRE(relay().collections == 0);
+        block(0, 1, true);
+        send(0, 1, 3);
+        REQUIRE(WaitFor([&] { return engines[0]->Count().fallbacks > 0; }, std::chrono::seconds(3)));
+        send(0, 1, 2);
+        REQUIRE(collected(1, 3, 3));
+        REQUIRE(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
+        CHECK(relay().proved == 0);
+        CHECK(relay().grants_sent == 0);
+        // Later traffic can refresh both legs but is not a new stranded observation.
+        warm();
+        send(0, 1, 2);
+        REQUIRE(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
+        CHECK(relay().stranded == 1);
+        CHECK(relay().collections == 1);
+        CHECK(relay().allocations == 0);
+        break;
+    }
     case Case::Grant: {
         fall(0, 1, 1);
         // One collection for the observation; at capacity 4 it is six messages: three asked, three answers.

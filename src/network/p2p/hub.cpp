@@ -1811,6 +1811,10 @@ struct CodeRoomHub::Impl {
         }
         crypto_wipe(retired.data(), retired.size());
         Trace("planned retire sent survivors=" + std::to_string(sent) + "/" + std::to_string(controls.size()));
+        if (sent + p.pending_retire.size() != controls.size()) {
+            Fail(hub, "retire could not be sealed");
+            return;
+        }
         // The joint removal (old cohort to the survivors) reuses M3a's EDAE 4-6 on the planned rosters: the chair
         // votes from the certified live electorate, so the survivors' successor lease is eligible on the smaller
         // roster. The hub stays PlannedRetired (fenced) throughout.
@@ -2139,15 +2143,21 @@ struct CodeRoomHub::Impl {
             }
             return;
         case HubHandOver::PlannedRetired:
-            // One more local enqueue chance on the following pass. Never evict a survivor
-            // or reopen authority on queue failure. The old control must still exist.
-            for (const auto& [seat, bytes] : planned.pending_retire) {
-                if (now >= planned.started + HandOverWindowMs || !controls.contains(seat) ||
-                    !SendRetire(seat, bytes)) {
-                    Trace("planned retire enqueue failed: fenced");
+            // The signed Retire precedes the removal proposal on every survivor's control.
+            for (auto it = planned.pending_retire.begin(); it != planned.pending_retire.end();) {
+                if (now >= planned.started + HandOverWindowMs || !controls.contains(it->first)) {
+                    Fail(hub, "retire could not be queued before removal");
+                    return;
+                }
+                if (SendRetire(it->first, it->second)) {
+                    it = planned.pending_retire.erase(it);
+                } else {
+                    ++it;
                 }
             }
-            planned.pending_retire.clear();
+            if (!planned.pending_retire.empty()) {
+                return;
+            }
             // Fenced; the joint removal, then the survivors' own lease and a staying survivor's report (EDAE 7).
             switch (hand_over.step) {
             case HubHandOver::Retired:

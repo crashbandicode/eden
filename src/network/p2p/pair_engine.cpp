@@ -643,7 +643,8 @@ public:
         auto counted = counters;
         counted.pairs = static_cast<std::uint32_t>(pairs.size());
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
-        counted.early_checks = early_checks.size();
+        counted.early_checks = std::count_if(pairs.begin(), pairs.end(),
+                                             [](const auto& item) { return item.second.early_check.has_value(); });
 #endif
         return counted;
     }
@@ -653,6 +654,11 @@ private:
         eden_room_m2_pair* handle = nullptr;
         std::array<eden_dht_endpoint, 4> candidates{};
         std::optional<Endpoint> route; ///< The proved direct tuple.
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        std::array<std::uint8_t, 16> introduction_id{};
+        // Released with this introduction. Keep the actual source for the core's check after arming.
+        std::optional<std::pair<Endpoint, std::array<std::uint8_t, EDEN_ROOM_M2_PROBE_BYTES>>> early_check;
+#endif
         /// R835: the first proof's deadline, the introduction's own (open_intro's now + lifetime_ms): from then on the
         /// core takes no first-flight datagram for this pair, so a proof not complete by then never completes.
         std::uint64_t proof_until_ms = 0;
@@ -1145,7 +1151,11 @@ private:
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
         // The report waits while a checked leg still waits for its echo (bounded by the ask's own window); Tick
         // files it then, with the fresh proof the core takes for this collection.
-        if (HandOverCheckPending(SteadyMs())) {
+        if (handover_ask != nullptr &&
+            !std::equal(context.begin(), context.end(), handover_collection.begin())) {
+            return;
+        }
+        if (HandOverCheckPending(SteadyMs()) || !outbox.empty()) {
             if (!collection_waiting) {
                 collection_waiting.emplace();
                 std::copy(context.begin(), context.end(), collection_waiting->begin());
@@ -1839,6 +1849,7 @@ private:
         }
         // The proposed cohort: members of the current roster other than the creator, this member among them.
         std::vector<eden_room_m3_voter_info> next(count);
+        std::vector<MemberId> proposed;
         bool self_listed = false;
         for (std::size_t i = 0; i < count; ++i) {
             const auto* entry = body.data() + 9 + 48 * i;
@@ -1851,20 +1862,28 @@ private:
                 return;
             }
             self_listed = self_listed || id == self_id;
-            next_members.push_back(id);
+            proposed.push_back(id);
         }
-        std::sort(next_members.begin(), next_members.end());
+        std::sort(proposed.begin(), proposed.end());
         if (planned) {
             // The plan's survivors are already this member's verified roster: the proposal must name exactly them
             // (every guest, distinct); the joint removal is then between the two rosters the plan binds.
             // The verified plan's survivors roster itself: RemovalTo() names it only once `planned_removal` is set.
-            bool survivors = false;
+            bool matches = false;
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
-            survivors = planned_survivors != nullptr;
+            eden_room_m3_roster* announced = nullptr;
+            std::array<std::uint8_t, 32> expected_transition{}, announced_transition{};
+            if (planned_survivors && self_listed &&
+                eden_room_m3_roster_open(grant.room, prior + 1, next.data(), next.size(), &announced) == EDEN_DHT_OK) {
+                matches = eden_room_m3_transition_reference(planned_live.get(), planned_survivors,
+                                                           expected_transition.data()) == EDEN_DHT_OK &&
+                          eden_room_m3_transition_reference(planned_live.get(), announced,
+                                                           announced_transition.data()) == EDEN_DHT_OK &&
+                          expected_transition == announced_transition;
+            }
+            eden_room_m3_roster_stop(announced);
 #endif
-            const bool distinct = std::adjacent_find(next_members.begin(), next_members.end()) == next_members.end();
-            if (!self_listed || !distinct || !survivors) {
-                next_members.clear();
+            if (!matches) {
                 Trace("planned removal proposal refused");
                 return;
             }
@@ -1874,10 +1893,10 @@ private:
                    eden_room_m3_roster_open(grant.room, prior + 1, next.data(), next.size(), &next_cohort) !=
                        EDEN_DHT_OK) {
             next_cohort = nullptr;
-            next_members.clear();
             Trace("removal proposal refused");
             return;
         }
+        next_members = std::move(proposed);
         removal_pending = true;
         removal_until = SteadyMs() + RemovalWaitMs;
         TrySignRemoval(SteadyMs());
@@ -3015,6 +3034,9 @@ private:
         Pair pair;
         pair.handle = handle;
         pair.instance = ++pair_instances;
+#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
+        std::copy(std::begin(info.pair), std::end(info.pair), pair.introduction_id.begin());
+#endif
         // The core wrote lifetime_ms = the introduction's until_ms - opened_ms: the RouteProof deadline it keeps.
         pair.proof_until_ms = opened_ms + info.lifetime_ms;
         std::copy(std::begin(info.candidates), std::end(info.candidates), pair.candidates.begin());
@@ -3635,25 +3657,26 @@ private:
         }
         StopHandOverAsk();
         handover_ask = opened;
-        // Ruling 864 item 5 (as SSC 8f30281): the report never waits past the incumbent's collection window less one
-        // probe interval from here, so a one-way leg (challenge delivered, echo lost) costs that leg only, never the
-        // collection. Both figures are Eden's existing ones; nothing is resent.
+        std::copy(std::begin(collection), std::end(collection), handover_collection.begin());
+        // Stop waiting for an echo one probe interval before the collection window measured from this ask.
+        // Transport and worker delays also use that margin.
         handover_file_by_ms = now + RoomAbi::PlannedCollectWaitMs - timing.probe_interval_ms;
         std::size_t armed = 0;
         for (auto& [id, pair] : pairs) {
-            if (pair.handle != nullptr &&
-                eden_room_m3b_handover_check_arm(pair.handle, handover_ask, now, &RoomAbi::OsEntropy, nullptr) ==
+            const auto early = std::exchange(pair.early_check, std::nullopt);
+            if (pair.handle == nullptr ||
+                eden_room_m3b_handover_check_arm(pair.handle, handover_ask, now, &RoomAbi::OsEntropy, nullptr) !=
                     EDEN_DHT_OK) {
-                ++armed;
+                continue;
+            }
+            ++armed;
+            if (early && pair.route == early->first &&
+                eden_room_m3b_handover_check_receive(pair.handle, ToAbi(early->first), early->second.data(),
+                                                     early->second.size(), now) == EDEN_DHT_OK) {
+                ++handover_check_received;
             }
         }
         Trace("hand-over check armed pairs=" + std::to_string(armed));
-        // Challenges that came before this ask; the core authenticates each against this collection or drops it.
-        auto early = std::move(early_checks);
-        early_checks.clear();
-        for (const auto& [from, challenge] : early) {
-            OnHandOverCheck(from, challenge.data());
-        }
         return true;
     }
 
@@ -3678,29 +3701,27 @@ private:
 
     /// A check datagram (EDMP 3) from a pair's proved tuple: the core authenticates and queues; nothing is sent here.
     void OnHandOverCheck(const Endpoint& from, const std::uint8_t* data) {
-        if (handover_ask == nullptr) {
-            // A peer's challenge can come before our own ask does (the incumbent asks each control in turn, and the
-            // core never sends it twice): keep the latest one per pair tuple, unread, for when ours arms.
-            if (std::any_of(pairs.begin(), pairs.end(),
-                            [&](const auto& entry) { return entry.second.route && *entry.second.route == from; })) {
-                auto slot = std::find_if(early_checks.begin(), early_checks.end(),
-                                         [&](const auto& entry) { return entry.first == from; });
-                if (slot == early_checks.end()) {
-                    slot = early_checks.emplace(early_checks.end());
-                    slot->first = from;
-                }
-                std::copy_n(data, EDEN_ROOM_M2_PROBE_BYTES, slot->second.begin());
-            }
+        eden_room_wire_fields fields{};
+        if (eden_room_wire_view(data, EDEN_ROOM_M2_PROBE_BYTES, &fields) != EDEN_DHT_OK ||
+            fields.family != EDEN_ROOM_WIRE_HANDOVER_REACHABILITY) {
             return;
         }
-        const auto now = SteadyMs();
         for (auto& [id, pair] : pairs) {
-            if (pair.route && *pair.route == from &&
-                eden_room_m3b_handover_check_receive(pair.handle, ToAbi(from), data, EDEN_ROOM_M2_PROBE_BYTES, now) ==
-                    EDEN_DHT_OK) {
-                ++handover_check_received;
-                return;
+            if (pair.route != from ||
+                !std::equal(pair.introduction_id.begin(), pair.introduction_id.end(), fields.pair)) {
+                continue;
             }
+            if (handover_ask && eden_room_m3b_handover_check_receive(pair.handle, ToAbi(from), data,
+                                                                     EDEN_ROOM_M2_PROBE_BYTES, SteadyMs()) == EDEN_DHT_OK) {
+                ++handover_check_received;
+            } else if (fields.kind == EDEN_ROOM_WIRE_PROBE_PROBE && fields.term == grant.coordinator_generation) {
+                // The next ask may still be on the ordered control. The wire view selects storage only.
+                // That ask must authenticate the held challenge on this handle and source before it has any effect.
+                auto& slot = pair.early_check.emplace();
+                slot.first = from;
+                std::copy_n(data, slot.second.size(), slot.second.begin());
+            }
+            return;
         }
     }
 
@@ -3736,7 +3757,7 @@ private:
 
     /// Files a report that waited for the check, once no checked leg waits any more.
     void FileWaitingReport(std::uint64_t now) {
-        if (!collection_waiting || HandOverCheckPending(now)) {
+        if (!collection_waiting || !outbox.empty() || HandOverCheckPending(now)) {
             return;
         }
         const auto context = *collection_waiting;
@@ -3914,8 +3935,8 @@ private:
     eden_room_m3b_handover_ask* handover_ask = nullptr; ///< The incumbent's kind-19 ask, until the collection ends.
     /// A planned collection whose report waits for the check's echoes (filed by Tick).
     std::optional<std::array<std::uint8_t, EDEN_ROOM_M3B_COLLECTION_LEN>> collection_waiting;
-    /// A peer's check datagram that came before this member's ask, latest per pair tuple (at most one per pair).
-    std::vector<std::pair<Endpoint, std::array<std::uint8_t, EDEN_ROOM_M2_PROBE_BYTES>>> early_checks;
+    /// Authenticated collection bound to the current ask.
+    std::array<std::uint8_t, EDEN_ROOM_M3B_COLLECTION_LEN> handover_collection{};
     /// The ask's filing deadline (Ruling 864 item 5): armed + the collection window - one probe interval.
     std::uint64_t handover_file_by_ms = 0;
     std::uint32_t handover_check_sent = 0;     ///< Log only.

@@ -252,6 +252,9 @@ public:
 #ifdef EDEN_P2P_ROOM_PLANNED
         ClearPlanned();
 #endif
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        StopCarried("end"); // after its pairs: none is left to end
+#endif
         StopCertification();
         if (voter != nullptr) {
             eden_room_m3_voter_stop(voter);
@@ -437,25 +440,38 @@ public:
         if (!view.followed || follow_control == nullptr || !successor_route || returning) {
             return false;
         }
+        // Which pairs carry on (Ruling 856 a): after a planned Retire whose stage committed into the retained set,
+        // each pair installed there keeps its handle, route and dispatch, as long as its member is a guest of the
+        // successor's room (a staying member other than the successor). Every other pair ends here with the old
+        // creator's channels, as in the leased flow. The successor still introduces every two members again (the
+        // inventory skip, R856 d, waits for its pin); the introduction then replaces the pair once.
+        const auto carried = [&](const MemberId& id, const Pair& pair) {
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+            return planned_removal && planned_retained != nullptr && pair.retained && id != PlannedCandidateId() &&
+                   std::find(staying.begin(), staying.end(), id) != staying.end();
+#else
+            (void)id;
+            (void)pair;
+            return false;
+#endif
+        };
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
         if (planned_removal) {
-            // The retired stage ends here: its legs and standby leg, then (below) the pairs it kept. Held game data
-            // went on at the commit. The successor introduces every two members again, as in the leased flow.
+            // The retired stage ends here: its legs and standby leg. Held game data went on at the commit; any still
+            // held belongs to a pair that ends below.
             planned_shadows.clear();
             stage.reset();
             if (standby) {
                 standby->Close();
                 standby.reset();
             }
-            counters.refused += held.size(); // its pairs end below, as every pair does here
+            counters.refused += held.size();
             held.clear();
         }
 #endif
-        // The links lived by the old creator's channels: they end with them. The successor introduces every two
-        // members again under the new term once both are back.
         TraceCounts("handover");
 #ifdef EDEN_P2P_ROOM_RELAY
-        StopRelayRoute(); // a grant of the old control; its pairs end below
+        StopRelayRoute(); // a grant of the old control's relay pool
 #ifdef EDEN_P2P_PLANNED_FIXTURES
         StopTestForwarder();
 #endif
@@ -463,10 +479,26 @@ public:
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
         StopHandOverAsk(); // before the admitted control it was opened on retires
 #endif
-        for (auto& [id, pair] : pairs) {
-            eden_room_m2_pair_stop(pair.handle);
+        std::size_t kept = 0;
+        for (auto it = pairs.begin(); it != pairs.end();) {
+            if (carried(it->first, it->second)) {
+                ++kept;
+                ++it;
+                continue;
+            }
+            eden_room_m2_pair_stop(it->second.handle);
+            it = pairs.erase(it);
         }
-        pairs.clear();
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+        // The retained set owns the carried pairs' next-term links: it outlives the old control and the attempt
+        // (Ruling 856 b), until the engine ends or the next attempt prepares.
+        if (kept != 0) {
+            eden_room_m3b_pairs_stop(retained_pairs);
+            retained_pairs = planned_retained;
+            planned_retained = nullptr;
+        }
+#endif
+        Trace("pairs carried=" + std::to_string(kept));
         if (control != nullptr) {
             eden_room_m2_control_stop(control);
         }
@@ -480,7 +512,11 @@ public:
         grant.coordinator_generation = next_term;
         roster = {};
         roster_count = 0;
-        addresses.clear();
+        // A returning member keeps its room address (the successor restores it): a carried pair's messages are
+        // checked against the same two addresses until the successor's map replaces them.
+        std::erase_if(addresses, [this](const auto& entry) {
+            return entry.first != self_id && !pairs.contains(entry.first);
+        });
         outbox.clear();
 #ifdef EDEN_P2P_ROOM_RELAY
         relay_pending.reset();
@@ -588,6 +624,15 @@ public:
         return hook;
     }
 
+    std::vector<PairView> PairsNow() const override {
+        std::lock_guard lock{mutex};
+        std::vector<PairView> out;
+        for (const auto& [id, pair] : pairs) {
+            out.push_back({pair.instance, pair.incarnation, pair.route, pair.direct && !pair.ended, pair.retained});
+        }
+        return out;
+    }
+
     Counters Count() const override {
         std::lock_guard lock{mutex};
         auto counted = counters;
@@ -646,6 +691,11 @@ private:
         std::uint64_t delivered_direct = 0;
         std::uint64_t last_delivery_ms = 0; ///< When the last game datagram from this pair was accepted (0: none).
         std::uint64_t max_gap_ms = 0;       ///< Longest interval between two deliveries since the last counts line.
+        std::uint64_t instance = 0;    ///< This engine's serial of the introduction that opened the handle.
+        std::uint64_t incarnation = 0; ///< The peer's last accepted switch offer's incarnation (0: none yet).
+        /// A planned hand-over installed this pair in the next term (pair_install into the retained set): the same
+        /// handle carries on past Retire, the commit and the return to the successor (Ruling 856 a).
+        bool retained = false;
     };
 
     void Trace(const std::string& line) const {
@@ -968,6 +1018,33 @@ private:
         planned_live.reset();
     }
 
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+    /// Ends the carried set (Ruling 856 b): at the next attempt's prepare and at teardown. A carried pair the
+    /// successor has not replaced yet loses its next-term link with it, so it ends here too (its member keeps the
+    /// hub, and the successor's introduction brings a new pair).
+    void StopCarried(const char* why) {
+        if (retained_pairs == nullptr) {
+            return;
+        }
+        std::size_t ended = 0;
+        for (auto it = pairs.begin(); it != pairs.end();) {
+            if (!it->second.retained) {
+                ++it;
+                continue;
+            }
+#ifdef EDEN_P2P_ROOM_RELAY
+            ForgetRelayMember(it->first);
+#endif
+            eden_room_m2_pair_stop(it->second.handle);
+            it = pairs.erase(it);
+            ++ended;
+        }
+        eden_room_m3b_pairs_stop(retained_pairs);
+        retained_pairs = nullptr;
+        Trace(std::string{"carried pairs ended "} + why + " pairs=" + std::to_string(ended));
+    }
+#endif
+
     /// A verified Retire is never rolled back: not by expiry, replacement, roster change or Abort.
     bool PlannedFenced() const {
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
@@ -1151,6 +1228,7 @@ private:
             Trace("prepare refused");
             return;
         }
+        StopCarried("next attempt");
         planned_retained = retained;
         planned_survivors = survivors;
         planned_plan = plan;
@@ -1230,7 +1308,11 @@ private:
             return Has(m) && eden_room_m3b_pair_cancel(Handle(m), engine.planned_retained) == EDEN_DHT_OK;
         }
         bool Install(const M3b::Id& m) override {
-            return Has(m) && eden_room_m3b_pair_install(Handle(m), engine.planned_retained) == EDEN_DHT_OK;
+            if (!Has(m) || eden_room_m3b_pair_install(Handle(m), engine.planned_retained) != EDEN_DHT_OK) {
+                return false;
+            }
+            engine.pairs.find(m)->second.retained = true;
+            return true;
         }
         void Remove(const M3b::Id& m) override {
             if (engine.planned_retained != nullptr) {
@@ -2860,6 +2942,13 @@ private:
 #ifdef EDEN_P2P_ROOM_RELAY
             ForgetRelayMember(it->first);
 #endif
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+            // Ruling 856 c: an authenticated removal after the hand-over revokes the member in the carried set first,
+            // so no next-term link of it outlives the removal (a recycled address then reaches nothing).
+            if (retained_pairs != nullptr) {
+                (void)eden_room_m3b_pairs_remove(retained_pairs, it->first.data());
+            }
+#endif
             eden_room_m2_pair_stop(it->second.handle);
             it = pairs.erase(it);
         }
@@ -2905,6 +2994,7 @@ private:
         }
         Pair pair;
         pair.handle = handle;
+        pair.instance = ++pair_instances;
         // The core wrote lifetime_ms = the introduction's until_ms - opened_ms: the RouteProof deadline it keeps.
         pair.proof_until_ms = opened_ms + info.lifetime_ms;
         std::copy(std::begin(info.candidates), std::end(info.candidates), pair.candidates.begin());
@@ -3150,6 +3240,9 @@ private:
             const auto n = eden_room_m2_switch(pair.handle, 1, result.incarnation, result.first_sequence, reply,
                                                sizeof(reply));
             Relay(from, reply, n);
+            if (n != 0) {
+                pair.incarnation = result.incarnation;
+            }
             if (pair.offer_deferred) {
                 pair.offer_deferred = false; // the peer has proved the route: our offer can no longer arrive early
                 Offer(from, pair);
@@ -3763,6 +3856,7 @@ private:
     eden_room_m2_member_info grant{};
     bool failed = false;
     eden_room_timing timing{}; ///< The core's timing (PairTiming); unused once `failed` without it.
+    std::uint64_t pair_instances = 0; ///< Serial of the last introduction opened (Pair::instance).
 #ifdef EDEN_P2P_ROOM_M3
     eden_room_m3_voter* voter = nullptr;
     eden_room_m3_roster* cohort = nullptr;      ///< The creator's live cohort, pinned at a hand-over.
@@ -3784,6 +3878,9 @@ private:
     bool verifying_prepare = false;
     bool planned_verified = false; ///< manifest_open accepted the held Prepare.
     eden_room_m3b_retained_pairs* planned_retained = nullptr; ///< pairs_prepare's owner for this attempt.
+    /// The owner of the pairs carried past a planned hand-over (Ruling 856 b): stopping it, or removing a member
+    /// from it, revokes their next-term links. Engine lifetime; replaced at the next attempt's prepare.
+    eden_room_m3b_retained_pairs* retained_pairs = nullptr;
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
     eden_room_m3b_handover_ask* handover_ask = nullptr; ///< The incumbent's kind-19 ask, until the collection ends.
     /// A planned collection whose report waits for the check's echoes (filed by Tick).

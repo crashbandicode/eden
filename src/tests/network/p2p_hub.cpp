@@ -2908,6 +2908,10 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     // LeaseByHub (R851 item 2): three linked guests; every direct path is lost after the reports, with no game data
     //   to show it (so nothing falls back): the sealed candidate's legs are not direct when the survivors' lease
     //   runs after Retire, and its authority must go through the fenced old hub's relay.
+    // Carried (R856 a, b, c, e): Production with the two followers' pair already direct. The same handle and
+    //   incarnation carry on through Retire, the commit, the return and the successor's activation; messages
+    //   arrive across it; a delayed old-term frame is refused; a removed member's pairs end and its tuple gets
+    //   nothing. The skip of the successor's introduction (R856 d) waits for the inventory pin: pending.
     enum class Case {
         Idle,
         Chain4,
@@ -2918,10 +2922,12 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         StaleLeg,
         Production,
         ProductionCancelled,
-        LeaseByHub
+        LeaseByHub,
+        Carried
     };
     const Case which = GENERATE(Case::Idle, Case::Chain4, Case::Ring5, Case::Star, Case::Witnessed, Case::AllFell,
-                                Case::StaleLeg, Case::Production, Case::ProductionCancelled, Case::LeaseByHub);
+                                Case::StaleLeg, Case::Production, Case::ProductionCancelled, Case::LeaseByHub,
+                                Case::Carried);
     INFO("case " << static_cast<int>(which));
     const std::size_t n = which == Case::Idle     ? 2
                           : which == Case::Chain4 ? 4
@@ -2966,10 +2972,21 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     auto cut_pair = std::make_shared<std::atomic<bool>>(false); // pair 0-1 (Witnessed)
     auto cut_all = std::make_shared<std::atomic<bool>>(false);  // every pair (AllFell, StaleLeg)
     auto cut_drops = std::make_shared<std::atomic<std::size_t>>(0); // datagrams lost to cut_all
-    wire.SetPolicy([linked, cut_pair, cut_all, cut_drops](std::size_t from, std::size_t to,
-                                                          std::span<const std::uint8_t>) {
+    // Carried: the latest real sealed pair frame (EDMT 2) each end sent each other end while `on`.
+    struct Captured {
+        std::mutex mutex;
+        std::map<std::pair<std::size_t, std::size_t>, std::vector<std::uint8_t>> frames;
+        std::atomic<bool> on{false};
+    };
+    auto captured = std::make_shared<Captured>();
+    wire.SetPolicy([linked, cut_pair, cut_all, cut_drops, captured](std::size_t from, std::size_t to,
+                                                                    std::span<const std::uint8_t> bytes) {
         if (linked(from, to) && cut_all->load()) {
             cut_drops->fetch_add(1);
+        }
+        if (captured->on.load() && bytes.size() > 5 && std::memcmp(bytes.data(), "EDMT\x02", 5) == 0) {
+            std::lock_guard lock{captured->mutex};
+            captured->frames[{from, to}].assign(bytes.begin(), bytes.end());
         }
         const bool drop = !linked(from, to) || cut_all->load() ||
                           (cut_pair->load() && std::min(from, to) == 0 && std::max(from, to) == 1);
@@ -3306,8 +3323,11 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         break;
     }
     case Case::Production:
+    case Case::Carried:
     case Case::ProductionCancelled: {
+        captured->on.store(which == Case::Carried);
         Exchange(guests, received);
+        captured->on.store(false);
         auto run_options = Offline(dht);
         run_options.trace = [hub_log](const std::string& line) {
             std::lock_guard lock{hub_log->mutex};
@@ -3363,6 +3383,30 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             Exchange(guests, received);
             break;
         }
+        // Carried: every engine's pairs before the hand-over, then sampled all through it.
+        using Clock = std::chrono::steady_clock;
+        using Seen = std::vector<CodeRoomPairs::PairView>;
+        std::vector<Seen> before;
+        for (const auto& engine : engines) {
+            before.push_back(engine->PairsNow());
+        }
+        std::vector<std::vector<std::pair<Clock::time_point, Seen>>> samples(n);
+        std::atomic<bool> sampling{which == Case::Carried};
+        std::thread sampler{[&] {
+            while (sampling.load()) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    samples[i].emplace_back(Clock::now(), engines[i]->PairsNow());
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }};
+        const auto refused_before = [&] {
+            std::vector<std::uint64_t> out;
+            for (const auto& engine : engines) {
+                out.push_back(engine->Count().refused);
+            }
+            return out;
+        }();
         std::vector<std::thread> followers;
         for (std::size_t i = 0; i < n; ++i) {
             followers.emplace_back([&, i] {
@@ -3374,6 +3418,13 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         for (auto& thread : followers) {
             thread.join();
         }
+        if (which == Case::Carried) {
+            // Until the successor's introduction of the followers' pair has come (it replaces the pair once).
+            (void)WaitFor([&] { return count_all("returns to the successor") == n - 1; }, std::chrono::seconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        sampling.store(false);
+        sampler.join();
         std::string all_lines = "creator:\n" + lines(n);
         for (std::size_t i = 0; i < n; ++i) {
             all_lines += "guest " + std::to_string(i) + ":\n" + lines(i);
@@ -3410,6 +3461,108 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
 
         // Every survivor's room messages reach every other, both ways, under the new host.
         Exchange(guests, received);
+
+        if (which == Case::Carried) {
+            const auto first_at = [](GuestLog& log, const std::string& part) -> std::optional<Clock::time_point> {
+                std::lock_guard lock{log.mutex};
+                for (const auto& [text, at] : log.traces) {
+                    if (text.find(part) != std::string::npos) {
+                        return at;
+                    }
+                }
+                return std::nullopt;
+            };
+            std::vector<std::size_t> follower;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (i != *successor) {
+                    follower.push_back(i);
+                }
+            }
+            REQUIRE(follower.size() == 2);
+            const auto a = follower[0];
+            const auto b = follower[1];
+            // The followers' pair as a held it before the hand-over: proved and direct.
+            const auto on_route = [&](const Seen& seen) -> std::optional<CodeRoomPairs::PairView> {
+                for (const auto& view : seen) {
+                    if (view.route && *view.route == ends[b]) {
+                        return view;
+                    }
+                }
+                return std::nullopt;
+            };
+            const auto original = on_route(before[a]);
+            REQUIRE(original.has_value());
+            CHECK(original->direct);
+            CHECK(original->incarnation != 0);
+            CHECK_FALSE(original->retained);
+            const auto activated = first_at(*hub_log, "next hub planned successor activated");
+            const auto a_back = first_at(logs[a], "returns to the successor");
+            const auto b_back = first_at(logs[b], "returns to the successor");
+            REQUIRE(activated.has_value());
+            REQUIRE(a_back.has_value());
+            REQUIRE(b_back.has_value());
+            CHECK(count_all("pairs carried=1") == n - 1); // each follower carries exactly its pair with the other
+            // The same handle (instance) and incarnation, installed in the next term, past the commit, both returns
+            // and the activation; and never a different instance on that route before its introduction replaced it.
+            const auto after = std::max({*activated, *a_back, *b_back});
+            std::size_t carried_samples = 0;
+            std::size_t other_instances = 0;
+            for (const auto& [at, seen] : samples[a]) {
+                const auto view = on_route(seen);
+                if (!view) {
+                    continue;
+                }
+                if (view->instance == original->instance) {
+                    if (at >= after && view->retained && view->incarnation == original->incarnation) {
+                        ++carried_samples;
+                    }
+                } else if (at < after) {
+                    ++other_instances;
+                }
+            }
+            CHECK(carried_samples > 0);
+            CHECK(other_instances == 0);
+            CHECK(count_all("carried pairs ended") == 0);
+            // Messages across the swap: the exchanges before and after it all arrived, and no pair message was
+            // refused (a carried pair checks its messages against the kept addresses).
+            for (std::size_t i = 0; i < n; ++i) {
+                CHECK(engines[i]->Count().refused == refused_before[i]);
+            }
+            // R856 d (the successor skips an introduction both ends retained) needs the inventory pin (EDAE 20/21):
+            // PENDING. Its assertion, kept visible and off until then:
+            constexpr bool InventoryPinned = false;
+            if (InventoryPinned) {
+                CHECK(on_route(engines[a]->PairsNow())->instance == original->instance);
+            } else {
+                WARN("PENDING R856 d (inventory pin): no new introduction or initial probe for a retained leg; "
+                     "today the successor introduces the pair again and the replace rule swaps it once");
+            }
+            // A delayed old-term frame (a's last real sealed frame to b before the hand-over) is refused.
+            std::vector<std::uint8_t> old_frame;
+            {
+                std::lock_guard lock{captured->mutex};
+                old_frame = captured->frames[{a, b}];
+            }
+            REQUIRE(!old_frame.empty());
+            const auto b_delivered = engines[b]->Count().delivered;
+            const auto b_received = received[b]->load();
+            wire.Send(a, ends[b], old_frame, {});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(engines[b]->Count().delivered == b_delivered);
+            CHECK(received[b]->load() == b_received);
+            // Removal: a leaves. b's pair with it ends (and its carried link with it), and a's tuple reaches nothing.
+            guests[a]->Leave();
+            CHECK(WaitFor([&] { return !on_route(engines[b]->PairsNow()).has_value() &&
+                                       engines[b]->Count().pairs == 0; },
+                          std::chrono::seconds(5)));
+            wire.Send(a, ends[b], old_frame, {});
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(engines[b]->Count().delivered == b_delivered);
+            CHECK(received[b]->load() == b_received);
+            WARN("carried: samples=" << carried_samples << " refused_b=" << engines[b]->Count().refused
+                                     << " pairs_b=" << engines[b]->Count().pairs);
+            break;
+        }
 
         // R851 item 1: the successor admits as any coordinator does, from its own waiting room. It shows the code
         // it inherited while that is live; otherwise its host asks for a fresh one, as any coordinator's would.

@@ -119,6 +119,17 @@ public:
     /// the engine's timers on the idle hook.
     virtual Network::RawIntercept MakeIntercept(const Endpoint& room) = 0;
     virtual Counters Count() const = 0;
+    /// One pair as the engine holds it now (tests and diagnostics; no member id, key or handle address).
+    struct PairView {
+        std::uint64_t instance = 0;    ///< The engine's serial of the introduction that opened this pair's handle.
+        std::uint64_t incarnation = 0; ///< The peer's last accepted switch offer (0: none).
+        std::optional<Endpoint> route; ///< The proved direct tuple.
+        bool direct = false;           ///< Our outgoing direct path is active.
+        bool retained = false;         ///< Installed in the next term by a planned hand-over (carried past it).
+    };
+    virtual std::vector<PairView> PairsNow() const {
+        return {};
+    }
     /// True once this member's voting key is queued for the hub (planned hand-over builds only).
     virtual bool VoterKeySent() const {
         return false;

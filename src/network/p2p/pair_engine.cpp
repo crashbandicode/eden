@@ -1719,10 +1719,15 @@ private:
         if (planned) {
             // The plan's survivors are already this member's verified roster: the proposal must name exactly them
             // (every guest, distinct); the joint removal is then between the two rosters the plan binds.
+            // The verified plan's survivors roster itself: RemovalTo() names it only once `planned_removal` is set.
+            bool survivors = false;
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+            survivors = planned_survivors != nullptr;
+#endif
             const bool distinct = std::adjacent_find(next_members.begin(), next_members.end()) == next_members.end();
-            if (!self_listed || !distinct || RemovalTo() == nullptr) {
+            if (!self_listed || !distinct || !survivors) {
                 next_members.clear();
-                Trace("removal proposal refused");
+                Trace("planned removal proposal refused");
                 return;
             }
             planned_removal = true;

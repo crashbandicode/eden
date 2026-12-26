@@ -386,7 +386,7 @@ TEST_CASE("Standby leg: frames arrive once and in order through loss and duplica
     CHECK(room.b.leg->SendRelay(A, Drain(2)));
     REQUIRE(Run(room.all,
                 [&] { return room.c.heard.size() == 6 && room.b.heard.size() == 1 && room.a.heard.size() == 1; },
-                std::chrono::seconds(5), lossy, 2));
+                std::chrono::seconds(15), lossy, 2));
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
     while (std::chrono::steady_clock::now() < until) {
         Pass(room.all, lossy, 2);

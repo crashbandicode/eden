@@ -15,8 +15,13 @@
 
 namespace Network {
 
-/// Default time a leg may take to connect (and the ENet peer timeout after it connected).
-inline constexpr std::uint32_t StandbyConnectTimeoutMs = 5000;
+/// Default time a leg may take to connect: half the 20 s hand-over window, so a lossy handshake gets several tries
+/// and the drain and Installed reports still fit after it.
+inline constexpr std::uint32_t StandbyConnectTimeoutMs = 10'000;
+/// After it connected, a leg fails when an unacknowledged reliable frame is older than the maximum, or older than the
+/// minimum once ENet's retransmission backoff is spent. The plan's own expiry still fails it closed before either.
+inline constexpr std::uint32_t StandbyLiveTimeoutMinMs = 5'000;
+inline constexpr std::uint32_t StandbyLiveTimeoutMaxMs = 15'000;
 
 /// A candidate's server or a follower's client on `socket` (a bound IPv4 UDP socket that another reader services).
 /// A follower starts connecting to its candidate at once. Null for an invalid peer list or socket.

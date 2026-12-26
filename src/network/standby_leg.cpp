@@ -107,7 +107,7 @@ class EnetStandbyLeg final : public StandbyLeg {
 public:
     EnetStandbyLeg(ENetHost* host_, bool candidate_, std::vector<StandbyPeer> peers_, std::uint32_t timeout_ms)
         : host{host_}, candidate{candidate_}, peers{std::move(peers_)},
-          deadline{std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)}, timeout{timeout_ms} {
+          deadline{std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)} {
         legs.resize(peers.size());
         host->noReceive = 1; // the member's room socket has one reader: it offers this leg's datagrams
         if (!candidate) {
@@ -291,6 +291,7 @@ private:
     void OnConnect(ENetPeer* peer) {
         if (!candidate) {
             if (peer == legs[0].peer && legs[0].state == LegState::Connecting) {
+                enet_peer_timeout(peer, 0, StandbyLiveTimeoutMinMs, StandbyLiveTimeoutMaxMs);
                 legs[0].state = LegState::Connected;
             }
             return;
@@ -304,7 +305,7 @@ private:
                     enet_peer_disconnect_now(peer, 0);
                     return;
                 }
-                enet_peer_timeout(peer, 0, timeout, timeout);
+                enet_peer_timeout(peer, 0, StandbyLiveTimeoutMinMs, StandbyLiveTimeoutMaxMs);
                 legs[i].peer = peer;
                 legs[i].state = LegState::Connected;
                 return;
@@ -385,7 +386,6 @@ private:
     const bool candidate;
     const std::vector<StandbyPeer> peers;
     const std::chrono::steady_clock::time_point deadline;
-    const std::uint32_t timeout;
     std::vector<Leg> legs;
     StandbyInbox inbox;
     std::atomic<std::uint64_t> offered{0};

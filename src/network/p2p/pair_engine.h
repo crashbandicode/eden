@@ -204,14 +204,15 @@ inline std::function<bool()> ReturnGate(const std::shared_ptr<CodeRoomPairs>& pa
 
 /// True when this build links the planned hand-over calls (an adapter with eden_room_m3).
 bool HandOverAvailable();
-/// True when this build links the M3b planned-flow calls (freeze collection, manifest, Prepare; R760 b).
+/// True when this build links the M3b planned-flow calls (freeze collection, manifest, Prepare; R760 b) and the
+/// shared direct Leave qualifier (pin cb478e8, R838).
 bool PlannedAvailable();
 /// True when the planned flow also has the authenticated rollback (EDAE 18 Abort; adapter pin 0a13041d2 or later).
 bool PlannedAbortAvailable();
 /// True when a survivor verifies the Prepare (manifest_open with the derived survivors roster; pin 2358e7c2d).
 bool PlannedVerifyAvailable();
 /// True when this build links the participant-relay calls (intent, consent, grant, route report and the collection's
-/// graph; API of df8d372, pinned to 7fe46da).
+/// graph; API of df8d372, pinned to cb478e8).
 bool RelayIntentAvailable();
 
 /// The engine's outputs through `member` (held weakly). A hand-over's commit points the engine at the bound member

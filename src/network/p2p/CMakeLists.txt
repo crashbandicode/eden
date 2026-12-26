@@ -255,15 +255,19 @@ if (_p2p_lib OR _p2p_inc)
                         NOT _p2p_m3b_planned EQUAL -1)
                         target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_CERTIFY)
                         message(STATUS "P2P: background electorate certification available (eden_room_m3b_certify)")
-                        # The M3b planned flow (R760 b): the frozen collection, its manifest and the Prepare receipt.
+                        # The M3b planned flow (R760 b): the frozen collection, its manifest and the Prepare receipt,
+                        # and the shared direct Leave qualifier that selects by reachability before sealing (pin
+                        # cb478e8, R838/R842). An adapter without the qualifier builds without the planned flow.
                         string(FIND "${_p2p_v3_header}" "eden_room_m3b_freeze_collection" _p2p_m3b_freeze)
                         string(FIND "${_p2p_v3_header}" "eden_room_m3b_collection_accept" _p2p_m3b_collect)
                         string(FIND "${_p2p_v3_header}" "eden_room_m3b_manifest_seal" _p2p_m3b_manifest)
                         string(FIND "${_p2p_v3_header}" "eden_room_m3b_seal_planned_voter_roster" _p2p_m3b_roster)
+                        string(FIND "${_p2p_v3_header}" "eden_room_m3b_direct_leave_qualifier" _p2p_m3b_qualifier)
                         if (NOT _p2p_m3b_freeze EQUAL -1 AND NOT _p2p_m3b_collect EQUAL -1 AND
-                            NOT _p2p_m3b_manifest EQUAL -1 AND NOT _p2p_m3b_roster EQUAL -1)
+                            NOT _p2p_m3b_manifest EQUAL -1 AND NOT _p2p_m3b_roster EQUAL -1 AND
+                            NOT _p2p_m3b_qualifier EQUAL -1)
                             target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_PLANNED)
-                            message(STATUS "P2P: M3b planned hand-over calls available (eden_room_m3b_manifest_seal)")
+                            message(STATUS "P2P: M3b planned hand-over calls available (eden_room_m3b_direct_leave_qualifier)")
                             # A survivor verifies the Prepare (manifest_open) only with the survivors roster
                             # export (pin 2358e7c2d, R786).
                             string(FIND "${_p2p_v3_header}" "eden_room_m3b_planned_survivors_roster" _p2p_m3b_survivors)
@@ -271,8 +275,8 @@ if (_p2p_lib OR _p2p_inc)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_PLANNED_VERIFY)
                                 message(STATUS "P2P: M3b survivors verify the Prepare (eden_room_m3b_planned_survivors_roster)")
                             endif()
-                            # Pinned to core 7fe46da (R831: recovery restart, secure/recovery.rs only; its C API is
-                            # identical to df8d372, which introduced every call checked below).
+                            # Pinned to core cb478e8 (R842: the direct Leave qualifier, additive; on 7fe46da, R831).
+                            # df8d372 introduced every call checked below; later pins changed none of them.
                             # Optional participant relay (API of df8d372, R797/R804/R806/R816/R821): intent, consent and
                             # grant (EDMI 12/13/14), the route report (EDMI 15), allocation from reported rows,
                             # the core's leg RTT, the coordinator release and the reachability collection's graph
@@ -293,7 +297,7 @@ if (_p2p_lib OR _p2p_inc)
                             endforeach()
                             if (_p2p_relay_ok)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY)
-                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin 7fe46da)")
+                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin cb478e8)")
                             else()
                                 message(STATUS "P2P: adapter older than pin df8d372; no participant relay")
                             endif()

@@ -106,7 +106,8 @@ void RandomizedAgainstReference(u64 seed, P space) {
             ref.entries.clear();
         }
     }
-    // Everything left is found by a full-range invalidation.
+    // Round 399 cleared both maps above, so this final full-range check runs on an empty map; the
+    // per-round comparisons above are what check populated maps (against partial ranges only).
     boost::icl::interval_set<P> all;
     all.add(boost::icl::discrete_interval<P>::closed(P(0), std::numeric_limits<P>::max()));
     REQUIRE(ToSet<P>(info.InvalidateRanges(all)) == ref.Invalidate(all));
@@ -145,7 +146,7 @@ TEST_CASE("BlockRangeInformation: boundaries", "[block_range_information]") {
     REQUIRE(info.InvalidateRanges(line(0, 1000)).empty());
 }
 
-TEST_CASE("BlockRangeInformation: scale, 100k blocks and 100k cache line invalidations", "[block_range_information]") {
+TEST_CASE("BlockRangeInformation: scale, 50,000 invalidations over 100,000 blocks", "[block_range_information]") {
     constexpr u64 count = 100000;
     Backend::BlockRangeInformation<u64> info;
     for (u64 i = 0; i < count; i++) {

@@ -275,7 +275,9 @@ if (_p2p_lib OR _p2p_inc)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_PLANNED_VERIFY)
                                 message(STATUS "P2P: M3b survivors verify the Prepare (eden_room_m3b_planned_survivors_roster)")
                             endif()
-                            # Pinned to core cb478e8 (R842: the direct Leave qualifier, additive; on 7fe46da, R831).
+                            # Pinned to core 22961ce (R844/R845/R847: standby assignment 23ba641, collection dispatch
+                            # fix adcab7c, R1 wire view; additive declarations only, none used here yet), on cb478e8
+                            # (R842: the direct Leave qualifier, additive) and 7fe46da (R831).
                             # df8d372 introduced every call checked below; later pins changed none of them.
                             # Optional participant relay (API of df8d372, R797/R804/R806/R816/R821): intent, consent and
                             # grant (EDMI 12/13/14), the route report (EDMI 15), allocation from reported rows,
@@ -297,7 +299,7 @@ if (_p2p_lib OR _p2p_inc)
                             endforeach()
                             if (_p2p_relay_ok)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY)
-                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin cb478e8)")
+                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin 22961ce)")
                             else()
                                 message(STATUS "P2P: adapter older than pin df8d372; no participant relay")
                             endif()

@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -99,11 +98,12 @@ struct SessionOptions {
     /// Tests only (M3b planned flow): when it returns true at Retire, the creator also sends an Abort by nonce and
     /// one by digest right after its Retire (a faulty incumbent), so a fixture proves survivors refuse both.
     std::function<bool()> test_abort_after_retire;
-    /// Tests only (participant relay, E-R3), with allow_loopback: whether the direct leg between the members at these
-    /// two room addresses is proved. It stands in for the core's reachability graph, which the adapter does not
-    /// export to Eden (open question to the core); a product build has no source and keeps every pair on the hub.
-    std::function<bool(const std::array<std::uint8_t, 4>& a, const std::array<std::uint8_t, 4>& b)>
-        test_relay_leg_proved;
+    /// Tests only (participant relay, E-R3), with allow_loopback: while it returns true, the coordinator opens no new
+    /// reachability collection (a wanted one stays wanted), so a fixture can act while one is open. Empty: none held.
+    std::function<bool()> test_hold_relay_collection;
+    /// Tests only (participant relay, E-R3), with allow_loopback: while it returns true, the coordinator tells no
+    /// consent snapshot (as when it cannot be sent yet). Empty: none held.
+    std::function<bool()> test_hold_relay_consent;
 
     /// Persistent routing state, default OFF. Set by a frontend whose own setting enables it: the process
     /// store over the private routing file (ProcessRoutingStore). Null: no startup call, no storage, no export.

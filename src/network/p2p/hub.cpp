@@ -701,11 +701,15 @@ struct CodeRoomHub::Impl {
     // intent (EDMI 12) and route report (EDMI 15) are opened by the pool on that member's own control, each checked
     // for its exact length first. A changed consent goes to every member as the core's snapshot (EDMI 13), ahead of
     // any grant on the same control. A pair is stranded only by the hub's own observation (R812 i): it carried the
-    // pair's fallback (EDMT 4) and then its game data (EDMT 1); an accept (EDMT 3) ends both. Candidates are the
-    // other seated members whose direct legs to both ends are proved (R812 ii); the core ranks them by the admitted
-    // reports (advisory only) and allocates (allocate_reported). The grant material (EDMI 14) goes to both endpoints
-    // and the relay. No candidate or no slot: the pair stays on the hub, the last resort. No framing, figure, timer
-    // or ceiling of our own: every frame here is one control frame on the room's existing channel.
+    // pair's fallback (EDMT 4) and then its game data (EDMT 1); an accept (EDMT 3) ends both. A leg is proved only
+    // by the core's own reachability collection (R812 ii, R820, as SSC S6c): each new stranded observation opens one
+    // (EDAE 9 on EDMI 7; a newer one replaces the open one) when a stranded pair of seated members has a consenting
+    // candidate; each member answers from its own pairs' direct evidence (EDAE 10), and every filed answer adds the
+    // core's mutual-edge graph. A proved leg goes with its own fallback, and with the pool (roster, term) or its
+    // consent. Candidates are the other consenting seated members with both legs proved; the core ranks them by the
+    // admitted reports (advisory only) and allocates (allocate_reported). The grant material (EDMI 14) goes to both
+    // endpoints and the relay. No candidate or no slot: the pair stays on the hub, the last resort. No framing,
+    // figure, timer or ceiling of our own: every frame here is one control frame on the room's existing channel.
 
     static constexpr std::uint8_t RelayIntentKind = 12;
     static constexpr std::uint8_t PairData = 1;
@@ -777,16 +781,32 @@ struct CodeRoomHub::Impl {
         bool release_due = false; ///< Its evidence lapsed: held for the release with notices (E-R6), never reused.
     };
 
+    /// The open reachability collection: its core reports, which seats were asked, and the legs that fell back
+    /// since it opened. The core's graph is cumulative within one collection, so a later reply could bring back an
+    /// edge lost meanwhile: those legs are never merged from it (R821). Opened, accepted, read and stopped on the
+    /// room's thread only.
+    struct RelayAsking {
+        eden_room_m3b_reports* reports = nullptr;
+        std::array<std::uint8_t, EDEN_ROOM_M3B_COLLECTION_LEN> context{};
+        std::set<std::uint64_t> asked;
+        std::set<MemberPair> invalidated;
+    };
+
     eden_room_m3b_relay_pool* relay_pool = nullptr;
+    eden_room_m2_roster_info relay_roster{}; ///< The pool's roster: the collection's, in its graph's index order.
     std::uint64_t relay_generation = 0;
     std::array<std::uint8_t, 16> relay_room{};
     std::uint64_t relay_term = 0;
     bool consent_changed = false;          ///< An intent changed this pool's consent: its snapshot is told.
     std::set<std::uint64_t> consent_told;  ///< Seats sealed the current snapshot (sent, or retired trying).
+    std::set<MemberId> consenting;         ///< The pool's consent rows: a changed intent flips its member's row.
     std::set<MemberPair> fallen;           ///< The hub carried the pair's fallback and not yet its accept.
     std::set<MemberPair> stranded;         ///< Fallen, and the hub carried its game data since (R812 i).
+    std::set<MemberPair> proved;           ///< Mutual direct legs from the core's collection graph (R812 ii).
     std::set<MemberPair> kept_on_hub;      ///< Stranded pairs already counted as left on the hub.
     std::vector<RelayGrant> relay_grants;
+    std::optional<RelayAsking> relay_asking;
+    bool collection_wanted = false; ///< A new stranded observation asks for a collection.
 
     static MemberPair Ordered(const MemberId& a, const MemberId& b) {
         return a < b ? MemberPair{a, b} : MemberPair{b, a};
@@ -801,37 +821,37 @@ struct CodeRoomHub::Impl {
         return std::nullopt;
     }
 
-    /// Whether the direct leg between two seated members is proved (R812 ii). The adapter keeps the reachability
-    /// graph of its collection to itself (it is read only inside manifest_seal), so a product build has no source and
-    /// every stranded pair stays on the hub; the loopback fixture stands in for it. A fallen leg is never proved.
-    bool LegProved(std::uint64_t a, std::uint64_t b) const {
-        const auto x = controls.find(a);
-        const auto y = controls.find(b);
-        if (x == controls.end() || y == controls.end() || fallen.contains(Ordered(IdOf(x->second.info), IdOf(y->second.info)))) {
-            return false;
+    /// The pool roster's members in its order, the coordinator included; an unused (all-zero) place is empty.
+    std::vector<std::optional<MemberId>> RelayMembers() const {
+        std::vector<std::optional<MemberId>> members;
+        for (const auto& entry : relay_roster.members) {
+            MemberId id{};
+            std::copy(std::begin(entry), std::end(entry), id.begin());
+            const bool listed = std::any_of(id.begin(), id.end(), [](auto b) { return b != 0; });
+            members.push_back(listed ? std::optional{id} : std::nullopt);
         }
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-        if (options.allow_loopback && options.test_relay_leg_proved && link != nullptr) {
-            const auto first = link->SeatAddress(a);
-            const auto second = link->SeatAddress(b);
-            return first && second && options.test_relay_leg_proved(*first, *second);
-        }
-#endif
-        return false;
+        return members;
     }
 
-    /// The pool for the roster just sealed (SendRosters, or a successor's greeting); kept within one generation.
-    void RelayRoster(const eden_room_m2_roster_info& roster) {
-        if (relay_pool != nullptr && relay_generation == roster.generation) {
-            return;
+    void StopAsking() {
+        if (relay_asking) {
+            eden_room_m3b_collection_stop(relay_asking->reports);
+            relay_asking.reset();
         }
+    }
+
+    /// The pool for the roster just sealed (SendRosters, or a successor's greeting); kept within one generation and
+    /// term. Nothing proved, asked or consenting crosses into the new pool.
+    void RelayRoster(const eden_room_m2_roster_info& roster) {
         const eden_room_m2_member_info* info = nullptr;
         if (!controls.empty()) {
             info = &controls.begin()->second.info;
         } else if (!returning_members.empty()) {
             info = &returning_members.begin()->second.info;
         }
-        if (info == nullptr) {
+        if (info == nullptr ||
+            (relay_pool != nullptr && relay_generation == roster.generation &&
+             relay_term == info->coordinator_generation)) {
             return;
         }
         std::array<std::uint8_t, 16> room{};
@@ -848,38 +868,42 @@ struct CodeRoomHub::Impl {
         }
         eden_room_m3b_relay_pool_stop(relay_pool);
         relay_pool = pool;
+        relay_roster = roster;
         relay_generation = roster.generation;
         relay_room = room;
         relay_term = info->coordinator_generation;
         consent_changed = false; // a new pool starts with nobody consenting: nothing new to tell
         consent_told.clear();
+        consenting.clear();
         relay_grants.clear();
-        // Fallen pairs of members still listed carry over; nothing stranded does (its next hub data strands it).
+        // Fallen pairs of members still listed carry over; nothing stranded or proved does (its next hub data
+        // strands it again, and a new collection proves anew), and no collection of the old roster stays open.
+        const auto members = RelayMembers();
         const auto listed = [&](const MemberId& id) {
-            for (std::size_t i = 0; i < std::size(roster.members); ++i) {
-                if (std::equal(id.begin(), id.end(), std::begin(roster.members[i]))) {
-                    return true;
-                }
-            }
-            return false;
+            return std::any_of(members.begin(), members.end(), [&](const auto& member) { return member == id; });
         };
         std::erase_if(fallen, [&](const MemberPair& pair) { return !listed(pair.first) || !listed(pair.second); });
         stranded.clear();
+        proved.clear();
         kept_on_hub.clear();
+        StopAsking();
+        collection_wanted = false;
     }
 
     void StopRelay() {
+        StopAsking();
         eden_room_m3b_relay_pool_stop(relay_pool);
         relay_pool = nullptr;
         relay_grants.clear();
     }
 
-    /// A member left: nothing observed of its pairs remains.
+    /// A member left: nothing observed or proved of its pairs remains.
     void ForgetRelayMember(const MemberId& gone) {
         const auto involves = [&](const MemberPair& pair) { return pair.first == gone || pair.second == gone; };
         std::erase_if(observed, [&](const auto& entry) { return involves(entry.first); });
         std::erase_if(fallen, involves);
         std::erase_if(stranded, involves);
+        std::erase_if(proved, involves);
         std::erase_if(kept_on_hub, involves);
     }
 
@@ -896,7 +920,12 @@ struct CodeRoomHub::Impl {
             }
             ++counts.intents;
             if (changed != 0) {
-                // The core dropped every allocation of the old consent (its snapshot fences their scopes).
+                // The pool flipped this member's row. It dropped every allocation of the old consent (its snapshot
+                // fences their scopes), and no evidence or collection outlives the consent it was taken under.
+                const auto id = IdOf(member.info);
+                if (!consenting.erase(id)) {
+                    consenting.insert(id);
+                }
                 if (!relay_grants.empty()) {
                     Trace("relay consent changed; grants dropped=" + std::to_string(relay_grants.size()));
                 }
@@ -904,7 +933,10 @@ struct CodeRoomHub::Impl {
                 consent_changed = true;
                 consent_told.clear();
                 stranded.clear(); // observed again under the new consent
+                proved.clear();
                 kept_on_hub.clear();
+                StopAsking();
+                collection_wanted = false;
             }
             return;
         }
@@ -917,6 +949,42 @@ struct CodeRoomHub::Impl {
             }
         }
         // EDMI 16 (release) is left unopened until E-R6 handles it.
+    }
+
+    /// A member's EDAE 10 for the open collection (EDMI 7). The core checks the kind before it spends the control's
+    /// sequence, so any other authority message is left whole for the hand-over's handlers. A filed report adds the
+    /// core's mutual direct edges to the proved legs, less those that fell back since the collection opened.
+    bool OnRelayReach(CodeRoomHub& hub, MemberControl& member, std::span<const std::uint8_t> frame) {
+        if (frozen || !relay_asking ||
+            eden_room_m3b_collection_accept(relay_asking->reports, member.control, frame.data(), frame.size()) !=
+                EDEN_DHT_OK) {
+            return false;
+        }
+        ++hub.relay_counts.reached;
+        // Every roster place but the coordinator's is eligible (a candidate mask; it does not filter rows).
+        const auto members = RelayMembers();
+        std::uint8_t eligible = 0;
+        for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
+            if (members[i] && *members[i] != creator_id) {
+                eligible = static_cast<std::uint8_t>(eligible | (1u << i));
+            }
+        }
+        std::uint8_t graph[8]{};
+        if (eden_room_m3b_collection_graph(relay_asking->reports, eligible, graph) != EDEN_DHT_OK) {
+            return true;
+        }
+        for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
+            for (std::size_t j = i + 1; j < members.size() && j < 8; ++j) {
+                if (!members[i] || !members[j] || (graph[i] >> j & 1u) == 0 || (graph[j] >> i & 1u) == 0) {
+                    continue;
+                }
+                const auto leg = Ordered(*members[i], *members[j]);
+                if (!relay_asking->invalidated.contains(leg)) {
+                    proved.insert(leg);
+                }
+            }
+        }
+        return true;
     }
 
     /// The room queued a pair frame from one seated member to another (R812 i).
@@ -937,24 +1005,112 @@ struct CodeRoomHub::Impl {
             return;
         }
         if (*kind == PairFallback) {
+            // The pair's own leg is no longer proved, and the open collection may not bring it back.
             fallen.insert(key);
+            proved.erase(key);
+            if (relay_asking) {
+                relay_asking->invalidated.insert(key);
+            }
         } else if (*kind == PairAccept) {
             fallen.erase(key);
             stranded.erase(key);
             kept_on_hub.erase(key);
         } else if (*kind == PairData && fallen.contains(key) && stranded.insert(key).second) {
+            collection_wanted = true; // a new observation of a pair without a direct path asks for a collection
             ++hub.relay_counts.stranded;
             Trace("relay: a fallen pair's game data is on the hub");
         }
     }
 
-    /// One pass, after the room's own work: the consent snapshot, the grants' evidence, selection, distribution.
+    /// Whether some stranded pair of `seated` members has a consenting candidate: another of `seated`.
+    bool CollectionNeeded(const std::set<MemberId>& seated) const {
+        for (const auto& ends : stranded) {
+            if (proved.contains(ends) || !seated.contains(ends.first) || !seated.contains(ends.second)) {
+                continue;
+            }
+            for (const auto& relay : seated) {
+                if (relay != ends.first && relay != ends.second && consenting.contains(relay)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// The pass's collection (R814, R820): after a new stranded observation, a new one with a fresh nonce replaces
+    /// the open one, but only when a stranded pair of seated members has a consenting candidate. A demand whose seats
+    /// do not hold the snapshot yet is kept while the pool's roster could still meet it. Then the open collection
+    /// to each seated member not yet asked, once.
+    void ServiceCollection(CodeRoomHub& hub, const std::set<MemberId>& seated) {
+        auto& counts = hub.relay_counts;
+        if (collection_wanted) {
+            bool hold = false;
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+            hold = options.allow_loopback && options.test_hold_relay_collection && options.test_hold_relay_collection();
+#endif
+            std::array<std::uint8_t, EDEN_ROOM_M3B_COLLECTION_LEN> context{};
+            eden_room_m3b_reports* reports = nullptr;
+            if (!CollectionNeeded(seated)) {
+                std::set<MemberId> listed;
+                for (const auto& member : RelayMembers()) {
+                    if (member && *member != creator_id) {
+                        listed.insert(*member);
+                    }
+                }
+                collection_wanted = CollectionNeeded(listed);
+            } else if (!hold && OsRandomBytes(context.data() + 32, 16)) {
+                // EDAE 9 context: room, term (BE64), roster generation (BE64), nonce.
+                std::copy(relay_room.begin(), relay_room.end(), context.begin());
+                for (int i = 0; i < 8; ++i) {
+                    context[16 + i] = static_cast<std::uint8_t>(relay_term >> (56 - 8 * i));
+                    context[24 + i] = static_cast<std::uint8_t>(relay_generation >> (56 - 8 * i));
+                }
+                if (eden_room_m3b_collection_start(context.data(), &relay_roster, &reports) == EDEN_DHT_OK) {
+                    StopAsking();
+                    relay_asking.emplace();
+                    relay_asking->reports = reports;
+                    relay_asking->context = context;
+                    collection_wanted = false;
+                    ++counts.collections;
+                    Trace("relay collection opened");
+                }
+            }
+        }
+        if (!relay_asking) {
+            return;
+        }
+        for (const auto& [seat, member] : controls) {
+            if (!seated.contains(IdOf(member.info)) || relay_asking->asked.contains(seat)) {
+                continue;
+            }
+            std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX]{};
+            std::uint8_t frame[EDEN_ROOM_M3_AUTHORITY_MAX + 32]{};
+            std::size_t length = 0;
+            std::size_t sealed = 0;
+            if (eden_room_m3_authority_encode(EDEN_ROOM_M3B_REACHABILITY_COLLECTION, relay_asking->context.data(),
+                                              relay_asking->context.size(), message, &length) != EDEN_DHT_OK ||
+                eden_room_m3_control_seal(member.control, message, length, frame, &sealed) != EDEN_DHT_OK) {
+                continue; // not sealed now: asked on a later pass
+            }
+            // Spent, sent or not: a member whose control frame is not queued is retired by Send.
+            relay_asking->asked.insert(seat);
+            ++counts.asked;
+            (void)Send(seat, frame, sealed);
+        }
+    }
+
+    /// One pass, after the room's own work: the consent snapshot, the collection, the grants' evidence, selection
+    /// and distribution. Only seats that hold the current snapshot take part.
     void ServiceRelay(CodeRoomHub& hub, std::uint64_t now) {
         if (relay_pool == nullptr || link == nullptr || frozen) {
             return;
         }
         auto& counts = hub.relay_counts;
-        if (consent_changed) {
+        bool hold_consent = false;
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        hold_consent = options.allow_loopback && options.test_hold_relay_consent && options.test_hold_relay_consent();
+#endif
+        if (consent_changed && !hold_consent) {
             std::uint8_t frame[EDEN_ROOM_M3B_RELAY_CONSENT];
             for (const auto& [seat, member] : controls) {
                 if (consent_told.contains(seat) ||
@@ -967,21 +1123,26 @@ struct CodeRoomHub::Impl {
                 }
             }
         }
-        const auto seated = [&](const MemberId& id) { return SeatOf(id).has_value(); };
+        std::set<MemberId> seated;
+        for (const auto seat : consent_told) {
+            if (const auto it = controls.find(seat); it != controls.end()) {
+                seated.insert(IdOf(it->second.info));
+            }
+        }
+        ServiceCollection(hub, seated);
         const auto qualified = [&](const MemberPair& ends, const MemberId& relay) {
-            const auto a = SeatOf(ends.first);
-            const auto b = SeatOf(ends.second);
-            const auto c = SeatOf(relay);
-            return a && b && c && LegProved(*a, *c) && LegProved(*b, *c);
+            return seated.contains(relay) && consenting.contains(relay) && proved.contains(Ordered(ends.first, relay)) &&
+                   proved.contains(Ordered(ends.second, relay));
         };
         for (auto& grant : relay_grants) {
             if (grant.release_due) {
                 continue;
             }
-            bool holds = seated(grant.endpoints.first) && seated(grant.endpoints.second);
+            bool holds = seated.contains(grant.endpoints.first) && seated.contains(grant.endpoints.second);
             if (holds && grant.relay) {
                 holds = qualified(grant.endpoints, *grant.relay);
             } else if (holds) {
+                // Before its grant is sealed the relay is one of the candidates: all must still hold.
                 holds = std::all_of(grant.candidates.begin(), grant.candidates.end(),
                                     [&](const MemberId& relay) { return qualified(grant.endpoints, relay); });
             }
@@ -991,12 +1152,21 @@ struct CodeRoomHub::Impl {
                 Trace("relay grant evidence lapsed; held for its release");
             }
         }
+        counts.proved = proved.size();
+        if (consenting.empty()) {
+            return; // an all-Off room grants nothing
+        }
         for (const auto& ends : stranded) {
-            if (std::any_of(relay_grants.begin(), relay_grants.end(),
-                            [&](const RelayGrant& grant) { return grant.endpoints == ends; })) {
+            if (proved.contains(ends) || !seated.contains(ends.first) || !seated.contains(ends.second)) {
                 continue;
             }
-            if (!seated(ends.first) || !seated(ends.second)) {
+            // One current carrier per endpoint; a grant held for its release still holds its pair.
+            if (std::any_of(relay_grants.begin(), relay_grants.end(), [&](const RelayGrant& grant) {
+                    return grant.endpoints == ends ||
+                           (!grant.release_due &&
+                            (grant.endpoints.first == ends.first || grant.endpoints.first == ends.second ||
+                             grant.endpoints.second == ends.first || grant.endpoints.second == ends.second));
+                })) {
                 continue;
             }
             std::vector<eden_room_m3b_relay_option> ranked;
@@ -2062,6 +2232,11 @@ struct CodeRoomHub::Impl {
     /// A guest's EDAE message on its own control: a ballot counts only from the member that signed it, for the
     /// open request or transition, and once.
     void OnAuthority(CodeRoomHub& hub, MemberControl& member, std::span<const std::uint8_t> frame) {
+#ifdef EDEN_P2P_ROOM_RELAY
+        if (OnRelayReach(hub, member, frame)) {
+            return; // a member's answer to the open relay collection
+        }
+#endif
 #ifdef EDEN_P2P_ROOM_PLANNED
         // A survivor's reachability report (EDAE 10) goes to the collector before the generic opener.
         if (hub.hand_over.load() == HubHandOver::Collecting && planned.reports != nullptr &&

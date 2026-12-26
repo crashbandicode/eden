@@ -77,6 +77,7 @@ public:
         std::uint32_t relay_consents = 0; ///< Relay consent snapshots (EDMI 13) opened on this member's control.
         std::uint32_t relay_grants = 0;   ///< Relay grant material (EDMI 14) received for installation (E-R4/E-R5).
         std::uint32_t route_reports = 0;  ///< Route reports (EDMI 15) sealed and queued for the coordinator.
+        std::uint32_t relay_answers = 0;  ///< Answers (EDAE 10) to the coordinator's relay collections, queued.
     };
 
     virtual ~CodeRoomPairs() = default;

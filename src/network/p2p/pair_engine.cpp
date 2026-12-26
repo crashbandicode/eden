@@ -409,6 +409,8 @@ public:
         relay_pending.reset();
         relay_on_for.reset();
         ClearRelayConsent(); // opened on the old control
+        relay_report_queued.reset();
+        relay_answer_queued.reset();
 #endif
         voter_key.reset();
         returning = true;
@@ -721,6 +723,9 @@ private:
             Trace("cohort refused");
             return;
         }
+#ifdef EDEN_P2P_ROOM_RELAY
+        DiscardRelayQueued(); // the creator hands the room over: no unsent measurement crosses it
+#endif
 #ifdef EDEN_P2P_ROOM_PLANNED
         if (!PlannedFenced()) {
             ClearPlanned();
@@ -903,6 +908,9 @@ private:
         // Successful EDMI 10 open has already replaced the control's freeze anchor.
         // Even if the voter refuses registration, no previous attempt can survive it.
         ClearPlanned();
+#ifdef EDEN_P2P_ROOM_RELAY
+        DiscardRelayQueued(); // the creator hands the room over: no unsent measurement crosses it
+#endif
         if (eden_room_m3b_voter_register_planned(voter, opened) != EDEN_DHT_OK) {
             eden_room_m3_roster_stop(opened);
             Trace("planned registration refused");
@@ -914,6 +922,12 @@ private:
     }
 
     void OnCollection(std::span<const std::uint8_t> context) {
+#ifdef EDEN_P2P_ROOM_RELAY
+        if (!PlannedCurrent(SteadyMs()) || planned_snapshot == nullptr) {
+            AnswerRelayCollection(context); // no hand-over runs: the coordinator's relay collection
+            return;
+        }
+#endif
         if (!PlannedCurrent(SteadyMs()) || planned_snapshot == nullptr || planned_reported ||
             context.size() != EDEN_ROOM_M3B_COLLECTION_LEN) {
             Trace("collection ignored");
@@ -1922,6 +1936,7 @@ private:
             return;
         }
         ClearRelayConsent(); // a later snapshot supersedes an earlier one
+        DiscardRelayQueued();
         relay_consent = opened;
         ++counters.relay_consents;
     }
@@ -1956,8 +1971,70 @@ private:
             return; // not due: unchanged, or inside the 2 s interval
         }
         // Sealed: it keeps its control order whatever the sink does (the core counts it as said).
+        relay_report_queued = frame;
         outbox.push_back(std::move(frame));
         ++counters.route_reports;
+    }
+
+    // --- the coordinator's reachability collection, the member (R812 ii, R820; SSC S6c) ---------------------------
+    //
+    // Outside a hand-over, a collection (EDAE 9 on this member's control) is the coordinator asking for this member's
+    // own pairs' direct evidence. The answer is the core's report (EDAE 10), sealed on the control and queued in
+    // order behind anything older. Only the newest collection can still take a report, so an unsent earlier answer
+    // is dropped for it: a blocked sink holds one answer, never one per superseded collection. No unsent report or
+    // answer crosses a roster, consent or hand-over boundary (EDMI permits the sequence gap).
+
+    /// Drop `queued` from the outbox if it is still unsent.
+    void Unqueue(std::optional<std::vector<std::uint8_t>>& queued) {
+        if (queued) {
+            if (const auto it = std::find(outbox.begin(), outbox.end(), *queued); it != outbox.end()) {
+                outbox.erase(it);
+            }
+            queued.reset();
+        }
+    }
+
+    void DiscardRelayQueued() {
+        Unqueue(relay_report_queued);
+        Unqueue(relay_answer_queued);
+    }
+
+    void AnswerRelayCollection(std::span<const std::uint8_t> context) {
+        if (control == nullptr || roster_count == 0 || failed || departing || returning || PlannedFenced() ||
+            context.size() != EDEN_ROOM_M3B_COLLECTION_LEN) {
+            Trace("collection ignored");
+            return;
+        }
+        // Direct evidence from this member's pairs (at most seven), in no particular order.
+        std::vector<const eden_room_m2_pair*> handles;
+        for (const auto& [id, pair] : pairs) {
+            if (pair.handle != nullptr && handles.size() < 7) {
+                handles.push_back(pair.handle);
+            }
+        }
+        std::array<std::uint8_t, EDEN_ROOM_M3B_REPORT_LEN> report{};
+        std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX]{};
+        std::vector<std::uint8_t> frame(EDEN_ROOM_M3_AUTHORITY_MAX + 32);
+        std::size_t length = 0;
+        std::size_t sealed = 0;
+        const bool built = eden_room_m3b_collect_report(context.data(), &roster, self_id.data(),
+                                                        handles.empty() ? nullptr : handles.data(), handles.size(),
+                                                        SteadyMs(), report.data()) == EDEN_DHT_OK;
+        const bool ok = built &&
+                        eden_room_m3_authority_encode(EDEN_ROOM_M3B_REACHABILITY_REPORT, report.data(), report.size(),
+                                                      message, &length) == EDEN_DHT_OK &&
+                        eden_room_m3_control_seal(control, message, length, frame.data(), &sealed) == EDEN_DHT_OK;
+        crypto_wipe(message, sizeof(message));
+        if (!ok) {
+            Trace(built ? "relay reachability report not sealed" : "relay reachability report not built");
+            return;
+        }
+        frame.resize(sealed);
+        Unqueue(relay_answer_queued);
+        relay_answer_queued = frame;
+        outbox.push_back(std::move(frame));
+        ++counters.relay_answers;
+        Flush();
     }
 #endif
 
@@ -2042,6 +2119,7 @@ private:
 #ifdef EDEN_P2P_ROOM_RELAY
         if (roster.generation != opened.generation) {
             ClearRelayConsent(); // a snapshot belongs to one roster; the new pool tells its own
+            DiscardRelayQueued();
         }
 #endif
         roster = opened;
@@ -2767,6 +2845,8 @@ private:
     std::uint64_t relay_retry_ms = 0;
     bool relay_refusal_traced = false;
     eden_room_m3b_relay_consent* relay_consent = nullptr; ///< The coordinator's snapshot for the current roster.
+    std::optional<std::vector<std::uint8_t>> relay_report_queued; ///< The last route report queued (maybe sent).
+    std::optional<std::vector<std::uint8_t>> relay_answer_queued; ///< The last collection answer queued (maybe sent).
 #endif
     std::atomic<std::uint32_t> relaying{0}; ///< Players relayed for now; the forwarder (a later step) sets it.
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.

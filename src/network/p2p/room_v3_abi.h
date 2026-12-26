@@ -34,6 +34,10 @@ inline std::uint64_t SteadyMs() {
                                           .count());
 }
 
+/// How long the incumbent's frozen collection waits for every survivor's report (R760 b). The hub's window, read by
+/// the members too: a survivor's kind-19 check files its report one probe interval before it ends (Ruling 864).
+inline constexpr std::uint64_t PlannedCollectWaitMs = 3'000;
+
 #ifdef EDEN_P2P_ROOM_M2
 /// The pairs' existing setup profile (a probe every 200 ms, introductions for 10 s) with the core's fixed caller
 /// windows, as the core states them (Ruling 855). Empty when the core refuses the profile: there are no fallback

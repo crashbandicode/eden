@@ -2952,13 +2952,14 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         Production,
         ProductionCancelled,
         LeaseByHub,
-        Carried
+        Carried,
+        OneWay
     };
     const Case which = GENERATE(Case::Idle, Case::Chain4, Case::Ring5, Case::Star, Case::Witnessed, Case::AllFell,
                                 Case::StaleLeg, Case::Production, Case::ProductionCancelled, Case::LeaseByHub,
-                                Case::Carried);
+                                Case::Carried, Case::OneWay);
     INFO("case " << static_cast<int>(which));
-    const std::size_t n = which == Case::Idle     ? 2
+    const std::size_t n = which == Case::Idle || which == Case::OneWay ? 2
                           : which == Case::Chain4 ? 4
                           : which == Case::Ring5  ? 5
                                                   : 3;
@@ -3008,8 +3009,16 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         std::atomic<bool> on{false};
     };
     auto captured = std::make_shared<Captured>();
-    wire.SetPolicy([linked, cut_pair, cut_all, cut_drops, captured](std::size_t from, std::size_t to,
-                                                                    std::span<const std::uint8_t> bytes) {
+    // OneWay: guest 1's echoes of the hand-over check (EDMP 3, flight byte 5 = 2, Answer) to guest 0 are lost; every
+    // other check datagram is delivered. So guest 0's challenge arrives and its echo is lost, while guest 1's check
+    // completes.
+    auto one_way = std::make_shared<std::atomic<bool>>(false);
+    wire.SetPolicy([linked, cut_pair, cut_all, cut_drops, captured, one_way](std::size_t from, std::size_t to,
+                                                                             std::span<const std::uint8_t> bytes) {
+        if (one_way->load() && from == 1 && to == 0 && IsKind(bytes, "EDMP\x03") && bytes.size() > 5 &&
+            bytes[5] == 2) {
+            return PairWire::Verdict{PairWire::Fate::Drop};
+        }
         if (linked(from, to) && cut_all->load()) {
             cut_drops->fetch_add(1);
         }
@@ -3251,6 +3260,42 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         REQUIRE(hub->BeginHandOver(true));
         transfers(std::nullopt);
         break;
+    case Case::OneWay: {
+        // Ruling 864 item 5: an idle room (stale legs) whose check is one-way. Guest 0's report waits for an echo
+        // that never comes; it files by its deadline (the collection window less one probe interval after its ask
+        // armed), inside the collection. The attempt then ends on the evidence (the qualifier), never on
+        // "collection expired".
+        if (!HandOverCheckAvailable()) {
+            SUCCEED("built without the on-demand check");
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(6'000));
+        one_way->store(true);
+        const auto began = std::chrono::steady_clock::now();
+        REQUIRE(hub->BeginHandOver(true));
+        const bool ended = WaitFor(
+            [&] {
+                const auto stage = hub->HandOver();
+                return stage == HubHandOver::Cancelled || stage == HubHandOver::PlannedRetired;
+            },
+            std::chrono::seconds(20));
+        if (!ended) {
+            FAIL("planned stage " << static_cast<int>(hub->HandOver()) << "\n" << dump());
+        }
+        CHECK(hub_log->Count("collection expired") == 0);
+        CHECK(hub_log->Count("reachability report accepted count=2") == 1);
+        CHECK(logs[0].Count("reachability report waits for the hand-over check") == 1);
+        CHECK(logs[0].Count("hand-over check done sent=") == 1);
+        CHECK(logs[0].Count(" by_deadline=1") == 1);
+        CHECK(logs[1].Count(" by_deadline=1") == 0);
+        if (hub->HandOver() == HubHandOver::Cancelled) {
+            // Guest 0 has no fresh edge to guest 1, so nobody reaches every other survivor: a prompt cancel.
+            CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(5));
+            kept("no direct Leave qualifier");
+        }
+        one_way->store(false);
+        break;
+    }
     case Case::Chain4:
     case Case::Ring5:
         Exchange(guests, received);

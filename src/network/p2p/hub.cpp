@@ -1467,7 +1467,7 @@ struct CodeRoomHub::Impl {
     }
 
     /// Every survivor's report, from the frozen collection.
-    static constexpr std::uint64_t CollectWaitMs = 3'000;
+    static constexpr std::uint64_t CollectWaitMs = RoomAbi::PlannedCollectWaitMs;
 
     struct Planned {
         std::array<std::uint8_t, 16> nonce{};

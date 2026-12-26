@@ -3632,6 +3632,10 @@ private:
         }
         StopHandOverAsk();
         handover_ask = opened;
+        // Ruling 864 item 5 (as SSC 8f30281): the report never waits past the incumbent's collection window less one
+        // probe interval from here, so a one-way leg (challenge delivered, echo lost) costs that leg only, never the
+        // collection. Both figures are Eden's existing ones; nothing is resent.
+        handover_file_by_ms = now + RoomAbi::PlannedCollectWaitMs - timing.probe_interval_ms;
         std::size_t armed = 0;
         for (auto& [id, pair] : pairs) {
             if (pair.handle != nullptr &&
@@ -3650,8 +3654,9 @@ private:
         return true;
     }
 
+    /// Whether the report still waits: a checked leg waits for its echo, and the filing deadline has not come.
     bool HandOverCheckPending(std::uint64_t now) const {
-        if (handover_ask == nullptr) {
+        if (handover_ask == nullptr || now >= handover_file_by_ms) {
             return false;
         }
         return std::any_of(pairs.begin(), pairs.end(), [&](const auto& entry) {
@@ -3734,7 +3739,8 @@ private:
         const auto context = *collection_waiting;
         collection_waiting.reset();
         Trace("hand-over check done sent=" + std::to_string(handover_check_sent) +
-              " received=" + std::to_string(handover_check_received));
+              " received=" + std::to_string(handover_check_received) +
+              " by_deadline=" + (now >= handover_file_by_ms ? "1" : "0"));
         OnCollection(context);
     }
 #endif
@@ -3907,6 +3913,8 @@ private:
     std::optional<std::array<std::uint8_t, EDEN_ROOM_M3B_COLLECTION_LEN>> collection_waiting;
     /// A peer's check datagram that came before this member's ask, latest per pair tuple (at most one per pair).
     std::vector<std::pair<Endpoint, std::array<std::uint8_t, EDEN_ROOM_M2_PROBE_BYTES>>> early_checks;
+    /// The ask's filing deadline (Ruling 864 item 5): armed + the collection window - one probe interval.
+    std::uint64_t handover_file_by_ms = 0;
     std::uint32_t handover_check_sent = 0;     ///< Log only.
     std::uint32_t handover_check_received = 0; ///< Log only.
 #endif

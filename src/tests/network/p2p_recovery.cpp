@@ -113,6 +113,8 @@ struct NetworkScope {
     }
 };
 
+thread_local bool inside_recovery_receive = false;
+
 /// The guests' pair datagrams between two non-loopback test endpoints, carried in memory with a per-datagram policy.
 /// Delivery runs on the wire's own thread, as a socket's would.
 class PairWire {
@@ -133,6 +135,8 @@ public:
     }
     PairWire(const PairWire&) = delete;
     PairWire& operator=(const PairWire&) = delete;
+
+    std::atomic<bool> sent_in_receive{false};
 
     void Install(std::size_t end, Network::RawIntercept hook) {
         std::lock_guard lock{mutex};
@@ -180,8 +184,14 @@ private:
             if (hook) {
                 const std::uint8_t* reply = nullptr;
                 std::size_t reply_size = 0;
+                inside_recovery_receive = item.bytes.size() >= 5 && item.bytes[0] == 'E' && item.bytes[1] == 'D' &&
+                                          item.bytes[2] == 'M' && item.bytes[3] == 'P' && item.bytes[4] == 2;
                 (void)hook.on_datagram(hook.context.get(), from.ip, from.port, item.bytes.data(), item.bytes.size(),
                                        &reply, &reply_size);
+                if (inside_recovery_receive && reply_size != 0) {
+                    sent_in_receive = true;
+                }
+                inside_recovery_receive = false;
             }
             lock.lock();
         }
@@ -202,11 +212,17 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
                     const Endpoint& room, PairWire& wire, std::size_t end) {
     std::weak_ptr<Network::RoomMember> weak = member;
     CodeRoomPairs::Sink sink;
-    sink.relay = [weak](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
+    sink.relay = [weak, &wire](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
         auto m = weak.lock();
+        if (inside_recovery_receive) {
+            wire.sent_in_receive = true;
+        }
         return m && m->SendCodeRoomRelay(id, frame);
     };
     sink.datagram = [&wire, end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()>) {
+        if (inside_recovery_receive) {
+            wire.sent_in_receive = true;
+        }
         wire.Send(end, to, std::move(bytes));
     };
     sink.deliver = [weak](std::span<const std::uint8_t> message) {
@@ -223,7 +239,35 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); }, pairs.get());
     auto hook = pairs->MakeIntercept(room);
     wire.Install(end, hook);
-    member->SetRawIntercept(std::move(hook));
+    // Exercise the real post-flush poll on the member loop. Substitute the physical send only.
+    struct Link {
+        Network::RawIntercept inner;
+        PairWire& wire;
+        std::size_t end;
+    };
+    Network::RawIntercept outer;
+    outer.context = std::make_shared<Link>(Link{std::move(hook), wire, end});
+    outer.on_datagram = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                           std::size_t size, const std::uint8_t** reply, std::size_t* length) noexcept {
+        auto& inner = static_cast<Link*>(ctx)->inner;
+        return inner.on_datagram(inner.context.get(), ip, port, data, size, reply, length);
+    };
+    outer.on_idle = [](void* ctx) noexcept {
+        auto& inner = static_cast<Link*>(ctx)->inner;
+        inner.on_idle(inner.context.get());
+    };
+    outer.on_spare = [](void* ctx, Network::RawIntercept::Spare& out) noexcept {
+        auto& link = *static_cast<Link*>(ctx);
+        if (link.inner.on_spare) {
+            link.inner.on_spare(link.inner.context.get(), out);
+            if (out.size) {
+                link.wire.Send(link.end, Endpoint{out.ip, out.port},
+                               std::vector<std::uint8_t>(out.bytes.begin(), out.bytes.begin() + out.size));
+                out.size = 0;
+            }
+        }
+    };
+    member->SetRawIntercept(std::move(outer));
 }
 
 bool IsKind(std::span<const std::uint8_t> bytes, const char (&magic)[6]) {
@@ -545,4 +589,5 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
     }
     creator.Leave();
     room.Destroy();
+    CHECK_FALSE(wire.sent_in_receive.load());
 }

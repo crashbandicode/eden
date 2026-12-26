@@ -644,6 +644,10 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 }
             }
             enet_host_flush(client);
+            if (IsConnected() && !lingering.load() && !detaching.load() && !handing_off.load() &&
+                !outbound_failed.load()) {
+                RawInterceptRegistry::Spare(client);
+            }
         }
         if (handing_off.load()) {
             return; // CommitNext moves this connection on; nothing is said to the room

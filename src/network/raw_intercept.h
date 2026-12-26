@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -33,6 +34,15 @@ struct RawIntercept {
     IdleFn on_admitted = nullptr;
     std::shared_ptr<void> context; ///< Keeps the responder alive while installed.
 
+    /// One already charged, best-effort datagram after the service thread flushes gameplay.
+    struct Spare {
+        std::uint32_t ip{};
+        std::uint16_t port{};
+        std::array<std::uint8_t, 256> bytes;
+        std::size_t size{};
+    };
+    void (*on_spare)(void*, Spare&) noexcept = nullptr;
+
     explicit operator bool() const {
         return on_datagram != nullptr && context != nullptr;
     }
@@ -41,7 +51,6 @@ struct RawIntercept {
 } // namespace Network
 
 #ifdef EDEN_RAW_INTERCEPT_ENET
-#include <array>
 #include <mutex>
 #include <utility>
 
@@ -215,6 +224,26 @@ inline void Admitted(ENetHost* host) {
     const RawIntercept hook = Find(host);
     if (hook && hook.on_admitted) {
         hook.on_admitted(hook.context.get());
+    }
+}
+
+inline void Spare(ENetHost* host) {
+    if (host == nullptr || host->intercept != &Trampoline) {
+        return;
+    }
+    const RawIntercept hook = Find(host);
+    if (hook && hook.on_spare) {
+        RawIntercept::Spare out;
+        hook.on_spare(hook.context.get(), out);
+        if (out.size && out.size <= out.bytes.size()) {
+            ENetAddress to{};
+            to.host = ENET_HOST_TO_NET_32(out.ip);
+            to.port = out.port;
+            ENetBuffer buffer{};
+            buffer.data = out.bytes.data();
+            buffer.dataLength = out.size;
+            (void)enet_socket_send(host->socket, &to, &buffer, 1);
+        }
     }
 }
 

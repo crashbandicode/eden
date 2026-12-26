@@ -232,7 +232,9 @@ if (_p2p_lib OR _p2p_inc)
                 string(FIND "${_p2p_v3_header}" "eden_room_m3b_recovery_poll" _p2p_m3b_recovery_poll)
                 string(FIND "${_p2p_v3_header}" "eden_room_m3b_recovery_receive" _p2p_m3b_recovery_receive)
                 string(FIND "${_p2p_v3_header}" "eden_room_m3b_recovery_frame" _p2p_m3b_recovery_frame)
-                if (NOT _p2p_m3b_recovery_open EQUAL -1 AND NOT _p2p_m3b_recovery_poll EQUAL -1 AND
+                string(FIND "${_p2p_v3_header}" "eden_room_m3b_open_pair_packet" _p2p_m3b_open_pair_packet)
+                if (NOT _p2p_m3b_open_pair_packet EQUAL -1 AND
+                    NOT _p2p_m3b_recovery_open EQUAL -1 AND NOT _p2p_m3b_recovery_poll EQUAL -1 AND
                     NOT _p2p_m3b_recovery_receive EQUAL -1 AND NOT _p2p_m3b_recovery_frame EQUAL -1)
                     target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RECOVERY)
                     message(STATUS "P2P: direct-path recovery available (eden_room_m3b_recovery)")

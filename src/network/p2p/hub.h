@@ -173,14 +173,15 @@ public:
         return admission.load();
     }
     /// Any thread: asks for a fresh code after admission ended (the host's explicit action). The service thread
-    /// starts it on its next pass; ignored while admission is open, and always in a successor's room.
+    /// starts it on its next pass; ignored while admission is open, and always in a leased successor's room (a
+    /// planned successor reopens as any coordinator, Ruling 851).
     void RequestReopen() {
         if (!successor_room) {
             reopen_requested.store(true);
         }
     }
-    /// Any thread: false in a room that was handed over (Ruling 710). It keeps the members that return and admits
-    /// nobody new: no code, no fresh code, no new seat. To let more players in, its host creates a new room.
+    /// Any thread: false in a room handed over by the leased flow (Ruling 710, tests only). It keeps the members that
+    /// return and admits nobody new: no code, no fresh code, no new seat. A planned successor admits (Ruling 851).
     bool AdmitsNewPlayers() const {
         return !successor_room;
     }
@@ -223,7 +224,7 @@ public:
     /// False when this build has no hand-over or one was already asked for.
     bool CanHandOver() const {
         const auto stage = hand_over.load();
-        return !successor_room &&
+        return !restored_room &&
                (stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Cancelled);
     }
     /// `planned`: the M3b planned flow instead of the M3a lease (false until the planned rows pass, R760 b).
@@ -303,7 +304,8 @@ private:
     /// The creator's exact loopback tuple once bound (1 << 48 | ip << 16 | port), 0 before (room service thread).
     std::atomic<std::uint64_t> creator_tuple{0};
     std::atomic<std::size_t> voter_keys{0};
-    bool successor_room = false; // immutable after construction
+    bool successor_room = false; // immutable after construction: the leased flow's successor (Ruling 710)
+    bool restored_room = false;  // immutable after construction: any successor (no further hand-over)
     std::atomic<HubHandOver> hand_over{HubHandOver::None};
     std::mutex hand_over_request_mutex; ///< Publish mode and stage as one request across competing callers.
     std::atomic<bool> planned_requested{false};

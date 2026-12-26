@@ -2905,9 +2905,23 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     //   over on its staged legs, the others follow it on theirs, and every survivor's messages reach every other
     //   under the new host.
     // ProductionCancelled: three guests and no direct edge: HandOverRoom returns Cancelled and the room carries on.
-    enum class Case { Idle, Chain4, Ring5, Star, Witnessed, AllFell, StaleLeg, Production, ProductionCancelled };
+    // LeaseByHub (R851 item 2): three linked guests; every direct path is lost after the reports, with no game data
+    //   to show it (so nothing falls back): the sealed candidate's legs are not direct when the survivors' lease
+    //   runs after Retire, and its authority must go through the fenced old hub's relay.
+    enum class Case {
+        Idle,
+        Chain4,
+        Ring5,
+        Star,
+        Witnessed,
+        AllFell,
+        StaleLeg,
+        Production,
+        ProductionCancelled,
+        LeaseByHub
+    };
     const Case which = GENERATE(Case::Idle, Case::Chain4, Case::Ring5, Case::Star, Case::Witnessed, Case::AllFell,
-                                Case::StaleLeg, Case::Production, Case::ProductionCancelled);
+                                Case::StaleLeg, Case::Production, Case::ProductionCancelled, Case::LeaseByHub);
     INFO("case " << static_cast<int>(which));
     const std::size_t n = which == Case::Idle     ? 2
                           : which == Case::Chain4 ? 4
@@ -2951,7 +2965,12 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     PairWire wire{ends};
     auto cut_pair = std::make_shared<std::atomic<bool>>(false); // pair 0-1 (Witnessed)
     auto cut_all = std::make_shared<std::atomic<bool>>(false);  // every pair (AllFell, StaleLeg)
-    wire.SetPolicy([linked, cut_pair, cut_all](std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
+    auto cut_drops = std::make_shared<std::atomic<std::size_t>>(0); // datagrams lost to cut_all
+    wire.SetPolicy([linked, cut_pair, cut_all, cut_drops](std::size_t from, std::size_t to,
+                                                          std::span<const std::uint8_t>) {
+        if (linked(from, to) && cut_all->load()) {
+            cut_drops->fetch_add(1);
+        }
         const bool drop = !linked(from, to) || cut_all->load() ||
                           (cut_pair->load() && std::min(from, to) == 0 && std::max(from, to) == 1);
         return PairWire::Verdict{drop ? PairWire::Fate::Drop : PairWire::Fate::Deliver};
@@ -3221,6 +3240,17 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
                 std::chrono::seconds(2))) {
             FAIL("no fallback\n" << dump());
         }
+        if (which == Case::AllFell) {
+            // An engine counts its fallback when it decides it; the hub witnesses it only when it carries the pair's
+            // FALLBACK, a little later. Release the collection once the hub has witnessed every pair (as Witnessed
+            // does), or the qualifier rightly seals on what it knew and the late witness cancels after the Prepare.
+            if (!WaitFor([&] {
+                    return hub_log->Count("planned: a survivor pair fell back since the collection") ==
+                           n * (n - 1) / 2;
+                }, std::chrono::seconds(2))) {
+                FAIL("fallbacks not witnessed\n" << dump());
+            }
+        }
         hold->store(false);
         if (which == Case::AllFell) {
             CHECK(hub_log->Count("planned: a survivor pair fell back since the collection") == n * (n - 1) / 2);
@@ -3244,6 +3274,24 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             CHECK(hub->CanHandOver());
         }
         break;
+    case Case::LeaseByHub: {
+        Exchange(guests, received);
+        hold->store(true);
+        REQUIRE(hub->BeginHandOver(true));
+        reports_in();
+        cut_all->store(true); // no pair datagram passes from here; the standby legs are the rig's, not the wire's
+        hold->store(false);
+        // Through Retire, the removal and the survivors' lease to every survivor's commit, which waits for the
+        // lease (candidate) or the follow (followers): both ran only through the old hub.
+        transfers(std::nullopt);
+        CHECK(count_all("holds the next term") == 1);
+        CHECK(count_all("follows the successor") == n - 1);
+        CHECK(count_all("pair authority not queued") == 0);
+        CHECK(engines[0]->Count().fallbacks + engines[1]->Count().fallbacks + engines[2]->Count().fallbacks == 0);
+        CHECK(cut_drops->load() > 0); // the direct copies of the lease authority were lost
+        CHECK(hub_log->Count("hand-over planned retired") == 1);
+        break;
+    }
     case Case::Production:
     case Case::ProductionCancelled: {
         Exchange(guests, received);
@@ -3326,7 +3374,8 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         CHECK(count_all("planned removal proposed survivors=" + std::to_string(n)) == n);
         CHECK(count_all("holds the next term") == 1);
         CHECK(count_all("follows the successor") == n - 1);
-        CHECK(hub_log->Count("next planned successor activated seats=" + std::to_string(n - 1)) == 1);
+        // The successor's hub traces through run_options ("next ") with the hub's own prefix ("hub ").
+        CHECK(hub_log->Count("next hub planned successor activated seats=" + std::to_string(n - 1)) == 1);
         std::optional<std::size_t> successor;
         for (std::size_t i = 0; i < n; ++i) {
             if (engines[i]->HandOver().leased) {
@@ -3345,8 +3394,44 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         }
         CHECK(creator.GetMemberCount() == 1);
         REQUIRE(WaitFor([&] { return guests[*successor]->GetMemberCount() == n; }, std::chrono::seconds(5)));
+
         // Every survivor's room messages reach every other, both ways, under the new host.
         Exchange(guests, received);
+
+        // R851 item 1: the successor admits as any coordinator does, from its own waiting room. It shows the code
+        // it inherited while that is live; otherwise its host asks for a fresh one, as any coordinator's would.
+        const auto next_hub = ActiveHub();
+        REQUIRE(next_hub != nullptr);
+        REQUIRE(next_hub != hub);
+        CHECK(next_hub->AdmitsNewPlayers());
+        CHECK_FALSE(next_hub->CanHandOver()); // no further hand-over is certified at a successor in this build
+        CHECK(hub_log->Count("next hub planned successor waiting room observed rc=0") == 1);
+        if (!WaitFor([&] { return next_hub->Display().HasCode(); }, std::chrono::seconds(5))) {
+            WARN("the inherited code was not live: the successor's host asks for a fresh one");
+            next_hub->RequestReopen();
+            if (!WaitFor([&] { return next_hub->Display().HasCode(); }, std::chrono::seconds(20))) {
+                FAIL("the successor shows no code\n" << hub_log->Dump());
+            }
+        }
+        CHECK(next_hub->Admission() == HubAdmission::Open);
+        Outcome joined_done;
+        sessions.push_back(Session::Join(next_hub->Display().code, Offline(dht), nullptr, joined_done.Fn()));
+        REQUIRE(joined_done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [late, late_failure] = joined_done.future.get();
+        REQUIRE(late_failure == Failure::None);
+        REQUIRE(late.has_value());
+        REQUIRE(late->pairs != nullptr);
+        auto newcomer = std::make_shared<Network::RoomMember>();
+        newcomer->SetCodeRoomProver(late->prover);
+        AttachCodeRoomPairs(newcomer, late->pairs, late->peer);
+        newcomer->Join("Newcomer", DottedIp(late->peer.ip).c_str(), late->peer.port, late->local_port,
+                       Network::NoPreferredIP, "", "", std::move(late->socket));
+        guests.push_back(newcomer); // the teardown makes it leave
+        if (!WaitFor([&] { return Admitted(*newcomer); }, std::chrono::seconds(10))) {
+            FAIL("the successor did not admit a new player\n" << hub_log->Dump());
+        }
+        CHECK(WaitFor([&] { return guests[*successor]->GetMemberCount() == n + 1; }, std::chrono::seconds(5)));
+        CHECK(hub_log->Count("successor: join refused") == 0);
         break;
     }
     }

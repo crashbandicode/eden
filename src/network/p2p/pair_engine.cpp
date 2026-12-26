@@ -1959,6 +1959,15 @@ private:
         }
         if (result.kind == 1) {
             Datagram(FromAbi(result.endpoint), frame.data(), result.bytes, &it->second);
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+            // R851: after a planned Retire the pairs carry no game data while they hand over, so nothing observes a
+            // direct path that was lost since the collection, and the lease authority on it would be lost silently.
+            // The same sealed frame also goes through the old hub's relay (it relays between its controls, fenced or
+            // not); the pair opens an authority frame from either transport, once (its sequence).
+            if (planned_removal && !Relay(to, frame.data(), result.bytes)) {
+                Trace("pair authority not queued on the hub");
+            }
+#endif
             return true;
         }
         if (!Relay(to, frame.data(), result.bytes)) {

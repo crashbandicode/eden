@@ -2798,7 +2798,8 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
 
     // Admission ends with the code's lifetime or a close; the room and its members carry on.
     // Full (including reservations) is transient. Only actual expiry permits a new code.
-    // A successor's room never shows a code, publishes, rotates or reopens (Ruling 710).
+    // The leased flow's successor never shows a code, publishes, rotates or reopens (Ruling 710); a planned
+    // successor admits as any coordinator (Ruling 851).
     const bool open = !self->successor_room && rc == EDEN_DHT_OK && polled.availability <= 1;
     if (open != impl.admission_open) {
         impl.admission_open = open;
@@ -3312,6 +3313,13 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
             return nullptr;
         }
         impl->Trace("planned successor activated seats=" + std::to_string(installed.size()));
+        // Ruling 851: the successor admits under the same rule as any coordinator, through its own waiting-room
+        // observation. Eden has no scene gate: a room by code is always in its waiting room, as the ordinary room's
+        // permit is from its creation (and is restored after a cancelled attempt). Activation cleared it; this is
+        // the fresh waiting edge the core asks for. From here the room shows the inherited code while it is live and
+        // otherwise reopens on the host's request, as any coordinator's.
+        const auto waiting = eden_room_m3b_waiting(impl->handle, 1, now);
+        impl->Trace("planned successor waiting room observed rc=" + std::to_string(waiting));
     }
 #endif
     impl->return_deadline = now + Impl::HandOverWindowMs;
@@ -3324,8 +3332,12 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     hub->creator_password = std::move(*password);
     hub->capacity = HubCapacity;
     hub->local_port = bound->port;
-    hub->successor_room = true;
-    // Returning members only (Ruling 710): admission is over from the start, and no code is ever shown.
+    // The leased flow's successor (tests only) admits returning members only (Ruling 710). A planned successor is an
+    // ordinary coordinator once activated (Ruling 851): its admission opens with the service pass's availability.
+    hub->successor_room = !planned;
+    // Neither kind certifies a further hand-over in this build: no "Hand over room" control at a successor.
+    hub->restored_room = true;
+    // Admission is closed from the start either way; the first pass opens a planned successor's.
     hub->impl->admission_open = false;
     hub->admission.store(HubAdmission::Ended);
     hub->returning.store(count);
@@ -3353,7 +3365,7 @@ bool CodeRoomHub::BeginHandOver(bool planned) {
 #endif
     std::lock_guard request_lock{hand_over_request_mutex};
     auto stage = hand_over.load();
-    if (successor_room ||
+    if (restored_room ||
         !(stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Cancelled)) {
         return false;
     }

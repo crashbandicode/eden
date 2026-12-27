@@ -100,6 +100,8 @@ public:
         std::uint32_t relay_proved = 0;  ///< Routes whose path proof through the relay completed.
         std::uint32_t relay_lost = 0;    ///< Routes dropped (leg, refusal, consent, roster, member, replacement).
         std::uint32_t relay_rewound = 0; ///< No progress through the relay: its unacknowledged frames went to the hub.
+        std::uint32_t relay_released = 0; ///< E-R6: routes this member released (EDMI 16) once direct both ways.
+        std::uint32_t relay_notices = 0;  ///< E-R6: coordinator release notices (EDMI 16) opened on the control.
         std::uint64_t sent_relay = 0;      ///< Pair data frames handed to the socket for the relay.
         std::uint64_t delivered_relay = 0; ///< Room messages delivered that arrived through a relay.
         /// Failed opens under our route nonce, including proof declines (late flights and bad tags alike).

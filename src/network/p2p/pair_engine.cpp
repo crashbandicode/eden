@@ -846,6 +846,9 @@ private:
         case RelayGrantKind:
             OnRelayGrant(frame);
             break;
+        case EDEN_ROOM_M3B_RELAY_RELEASE_KIND:
+            OnRelayReleaseNotice(frame);
+            break;
 #endif
         default:
             break;
@@ -2346,9 +2349,9 @@ private:
     // the member's raw queue (the room's existing allowance; a refused send is not committed as queued). A lost route,
     // or no higher delivery watermark through it for the stall time, rewinds what it carried (relay_lost) onto the
     // hub in order, and the receiver's watermark drops what already arrived. The roster, consent and pairs given to
-    // the core are always the current ones. Returning to direct is the existing recovery; releasing the grant once a
-    // pair is direct both ways (EDMI 16, exact release, notices before replacements) is E-R6, and nothing here takes
-    // a visible switch for an authenticated two-way return.
+    // the core are always the current ones. Returning to direct is the existing recovery; once a pair is direct both
+    // ways its grant is released (EDMI 16, exact release, notices before replacements; E-R6 below), and nothing here
+    // takes a visible switch for an authenticated two-way return.
 
     struct RelayRoute {
         eden_room_m3b_relay_path* path = nullptr;
@@ -2359,6 +2362,7 @@ private:
         std::optional<std::pair<std::uint64_t, std::uint64_t>> waiting;
         std::uint64_t next_proof_ms = 0;
         bool proved = false;
+        bool release_refused = false; ///< The core's release window refused a seal once (traced once).
     };
 
     bool RelayFenced() const {
@@ -2425,7 +2429,7 @@ private:
     }
 
     /// The route is gone: what the pair handed to it and has no acknowledgement for goes on the hub now, as sealed and
-    /// in order. E-R6 keeps the path for its release (path_release_seal) instead of stopping it here.
+    /// in order.
     void DropRelayRoute(const char* why) {
         if (!relay_route) {
             return;
@@ -2438,6 +2442,58 @@ private:
         }
         ++counters.relay_lost;
         Trace(std::string{"relay route lost: "} + why);
+    }
+
+    // --- participant relay, the release (E-R6, R816) ---------------------------------------------------------------
+    //
+    // An unused grant never holds the coordinator's pool slot. A pair direct both ways again does not need its route:
+    // this member seals the core's exact release (EDMI 16) on its control, in order behind anything older, and ends the
+    // route; frames the relay holds unacknowledged stay the pair's oldest and resend first on a later fallback. The
+    // core's release window can refuse a seal: the route then stays and the next pass tries again. The coordinator
+    // releases with notices what is otherwise unused (a party left, evidence lapsed, the pair is no longer stranded):
+    // a notice for this member's route ends it here as a lost route.
+
+    void ReleaseRelayRoute(std::uint64_t now) {
+        std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_RELAY_RELEASE);
+        if (eden_room_m3b_relay_path_release_seal(relay_route->path, control, now, frame.data()) != EDEN_DHT_OK) {
+            if (!relay_route->release_refused) {
+                relay_route->release_refused = true;
+                Trace("relay release not sealed yet");
+            }
+            return;
+        }
+        outbox.push_back(std::move(frame));
+        ++counters.relay_released;
+        if (relay_route->waiting) {
+            const auto far = pairs.find(relay_route->far);
+            if (far != pairs.end()) {
+                eden_room_m3b_relay_lost(far->second.handle);
+            }
+        }
+        StopRelayRoute();
+        Trace("relay route released: direct both ways");
+    }
+
+    void OnRelayReleaseNotice(std::span<const std::uint8_t> frame) {
+        if (frame.size() != EDEN_ROOM_M3B_RELAY_RELEASE || control == nullptr) {
+            Trace("relay release notice refused");
+            return;
+        }
+        const eden_room_m3b_relay_path* paths[1] = {relay_route ? relay_route->path : nullptr};
+        eden_room_m3b_relay_forwarder* forwarder = nullptr;
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        forwarder = test_forwarder;
+#endif
+        std::uint32_t matched = 0;
+        if (eden_room_m3b_relay_release_notice_open(control, frame.data(), paths, relay_route ? 1 : 0, forwarder,
+                                                     &matched) != EDEN_DHT_OK) {
+            Trace("relay release notice refused");
+            return;
+        }
+        ++counters.relay_notices;
+        if ((matched & 1u) != 0 && relay_route) {
+            DropRelayRoute("released by the coordinator");
+        }
     }
 
     /// A member's pair ends (it left, or a new introduction replaces it): a route through it or to it ends first.
@@ -2554,10 +2610,14 @@ private:
         }
         auto& pair = far->second;
         const auto state = RelayState();
+        // E-R6: a pair direct both ways again (both cutovers complete) does not use its route, proved or not (direct
+        // recovery can beat the relay proof): its grant is released before anything else.
+        if (!pair.ended && pair.direct) {
+            ReleaseRelayRoute(now);
+            return;
+        }
         if (!route.proved) {
-            // Direct recovery can beat the relay proof. Keep the grant for E-R6,
-            // but stop opening once both direct cutovers have completed.
-            if ((!pair.ended && pair.direct) || now < route.next_proof_ms) {
+            if (now < route.next_proof_ms) {
                 return;
             }
             route.next_proof_ms = now + timing.probe_interval_ms; // the pairs' existing probe interval
@@ -2582,7 +2642,6 @@ private:
             DropRelayRoute("leg");
             return;
         }
-        // E-R6 seam: a pair direct both ways again releases its grant (EDMI 16) here, before anything else.
         if (!OnHubPath(pair) || eden_room_m2_awaiting_delivery(pair.handle) == 0) {
             // Frames handed to the relay and not acknowledged stay the pair's oldest: a pair that leaves the hub path
             // resends them first on its next fallback.

@@ -1220,6 +1220,18 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(done);
         CHECK(relay().allocations == times);
     };
+    // E-R6: the grant of a pair direct both ways again frees its pool slot exactly once, by an end's release (EDMI 16)
+    // or by the hub's release with notices once the pair is no longer stranded, whichever comes first.
+    const auto released_once = [&] {
+        const bool done = WaitFor(
+            [&] {
+                const auto c = relay();
+                return c.released + c.releases_taken == 1;
+            },
+            std::chrono::seconds(5));
+        INFO(summary() << " released=" << relay().released << " taken=" << relay().releases_taken);
+        REQUIRE(done);
+    };
     // (collections opened, members asked, answers the core filed).
     const auto collected = [&](std::uint64_t collections, std::uint64_t asked, std::uint64_t reached) {
         const bool done = WaitFor(
@@ -1887,6 +1899,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             REQUIRE(WaitFor([&] {
                 return engines[0]->Count().recovered == 1 && engines[1]->Count().recovered == 1;
             }, std::chrono::seconds(40)));
+            released_once(); // the route never proved, and its grant does not outlive the return (E-R6)
             // Drain packets already submitted before cutover, then observe the raw
             // wire, not just the gameplay counters (proofs bypass those counters).
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -1924,7 +1937,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         }
         // The block lifts: the core's recovery, still opening toward the introduction's candidate, proves the path
         // and both cutovers return the pair to direct (by its fifth fast opening, 31 s after the first poll, at the
-        // latest). Its data then goes direct and the relay carries none of it (the grant's release is E-R6's).
+        // latest). Its data then goes direct and the relay carries none of it, and its grant is released (E-R6).
         // A returned pair is not marked again: it now has a proved endpoint.
         block(0, 1, false);
         const bool back = WaitFor([&] { return engines[0]->Count().recovered == 1 && engines[1]->Count().recovered == 1; },
@@ -1934,6 +1947,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         }
         REQUIRE(back);
         CHECK(logs[0].Traced("recovery returned to direct").has_value());
+        released_once();
         in_order(0, 1);
         in_order(1, 0);
         const auto before = std::array{engines[0]->Count(), engines[1]->Count()};
@@ -1960,6 +1974,16 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
                 CHECK(opening.to == 1 - opening.flight.from); // only the pair 0-1 recovered
             }
         }
+        // E-R6: the released slot is free for its endpoints and its relay. The pair falls again, is stranded anew, and
+        // is granted again by the same relay (the core holds one allocation per relay; the hub keeps a pair whose
+        // member a grant names off the hub's selection). Held, the old grant would block both.
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK(!logs[i].Traced("relay release notice refused").has_value());
+        }
+        fall(0, 1, 2);
+        REQUIRE(collected(2, 6, 6));
+        granted(2);
+        CHECK(relay().released + relay().releases_taken == 1);
         break;
     }
     }

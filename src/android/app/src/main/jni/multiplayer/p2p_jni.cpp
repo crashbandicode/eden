@@ -448,23 +448,21 @@ bool HandOverOnLeave(std::function<void()> close) {
     if (g_room_closing.exchange(true)) {
         return true;
     }
-    const bool startable = hub && hub->CanHandOver() && member->GetMemberCount() >= 2;
+    // Remember an in-flight request even if it finishes before the close worker runs.
+    const bool joining = g_handing_over.load();
+    const bool startable = !joining && hub && hub->CanHandOver() && member->GetMemberCount() >= 2;
     ++g_closing; // a new room waits until this one is closed
     try {
-        std::thread([hub, member, startable, finish = std::move(close)] {
+        std::thread([hub, member, startable, joining, finish = std::move(close)] {
             bool kept = false;
             if (startable && !g_handing_over.exchange(true)) {
                 kept = P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText) ==
                        P2P::CreatorHandOver::Cancelled;
                 g_hand_over_kept.store(kept);
                 g_handing_over.store(false);
-            } else if (g_handing_over.load()) {
+            } else if (joining || startable || g_handing_over.load()) {
                 // The control's hand-over is under way: the leave waits for it, at most the window.
-                const auto until = std::chrono::steady_clock::now() + P2P::HandOverWindow;
-                while (g_handing_over.load() && std::chrono::steady_clock::now() < until) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                }
-                kept = !g_handing_over.load() && g_hand_over_kept.load();
+                kept = P2P::KeepAfterConcurrentHandOver(hub, g_handing_over, g_hand_over_kept);
             }
             // A planned hand-over cancelled before Retire keeps the room: its guests stay and the creator keeps
             // hosting (R837 2(c)); only a hand-over that did not cancel ends in the leave and close.

@@ -3065,11 +3065,12 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         LeaseByHub,
         Carried,
         OneWay,
-        ProductionWindow
+        ProductionWindow,
+        ProductionStopped
     };
     const Case which = GENERATE(Case::Idle, Case::Chain4, Case::Ring5, Case::Star, Case::Witnessed, Case::AllFell,
                                 Case::StaleLeg, Case::Production, Case::ProductionCancelled, Case::LeaseByHub,
-                                Case::Carried, Case::OneWay, Case::ProductionWindow);
+                                Case::Carried, Case::OneWay, Case::ProductionWindow, Case::ProductionStopped);
     INFO("case " << static_cast<int>(which));
     const std::size_t n = which == Case::Idle || which == Case::OneWay ? 2
                           : which == Case::Chain4 ? 4
@@ -3571,7 +3572,8 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     case Case::Production:
     case Case::Carried:
     case Case::ProductionCancelled:
-    case Case::ProductionWindow: {
+    case Case::ProductionWindow:
+    case Case::ProductionStopped: {
         captured->on.store(which == Case::Carried);
         Exchange(guests, received);
         captured->on.store(false);
@@ -3668,6 +3670,23 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             Exchange(guests, received);
             break;
         }
+        if (which == Case::ProductionStopped) {
+            // A frontend still holds the hub after Room::Destroy has joined the service thread.
+            standby.SetPolicy([](std::size_t from, std::size_t to) { return from == 2 || to == 2 ? 0 : 1; });
+            const auto began = std::chrono::steady_clock::now();
+            const auto result = HandOverRoom(hub, creator_ref, logger(n), [&](HandOverText text) {
+                shower(n)(text);
+                if (text == HandOverText::Running) {
+                    room.Destroy();
+                }
+            });
+            stop_goodbye();
+            CHECK(hub->Admission() == HubAdmission::Stopped);
+            CHECK(result == CreatorHandOver::Failed);
+            CHECK(std::chrono::steady_clock::now() - began < HandOverWindow);
+            CHECK(goodbye_calls.load() == 0);
+            break;
+        }
         if (which == Case::ProductionWindow) {
             // Guest 2's replacement carrier is cut both ways: its drain stalls and the attempt cannot retire. Nothing
             // drives the followers here (no FollowHandOver): the hub's own window is the only way the attempt ends.
@@ -3688,6 +3707,11 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             CHECK(said[n].texts == std::vector<HandOverText>{HandOverText::Running, HandOverText::NotReady});
             REQUIRE(said[n].lines.size() == 3);
             CHECK(said[n].lines[2].starts_with("p2p handover state=cancelled at=window ms="));
+            // A concurrent Leave must see cancellation even before the status worker publishes its result.
+            const std::atomic<bool> running{true}, kept_result{false};
+            CHECK(KeepAfterConcurrentHandOver(hub, running, kept_result));
+            CHECK(HandOverWaitLimit(*hub, std::chrono::steady_clock::now()) ==
+                  HandOverWaitLimit(*hub, began));
             // The room carries on with every member, and admits again.
             CHECK(Admitted(creator));
             for (const auto& guest : guests) {

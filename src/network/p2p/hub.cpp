@@ -1760,6 +1760,7 @@ struct CodeRoomHub::Impl {
         p.frozen = true;
         frozen = true;
         p.started = now;
+        hub.planned_deadline_ms.store(p.started + HandOverWindowMs);
         // Every planned cohort seal precedes the first snapshot seal (that one closes the cohort path).
         std::uint8_t roster_frame[EDEN_ROOM_M3B_PLANNED_VOTER_ROSTER_LEN];
         for (auto& [seat, member] : controls) {
@@ -3199,6 +3200,9 @@ void CodeRoomHub::Release(std::uint64_t seat) {
 
 void CodeRoomHub::Linked(Network::CodeRoomLink* link) {
     impl->link = link;
+    if (!link) {
+        admission.store(HubAdmission::Stopped); // Room::Destroy joined the service thread
+    }
 }
 
 void CodeRoomHub::Joined(std::uint64_t seat) {
@@ -3580,6 +3584,7 @@ bool CodeRoomHub::BeginHandOver(bool planned) {
         !(stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Cancelled)) {
         return false;
     }
+    planned_deadline_ms.store(0);
     planned_requested.store(planned); // read by the service thread only after the exchange below
     cancel_requested.store(false);
     return hand_over.compare_exchange_strong(stage, HubHandOver::Checking);

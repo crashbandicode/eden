@@ -24,7 +24,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -272,6 +274,31 @@ using HandOverStatus = std::function<void(HandOverText)>;
 
 inline constexpr auto HandOverWindow = std::chrono::seconds(20);
 
+// Before the freeze, bound the precheck from the request. Afterwards use the service thread's
+// actual deadline plus one existing precheck poll to observe its verdict, even on a concurrent Leave.
+inline auto HandOverWaitLimit(const CodeRoomHub& hub, std::chrono::steady_clock::time_point begun) {
+    using namespace std::chrono;
+    const auto deadline = hub.PlannedDeadlineMs();
+    return deadline ? steady_clock::time_point{milliseconds{deadline}} + milliseconds(20)
+                    : begun + HandOverWindow;
+}
+
+inline bool KeepAfterConcurrentHandOver(const std::shared_ptr<CodeRoomHub>& hub,
+                                       const std::atomic<bool>& running, const std::atomic<bool>& kept) {
+    using namespace std::chrono;
+    const auto begun = steady_clock::now();
+    while (hub && running.load() && hub->Admission() != HubAdmission::Stopped) {
+        const auto until = HandOverWaitLimit(*hub, begun);
+        const auto now = steady_clock::now();
+        if (now >= until) {
+            // The service thread can publish cancellation before the status callback returns.
+            return hub->HandOver() == HubHandOver::Cancelled;
+        }
+        std::this_thread::sleep_until((std::min)(until, now + milliseconds(50)));
+    }
+    return hub && hub->Admission() != HubAdmission::Stopped && kept.load();
+}
+
 enum class CreatorHandOver : std::uint8_t {
     NotStarted, ///< Nothing to hand over (no hand-over in this build, a creator alone, or a second time).
     NotReady,   ///< The precheck refused; nothing froze and the room carries on.
@@ -311,7 +338,8 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
         return std::to_string(duration_cast<milliseconds>(steady_clock::now() - begun).count());
     };
     // The service thread prechecks on its next pass.
-    while (hub->HandOver() == HubHandOver::Checking && steady_clock::now() - begun < HandOverWindow) {
+    while (hub->HandOver() == HubHandOver::Checking && hub->Admission() != HubAdmission::Stopped &&
+           steady_clock::now() - begun < HandOverWindow) {
         std::this_thread::sleep_for(milliseconds(20));
     }
     if (hub->HandOver() == HubHandOver::Refused) {
@@ -325,15 +353,18 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
     log("p2p handover state=running ms=" + ms());
     auto last = planned ? HubHandOver::Collecting : HubHandOver::Leasing;
     bool reported = false;
-    while (steady_clock::now() - begun < HandOverWindow) {
+    for (;;) {
+        const auto until = HandOverWaitLimit(*hub, begun);
+        const auto now = steady_clock::now();
         const auto stage = hub->HandOver();
-        if (stage == HubHandOver::Failed) {
+        if (stage == HubHandOver::Failed || hub->Admission() == HubAdmission::Stopped) {
             break;
         }
         if (stage == HubHandOver::Cancelled) {
             // Before Retire: the hub lifted the freeze and restored admission; the creator keeps hosting.
             status(HandOverText::NotReady);
-            log("p2p handover state=cancelled ms=" + ms());
+            log((now - begun >= HandOverWindow ? "p2p handover state=cancelled at=window ms="
+                                              : "p2p handover state=cancelled ms=") + ms());
             return CreatorHandOver::Cancelled;
         }
         last = stage;
@@ -348,7 +379,10 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
                 break;
             }
         }
-        std::this_thread::sleep_for(milliseconds(50));
+        if (now >= until) {
+            break;
+        }
+        std::this_thread::sleep_until((std::min)(until, now + milliseconds(50)));
     }
     if (reported) {
         return CreatorHandOver::Done;

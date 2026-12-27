@@ -239,6 +239,11 @@ public:
         cancel_requested.store(true);
     }
     /// Any thread: how far the hand-over has gone.
+    /// Same steady-clock deadline the room service thread uses. Zero before the freeze.
+    std::uint64_t PlannedDeadlineMs() const {
+        return planned_deadline_ms.load();
+    }
+
     HubHandOver HandOver() const {
         return hand_over.load();
     }
@@ -322,6 +327,7 @@ private:
     bool restored_room = false;  // immutable after construction: any successor (no further hand-over)
     std::atomic<HubHandOver> hand_over{HubHandOver::None};
     std::mutex hand_over_request_mutex; ///< Publish mode and stage as one request across competing callers.
+    std::atomic<std::uint64_t> planned_deadline_ms{0};
     std::atomic<bool> planned_requested{false};
     std::atomic<bool> cancel_requested{false};
     std::atomic<std::size_t> returning{0};

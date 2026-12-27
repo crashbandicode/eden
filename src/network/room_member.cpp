@@ -42,6 +42,7 @@ module network;
 
 import :packet;
 import :member;
+import :room;
 import :types;
 
 import common.types;
@@ -1011,31 +1012,38 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
     packet.Read(info.port);
     packet.Read(info.preferred_game.name);
     packet.Read(info.host_username);
-    room_information.name = info.name;
-    room_information.description = info.description;
-    room_information.member_slots = info.member_slots;
-    room_information.port = info.port;
-    room_information.preferred_game = info.preferred_game;
-    room_information.host_username = info.host_username;
-
-    u32 num_members;
-    packet.Read(num_members);
-    member_information.resize(num_members);
-
-    for (auto& member : member_information) {
+    u32 num_members{};
+    if (!packet.Read(num_members) || num_members > MaxConcurrentConnections) {
+        return;
+    }
+    MemberList next_members(num_members);
+    for (auto& member : next_members) {
         packet.Read(member.nickname);
-        packet.Read(member.fake_ip);
+        packet.Read(member.fake_ip.data(), member.fake_ip.size());
         packet.Read(member.game_info.name);
         packet.Read(member.game_info.id);
         packet.Read(member.game_info.version);
         packet.Read(member.username);
         packet.Read(member.display_name);
         packet.Read(member.avatar_url);
+        if (!packet) {
+            return;
+        }
+    }
 
-        {
-            std::lock_guard lock(username_mutex);
+    room_information.name = info.name;
+    room_information.description = info.description;
+    room_information.member_slots = info.member_slots;
+    room_information.port = info.port;
+    room_information.preferred_game = info.preferred_game;
+    room_information.host_username = info.host_username;
+    member_information = std::move(next_members);
+    {
+        std::lock_guard lock(username_mutex);
+        for (const auto& member : member_information) {
             if (member.nickname == nickname) {
                 username = member.username;
+                break;
             }
         }
     }

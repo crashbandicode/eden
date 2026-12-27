@@ -909,6 +909,78 @@ TEST_CASE("Code room refuses a one-channel peer at admission with the wrong-vers
     CHECK(f.gate->VerifyCalls() == 0);
 }
 
+TEST_CASE("Room member publishes only complete rosters within the connection limit", "[network][room][r1-roster]") {
+    std::atomic<unsigned> published{0};
+    std::atomic<bool> complete{false};
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto bind = LoopbackTo(0);
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> server{
+        enet_host_create(&bind, 1, Network::CodeRoomChannels, 0, 0), &enet_host_destroy};
+    REQUIRE(server != nullptr);
+    REQUIRE(server->address.port != 0);
+
+    // Deliver all three on the same ordered channel. The final valid roster is the receive barrier.
+    const auto roster = [](std::uint32_t count, const std::string& name) {
+        Network::Packet packet;
+        const Network::RoomInformation info{};
+        packet.Write(static_cast<std::uint8_t>(Network::IdRoomInformation));
+        packet.Write(name);
+        packet.Write(info.description);
+        packet.Write(info.member_slots);
+        packet.Write(info.port);
+        packet.Write(info.preferred_game.name);
+        packet.Write(info.host_username);
+        packet.Write(count);
+        const Network::RoomMember::MemberInformation row{};
+        for (std::uint32_t i = 0; i < count; ++i) {
+            packet.Write(row.nickname);
+            packet.Write(row.fake_ip);
+            packet.Write(row.game_info.name);
+            packet.Write(row.game_info.id);
+            packet.Write(row.game_info.version);
+            packet.Write(row.username);
+            packet.Write(row.display_name);
+            packet.Write(row.avatar_url);
+        }
+        const auto* data = static_cast<const std::uint8_t*>(packet.GetData());
+        return std::vector<std::uint8_t>(data, data + packet.GetDataSize());
+    };
+    auto& guest = f.guests.front();
+    const auto observer = guest.BindOnRoomInformationChanged([&](const Network::RoomInformation& info) {
+        ++published;
+        if (info.name == "complete") {
+            complete = true;
+        }
+    });
+    std::jthread sender([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            ENetEvent event{};
+            if (enet_host_service(server.get(), &event, 10) <= 0) {
+                continue;
+            }
+            if (event.type == ENET_EVENT_TYPE_CONNECT) {
+                SendRaw(event.peer, Network::RoomChannel, roster(Network::MaxConcurrentConnections + 1, "over"));
+                auto partial = roster(2, "partial");
+                partial.pop_back(); // truncated final field of the second member
+                SendRaw(event.peer, Network::RoomChannel, partial);
+                SendRaw(event.peer, Network::RoomChannel, roster(Network::MaxConcurrentConnections, "complete"));
+                enet_host_flush(server.get());
+            } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+                enet_packet_destroy(event.packet);
+            }
+        }
+    });
+    guest.Join("Guest", Loopback, server->address.port, 0, Network::NoPreferredIP, "");
+    const bool received = WaitFor([&] { return complete.load(); }, std::chrono::seconds(5));
+    const auto count = guest.GetMemberCount();
+    guest.Leave();
+    guest.Unbind(observer);
+    REQUIRE(received);
+    CHECK(published.load() == 1);
+    CHECK(count == Network::MaxConcurrentConnections);
+}
+
 TEST_CASE("Code room member frees its held early control when its admission fails (R734 item 5)",
           "[network][room][p2p]") {
     Fixture f;

@@ -8,7 +8,8 @@
 // outbound probe opens our NAT mapping and filter for that endpoint; the peer's probes then get through.
 // Authentic datagrams from an unknown source (a symmetric NAT on the other side picks a new port) are added as
 // candidates. Once the handshake completes, the machine lingers briefly so the peer also completes, then reports
-// Connected. If the deadline passes first, it reports TimedOut. There is no relay.
+// Connected. If the deadline passes first, it reports TimedOut. The punch itself relays nothing; in a room by code a
+// pair that cannot go direct is carried by the creator's hub or a consenting guest (pair_engine.h).
 
 #pragma once
 

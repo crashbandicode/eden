@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // A decentralized two-peer room: the creator gets an 8-character code; the joiner enters it. Discovery, public
-// endpoint detection and rendezvous use the BitTorrent mainline DHT only (no servers of ours, no relay, no
-// public listing). On success the caller hands the result to Eden's ordinary room transport:
+// endpoint detection and rendezvous use the BitTorrent mainline DHT only (no servers of ours, no public listing;
+// in a room by code the creator's hub, or a consenting guest, carries what a pair cannot send directly). On
+// success the caller hands the result to Eden's ordinary room transport:
 //   host:  Room::Create on connection.local_port with connection.room_password, max 2 members, adopting
 //          connection.socket, then join it locally;
 //   guest: RoomMember::Join(peer address, peer port, client_port = connection.local_port, password, adopting

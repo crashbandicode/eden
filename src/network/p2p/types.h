@@ -75,7 +75,8 @@ enum class NatClass : std::uint8_t {
 
 const char* ToString(NatClass nat_class);
 
-/// True when a direct connection cannot be made between NATs of these classes (no relay by design).
+/// True when a direct connection cannot be made between NATs of these classes. In a room by code such a pair is
+/// carried by the creator's hub or a consenting guest (pair_engine.h).
 constexpr bool IsHopeless(NatClass local, NatClass peer) {
     // Inconsistent is mixed evidence, treated like Unknown: never hopeless.
     const auto bad = [](NatClass c) { return c == NatClass::EndpointDependent; };

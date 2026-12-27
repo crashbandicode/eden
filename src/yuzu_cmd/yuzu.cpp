@@ -123,6 +123,9 @@ static void OnNetworkError(const Network::RoomMember::Error& error) {
     case Network::RoomMember::Error::NoSuchUser:
         LOG_ERROR(Network, "NoSuchUser");
         break;
+    case Network::RoomMember::Error::RoomClosed:
+        LOG_DEBUG(Network, "The room's host closed the room");
+        break;
     }
 }
 

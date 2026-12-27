@@ -186,6 +186,9 @@ void MultiplayerState::OnNetworkError(const Network::RoomMember::Error& error) {
     case Network::RoomMember::Error::HostKicked:
         NetworkMessage::ErrorManager::ShowError(NetworkMessage::ErrorManager::HOST_KICKED);
         break;
+    case Network::RoomMember::Error::RoomClosed:
+        NetworkMessage::ErrorManager::ShowError(NetworkMessage::ErrorManager::ROOM_CLOSED);
+        break;
     case Network::RoomMember::Error::CouldNotConnect:
         NetworkMessage::ErrorManager::ShowError(NetworkMessage::ErrorManager::UNABLE_TO_CONNECT);
         break;

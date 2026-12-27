@@ -43,6 +43,7 @@ const ConnectionError ErrorManager::LOST_CONNECTION(
     QT_TR_NOOP("Connection to room lost. Try to reconnect."));
 const ConnectionError ErrorManager::HOST_KICKED(
     QT_TR_NOOP("You have been kicked by the room host."));
+const ConnectionError ErrorManager::ROOM_CLOSED(QT_TR_NOOP("Room closed. The host closed the room."));
 const ConnectionError ErrorManager::IP_COLLISION(
     QT_TR_NOOP("IP address is already in use. Please choose another."));
 const ConnectionError ErrorManager::PERMISSION_DENIED(

@@ -238,6 +238,7 @@
     <string name="multiplayer_already_in_room">Already in room</string>
     <string name="multiplayer_create_room_error">Create room error</string>
     <string name="multiplayer_host_kicked">Host kicked</string>
+    <string name="multiplayer_room_closed">Room closed</string>
     <string name="multiplayer_unknown_error">Unknown error</string>
     <string name="multiplayer_room_uninitialized">Room uninitialized</string>
     <string name="multiplayer_room_idle">Room idle</string>

@@ -283,6 +283,7 @@ object NetPlayManager {
                 R.string.multiplayer_create_room_error
             )
             NetPlayStatus.HOST_KICKED -> context.getString(R.string.multiplayer_host_kicked)
+            NetPlayStatus.ROOM_CLOSED -> context.getString(R.string.multiplayer_room_closed)
             NetPlayStatus.UNKNOWN_ERROR -> context.getString(R.string.multiplayer_unknown_error)
             NetPlayStatus.ROOM_UNINITIALIZED -> context.getString(
                 R.string.multiplayer_room_uninitialized
@@ -383,5 +384,6 @@ object NetPlayManager {
         const val MEMBER_BANNED = 25
         const val ADDRESS_UNBANNED = 26
         const val CHAT_MESSAGE = 27
+        const val ROOM_CLOSED = 28
     }
 }

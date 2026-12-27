@@ -564,7 +564,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         if (OldRoomEndedDuringHandOver()) {
                             break;
                         }
-                        SetIdleWithError(Error::LostConnection);
+                        SetIdleWithError(Error::RoomClosed); // the host closed it, not a lost connection
                         break;
                     case IdHostKicked:
                         SetIdleWithError(Error::HostKicked);
@@ -1418,6 +1418,8 @@ std::string_view RoomMember::ErrorName(const Error error) {
         return "PermissionDenied";
     case Error::NoSuchUser:
         return "NoSuchUser";
+    case Error::RoomClosed:
+        return "RoomClosed";
     }
     return "Unknown";
 }

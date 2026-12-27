@@ -219,6 +219,27 @@ TEST_CASE("Ordinary room still refuses a used nickname, and says so at once", "[
     CHECK(f.Nicknames() == std::vector<std::string>{"Eden", "Eden2"});
 }
 
+TEST_CASE("A member whose host closes the room is told the room closed", "[network][room][room-closed]") {
+    std::atomic<int> seen{-1};
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(false, 2, "Eden");
+    REQUIRE(port.has_value());
+
+    auto& member = f.a;
+    member.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, Password);
+    REQUIRE(WaitFor([&] { return Admitted(member); }, std::chrono::seconds(5)));
+    const auto handle = member.BindOnError([&](const Error& e) { seen = static_cast<int>(e); });
+
+    f.room.Destroy(); // the room's close message, as when its host closes it
+    REQUIRE(WaitFor([&] { return seen.load() != -1; }, std::chrono::seconds(5)));
+    member.Unbind(handle);
+    CHECK(seen.load() != static_cast<int>(Error::LostConnection));
+    CHECK(seen.load() == static_cast<int>(Error::RoomClosed));
+    CHECK(member.GetState() == State::Idle);
+    CHECK_FALSE(member.IsConnected());
+}
+
 namespace {
 
 Network::IPv4Address Host(unsigned host) {

@@ -121,6 +121,9 @@ public:
         // Reasons why moderation request failed
         PermissionDenied, ///< The user does not have mod permissions
         NoSuchUser,       ///< The nickname the user attempts to kick/ban does not exist
+
+        // Reason why connection was closed (appended: the values above keep their numbers)
+        RoomClosed, ///< The room's host closed the room
     };
 
     struct MemberInformation {
@@ -544,6 +547,8 @@ inline const char* GetErrorStr(const RoomMember::Error& e) {
         return "PermissionDenied";
     case RoomMember::Error::NoSuchUser:
         return "NoSuchUser";
+    case RoomMember::Error::RoomClosed:
+        return "RoomClosed";
     default:
         return "Unknown";
     }

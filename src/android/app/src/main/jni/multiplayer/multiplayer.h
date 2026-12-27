@@ -49,6 +49,8 @@ enum class NetPlayStatus : s32 {
     ADDRESS_UNBANNED,
 
     CHAT_MESSAGE,
+
+    ROOM_CLOSED, // appended: NetPlayManager.kt mirrors these numbers
 };
 
 class AndroidMultiplayer {

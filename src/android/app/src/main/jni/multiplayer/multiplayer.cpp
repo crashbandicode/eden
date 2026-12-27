@@ -114,6 +114,9 @@ bool AndroidMultiplayer::NetworkInit() {
                 case Network::RoomMember::Error::NoSuchUser:
                     status = NetPlayStatus::NO_SUCH_USER;
                     break;
+                case Network::RoomMember::Error::RoomClosed:
+                    status = NetPlayStatus::ROOM_CLOSED;
+                    break;
             }
             AddNetPlayMessage(static_cast<int>(status), msg);
         });

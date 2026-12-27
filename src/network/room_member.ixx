@@ -291,9 +291,10 @@ public:
     /// DeliverCodeRoomMessage, nothing that waits for the network thread.
     using CodeRoomMessageHandler = std::function<void(u8 type, std::span<const u8> body)>;
     /**
-     * Code rooms: offered every unicast room message (`IdProxyPacket`, complete, type byte first) before it
-     * goes to the room. Returning true takes it (a pair path carries it); false sends it through the room as
-     * before. Called on the sending thread, which may be any thread.
+     * Code rooms: offered every room message (`IdProxyPacket`, complete, type byte first) before it goes to the
+     * room; a broadcast only outside a hand-over's swap (R1002). Returning true takes it (a pair path carries it, or
+     * for a broadcast one addressed copy per member went out); false sends it through the room as before. Called on
+     * the sending thread, which may be any thread.
      */
     using CodeRoomPairRouter = std::function<bool(std::span<const u8> message)>;
     /// Stage both hooks for the next Join on the joining thread, like SetCodeRoomProver.
@@ -318,9 +319,13 @@ public:
     /// allow, if set, revalidates the route at send time. failed can run on either thread and must be thread-safe.
     void SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
                          std::function<void()> failed = {}, std::function<bool()> allow = {});
+    /// Code rooms: one addressed copy of a game broadcast (`IdProxyPacket`, broadcast flag clear) through the room,
+    /// which hands it to that one member (R1002 C1). Any thread. False when it was not queued or is not one.
+    bool SendCodeRoomProxy(std::span<const u8> message);
     /**
      * Code rooms: a room message that arrived over a pair path, delivered as if the room had sent it. Only
-     * `IdProxyPacket` messages are accepted; returns false for anything else or a malformed message.
+     * `IdProxyPacket` messages are accepted; returns false for anything else or a malformed message. A broadcast
+     * flag is the pair engine's (a direct stream copy, R1002 C5): the game's socket filters it as a room broadcast.
      */
     bool DeliverCodeRoomMessage(std::span<const u8> message);
 

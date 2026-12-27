@@ -1681,7 +1681,9 @@ void RoomMember::SendProxyPacket(const ProxyPacket& proxy_packet) {
     packet.Write(proxy_packet.broadcast);
     packet.Write(proxy_packet.data);
 
-    if (!proxy_packet.broadcast) {
+    // R1002: a guest's broadcast becomes one addressed copy per member, except during a hand-over's swap, when the
+    // room carries it as one broadcast (the roster and the creator change under it).
+    if (!proxy_packet.broadcast || !room_member_impl->swapping.load()) {
         std::shared_ptr<const CodeRoomPairRouter> router;
         {
             std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
@@ -1781,9 +1783,19 @@ void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vec
     room_member_impl->raw_datagrams.push_back({to, std::move(bytes), std::move(failed), std::move(allow)});
 }
 
+bool RoomMember::SendCodeRoomProxy(std::span<const u8> message) {
+    auto proxy_packet = RoomMemberImpl::ParseProxyPacket(message);
+    if (!proxy_packet || proxy_packet->broadcast || !room_member_impl->code_room_member.load()) {
+        return false;
+    }
+    Packet packet;
+    packet.Append(message.data(), message.size());
+    return room_member_impl->Send(std::move(packet));
+}
+
 bool RoomMember::DeliverCodeRoomMessage(std::span<const u8> message) {
     auto proxy_packet = RoomMemberImpl::ParseProxyPacket(message);
-    if (!proxy_packet || proxy_packet->broadcast || room_member_impl->lingering.load()) {
+    if (!proxy_packet || room_member_impl->lingering.load()) {
         return false; // a member that left delivers nothing to the game while its departure vote is carried
     }
     room_member_impl->Invoke<ProxyPacket>(*proxy_packet);

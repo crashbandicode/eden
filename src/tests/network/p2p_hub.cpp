@@ -224,6 +224,23 @@ private:
     std::thread pump;
 };
 
+/// R1002: the member's hub route for an engine's addressed broadcast copies (MemberSink's), where the Sink has one.
+/// Generic so that the same test source also builds on the base, whose Sink has none (the red run).
+template <typename Sink, typename Member>
+void BindRoomRoute(Sink& sink, const std::weak_ptr<Member>& weak) {
+    if constexpr (requires { sink.room; }) {
+        sink.room = [weak](std::span<const std::uint8_t> message) {
+            auto m = weak.lock();
+            return m && m->SendCodeRoomProxy(message);
+        };
+    }
+}
+
+/// A stream-lane frame (EDMT v2 kind 9, R1002 C4) on the wire.
+bool IsStreamFrame(std::span<const std::uint8_t> bytes) {
+    return bytes.size() > 5 && std::equal(bytes.begin(), bytes.begin() + 5, "EDMT\x02") && bytes[5] == 9;
+}
+
 /// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`.
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
                     const Endpoint& room, PairWire& wire, std::size_t end) {
@@ -247,6 +264,7 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         auto m = weak.lock();
         return m && m->SendCodeRoomControl(frame);
     };
+    BindRoomRoute(sink, weak);
     pairs->Bind(std::move(sink));
     member->SetNextCodeRoomHooks(
         [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
@@ -568,7 +586,7 @@ TEST_CASE("Hub: two guests carry their room messages on their pair", "[network][
     CHECK(engines[1]->Count().delivered == 20);
     CHECK(engines[1]->Count().refused == 0);
 
-    // A broadcast stays on the room.
+    // A broadcast stays one room broadcast while no pair is direct (R1002 C2), and is no pair data.
     packet.broadcast = true;
     guests[0]->SendProxyPacket(packet);
     REQUIRE(WaitFor(
@@ -1918,7 +1936,7 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             CHECK(c.refused == 0);
             CHECK(c.fallbacks == 0);
         }
-        // A broadcast stays on the room.
+        // A broadcast arrives once, as a stream copy (R1002), and is no data of the reliable lane.
         send(0, count, 1, true);
         REQUIRE(WaitFor([&] { return logs[1].Received() == count + 1u; }, std::chrono::seconds(5)));
         CHECK(engines[1]->Count().delivered == count);
@@ -2147,12 +2165,48 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             break;
         }
         auto authority_frames = std::make_shared<std::atomic<int>>(0);
-        wire.SetPolicy([authority_frames](std::size_t, std::size_t, std::span<const std::uint8_t> bytes) {
+        auto stream_frames = std::make_shared<std::array<std::atomic<int>, 2>>(); // data frames sent by guest 0, 1
+        wire.SetPolicy([authority_frames, stream_frames](std::size_t from, std::size_t,
+                                                         std::span<const std::uint8_t> bytes) {
             if (IsKind(bytes, "EDMT\x02") && bytes.size() > 5 && bytes[5] == 6) {
                 ++*authority_frames;
             }
+            if (IsStreamFrame(bytes) && bytes.size() > 64 && from < 2) {
+                ++(*stream_frames)[from];
+            }
             return Verdict{};
         });
+        // R1002: a guest's game broadcast, numbered from `first`, to the room's .255 (one every 16 ms).
+        const auto broadcast = [&](std::size_t from, std::uint16_t first, std::uint16_t n) {
+            Network::ProxyPacket packet{};
+            packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
+            auto to = guests[from]->GetFakeIpAddress();
+            to[3] = 255;
+            packet.remote_endpoint = {Network::Domain::INET, to, 7000};
+            packet.protocol = Network::Protocol::UDP;
+            packet.broadcast = true;
+            for (std::uint16_t k = first; k < first + n; ++k) {
+                packet.data = Numbered(k);
+                guests[from]->SendProxyPacket(packet);
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            }
+        };
+        // How often each of [first, first + n) is in `to`'s log.
+        const auto copies = [&](std::size_t to, std::uint16_t first, std::uint16_t n) {
+            std::vector<int> seen(n, 0);
+            std::lock_guard lock{logs[to].mutex};
+            for (const auto& payload : logs[to].payloads) {
+                const auto k = payload.size() == 3 ? static_cast<std::uint16_t>(payload[0] << 8 | payload[1]) : 0;
+                if (payload.size() == 3 && k >= first && k < first + n) {
+                    ++seen[k - first];
+                }
+            }
+            return seen;
+        };
+        // Before the hand-over the pair is direct: guest 0's stream reaches guest 1 on its stream lane, once each.
+        broadcast(0, 300, 6);
+        REQUIRE(WaitFor([&] { return std::ranges::count(copies(1, 300, 6), 1) == 6; }, std::chrono::seconds(5)));
+        CHECK((*stream_frames)[0].load() == 6);
         REQUIRE(WaitFor([&] { return hub->VoterKeys() == 2; }, std::chrono::seconds(5)));
         REQUIRE(hub->BeginHandOver());
         // Failures here are reported with every trace and end the case normally (the room is torn down below).
@@ -2255,6 +2309,27 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
                 stop();
             }
         } stop_on_exit{stop_sampling};
+        // R1002: the follower's game keeps broadcasting through the whole swap (the candidate becomes the hub). No
+        // frame may reach the successor twice, whichever route each took.
+        std::atomic<bool> streaming{true};
+        std::atomic<std::uint16_t> streamed_up_to{1000};
+        std::thread game([&] {
+            while (streaming.load()) {
+                broadcast(follower, streamed_up_to.load(), 1);
+                streamed_up_to.fetch_add(1);
+            }
+        });
+        const auto stop_game = [&] {
+            if (streaming.exchange(false)) {
+                game.join();
+            }
+        };
+        struct StopGame {
+            std::function<void()> stop;
+            ~StopGame() {
+                stop();
+            }
+        } stop_game_on_exit{stop_game};
         Failure failure = Failure::None;
         next_hub = TakeOverRoom(next_room, guests[successor], engines[successor], swap_options,
                                 timelines[successor], "Guest", failure);
@@ -2282,6 +2357,28 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             break;
         }
         CHECK(guests[follower]->GetFakeIpAddress() == follower_kept);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        stop_game();
+        {
+            const auto sent = static_cast<std::uint16_t>(streamed_up_to.load() - 1000);
+            const auto seen = copies(successor, 1000, sent);
+            INFO("streamed through the swap " << sent);
+            CHECK(sent > 0);
+            CHECK(std::ranges::count_if(seen, [](int c) { return c > 1; }) == 0);
+        }
+        // After the swap the successor is the creator: the follower's copies to it go over the room connection,
+        // and its own broadcasts are one room broadcast (C3); each arrives once.
+        const auto frames_after = (*stream_frames)[0].load() + (*stream_frames)[1].load();
+        broadcast(follower, 3000, 6);
+        REQUIRE(WaitFor([&] { return std::ranges::count(copies(successor, 3000, 6), 1) == 6; },
+                        std::chrono::seconds(5)));
+        broadcast(successor, 3100, 6);
+        REQUIRE(WaitFor([&] { return std::ranges::count(copies(follower, 3100, 6), 1) == 6; },
+                        std::chrono::seconds(5)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(std::ranges::count(copies(successor, 3000, 6), 1) == 6);
+        CHECK(std::ranges::count(copies(follower, 3100, 6), 1) == 6);
+        CHECK((*stream_frames)[0].load() + (*stream_frames)[1].load() == frames_after);
         CHECK(guests[follower]->OwnsCodeVisit(engines[follower].get()));
         bool stale_ran = false;
         CHECK_FALSE(guests[follower]->SwapCodeVisit(engines[successor].get(), [&] {
@@ -2312,10 +2409,12 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             CHECK(counts.held_dropped == 0);
         }
         // The new room carries room messages both ways.
+        const auto at_successor = logs[successor].Received();
+        const auto at_follower = logs[follower].Received();
         send(follower, 0, 3, false, successor);
-        REQUIRE(WaitFor([&] { return logs[successor].Received() == 3; }, std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return logs[successor].Received() == at_successor + 3; }, std::chrono::seconds(5)));
         send(successor, 10, 2, false, follower);
-        REQUIRE(WaitFor([&] { return logs[follower].Received() == 2; }, std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return logs[follower].Received() == at_follower + 2; }, std::chrono::seconds(5)));
         break;
     }
     case Case::HandOverRun:
@@ -4159,4 +4258,298 @@ TEST_CASE("Hub: revoked relay On never escapes a blocked sink", "[network][p2p][
     REQUIRE(WaitFor([&] { return guest.intents->load() >= 1; }, std::chrono::seconds(5)));
     CHECK(guest.intents->load() == 1);
     CHECK(Admitted(*rig.guest));
+}
+
+namespace {
+
+/// R1002 C6: the engine-wide stream counters, zero on a build without them (so this source builds on the base).
+struct StreamCounts {
+    std::uint64_t sent = 0, received = 0, missing = 0, late = 0, hub_copies = 0, single = 0, stalls = 0;
+};
+template <typename Counters>
+StreamCounts StreamOf(const Counters& c) {
+    StreamCounts s;
+    if constexpr (requires { c.stream_sent; }) {
+        s = {c.stream_sent, c.stream_received, c.stream_missing, c.stream_late, c.hub_copies, c.single_broadcasts,
+             c.stream_stalls};
+    }
+    return s;
+}
+
+/// The numbered messages (Numbered, any padding after it) in one log, in arrival order.
+std::vector<std::uint16_t> NumbersIn(GuestLog& log) {
+    std::lock_guard lock{log.mutex};
+    std::vector<std::uint16_t> numbers;
+    for (const auto& payload : log.payloads) {
+        if (payload.size() >= 3 && payload[2] == 0xD1) {
+            numbers.push_back(static_cast<std::uint16_t>(payload[0] << 8 | payload[1]));
+        }
+    }
+    return numbers;
+}
+
+/// How many numbers of [first, first + count) are in `numbers`; `twice` counts those that are there more than once.
+std::size_t Arrived(const std::vector<std::uint16_t>& numbers, std::uint16_t first, std::uint16_t count,
+                    std::size_t* twice = nullptr) {
+    std::size_t arrived = 0;
+    for (std::uint16_t n = first; n < first + count; ++n) {
+        const auto seen = std::count(numbers.begin(), numbers.end(), n);
+        arrived += seen != 0 ? 1 : 0;
+        if (twice && seen > 1) {
+            ++*twice;
+        }
+    }
+    return arrived;
+}
+
+} // namespace
+
+// R1002 C1/C2/C5: a guest's game broadcast reaches every other member exactly once, as an addressed copy on each
+// direct pair's stream lane and through the hub to the creator and to a member without a direct pair; the creator's
+// own broadcast stays one room broadcast. On the base (ab56a204) the whole stream goes to the creator, which fans it
+// out: no stream frame ever crosses the wire, so every case is red there.
+TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and through the hub to the others (R1002)",
+          "[network][p2p][hub][stream]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    enum class Case { Mixed, Fallback, Oversize };
+    const Case which = GENERATE(Case::Mixed, Case::Fallback, Case::Oversize);
+    INFO("case " << static_cast<int>(which));
+
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+
+    const std::size_t count = which == Case::Mixed ? 3 : 2;
+    std::array<GuestLog, 3> logs;
+    GuestLog creator_log;
+    const std::vector<Endpoint> ends{{0x0A4D0001u, 41001}, {0x0A4D0002u, 41002}, {0x0A4D0003u, 41003}};
+    PairWire wire{ends};
+    // Stream data frames (longer than the 64-byte bare feedback) the wire saw per (from, to), delivered or not.
+    // Mixed blocks 0-2 entirely (that pair never proves); `cut` then drops everything between 0 and 1 (no recovery).
+    auto stream_seen = std::make_shared<std::map<std::pair<std::size_t, std::size_t>, int>>();
+    auto cut = std::make_shared<std::atomic<bool>>(false);
+    auto wire_mutex = std::make_shared<std::mutex>();
+    const bool block_02 = which == Case::Mixed;
+    wire.SetPolicy([stream_seen, cut, wire_mutex, block_02](std::size_t from, std::size_t to,
+                                                            std::span<const std::uint8_t> bytes) {
+        if (IsStreamFrame(bytes) && bytes.size() > 64) {
+            std::lock_guard lock{*wire_mutex};
+            ++(*stream_seen)[{from, to}];
+        }
+        if (block_02 && std::min(from, to) == 0 && std::max(from, to) == 2) {
+            return PairWire::Verdict{PairWire::Fate::Drop};
+        }
+        if (cut->load() && std::min(from, to) == 0 && std::max(from, to) == 1) {
+            return PairWire::Verdict{PairWire::Fate::Drop};
+        }
+        return PairWire::Verdict{};
+    });
+    const auto streamed = [&](std::size_t from, std::size_t to) {
+        std::lock_guard lock{*wire_mutex};
+        const auto it = stream_seen->find({from, to});
+        return it == stream_seen->end() ? 0 : it->second;
+    };
+
+    auto by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    auto by_port_mutex = std::make_shared<std::mutex>();
+    auto host_options = Offline(dht);
+    host_options.test_pair_candidate = [by_port, by_port_mutex](const Endpoint& seen) {
+        std::lock_guard lock{*by_port_mutex};
+        const auto it = by_port->find(seen.port);
+        return it == by_port->end() ? Endpoint{} : it->second;
+    };
+    Outcome host_done;
+    auto host = Session::Host(host_options, nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity, "Host",
+                        {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "", {},
+                 [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    const std::string code = hub->Display().code;
+    const auto creator_handle = creator.BindOnProxyPacketReceived([&creator_log](const Network::ProxyPacket& p) {
+        std::lock_guard lock{creator_log.mutex};
+        creator_log.payloads.push_back(p.data);
+    });
+
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<decltype(creator.BindOnProxyPacketReceived({}))> handles;
+    // Runs on every exit, a failed REQUIRE included, before the members and the room are destroyed.
+    struct Teardown {
+        std::function<void()> run;
+        ~Teardown() {
+            run();
+        }
+    } teardown{[&] {
+        for (std::size_t i = 0; i < handles.size(); ++i) {
+            guests[i]->Unbind(handles[i]);
+        }
+        creator.Unbind(creator_handle);
+        for (auto& guest : guests) {
+            guest->Leave();
+        }
+        creator.Leave();
+        room.Destroy();
+    }};
+    for (std::size_t i = 0; i < count; ++i) {
+        auto options = Offline(dht);
+        options.trace = [&log = logs[i]](const std::string& line) {
+            std::lock_guard lock{log.mutex};
+            log.traces.emplace_back(line, std::chrono::steady_clock::now());
+        };
+        Outcome done;
+        sessions.push_back(Session::Join(code, options, nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        {
+            std::lock_guard lock{*by_port_mutex};
+            (*by_port)[joined->local_port] = ends[i];
+        }
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, i);
+        handles.push_back(guest->BindOnProxyPacketReceived([&log = logs[i]](const Network::ProxyPacket& packet) {
+            std::lock_guard lock{log.mutex};
+            log.payloads.push_back(packet.data);
+        }));
+        guests.push_back(guest);
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        engines.push_back(joined->pairs);
+    }
+    // Every open pair proved and switched both ways (Mixed: 0-1 and 1-2, never 0-2).
+    REQUIRE(WaitFor(
+        [&] {
+            if (which != Case::Mixed) {
+                return engines[0]->Count().direct == 1 && engines[1]->Count().direct == 1;
+            }
+            return engines[0]->Count().direct == 1 && engines[1]->Count().direct == 2 &&
+                   engines[2]->Count().direct == 1;
+        },
+        std::chrono::seconds(10)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the last roster and its address map
+
+    // Game broadcasts from `from` to its /24's .255, as the game sends them, one every 16 ms; `pad` grows the data.
+    const auto broadcast = [&](Network::RoomMember& from, std::uint16_t first, std::uint16_t n, std::size_t pad = 0) {
+        Network::ProxyPacket packet{};
+        packet.local_endpoint = {Network::Domain::INET, from.GetFakeIpAddress(), 7000};
+        auto to = from.GetFakeIpAddress();
+        to[3] = 255;
+        packet.remote_endpoint = {Network::Domain::INET, to, 7000};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = true;
+        for (std::uint16_t k = first; k < first + n; ++k) {
+            packet.data = Numbered(k);
+            packet.data.resize(packet.data.size() + pad, 0x5A);
+            from.SendProxyPacket(packet);
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    };
+    // Every one of [first, first + n) arrived at `log`, none of them twice (a late duplicate gets 100 ms to show).
+    const auto exactly_once = [&](GuestLog& log, std::uint16_t first, std::uint16_t n) {
+        const bool all = WaitFor([&] { return Arrived(NumbersIn(log), first, n) == n; }, std::chrono::seconds(5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::size_t twice = 0;
+        CHECK(all);
+        CHECK(Arrived(NumbersIn(log), first, n, &twice) == n);
+        CHECK(twice == 0);
+    };
+
+    switch (which) {
+    case Case::Mixed: {
+        constexpr std::uint16_t N = 12;
+        broadcast(*guests[0], 0, N);
+        exactly_once(logs[1], 0, N);     // its direct pair
+        exactly_once(logs[2], 0, N);     // no direct pair: through the hub
+        exactly_once(creator_log, 0, N); // the creator: through the hub
+        CHECK(NumbersIn(logs[0]).empty()); // never back to the sender
+        CHECK(streamed(0, 1) == N);
+        CHECK(streamed(0, 2) == 0);
+        const auto s0 = StreamOf(engines[0]->Count());
+        CHECK(s0.sent == N);
+        CHECK(s0.hub_copies == 2 * N);
+        CHECK(s0.single == 0);
+        const auto s1 = StreamOf(engines[1]->Count());
+        CHECK(s1.received == N);
+        CHECK(s1.missing == 0);
+        CHECK(StreamOf(engines[2]->Count()).received == 0);
+        for (const auto& engine : engines) {
+            CHECK(engine->Count().refused == 0);
+        }
+        // The other end of the blocked pair: direct to 1, through the hub to 0 and the creator.
+        broadcast(*guests[2], 100, N);
+        exactly_once(logs[1], 100, N);
+        exactly_once(logs[0], 100, N);
+        exactly_once(creator_log, 100, N);
+        CHECK(streamed(2, 1) == N);
+        CHECK(streamed(2, 0) == 0);
+        // The creator as sender is unchanged (C3): one room broadcast, once at every guest, no stream frame.
+        const auto before = streamed(0, 1) + streamed(1, 0) + streamed(1, 2) + streamed(2, 1);
+        broadcast(creator, 200, 4);
+        for (std::size_t i = 0; i < 3; ++i) {
+            exactly_once(logs[i], 200, 4);
+        }
+        CHECK(streamed(0, 1) + streamed(1, 0) + streamed(1, 2) + streamed(2, 1) == before);
+        break;
+    }
+    case Case::Fallback: {
+        // The pair 0-1 dies in the middle of the stream: copies sent into the cut are lost (never resent), the stall
+        // takes the pair's existing fallback once, and every later copy goes through the hub. Nobody gets a frame
+        // twice; the creator gets every one.
+        broadcast(*guests[0], 0, 10);
+        exactly_once(logs[1], 0, 10);
+        CHECK(streamed(0, 1) == 10);
+        cut->store(true);
+        broadcast(*guests[0], 10, 40); // 640 ms: past the stall and its fallback
+        REQUIRE(WaitFor([&] { return engines[0]->Count().fallbacks == 1; }, std::chrono::seconds(3)));
+        broadcast(*guests[0], 50, 10);
+        exactly_once(logs[1], 50, 10); // after the fallback, all of them, through the hub
+        exactly_once(creator_log, 0, 60);
+        std::size_t twice = 0;
+        CHECK(Arrived(NumbersIn(logs[1]), 0, 60, &twice) >= 20);
+        CHECK(twice == 0);
+        const auto s0 = StreamOf(engines[0]->Count());
+        CHECK(s0.stalls == 1);
+        CHECK(s0.single == 0);
+        CHECK(s0.sent + s0.hub_copies == 2 * 60); // to 1 by one route each, to the creator by the hub
+        CHECK(logs[0].Traced("fallback stream stall").has_value());
+        break;
+    }
+    case Case::Oversize: {
+        // The lane carries the addressed packet up to 1,016 bytes (21 of them header): 995 data bytes go direct,
+        // 996 stay one room broadcast. Each arrives once everywhere.
+        broadcast(*guests[0], 0, 1, 995 - 3);
+        broadcast(*guests[0], 1, 1, 996 - 3);
+        exactly_once(logs[1], 0, 2);
+        exactly_once(creator_log, 0, 2);
+        CHECK(streamed(0, 1) == 1);
+        const auto s0 = StreamOf(engines[0]->Count());
+        CHECK(s0.sent == 1);
+        CHECK(s0.hub_copies == 1);
+        CHECK(s0.single == 1);
+        break;
+    }
+    }
 }

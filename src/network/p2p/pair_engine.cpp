@@ -171,6 +171,19 @@ bool IsUnicastMessage(std::span<const std::uint8_t> message) {
            message[ProxyBroadcast] == 0;
 }
 
+#ifdef EDEN_P2P_ROOM_STREAM
+// The game's broadcast stream (R1002 C, contract of 21:32Z): EDMT v2 kind 9, body = the 8-byte feedback, then the
+// addressed proxy packet; at most the pair payload together. The core's open names it result kind 7.
+constexpr std::uint8_t StreamFrameKind = 9;
+constexpr std::uint32_t StreamOpened = 7;
+constexpr std::size_t StreamPayloadMax = PayloadMax - 8;
+
+/// A game broadcast as the room member offers it (one complete proxy packet, broadcast flag set).
+bool IsBroadcastMessage(std::span<const std::uint8_t> message) {
+    return message.size() > ProxyFixed && message[0] == ProxyType && message[ProxyBroadcast] == 1;
+}
+#endif
+
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
 static_assert(M3b::ShadowFrame == EDEN_ROOM_M3B_SHADOW_LEN);
 static_assert(M3b::DrainSealed == EDEN_ROOM_M3B_PAIR_MARKER_LEN);
@@ -572,6 +585,11 @@ public:
     }
 
     bool Route(std::span<const std::uint8_t> message) override {
+#ifdef EDEN_P2P_ROOM_STREAM
+        if (IsBroadcastMessage(message)) {
+            return RouteBroadcast(message);
+        }
+#endif
         if (!IsUnicastMessage(message)) {
             return false;
         }
@@ -703,6 +721,18 @@ private:
         /// handle carries on past Retire, the commit and the return to the successor (Ruling 856 a).
         bool retained = false;
         bool offer_after_install = false;
+        // R1002 C6, this pair's part of the game's broadcast stream (log only, in the counts line).
+        std::uint64_t stream_sent = 0;
+        std::uint64_t stream_received = 0;
+        std::uint64_t stream_missing = 0;
+        std::uint64_t stream_late = 0;
+        std::uint64_t hub_copies = 0;
+        std::uint32_t stream_stalls = 0;
+        std::uint64_t stream_acks = 0;  ///< Bare stream acknowledgements sent.
+        bool stream_seen = false;      ///< A stream frame of `stream_term` opened.
+        std::uint64_t stream_term = 0; ///< The authenticated term of the last stream frame.
+        std::uint64_t stream_high = 0; ///< Its highest authenticated sequence.
+        std::uint64_t stream_accepted = 0; ///< Frames of that term accepted (bare acknowledgements included).
     };
 
     void Trace(const std::string& line) const {
@@ -721,7 +751,14 @@ private:
               " sent_direct=" + std::to_string(pair.sent_direct) + " sent_hub=" + std::to_string(pair.sent_hub) +
               " delivered=" + std::to_string(pair.delivered) +
               " delivered_direct=" + std::to_string(pair.delivered_direct) +
-              " max_gap_ms=" + std::to_string(pair.max_gap_ms) + " recovery_sent=" + std::to_string(pair.recovery.sent));
+              " max_gap_ms=" + std::to_string(pair.max_gap_ms) + " recovery_sent=" + std::to_string(pair.recovery.sent) +
+              " stream_sent=" + std::to_string(pair.stream_sent) +
+              " stream_received=" + std::to_string(pair.stream_received) +
+              " stream_missing=" + std::to_string(pair.stream_missing) +
+              " stream_late=" + std::to_string(pair.stream_late) + " hub_copies=" + std::to_string(pair.hub_copies) +
+              " stream_stalls=" + std::to_string(pair.stream_stalls) +
+              " stream_acks=" + std::to_string(pair.stream_acks) +
+              " single_broadcasts=" + std::to_string(counters.single_broadcasts));
         pair.max_gap_ms = 0;
     }
 
@@ -3303,6 +3340,135 @@ private:
         }
     }
 
+#ifdef EDEN_P2P_ROOM_STREAM
+    /// R1002 C1/C2: one game broadcast as one addressed copy per other member, each by exactly one route, or false
+    /// for the one room broadcast (nothing was sent then). On the sending thread under the engine lock, as Route:
+    /// every call below only queues (the socket and ENet sends run on the member's loop, outside this lock).
+    bool RouteBroadcast(std::span<const std::uint8_t> message) {
+        std::lock_guard lock{mutex};
+        if (departing || failed || control == nullptr || roster_count == 0) {
+            return false;
+        }
+        const auto single = [this] {
+            ++counters.single_broadcasts;
+            return false;
+        };
+        if (std::equal(self_id.begin(), self_id.end(), std::begin(roster.coordinator)) || !sink.room ||
+            !sink.datagram || message.size() > StreamPayloadMax || !AddressOf(self_id)) {
+            return single(); // the creator as sender is unchanged (C3); an oversized packet stays whole (C2)
+        }
+        // Every other member on the roster, each with its mapped room address: all or none (C2).
+        stream_to.clear();
+        for (std::size_t i = 0; i < roster_count; ++i) {
+            MemberId id{};
+            std::copy(std::begin(roster.members[i]), std::end(roster.members[i]), id.begin());
+            if (id == self_id) {
+                continue;
+            }
+            const auto address = AddressOf(id);
+            if (!address) {
+                return single();
+            }
+            stream_to.push_back({id, *address, nullptr, {}});
+        }
+        if (stream_to.empty()) {
+            return single();
+        }
+        // The copy: the same proxy packet, its destination the member's room address, the broadcast flag clear.
+        std::array<std::uint8_t, StreamPayloadMax> copy{};
+        std::copy(message.begin(), message.end(), copy.begin());
+        copy[ProxyBroadcast] = 0;
+        const auto address_copy = [&copy](const std::array<std::uint8_t, 4>& to) {
+            std::copy(to.begin(), to.end(), copy.begin() + ProxyRemoteIp);
+        };
+        if (stream_frames.size() < stream_to.size()) {
+            stream_frames.resize(stream_to.size());
+        }
+        // Seal first: the core seals only on a committed outgoing direct path, never on a relay or the hub.
+        const auto now = SteadyMs();
+        std::size_t sealed = 0;
+        for (std::size_t r = 0; r < stream_to.size(); ++r) {
+            auto& to = stream_to[r];
+            if (std::equal(to.id.begin(), to.id.end(), std::begin(roster.coordinator))) {
+                continue; // the creator: the addressed packet over the existing connection
+            }
+            const auto it = pairs.find(to.id);
+            if (it == pairs.end()) {
+                continue;
+            }
+            address_copy(to.address);
+            if (eden_room_m3b_pair_stream_seal(it->second.handle, copy.data(), message.size(), stream_frames[r].data(),
+                                               stream_frames[r].size(), &to.sealed, now) == EDEN_DHT_OK &&
+                to.sealed.kind == 1 && to.sealed.bytes != 0 && to.sealed.bytes <= stream_frames[r].size()) {
+                to.pair = &it->second;
+                ++sealed;
+            }
+        }
+        if (sealed == 0) {
+            return single(); // no pair is direct (C2)
+        }
+        for (std::size_t r = 0; r < stream_to.size(); ++r) {
+            auto& to = stream_to[r];
+            if (to.pair != nullptr) {
+                // Sent once: a copy the socket refuses is lost like any stream datagram (never resent on the hub).
+                Datagram(FromAbi(to.sealed.endpoint), stream_frames[r].data(), to.sealed.bytes, to.pair);
+                ++counters.stream_sent;
+                ++to.pair->stream_sent;
+                continue;
+            }
+            address_copy(to.address);
+            if (sink.room(std::span<const std::uint8_t>{copy.data(), message.size()})) {
+                ++counters.hub_copies;
+                if (const auto it = pairs.find(to.id); it != pairs.end()) {
+                    ++it->second.hub_copies;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// R1002 C5/C6: a stream frame the core opened from the pair's proved tuple (result kind 7).
+    void OnStream(const MemberId& from, Pair& pair, const eden_room_m2_result& result,
+                  std::span<std::uint8_t> plain, std::vector<std::vector<std::uint8_t>>& deliveries) {
+        // C6 as the review defines it (21:39Z item 14): missing = highest accepted sequence - frames accepted, per
+        // term, summed; bare acknowledgements share the sequence and count as accepted; a late frame lowers it.
+        if (!pair.stream_seen || result.incarnation != pair.stream_term) {
+            pair.stream_seen = true; // a new term: new keys, its sequence starts at 1
+            pair.stream_term = result.incarnation;
+            pair.stream_high = 0;
+            pair.stream_accepted = 0;
+        }
+        const bool late = result.first_sequence < pair.stream_high;
+        const auto before = pair.stream_high - pair.stream_accepted;
+        ++pair.stream_accepted;
+        pair.stream_high = std::max(pair.stream_high, result.first_sequence);
+        const auto after = pair.stream_high - pair.stream_accepted;
+        pair.stream_missing = pair.stream_missing + after - before;
+        counters.stream_missing = counters.stream_missing + after - before;
+        if (result.bytes == 0) {
+            return; // feedback only: the core took it, no game wake
+        }
+        if (late) {
+            ++pair.stream_late;
+            ++counters.stream_late;
+        }
+        const std::span<std::uint8_t> message = plain.first(result.bytes);
+        const auto address = AddressOf(from);
+        const auto mine = AddressOf(self_id);
+        // An addressed copy from the pair's member as mapped, to this member (C5).
+        if (!IsUnicastMessage(message) || !address || !mine ||
+            !std::equal(address->begin(), address->end(), message.begin() + ProxyLocalIp) ||
+            !std::equal(mine->begin(), mine->end(), message.begin() + ProxyRemoteIp)) {
+            ++counters.refused;
+            return;
+        }
+        message[ProxyBroadcast] = 1; // the game's socket filters it as it does a room broadcast
+        deliveries.emplace_back(message.begin(), message.end());
+        ++counters.stream_received;
+        ++pair.stream_received;
+    }
+#endif
+
     /// The hub carrier of a pair's data frames while its direct path is not active: frames sealed for the hub, and the
     /// retained frames a fallback or a lost relay route puts back on it. A proved relay route carries the pair's new
     /// frames ahead of it (SendByRelay); the hub stays the last resort. Control frames (offer, accept, fallback) never
@@ -3424,6 +3590,10 @@ private:
             std::copy(frame.begin(), frame.end(), pending.begin());
             return;
         }
+#ifdef EDEN_P2P_ROOM_STREAM
+        // The stream lane has its own feedback (stream_ack); it owes no delivery acknowledgement of the data lane.
+        if (frame[5] != StreamFrameKind)
+#endif
         pair.ack_due = true; // also after a duplicate or a gap, which the adapter acknowledges without data
         std::array<std::uint8_t, PayloadMax> plain{};
         eden_room_m2_result result{};
@@ -3559,6 +3729,13 @@ private:
 #ifdef EDEN_P2P_ROOM_M3
         case 6: // authority data between the guests that stay after a hand-over
             OnPairAuthority(from, pair, std::span<const std::uint8_t>{plain.data(), result.bytes});
+            break;
+#endif
+#ifdef EDEN_P2P_ROOM_STREAM
+        case StreamOpened: // a copy of the peer's game broadcast, or its bare stream feedback
+            if (direct != nullptr && result.bytes <= plain.size()) {
+                OnStream(from, pair, result, plain, deliveries);
+            }
             break;
 #endif
         default:
@@ -4077,6 +4254,32 @@ private:
                 pair.direct = false;
                 Fallback(id, pair, "stall");
             }
+#ifdef EDEN_P2P_ROOM_STREAM
+            // R1002 C4: the stream's stall is the core's read of the existing no-progress interval; it takes the
+            // pair's existing fallback once (the same fence as the data lane: none while a drain owns the pair).
+            if ((pair.direct || pair.recovery.activated)
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+                && !(stage && stage->Draining(id))
+#endif
+                && eden_room_m3b_pair_stream_stalled(pair.handle, now) != 0) {
+                pair.direct = false;
+                ++pair.stream_stalls;
+                ++counters.stream_stalls;
+                Fallback(id, pair, "stream stall");
+            }
+            {
+                // Bare feedback, only when the core says it is due (new data, nothing of ours went out meanwhile).
+                std::array<std::uint8_t, FrameMax> feedback{};
+                eden_room_m2_result result{};
+                if (eden_room_m3b_pair_stream_ack(pair.handle, feedback.data(), feedback.size(), &result, now) ==
+                        EDEN_DHT_OK &&
+                    result.kind == 1 && result.bytes != 0 && result.bytes <= feedback.size()) {
+                    Datagram(FromAbi(result.endpoint), feedback.data(), result.bytes, &pair);
+                    ++pair.stream_acks;
+                    ++counters.stream_acks;
+                }
+            }
+#endif
             if (pair.ack_due) {
                 pair.ack_due = false;
                 std::uint8_t ack[EDEN_ROOM_M2_DELIVERY_ACK_LEN];
@@ -4248,6 +4451,17 @@ private:
 #endif
     Counters counters;
     std::uint64_t next_counts_ms = 0; ///< Log only: when the next periodic counts lines are due.
+#ifdef EDEN_P2P_ROOM_STREAM
+    /// RouteBroadcast's scratch, reused under the lock (grows to the roster once; no per-frame allocation).
+    struct StreamTo {
+        MemberId id;
+        std::array<std::uint8_t, 4> address;
+        Pair* pair; ///< Set when the core sealed this member's copy on the stream lane.
+        eden_room_m2_result sealed;
+    };
+    std::vector<StreamTo> stream_to;
+    std::vector<std::array<std::uint8_t, FrameMax>> stream_frames;
+#endif
 };
 
 } // namespace

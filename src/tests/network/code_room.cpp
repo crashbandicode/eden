@@ -710,7 +710,7 @@ TEST_CASE("Code room pair router takes unicast messages and delivery reproduces 
     f.guests[0].SetNextCodeRoomHooks({}, [&](std::span<const std::uint8_t> message) {
         std::lock_guard lock{mutex};
         routed.emplace_back(message.begin(), message.end());
-        return true;
+        return message[16] == 0; // takes unicast; declines a broadcast, which then goes through the room
     });
     for (std::size_t i = 0; i < 2; ++i) {
         f.JoinGuest(i, "Eden", ProverFor(f.gate->Grant(f.GuestPort(i))));
@@ -755,7 +755,8 @@ TEST_CASE("Code room pair router takes unicast messages and delivery reproduces 
         CHECK_FALSE(received[0].broadcast);
     }
 
-    // A broadcast is never offered to the router; it goes through the room.
+    // R1002: a broadcast is offered to the router too (the pair engine splits it into addressed copies); one the
+    // router declines goes through the room, once.
     packet.broadcast = true;
     f.guests[0].SendProxyPacket(packet);
     REQUIRE(WaitFor(
@@ -766,9 +767,98 @@ TEST_CASE("Code room pair router takes unicast messages and delivery reproduces 
         std::chrono::seconds(5)));
     {
         std::lock_guard lock{mutex};
-        CHECK(routed.size() == 1);
+        CHECK(routed.size() == 2);
+        CHECK(received[1].broadcast);
     }
     f.guests[1].Unbind(handle);
+}
+
+namespace {
+/// R1002: RoomMember::SendCodeRoomProxy where the member has it (false on the base, which has none).
+template <typename Member>
+bool SendProxyCopy(Member& member, std::span<const std::uint8_t> message) {
+    if constexpr (requires { member.SendCodeRoomProxy(message); }) {
+        return member.SendCodeRoomProxy(message);
+    }
+    return false;
+}
+} // namespace
+
+// R1002 C1: a guest's addressed copy of its broadcast needs no hub change. The room hands it to the one member at
+// that room address, the creator (an ENet member too) included, and to nobody else; a flagged broadcast is no copy.
+TEST_CASE("Code room hands an addressed broadcast copy to that one member, the creator too (R1002)",
+          "[network][room][p2p]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+    std::mutex mutex;
+    std::vector<std::vector<std::uint8_t>> routed;
+    f.guests[0].SetNextCodeRoomHooks({}, [&](std::span<const std::uint8_t> message) {
+        std::lock_guard lock{mutex};
+        routed.emplace_back(message.begin(), message.end());
+        return true; // kept here: the test sends it as a copy
+    });
+    for (std::size_t i = 0; i < 2; ++i) {
+        f.JoinGuest(i, "Eden", ProverFor(f.gate->Grant(f.GuestPort(i))));
+    }
+    REQUIRE(WaitFor([&] { return Admitted(f.guests[0]) && Admitted(f.guests[1]); }, std::chrono::seconds(5)));
+    std::array<std::vector<Network::ProxyPacket>, 3> received; // creator, guest 0, guest 1
+    std::array<Network::RoomMember*, 3> members{&f.creator, &f.guests[0], &f.guests[1]};
+    std::vector<decltype(f.creator.BindOnProxyPacketReceived({}))> handles;
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        handles.push_back(members[i]->BindOnProxyPacketReceived([&, i](const Network::ProxyPacket& packet) {
+            std::lock_guard lock{mutex};
+            received[i].push_back(packet);
+        }));
+    }
+    // The game's broadcast as guest 0 would send it, addressed to the creator with the flag clear (taken by the
+    // router, so only the bytes are kept).
+    Network::ProxyPacket packet{};
+    packet.local_endpoint = {Network::Domain::INET, f.guests[0].GetFakeIpAddress(), 7000};
+    packet.remote_endpoint = {Network::Domain::INET, f.creator.GetFakeIpAddress(), 7000};
+    packet.protocol = Network::Protocol::UDP;
+    packet.broadcast = false;
+    packet.data = {0xB1, 0x05};
+    f.guests[0].SendProxyPacket(packet);
+    std::vector<std::uint8_t> to_creator;
+    {
+        std::lock_guard lock{mutex};
+        REQUIRE(routed.size() == 1);
+        to_creator = routed[0];
+    }
+    auto to_guest = to_creator;
+    const auto guest_ip = f.guests[1].GetFakeIpAddress();
+    std::copy(guest_ip.begin(), guest_ip.end(), to_guest.begin() + 9);
+    auto flagged = to_creator;
+    flagged[16] = 1;
+
+    REQUIRE(SendProxyCopy(f.guests[0], to_creator));
+    REQUIRE(SendProxyCopy(f.guests[0], to_guest));
+    CHECK_FALSE(SendProxyCopy(f.guests[0], flagged));
+    REQUIRE(WaitFor(
+        [&] {
+            std::lock_guard lock{mutex};
+            return received[0].size() == 1 && received[2].size() == 1;
+        },
+        std::chrono::seconds(5)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // a second copy anywhere gets 200 ms to show
+    {
+        std::lock_guard lock{mutex};
+        CHECK(received[0].size() == 1);
+        CHECK(received[1].empty());
+        CHECK(received[2].size() == 1);
+        for (const std::size_t i : {std::size_t{0}, std::size_t{2}}) {
+            CHECK(received[i][0].data == packet.data);
+            CHECK(received[i][0].local_endpoint.ip == f.guests[0].GetFakeIpAddress()); // the game sees its source
+            CHECK_FALSE(received[i][0].broadcast);
+        }
+    }
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        members[i]->Unbind(handles[i]);
+    }
 }
 TEST_CASE("Code room moderation publishes the surviving roster outside the member lock", "[network][room][p2p]") {
     for (const auto action : {Network::IdModKick, Network::IdModBan}) {

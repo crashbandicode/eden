@@ -213,6 +213,18 @@ private:
 /// Sees each control frame the engine handed to its member and the member took.
 using ControlTap = std::function<void(std::span<const std::uint8_t> frame)>;
 
+/// R1002: the member's hub route for an engine's addressed broadcast copies (MemberSink's), where the Sink has one.
+/// Generic so that the same test source also builds on the base, whose Sink has none (the red run).
+template <typename Sink, typename Member>
+void BindRoomRoute(Sink& sink, const std::weak_ptr<Member>& weak) {
+    if constexpr (requires { sink.room; }) {
+        sink.room = [weak](std::span<const std::uint8_t> message) {
+            auto m = weak.lock();
+            return m && m->SendCodeRoomProxy(message);
+        };
+    }
+}
+
 /// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`. While `hold` is set the
 /// member takes no control frame (the engine keeps it queued, in order, as for a full reliable queue).
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
@@ -256,6 +268,7 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         }
         return sent;
     };
+    BindRoomRoute(sink, weak);
     pairs->Bind(std::move(sink));
     member->SetNextCodeRoomHooks(
         [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
@@ -939,6 +952,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         RelayLost,
         RelayOff,
         Stream,
+        // R1002: the relay is granted and proved, and the game's broadcast stream never uses it.
+        BroadcastRelay,
         // E-R4c (R835): the pair 0-1 is blocked from the start, so it never proves direct.
         NeverDirect,
         NeverDirectNoConsent,
@@ -955,7 +970,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::EndpointConsents, Case::ConsentChange,
                                 Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
                                 Case::LateSnapshot, Case::IdleLegs, Case::Carry, Case::RelayLost, Case::RelayOff,
-                                Case::Stream, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn,
+                                Case::Stream, Case::BroadcastRelay, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn,
                                 Case::DirectBeatsProof, Case::SecondPair, Case::ForwardBudget, Case::ForwardReplay,
                                 Case::ForwardLeave, Case::ForwardFreeze, Case::ForwardWindowAcrossGrants);
     const bool race = which == Case::DirectBeatsProof;
@@ -1001,9 +1016,14 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     auto openings = std::make_shared<std::vector<Opening>>();
     // Every relay envelope guest 2 put on the wire (its forwarder's dispatches; it is no endpoint): when, and its size.
     auto relay_out = std::make_shared<std::vector<std::pair<std::chrono::steady_clock::time_point, std::size_t>>>();
-    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples, openings, relay_out,
+    // R1002: stream-lane data frames (EDMT v2 kind 9, longer than a bare feedback) per (from, to), delivered or not.
+    auto stream_data = std::make_shared<std::map<std::pair<std::size_t, std::size_t>, int>>();
+    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples, openings, relay_out, stream_data,
                     race](std::size_t from, std::size_t to, std::span<const std::uint8_t> bytes) {
         std::lock_guard lock{*blocked_mutex};
+        if (IsKind(bytes, "EDMT\x02") && bytes.size() > 64 && bytes[5] == 9) {
+            ++(*stream_data)[{from, to}];
+        }
         if (from == 2 && IsKind(bytes, "EDMR\x01")) {
             relay_out->emplace_back(std::chrono::steady_clock::now(), bytes.size());
         }
@@ -1671,6 +1691,54 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         hold_consent->store(false);
         REQUIRE(collected(1, 3, 3));
         granted(1);
+        break;
+    }
+    case Case::BroadcastRelay: {
+        // R1002 C1: the pair 0-1 is carried by guest 2's relay; guest 0's game broadcasts still go to guest 1 through
+        // the hub (never the relay, whose 16 KiB/s budget stays the pair's) and to guest 2 on their stream lane.
+        relayed();
+        in_order(0, 1);
+        const auto before = std::array{engines[0]->Count(), engines[1]->Count()};
+        const auto streamed = [&](std::size_t from, std::size_t to) {
+            std::lock_guard lock{*blocked_mutex};
+            const auto it = stream_data->find({from, to});
+            return it == stream_data->end() ? 0 : it->second;
+        };
+        const auto to_2 = streamed(0, 2);
+        Network::ProxyPacket packet{};
+        packet.local_endpoint = {Network::Domain::INET, guests[0]->GetFakeIpAddress(), 7000};
+        auto all = guests[0]->GetFakeIpAddress();
+        all[3] = 255;
+        packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = true;
+        std::vector<std::uint16_t> want;
+        for (std::uint16_t k = 0; k < 10; ++k) {
+            want.push_back(static_cast<std::uint16_t>(5000 + k));
+            packet.data = Numbered(want.back());
+            guests[0]->SendProxyPacket(packet);
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+        std::array<std::uint8_t, 4> sender{};
+        const auto address = guests[0]->GetFakeIpAddress();
+        std::copy(address.begin(), address.end(), sender.begin());
+        const auto broadcasts = [&](std::size_t to) {
+            auto got = inboxes[to].From(sender);
+            std::erase_if(got, [](std::uint16_t n) { return n < 5000; });
+            return got;
+        };
+        for (const std::size_t to : {std::size_t{1}, std::size_t{2}}) {
+            INFO("to " << to);
+            REQUIRE(WaitFor([&] { return broadcasts(to).size() >= want.size(); }, std::chrono::seconds(5)));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // a late duplicate gets 100 ms to show
+        CHECK(broadcasts(1) == want); // through the hub, once each
+        CHECK(broadcasts(2) == want); // on the stream lane, once each
+        CHECK(streamed(0, 2) - to_2 == 10);
+        CHECK(streamed(0, 1) == 0);
+        CHECK(engines[0]->Count().sent_relay == before[0].sent_relay); // the relay carried no copy
+        CHECK(engines[1]->Count().delivered_relay == before[1].delivered_relay);
+        CHECK(engines[0]->Count().relay_lost == 0);
         break;
     }
     case Case::Carry: {

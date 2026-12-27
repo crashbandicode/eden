@@ -5,8 +5,17 @@
 // its address map and an introduction for each new pair of guests. For each introduced pair the guests prove a
 // direct route with probes on their room sockets, switch to it with offers carried by the hub (`0x1b`), and then
 // send each unicast room message for the other guest (one complete IdProxyPacket message of at most 1,024 bytes)
-// sealed for the pair: directly once the route is active, through the hub before that or after a fallback. Broadcast
-// and oversized messages, and messages for the host, stay on the room.
+// sealed for the pair: directly once the route is active, through the hub before that or after a fallback. Oversized
+// unicast messages, and messages for the host, stay on the room.
+//
+// The game's broadcast stream (R1002 C, adapters with eden_room_m3b_pair_stream_*): a guest sends each game broadcast
+// as one addressed copy per other member (the same proxy packet, its destination that member's room address, the
+// broadcast flag clear), each by exactly one route: on the pair's stream lane when the core seals it direct (kind 9:
+// sent once, never retransmitted or queued, never through a participant relay), otherwise as an ordinary addressed
+// packet through the hub (the creator always so). It keeps the one hub broadcast when no pair seals direct, when the
+// packet is larger than the lane's payload, when the address map does not cover the roster, when it is the creator,
+// and during a hand-over's swap (RoomMember). A stream stall (the core's read) takes the pair's existing fallback.
+// A stream copy is delivered with the broadcast flag set again, so the game's socket filters it as a room broadcast.
 //
 // Fallback: a full direct window (the ninth unacknowledged frame), a hard send failure, or a second consecutive
 // 250 ms without direct evidence after the first timeout, even if the hub emptied the window. The pair then resends its unacknowledged frames in order
@@ -69,6 +78,9 @@ public:
                            std::function<bool()> allow)> datagram;
         /// A room message that arrived over a pair, delivered as if the room had sent it.
         std::function<bool(std::span<const std::uint8_t> message)> deliver;
+        /// R1002: one addressed copy of a game broadcast through the room (the hub route); false when not queued.
+        /// Unset: every broadcast stays one room broadcast.
+        std::function<bool(std::span<const std::uint8_t> message)> room;
         /// `0x1a || frame` from this member to the hub (its voting key); false when not queued (offered again).
         std::function<bool(std::span<const std::uint8_t> frame)> control;
         /// M3b part 3b: a standby leg on the member's room socket (RoomMember::MakeStandbyLeg); null if none.
@@ -116,6 +128,17 @@ public:
         std::uint64_t forwarded = 0;            ///< Envelopes dispatched onto the raw queue.
         std::uint64_t forwarded_bytes = 0;      ///< Their bytes, spent on the core's forwarder window, not ours.
         std::uint64_t forward_window_full = 0;  ///< Passes that left queued envelopes for the window to reopen.
+        /// R1002 C6, the game's broadcast stream (per pair in the counts lines; these are the sums).
+        std::uint64_t stream_sent = 0;       ///< Copies sealed on a stream lane (a failed UDP send still counts).
+        std::uint64_t stream_received = 0;   ///< Stream copies opened and delivered (bare acknowledgements excluded).
+        /// Highest accepted sequence - frames accepted, per pair and term, summed (a lost bare ACK counts too; a late
+        /// frame lowers it again).
+        std::uint64_t stream_missing = 0;
+        std::uint64_t stream_late = 0;       ///< Copies delivered below the highest accepted sequence at the time.
+        std::uint64_t stream_acks = 0;       ///< Bare stream acknowledgements sent.
+        std::uint64_t hub_copies = 0;        ///< Plain addressed copies queued for the hub, per recipient.
+        std::uint64_t single_broadcasts = 0; ///< Broadcasts this guest left as one room broadcast (per frame).
+        std::uint32_t stream_stalls = 0;     ///< Fallbacks the stream's stall started.
     };
 
     virtual ~CodeRoomPairs() = default;
@@ -258,6 +281,10 @@ CodeRoomPairs::Sink MemberSink(const std::shared_ptr<Member>& member) {
     sink.deliver = [weak](std::span<const std::uint8_t> message) {
         auto m = weak.lock();
         return m && m->DeliverCodeRoomMessage(message);
+    };
+    sink.room = [weak](std::span<const std::uint8_t> message) {
+        auto m = weak.lock();
+        return m && m->SendCodeRoomProxy(message);
     };
     sink.control = [weak](std::span<const std::uint8_t> frame) {
         auto m = weak.lock();

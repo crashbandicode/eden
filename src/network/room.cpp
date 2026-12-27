@@ -1796,7 +1796,9 @@ void Room::RoomImpl::HandleChatPacket(const ENetEvent* event) {
 
     enet_host_flush(server);
 
-    LOG_INFO(Network, "{}: {}", sending_member->nickname, message);
+    if (!code_gate) {
+        LOG_INFO(Network, "{}: {}", sending_member->nickname, message);
+    }
 }
 
 void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
@@ -1818,11 +1820,13 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
         if (member != members.end()) {
             member->game_info = game_info;
 
-            if (game_info.name.empty()) {
-                LOG_INFO(Network, "{} is not playing", member->nickname);
-            } else {
-                LOG_INFO(Network, "{} is playing {} ({})", member->nickname, game_info.name,
-                         game_info.version);
+            if (!code_gate) {
+                if (game_info.name.empty()) {
+                    LOG_INFO(Network, "{} is not playing", member->nickname);
+                } else {
+                    LOG_INFO(Network, "{} is playing {} ({})", member->nickname, game_info.name,
+                             game_info.version);
+                }
             }
         }
     }

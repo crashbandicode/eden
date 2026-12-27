@@ -3080,9 +3080,8 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoinWithReport(const Network::Co
         if (report_size != 0) {
             eden_dht_endpoint report{};
             if (eden_room_verify_attach_with_local_report(
-                    impl->handle, seat, ToAbi(peer), impl->clock(), reinterpret_cast<Challenge*>(challenge.data()),
-                    join_fields.data(), join_fields.size(), report_size,
-                    reinterpret_cast<Proof*>(proof.data()), &report) == EDEN_DHT_OK) {
+                    impl->handle, seat, ToAbi(peer), impl->clock(), challenge.data(), join_fields.data(),
+                    join_fields.size(), report_size, proof.data(), &report) == EDEN_DHT_OK) {
                 entry.local_report = report; // Introduce only reads committed seats.
                 return seat;
             }

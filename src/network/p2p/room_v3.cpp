@@ -582,12 +582,12 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         [[maybe_unused]] std::optional<InterfaceInfo> local_pair_lan;
 #ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
         if (local_pair_interface) {
-            Network::CodeRoomLocalReport report{};
-            rc = eden_room_local_report_seal(handle, ToAbi(local_pair_endpoint), report.data());
+            Network::CodeRoomLocalReport local_report{};
+            rc = eden_room_local_report_seal(handle, ToAbi(local_pair_endpoint), local_report.data());
             if (rc == EDEN_DHT_OK) {
-                connection.local_report = report;
+                connection.local_report = local_report;
                 local_pair_lan = local_pair_interface;
-            } else if (rc != EDEN_DHT_NO_RESULT) {
+            } else if (rc != EDEN_ROOM_V3_NO_RESULT) {
                 return fail(Failure::SocketError);
             }
         }

@@ -1245,6 +1245,64 @@ TEST_CASE("Room drops a game or LDN datagram one byte short of its routing heade
     CHECK(ldns[0].data.empty());
 }
 
+TEST_CASE("A member's native LDN goodbye reaches the room before the Leave that follows it (R902)",
+          "[network][room]") {
+    // The frontends call SendLdnGoodbye right before Leave: the LDN layer's own Disconnect or Destroy goes out on the
+    // still-open connection, and the Leave cannot drop it.
+    Fixture f;
+    REQUIRE(f.initialised);
+    std::uint16_t port = 0;
+    for (std::uint16_t candidate = 48260; candidate < 48320 && port == 0; candidate += 3) {
+        if (f.room.Create("Plain room", "", "", candidate, "", 4, "Eden")) {
+            port = candidate;
+        }
+    }
+    REQUIRE(port != 0);
+    auto& receiver = f.guests[0];
+    auto& leaver = f.guests[1];
+    std::mutex mutex;
+    std::vector<Network::LDNPacket> seen;
+    const auto handle = receiver.BindOnLdnPacketReceived([&](const Network::LDNPacket& p) {
+        std::lock_guard lock{mutex};
+        seen.push_back(p);
+    });
+    receiver.Join("Receiver", Loopback, port, 0, Network::NoPreferredIP, "");
+    leaver.Join("Leaver", Loopback, port, 0, Network::NoPreferredIP, "");
+    REQUIRE(WaitFor([&] { return receiver.IsConnected() && leaver.IsConnected() &&
+                                 f.room.GetRoomMemberList().size() == 2; },
+                    std::chrono::seconds(5)));
+    std::atomic<int> said{0};
+    const int owner = 0;
+    Network::SetLdnGoodbye(&owner, [&](const std::function<void(const Network::LDNPacket&)>& to_room) {
+        Network::LDNPacket goodbye{};
+        goodbye.type = Network::LDNPacketType::Disconnect;
+        goodbye.local_ip = leaver.GetFakeIpAddress();
+        goodbye.remote_ip = receiver.GetFakeIpAddress();
+        goodbye.broadcast = false;
+        goodbye.data.assign(0x40, 0); // a NodeInfo's size
+        to_room(goodbye);
+        ++said;
+    });
+    leaver.SendLdnGoodbye();
+    leaver.Leave();
+    REQUIRE(WaitFor(
+        [&] {
+            std::lock_guard lock{mutex};
+            return !seen.empty();
+        },
+        std::chrono::seconds(5)));
+    // A member no longer connected says nothing: no session state changes under a room that cannot carry it.
+    leaver.SendLdnGoodbye();
+    CHECK(said.load() == 1);
+    Network::SetLdnGoodbye(&owner, {});
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    receiver.Unbind(handle);
+    std::lock_guard lock{mutex};
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].type == Network::LDNPacketType::Disconnect);
+    CHECK(seen[0].data.size() == 0x40u);
+}
+
 TEST_CASE("Code room leave notice: a kept carrier leaves the member list at once, carries control only and ends "
           "by its deadline",
           "[network][room][p2p]") {

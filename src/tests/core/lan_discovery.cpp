@@ -20,7 +20,9 @@ namespace {
 struct Probe : LANDiscovery {
     using LANDiscovery::connected_clients;
     using LANDiscovery::GetStationCount;
+    using LANDiscovery::host_ip;
     using LANDiscovery::network_info;
+    using LANDiscovery::node_info;
     using LANDiscovery::scan_results;
 };
 
@@ -106,5 +108,71 @@ TEST_CASE("LDN over a room: typed bodies are read only at full length", "[ldn][l
         CHECK(lan.scan_results.empty());
         lan.ReceivePacket(Ldn(Type::ScanResp, Host, Bytes(Advertised(Host))));
         CHECK(lan.scan_results.size() == 1u);
+    }
+}
+
+TEST_CASE("LDN over a room: a leaving emulator sends its own native goodbye (R902)", "[ldn][lan]") {
+    using Type = ::Network::LDNPacketType;
+    Probe lan;
+    REQUIRE(lan.Initialize().IsSuccess());
+    std::vector<::Network::LDNPacket> sent;
+    // The room carries a member's packet from its own seat: the far end sees the sender's room address.
+    const auto carry = [](::Network::LDNPacket out, Ipv4Address seat, Probe& to) {
+        out.local_ip = seat;
+        to.ReceivePacket(out);
+    };
+
+    SECTION("a connected station's goodbye drops its station on the native host") {
+        Probe host;
+        REQUIRE(host.Initialize().IsSuccess());
+        host.network_info.ldn.node_count_max = NodeCountMax;
+        host.SetState(State::AccessPointCreated);
+        host.ReceivePacket(Ldn(Type::Connect, Station, Bytes(Node(Station))));
+        REQUIRE(host.GetStationCount() == 1);
+
+        lan.node_info = Node(Station);
+        lan.host_ip = Host;
+        lan.SetState(State::StationConnected);
+        lan.SendGoodbye([&](const ::Network::LDNPacket& out) {
+            sent.push_back(out);
+            carry(out, Station, host);
+        });
+        REQUIRE(sent.size() == 1u);
+        CHECK(sent[0].type == Type::Disconnect);
+        CHECK(sent[0].remote_ip == Host);
+        CHECK(lan.GetState() == State::StationOpened); // as after the game's own Disconnect
+        CHECK(host.GetStationCount() == 0);
+        CHECK(host.connected_clients.empty());
+    }
+
+    SECTION("a created access point's goodbye: its stations see Destroy") {
+        lan.network_info.ldn.node_count_max = NodeCountMax;
+        lan.SetState(State::AccessPointCreated);
+        lan.ReceivePacket(Ldn(Type::Connect, Station, Bytes(Node(Station))));
+        REQUIRE(lan.GetStationCount() == 1);
+
+        Probe station;
+        REQUIRE(station.Initialize().IsSuccess());
+        station.host_ip = Host;
+        station.SetState(State::StationConnected);
+        lan.SendGoodbye([&](const ::Network::LDNPacket& out) {
+            sent.push_back(out);
+            if (out.remote_ip == Station) {
+                carry(out, Host, station);
+            }
+        });
+        REQUIRE(sent.size() == 1u);
+        CHECK(sent[0].type == Type::DestroyNetwork);
+        CHECK(lan.GetState() == State::AccessPointOpened); // as after the game's own DestroyNetwork
+        CHECK(lan.GetStationCount() == 0);
+        CHECK(station.GetState() == State::StationOpened);
+    }
+
+    SECTION("in any other state there is no goodbye") {
+        lan.host_ip = Host;
+        lan.SetState(State::StationOpened);
+        lan.SendGoodbye([&](const ::Network::LDNPacket& out) { sent.push_back(out); });
+        CHECK(sent.empty());
+        CHECK(lan.GetState() == State::StationOpened);
     }
 }

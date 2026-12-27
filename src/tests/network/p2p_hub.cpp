@@ -3607,6 +3607,25 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             }
             return out;
         }();
+        // R902: the creator's native goodbye goes out over its room before the hand-over moves its guests, here a
+        // station's Disconnect to guest 0 standing for the native host.
+        std::mutex goodbye_mutex;
+        std::vector<Network::LDNPacket> goodbyes_seen;
+        const auto creator_ip = creator.GetFakeIpAddress();
+        const auto goodbye_seen = guests[0]->BindOnLdnPacketReceived([&](const Network::LDNPacket& seen_ldn) {
+            std::lock_guard seen_lock{goodbye_mutex};
+            goodbyes_seen.push_back(seen_ldn);
+        });
+        const int goodbye_owner = 0;
+        Network::SetLdnGoodbye(&goodbye_owner, [&](const std::function<void(const Network::LDNPacket&)>& to_room) {
+            Network::LDNPacket goodbye{};
+            goodbye.type = Network::LDNPacketType::Disconnect;
+            goodbye.local_ip = creator_ip;
+            goodbye.remote_ip = guests[0]->GetFakeIpAddress();
+            goodbye.broadcast = false;
+            goodbye.data.assign(0x40, 0); // a NodeInfo's size
+            to_room(goodbye);
+        });
         std::vector<std::thread> followers;
         for (std::size_t i = 0; i < n; ++i) {
             followers.emplace_back([&, i] {
@@ -3617,6 +3636,14 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         const auto result = HandOverRoom(hub, creator_ref, logger(n), shower(n)); // planned: the production default
         for (auto& thread : followers) {
             thread.join();
+        }
+        Network::SetLdnGoodbye(&goodbye_owner, {});
+        guests[0]->Unbind(goodbye_seen);
+        {
+            std::lock_guard seen_lock{goodbye_mutex};
+            REQUIRE(goodbyes_seen.size() == 1);
+            CHECK(goodbyes_seen[0].type == Network::LDNPacketType::Disconnect);
+            CHECK(goodbyes_seen[0].local_ip == creator_ip);
         }
         if (which == Case::Carried) {
             // Until the successor's introduction of the followers' pair has come (it replaces the pair once).

@@ -197,6 +197,18 @@ if (_p2p_lib OR _p2p_inc)
                                 "Stage the adapter of pin 95b8933 or later.")
         endif()
         target_link_libraries(network_p2p PRIVATE common) # LOG_INFO for the room-full counts
+        # The sealed local pair report (pin 6e1d93b, SH1, R926/R940). The callers compile only with it, so an older
+        # adapter must stop the configure instead of building without them. The capability itself stays off in the
+        # product (LocalPairReportsEnabled).
+        foreach (_p2p_local_call EDEN_ROOM_LOCAL_REPORT_BYTES eden_room_enable_local_reports eden_room_local_report_seal
+                 eden_room_verify_attach_with_local_report eden_room_local_pair_candidate
+                 eden_room_local_pair_candidate_allowed)
+            string(FIND "${_p2p_v3_header}" "${_p2p_local_call}" _p2p_local_at)
+            if (_p2p_local_at EQUAL -1)
+                message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no ${_p2p_local_call}. "
+                                    "Stage the adapter of pin 6e1d93b or later.")
+            endif()
+        endforeach()
         # The room-code grammar (Crockford Base32) is the adapter's only (pin d4d1fc4 or later); Eden has no
         # copy and no digit fallback.
         string(FIND "${_p2p_v3_header}" "eden_room_code_canonicalize" _p2p_v3_code_canon)
@@ -295,7 +307,9 @@ if (_p2p_lib OR _p2p_inc)
                                     message(STATUS "P2P: M3b on-demand hand-over check (eden_room_m3b_handover_ask)")
                                 endif()
                             endif()
-                            # Pinned to core 95b8933 (R860: the room-full observer, additive; 414aca9 between), on
+                            # Pinned to core 6e1d93b (R940: the sealed local pair report, SH1, additive), on
+                            # e570595 (R926: the first-data install signal of d9c7ce2d21; headers byte-identical to
+                            # 95b8933), on 95b8933 (R860: the room-full observer, additive; 414aca9 between), on
                             # e571aa5 (R855/R856: the timing config, additive), on 692daa4 (R854: the
                             # on-demand hand-over check, additive), 87d284a (R850: seat reservation fixes; headers
                             # byte-identical to 22961ce), 22961ce (R844/R845/R847: standby assignment 23ba641,
@@ -322,7 +336,7 @@ if (_p2p_lib OR _p2p_inc)
                             endforeach()
                             if (_p2p_relay_ok)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY)
-                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin 95b8933)")
+                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin 6e1d93b)")
                             else()
                                 message(STATUS "P2P: adapter older than pin df8d372; no participant relay")
                             endif()

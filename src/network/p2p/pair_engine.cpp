@@ -771,6 +771,15 @@ private:
         return false;
     }
 
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+    std::function<bool()> LocalSendGuard(const Pair& pair, const Endpoint& to) const {
+        const std::weak_ptr alive{pair.send_failed};
+        return [lan = *local_pair_lan, to, alive] {
+            return !alive.expired() && RoomAbi::LocalPairAllowed(lan, to);
+        };
+    }
+#endif
+
     void Datagram(const Endpoint& to, const std::uint8_t* bytes, std::size_t size, Pair* pair = nullptr,
                   bool proof_flight = false) {
         if (!sink.datagram || size == 0 || to.port == 0) {
@@ -782,10 +791,7 @@ private:
             if (!local_pair_lan || (!proof_flight && !pair->proved_local)) {
                 return;
             }
-            const std::weak_ptr alive{pair->send_failed};
-            allow = [lan = *local_pair_lan, to, alive] {
-                return !alive.expired() && RoomAbi::LocalPairAllowed(lan, to);
-            };
+            allow = LocalSendGuard(*pair, to);
 #else
             return;
 #endif
@@ -2416,8 +2422,23 @@ private:
         if (!sink.datagram || size == 0 || target.port == 0) {
             return false;
         }
+        std::function<bool()> allow;
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+        if (local_pair_lan) {
+            for (const auto& [id, leg] : pairs) {
+                if (leg.route == target && IsLocalHint(leg, target)) {
+                    if (!leg.proved_local) {
+                        return false;
+                    }
+                    allow = LocalSendGuard(leg, target);
+                    break;
+                }
+            }
+        }
+#endif
         auto refused = std::make_shared<std::atomic<bool>>(false);
-        sink.datagram(target, std::vector<std::uint8_t>(bytes, bytes + size), [refused] { refused->store(true); }, {});
+        sink.datagram(target, std::vector<std::uint8_t>(bytes, bytes + size),
+                      [refused] { refused->store(true); }, std::move(allow));
         return !refused->load();
     }
 

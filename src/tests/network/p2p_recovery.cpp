@@ -225,6 +225,16 @@ void BindRoomRoute(Sink& sink, const std::weak_ptr<Member>& weak) {
     }
 }
 
+/// R1004 B: one-to-one packets a full direct window put on the stream lane or dropped (0 without the counters).
+/// Those may be lost on a dead path, as UDP packets may be; they never arrive twice.
+template <typename Counters>
+std::uint64_t WindowLostAtMost(const Counters& c) {
+    if constexpr (requires { c.window_streamed; }) {
+        return c.window_streamed + c.window_dropped;
+    }
+    return 0;
+}
+
 /// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`. While `hold` is set the
 /// member takes no control frame (the engine keeps it queued, in order, as for a full reliable queue).
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
@@ -585,11 +595,27 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
         for (int i = 0; i < 30; ++i) {
             step();
         }
-        expect_numbered(1, next);
-        expect_numbered(0, next);
+        // R1004 B: at 66 packets a second the window fills during the cut before the hold; the packets beyond it went
+        // on the stream lane into the dead path (or were dropped): at most that many missing, none twice or unsent.
+        for (std::size_t to = 0; to < 2; ++to) {
+            const auto lost = WindowLostAtMost(engines[1 - to]->Count());
+            (void)WaitFor([&] { return logs[to].Received() + lost >= next; }, std::chrono::seconds(10));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::vector<std::uint16_t> got;
+            {
+                std::lock_guard lock{logs[to].mutex};
+                for (const auto& payload : logs[to].payloads) {
+                    got.push_back(static_cast<std::uint16_t>(payload[0] << 8 | payload[1]));
+                }
+            }
+            INFO("to " << to << " sent " << next << " received " << got.size() << " streamed or dropped " << lost);
+            std::sort(got.begin(), got.end());
+            CHECK(std::adjacent_find(got.begin(), got.end()) == got.end());
+            CHECK((got.empty() || got.back() < next));
+            CHECK(got.size() + lost >= next);
+        }
         for (const auto& engine : engines) {
             CHECK(engine->Count().recovered == 1);
-            CHECK(engine->Count().delivered == next);
             CHECK(engine->Count().refused == 0);
         }
         break;
@@ -1234,6 +1260,26 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(arrived);
         CHECK(inboxes[to].From(sender) == want);
     };
+    // R1004 B, across a cut at a rate that fills the direct window: what `from` put on the stream lane or dropped
+    // may be lost; nothing arrives twice or unsent, and at most that many are missing (no order promise for them).
+    const auto at_most_once = [&](std::size_t from, std::size_t to) {
+        std::array<std::uint8_t, 4> sender{};
+        const auto address = guests[from]->GetFakeIpAddress();
+        std::copy(address.begin(), address.end(), sender.begin());
+        const auto& want = numbered[{from, to}];
+        const auto lost = WindowLostAtMost(engines[from]->Count());
+        (void)WaitFor([&] { return inboxes[to].From(sender).size() + lost >= want.size(); }, std::chrono::seconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        auto got = inboxes[to].From(sender);
+        INFO("from " << from << " to " << to << " sent " << want.size() << " received " << got.size()
+                     << " window streamed or dropped " << lost);
+        std::sort(got.begin(), got.end());
+        CHECK(std::adjacent_find(got.begin(), got.end()) == got.end()); // never twice
+        CHECK(std::all_of(got.begin(), got.end(), [&](std::uint16_t n) {
+            return std::find(want.begin(), want.end(), n) != want.end();
+        }));
+        CHECK(got.size() + lost >= want.size());
+    };
     // Game traffic both ways on every open leg, as in a match. The core counts a leg as direct evidence for a
     // collection only for 5 s after its last authenticated direct receipt (DIRECT_EVIDENCE_MS); an idle leg is not
     // proved. Run before each collection, so the answers carry the legs that are live.
@@ -1843,7 +1889,9 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         send(1, 0, 5);
         in_order(0, 1);
         in_order(1, 0);
-        in_order(0, 2);
+        // R1004 B: the ninth of the nine sent at once on the dead leg went on its stream lane (or was dropped), not
+        // through a window fallback; it may be lost, never twice.
+        at_most_once(0, 2);
         CHECK(engines[0]->Count().sent_relay == relayed_before);
         CHECK(engines[0]->Count().sent_hub >= hub_before + 5);
         for (std::size_t i = 0; i < 2; ++i) {
@@ -1929,8 +1977,10 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         for (int i = 0; i < 30; ++i) {
             step();
         }
-        in_order(0, 1);
-        in_order(1, 0);
+        // R1004 B: at 66 packets a second the window fills during the cut before the hold; those beyond it went on
+        // the stream lane into the dead path (or were dropped). At most that many are missing, none twice.
+        at_most_once(0, 1);
+        at_most_once(1, 0);
         for (std::size_t i = 0; i < 2; ++i) {
             CHECK(engines[i]->Count().delivered_relay > 0);
             CHECK(engines[i]->Count().refused == 0);

@@ -2279,6 +2279,8 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         CHECK(next_hub->Returning() == 0);
         CHECK(engines[follower]->HandOver().reported);
         CHECK(logs[follower].Traced("reported the followed lease to the successor").has_value());
+        CHECK(hub_log->Traced("next hub successor connection seen matched=1").has_value());
+        CHECK(hub_log->Traced("next hub returning greeting sent").has_value());
         CHECK(guests[successor]->GetMemberCount() == 2);
         stop_sampling();
         CHECK(failure == Failure::None);

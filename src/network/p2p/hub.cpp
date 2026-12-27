@@ -3273,9 +3273,18 @@ void CodeRoomHub::ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> 
 
 std::vector<std::vector<std::uint8_t>> CodeRoomHub::Greeting(const Network::CodeRoomTuple& tuple) {
 #ifdef EDEN_P2P_ROOM_M3
-    if (const auto [seat, returning_member] = impl->ReturningAt(Endpoint{tuple.ipv4, tuple.port});
-        returning_member != nullptr && !returning_member->reported) {
-        return impl->Greet(*returning_member);
+    if (!impl->restored) {
+        return {};
+    }
+    // Once per connection (the room asks right behind its challenge); matched: a restored seat is at its tuple.
+    const auto [seat, returning_member] = impl->ReturningAt(Endpoint{tuple.ipv4, tuple.port});
+    impl->Trace(std::string("successor connection seen matched=") + (returning_member != nullptr ? "1" : "0"));
+    if (returning_member != nullptr && !returning_member->reported) {
+        auto frames = impl->Greet(*returning_member);
+        if (!frames.empty()) {
+            impl->Trace("returning greeting sent");
+        }
+        return frames;
     }
 #else
     (void)tuple;

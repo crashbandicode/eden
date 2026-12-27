@@ -1680,7 +1680,10 @@ bool RoomMember::LeaveCodeVisit(const void* visit, const Error reason) {
         return false;
     }
     Leave();
-    room_member_impl->SetError(reason);
+    // The old room may have reported the same ending while Leave was stopping its reader.
+    if (GetLastError() != reason) {
+        room_member_impl->SetError(reason);
+    }
     return true;
 }
 

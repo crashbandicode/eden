@@ -232,6 +232,8 @@ public:
 #ifdef EDEN_P2P_ROOM_RELAY
         StopRelayRoute();
         StopForwarder("end");
+        eden_room_m3b_relay_forwarder_stop(forwarder);
+        forwarder = nullptr;
 #endif
         for (auto& [id, pair] : pairs) {
             eden_room_m2_pair_stop(pair.handle);
@@ -2744,14 +2746,12 @@ private:
         return relay_source && relay_source();
     }
 
-    /// Ends the forwarder and its grant (the core purges what it queued); the next grant makes a new one.
+    /// Withdraw permission and purge the grant and its queue. The seat keeps its byte window and grant high-water mark.
     void StopForwarder(const char* why) {
         if (forwarder == nullptr) {
             return;
         }
         eden_room_m3b_relay_forwarder_consent(forwarder, 0);
-        eden_room_m3b_relay_forwarder_stop(forwarder);
-        forwarder = nullptr;
         forward_pending = 0;
         relaying.store(0);
         if (forwarding) {
@@ -2781,7 +2781,7 @@ private:
         if (eden_room_m3b_relay_forwarder_install(forwarder, control, relay_consent, frame.data(), nullptr, members) !=
             EDEN_DHT_OK) {
             if (!forwarding) {
-                StopForwarder("refused"); // nothing installed: no forwarder is kept
+                StopForwarder("refused"); // nothing installed
             }
             return false;
         }
@@ -2813,7 +2813,7 @@ private:
 
     /// Ends the forwarder when it may no longer run; true when it still may.
     bool ForwarderLive() {
-        if (forwarder == nullptr) {
+        if (!forwarding) {
             return false;
         }
         if (RelayFenced()) {
@@ -2824,7 +2824,7 @@ private:
             StopForwarder("consent");
             return false;
         }
-        return forwarding.has_value();
+        return true;
     }
 
     /// An envelope not for this member's own route: under the current grant's nonce it is offered to the core, which
@@ -2877,12 +2877,15 @@ private:
         const auto state = RelayState();
         std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> frame{};
         forward_backpressure = false;
-        while (eden_room_m3b_relay_forwarder_dispatch(forwarder, legs->first->handle, legs->second->handle, &state, now,
-                                                      frame.data(), 0, &GuestPairs::ForwarderSubmit,
-                                                      this) == EDEN_DHT_OK) {
+        while (ForwarderLive() &&
+               eden_room_m3b_relay_forwarder_dispatch(forwarder, legs->first->handle, legs->second->handle, &state,
+                                                      now, frame.data(), 0, &GuestPairs::ForwarderSubmit, this) == EDEN_DHT_OK) {
             if (forward_pending != 0) {
                 --forward_pending;
             }
+        }
+        if (!forwarding) {
+            return; // opt-out during this batch purged the rest
         }
         std::array<std::uint8_t, 16> nonce{};
         if (eden_room_m3b_relay_forwarder_nonce(forwarder, 0, nonce.data()) != EDEN_DHT_OK) {

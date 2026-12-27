@@ -94,6 +94,12 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoin(const Network::CodeRoomTupl
                                                      const Network::CodeRoomProof&) {
     return std::nullopt;
 }
+std::optional<std::uint64_t> CodeRoomHub::VerifyJoinWithReport(const Network::CodeRoomTuple&,
+                                                               const Network::CodeRoomChallenge&,
+                                                               std::span<const std::uint8_t>,
+                                                               const Network::CodeRoomProof&, std::size_t) {
+    return std::nullopt;
+}
 bool CodeRoomHub::Commit(std::uint64_t) {
     return false;
 }
@@ -293,7 +299,13 @@ struct CodeRoomHub::Impl {
     struct Seat {
         Endpoint peer;
         bool member = false;
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+        eden_dht_endpoint local_report{};
+#endif
     };
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+    bool local_reports_enabled = false;
+#endif
 
     Impl(const SessionOptions& options_, std::shared_ptr<StepTimeline> timeline_)
         : options{options_}, timeline{std::move(timeline_)},
@@ -675,6 +687,18 @@ struct CodeRoomHub::Impl {
             // The joined guest learns where the other one is, and the other one learns where the joined guest is.
             for (const auto& [to, about] : {std::pair{seat, other}, std::pair{other, seat}}) {
                 intro.candidates[0] = seen(about);
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+                intro.candidates[1] = {};
+                if (local_reports_enabled) {
+                    const auto receiver = seats.find(to);
+                    const auto peer = seats.find(about);
+                    if (receiver != seats.end() && receiver->second.member && peer != seats.end() &&
+                        peer->second.member) {
+                        (void)eden_room_local_pair_candidate(seen(to), intro.candidates[0],
+                            receiver->second.local_report, peer->second.local_report, &intro.candidates[1]);
+                    }
+                }
+#endif
                 auto* control = controls[to].control;
                 const auto n = eden_room_m2_seal_intro(control, &intro, secret, frame, sizeof(frame));
                 both = Send(to, frame, n) && both;
@@ -2828,6 +2852,11 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
         failure = Failure::SocketError;
         return std::nullopt;
     }
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+    impl->local_reports_enabled = RoomAbi::LocalPairReportsEnabled && options.same_nat_path &&
+                                 !options.allow_loopback &&
+                                 eden_room_enable_local_reports(impl->handle) == EDEN_DHT_OK;
+#endif
     timeline->MarkAt("open", impl->open_offset, "caller");
     timeline->MarkAt(std::string{"port_"} + port_class, impl->open_offset, "caller");
     impl->DrainMarks();
@@ -3000,13 +3029,31 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoin(const Network::CodeRoomTupl
                                                      const Network::CodeRoomChallenge& challenge,
                                                      std::span<const std::uint8_t> join_fields,
                                                      const Network::CodeRoomProof& proof) {
+    return VerifyJoinWithReport(tuple, challenge, join_fields, proof, 0);
+}
+
+std::optional<std::uint64_t> CodeRoomHub::VerifyJoinWithReport(const Network::CodeRoomTuple& tuple,
+                                                               const Network::CodeRoomChallenge& challenge,
+                                                               std::span<const std::uint8_t> join_fields,
+                                                               const Network::CodeRoomProof& proof,
+                                                               std::size_t report_size) {
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+    if (report_size != 0 && !impl->local_reports_enabled) {
+        return std::nullopt;
+    }
+#else
+    if (report_size != 0) {
+        return std::nullopt;
+    }
+#endif
     const Endpoint peer{tuple.ipv4, tuple.port};
 #ifdef EDEN_P2P_ROOM_M3
     // A staying guest back from the predecessor: its seat is the adapter's restored one, proved by its report on
     // that seat's own control (the room's proof field carries nothing it needs), and it keeps its address.
     if (const auto [seat, back] = impl->ReturningAt(peer); back != nullptr) {
         const auto address = Impl::JoinAddress(join_fields);
-        if (!back->reported || back->key_connection != challenge || !address || *address != back->address) {
+        if (report_size != 0 || !back->reported || back->key_connection != challenge || !address ||
+            *address != back->address) {
             impl->Trace(back->reported ? "returning join refused: not its address"
                                        : "returning join refused: no report");
             return std::nullopt;
@@ -3023,12 +3070,24 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoin(const Network::CodeRoomTupl
         return std::nullopt; // a hand-over has begun
     }
 #endif
-    for (const auto& [seat, entry] : impl->seats) {
+    for (auto& [seat, entry] : impl->seats) {
         if (entry.member || !(entry.peer == peer)) {
             continue;
         }
         using Challenge = const std::uint8_t[16];
         using Proof = const std::uint8_t[32];
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+        if (report_size != 0) {
+            eden_dht_endpoint report{};
+            if (eden_room_verify_attach_with_local_report(
+                    impl->handle, seat, ToAbi(peer), impl->clock(), challenge.data(), join_fields.data(),
+                    join_fields.size(), report_size, proof.data(), &report) == EDEN_DHT_OK) {
+                entry.local_report = report; // Introduce only reads committed seats.
+                return seat;
+            }
+            continue;
+        }
+#endif
         const auto rc = eden_room_m1_verify_attach(
             impl->handle, seat, ToAbi(peer), impl->clock(), reinterpret_cast<Challenge*>(challenge.data()),
             join_fields.data(), join_fields.size(), reinterpret_cast<Proof*>(proof.data()));

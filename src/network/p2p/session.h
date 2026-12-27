@@ -325,6 +325,7 @@ struct Connection {
     /// Multi-member guest only: answers the room's challenge for the next Join (RoomMember::SetCodeRoomProver);
     /// room_password is then unused. Empty for a two-player connection.
     Network::CodeRoomProver prover;
+    std::optional<Network::CodeRoomLocalReport> local_report;
     /// Multi-member guest only, with an adapter that has the pair calls: install with AttachCodeRoomPairs before the
     /// Join, in place of MakeGuestDemux. Null otherwise (every message then stays on the hub).
     std::shared_ptr<CodeRoomPairs> pairs;

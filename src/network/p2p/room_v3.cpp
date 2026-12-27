@@ -398,6 +398,22 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     }
     HandleGuard guard{raw};
     eden_room_v3_handle* const handle = raw;
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+    std::optional<InterfaceInfo> local_pair_interface;
+    Endpoint local_pair_endpoint{};
+    if (RoomAbi::LocalPairReportsEnabled && !host && options.same_nat_path && !options.allow_loopback &&
+        config.use_lan == 1) {
+        const auto source = RoomAbi::LocalPairRouteSource();
+        const auto interfaces = ListInterfaces(true);
+        eden_dht_endpoint bound{};
+        if (const auto selected = RoomAbi::LocalPairInterface(interfaces, source);
+            selected && eden_room_v3_bound(handle, &bound) == EDEN_DHT_OK && FromAbi(bound).port >= 1024 &&
+            eden_room_enable_local_reports(handle) == EDEN_DHT_OK) {
+            local_pair_interface = selected;
+            local_pair_endpoint = {source, FromAbi(bound).port};
+        }
+    }
+#endif
     timeline->MarkAt("open", open_offset, "caller");
     // The port class as a product mark too (port_lan / port_set / port_os), because the open trace line
     // below reaches only callers with a trace sink (the game-less tool), not the Qt or Android product log.
@@ -563,6 +579,19 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         connection.capacity = guest.capacity;
         connection.punch_ms = timeline->Elapsed() - open_offset;
         connection.timeline = timeline;
+        [[maybe_unused]] std::optional<InterfaceInfo> local_pair_lan;
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+        if (local_pair_interface) {
+            Network::CodeRoomLocalReport local_report{};
+            rc = eden_room_local_report_seal(handle, ToAbi(local_pair_endpoint), local_report.data());
+            if (rc == EDEN_DHT_OK) {
+                connection.local_report = local_report;
+                local_pair_lan = local_pair_interface;
+            } else if (rc != EDEN_ROOM_V3_NO_RESULT) {
+                return fail(Failure::SocketError);
+            }
+        }
+#endif
         auto holder = std::make_shared<GuestHandle>();
         holder->handle = guard.Release();
         connection.prover = MakeGuestProver(holder);
@@ -579,7 +608,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
                 }
                 return control;
             },
-            options.trace);
+            options.trace, local_pair_lan);
 #endif
         strace("handoff guest capacity=" + std::to_string(guest.capacity) +
                " ms=" + std::to_string(connection.punch_ms));

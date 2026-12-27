@@ -184,7 +184,7 @@ public:
      * the password field (the password argument is then unused, and the verification token is sent empty).
      * Applies to the next Join only; Leave and every Join clear it.
      */
-    void SetCodeRoomProver(CodeRoomProver prover);
+    void SetCodeRoomProver(CodeRoomProver prover, std::optional<CodeRoomLocalReport> report = {});
     /**
      * Code rooms: the room's capacity from the host's authenticated Grant (host included; 0 when unknown). The next
      * Join holds at most 2 + (capacity - 1) control frames before its Join result (R744; 3/5/9 for 2/4/8 seats).
@@ -315,9 +315,9 @@ public:
     bool SendCodeRoomControl(std::span<const u8> frame);
     /// Code rooms: a raw datagram from the room connection's own socket (pair probes and data). Queued and sent
     /// by the network thread on its next pass. Any thread. ip is in network order as written.
-    /// failed, if set, runs on queue overflow or on a hard socket send error. It must be thread-safe.
+    /// allow, if set, revalidates the route at send time. failed can run on either thread and must be thread-safe.
     void SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
-                         std::function<void()> failed = {});
+                         std::function<void()> failed = {}, std::function<bool()> allow = {});
     /**
      * Code rooms: a room message that arrived over a pair path, delivered as if the room had sent it. Only
      * `IdProxyPacket` messages are accepted; returns false for anything else or a malformed message.

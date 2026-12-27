@@ -712,12 +712,15 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     packet.Read(token);
 
     std::optional<CodeRoomProof> proof;
+    std::size_t report_size = 0;
     if (code != nullptr) {
         proof = ParseCodeRoomProof(pass);
-        if (!proof || join_fields_size > CodeRoomMaxJoinFields ||
-            !token.empty() || event->channelID != 0 ||
-            event->packet->dataLength != sizeof(u8) + join_fields_size + sizeof(u32) +
-                                             CodeRoomProofSize * 2 + sizeof(u32)) {
+        const auto base_size = sizeof(u8) + join_fields_size + 2 * sizeof(u32) + CodeRoomProofSize * 2;
+        if (event->packet->dataLength == base_size + CodeRoomLocalReportSize) {
+            report_size = CodeRoomLocalReportSize;
+        }
+        if (!packet || !proof || join_fields_size + report_size > CodeRoomMaxJoinFields ||
+            !token.empty() || event->channelID != 0 || event->packet->dataLength != base_size + report_size) {
             SendWrongPassword(event->peer);
             return;
         }
@@ -803,8 +806,19 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     // Code rooms: every other check passed, so the proof is verified (and spent) only now.
     if (code != nullptr) {
         const std::span<const u8> fields{event->packet->data + sizeof(u8), join_fields_size};
-        const auto seat =
-            code_gate->VerifyJoin(TupleOf(event->peer->address), code->challenge, fields, *proof);
+        const auto tuple = TupleOf(event->peer->address);
+        std::optional<std::uint64_t> seat;
+        if (report_size == 0) {
+            seat = code_gate->VerifyJoin(tuple, code->challenge, fields, *proof);
+        } else {
+            std::array<u8, CodeRoomMaxJoinFields> signed_fields;
+            std::ranges::copy(fields, signed_fields.begin());
+            std::copy_n(event->packet->data + event->packet->dataLength - report_size, report_size,
+                        signed_fields.begin() + join_fields_size);
+            seat = code_gate->VerifyJoinWithReport(tuple, code->challenge,
+                                                   {signed_fields.data(), join_fields_size + report_size},
+                                                   *proof, report_size);
+        }
         if (!seat || *seat == 0) {
             SendWrongPassword(event->peer);
             return;

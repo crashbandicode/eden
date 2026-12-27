@@ -199,6 +199,11 @@ public:
                                             const Network::CodeRoomChallenge& challenge,
                                             std::span<const std::uint8_t> join_fields,
                                             const Network::CodeRoomProof& proof) override;
+    std::optional<std::uint64_t> VerifyJoinWithReport(const Network::CodeRoomTuple& tuple,
+                                                      const Network::CodeRoomChallenge& challenge,
+                                                      std::span<const std::uint8_t> join_fields,
+                                                      const Network::CodeRoomProof& proof,
+                                                      std::size_t report_size) override;
     bool Commit(std::uint64_t seat) override;
     void Release(std::uint64_t seat) override;
     bool Departing(std::uint64_t seat) override;

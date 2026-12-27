@@ -263,7 +263,7 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
         if (c.prover) {
             // Multi-member room: answer the host's per-seat challenge; traffic from anyone but the host never
             // reaches ENet.
-            member->SetCodeRoomProver(c.prover);
+            member->SetCodeRoomProver(c.prover, c.local_report);
             member->SetCodeRoomCapacity(c.capacity); // the early control cap (R744)
             if (c.pairs) {
                 // The player's relay consent (off by default), read by the engine and sent on a change.

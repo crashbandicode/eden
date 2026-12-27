@@ -116,6 +116,8 @@ public:
     std::chrono::steady_clock::time_point join_deadline{};
     CodeRoomProver next_prover;
     CodeRoomProver prover;
+    std::optional<CodeRoomLocalReport> next_local_report;
+    std::optional<CodeRoomLocalReport> local_report;
     /// Code rooms: the capacity from the host's authenticated Grant for the next Join (0: unknown), and the early
     /// control cap the current visit took from it.
     std::uint32_t next_capacity = 0;
@@ -287,6 +289,7 @@ public:
         ENetAddress to;
         std::vector<u8> bytes;
         std::function<void()> failed;
+        std::function<bool()> allow;
     };
     std::vector<RawDatagram> raw_datagrams; ///< Guarded by send_list_mutex; sent by the loop.
     void HandleCodeRoomFrame(const ENetEvent* event);
@@ -389,7 +392,8 @@ public:
      */
     void SendJoinRequest(const std::string& nickname_,
                          const IPv4Address& preferred_fake_ip = NoPreferredIP,
-                         const std::string& password = "", const std::string& token = "");
+                         const std::string& password = "", const std::string& token = "",
+                         const std::optional<CodeRoomLocalReport>& report = {});
 
     /**
      * Extracts a MAC Address from a received ENet packet.
@@ -649,6 +653,12 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 break;
             }
             for (const auto& datagram : datagrams) {
+                if (datagram.allow && !datagram.allow()) {
+                    if (datagram.failed) {
+                        datagram.failed();
+                    }
+                    continue;
+                }
                 ENetBuffer buffer{};
                 buffer.data = const_cast<u8*>(datagram.bytes.data());
                 buffer.dataLength = datagram.bytes.size();
@@ -938,7 +948,8 @@ bool RoomMember::RoomMemberImpl::Send(Packet&& packet, bool relay, bool optional
 void RoomMember::RoomMemberImpl::SendJoinRequest(const std::string& nickname_,
                                                  const IPv4Address& preferred_fake_ip,
                                                  const std::string& password,
-                                                 const std::string& token) {
+                                                 const std::string& token,
+                                                 const std::optional<CodeRoomLocalReport>& report) {
     Packet packet;
     packet.Write(static_cast<u8>(IdJoinRequest));
     packet.Write(nickname_);
@@ -946,6 +957,9 @@ void RoomMember::RoomMemberImpl::SendJoinRequest(const std::string& nickname_,
     packet.Write(network_version);
     packet.Write(password);
     packet.Write(token);
+    if (report) {
+        packet.Append(report->data(), report->size());
+    }
     Send(std::move(packet));
 }
 
@@ -971,11 +985,15 @@ void RoomMember::RoomMemberImpl::HandleJoinChallenge(const ENetEvent* event) {
 }
 
 void RoomMember::RoomMemberImpl::AnswerChallenge(const CodeRoomChallenge& challenge) {
-    // The proof covers exactly the Join's wire bytes between its type and its password.
+    // Authenticate the exact Join prefix followed by any sealed report trailer.
     Packet fields;
     fields.Write(nickname);
     fields.Write(pending_fake_ip);
     fields.Write(network_version);
+    const auto report = std::exchange(local_report, std::nullopt);
+    if (report) {
+        fields.Append(report->data(), report->size());
+    }
     const auto* begin = static_cast<const u8*>(fields.GetData());
     const auto proof = prover(challenge, std::span<const u8>{begin, fields.GetDataSize()});
     if (!proof) {
@@ -988,7 +1006,7 @@ void RoomMember::RoomMemberImpl::AnswerChallenge(const CodeRoomChallenge& challe
         text[2 * i] = Hex[(*proof)[i] >> 4];
         text[2 * i + 1] = Hex[(*proof)[i] & 0xF];
     }
-    SendJoinRequest(nickname, pending_fake_ip, text, "");
+    SendJoinRequest(nickname, pending_fake_ip, text, "", report);
     // After the Join: the room serves a connection nothing else until it is a member.
     Packet game;
     game.Write(static_cast<u8>(IdSetGameInfo));
@@ -1468,6 +1486,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     room_member_impl->next_hooks = {};
     auto next_prover = std::move(room_member_impl->next_prover);
     room_member_impl->next_prover = nullptr;
+    const auto next_report = std::exchange(room_member_impl->next_local_report, std::nullopt);
     const auto next_capacity = std::exchange(room_member_impl->next_capacity, 0u);
     auto next_join_gate = std::move(room_member_impl->next_join_gate);
     room_member_impl->next_join_gate = nullptr;
@@ -1603,6 +1622,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->pending_fake_ip = preferred_fake_ip;
         room_member_impl->join_deadline = deadline;
         room_member_impl->prover = std::move(next_prover);
+        room_member_impl->local_report = next_report;
         room_member_impl->code_room_member = static_cast<bool>(room_member_impl->prover);
         const bool code_room = static_cast<bool>(room_member_impl->prover);
         room_member_impl->join_gate = code_room ? std::move(next_join_gate) : nullptr;
@@ -1739,7 +1759,7 @@ bool RoomMember::SendCodeRoomControl(std::span<const u8> frame) {
 }
 
 void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
-                                 std::function<void()> failed) {
+                                 std::function<void()> failed, std::function<bool()> allow) {
     if (bytes.empty() || !room_member_impl->code_room_member.load()) {
         return;
     }
@@ -1758,7 +1778,7 @@ void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vec
         }
         return;
     }
-    room_member_impl->raw_datagrams.push_back({to, std::move(bytes), std::move(failed)});
+    room_member_impl->raw_datagrams.push_back({to, std::move(bytes), std::move(failed), std::move(allow)});
 }
 
 bool RoomMember::DeliverCodeRoomMessage(std::span<const u8> message) {
@@ -1923,6 +1943,8 @@ void RoomMember::Leave() {
     room_member_impl->prover = nullptr;
     room_member_impl->code_room_member = false;
     room_member_impl->next_prover = nullptr;
+    room_member_impl->next_local_report.reset();
+    room_member_impl->local_report.reset();
     room_member_impl->next_capacity = 0;
     room_member_impl->visit_capacity = 0;
     room_member_impl->next_join_gate = nullptr;
@@ -1966,6 +1988,8 @@ AdoptedSocket RoomMember::DetachSocket() {
     impl.prover = nullptr;
     impl.code_room_member = false;
     impl.next_prover = nullptr;
+    impl.next_local_report.reset();
+    impl.local_report.reset();
     impl.next_capacity = 0;
     impl.visit_capacity = 0;
     impl.next_join_gate = nullptr;
@@ -2292,7 +2316,8 @@ void RoomMember::SetRawIntercept(RawIntercept intercept) {
     room_member_impl->raw_intercept = std::move(intercept);
 }
 
-void RoomMember::SetCodeRoomProver(CodeRoomProver prover) {
+void RoomMember::SetCodeRoomProver(CodeRoomProver prover, std::optional<CodeRoomLocalReport> report) {
+    room_member_impl->next_local_report = prover ? std::move(report) : std::nullopt;
     room_member_impl->next_prover = std::move(prover);
 }
 

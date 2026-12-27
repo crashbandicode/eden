@@ -216,8 +216,9 @@ private:
 
 class GuestPairs final : public CodeRoomPairs, public std::enable_shared_from_this<GuestPairs> {
 public:
-    GuestPairs(TakeGuestControl take_, std::function<void(const std::string&)> trace_)
-        : take{std::move(take_)}, trace{std::move(trace_)} {
+    GuestPairs(TakeGuestControl take_, std::function<void(const std::string&)> trace_,
+               std::optional<InterfaceInfo> local_pair_lan_)
+        : take{std::move(take_)}, trace{std::move(trace_)}, local_pair_lan{local_pair_lan_} {
         // Fatal for the engine without the core's timing (Ruling 855): this guest stays on the hub.
         if (const auto& core = RoomAbi::PairTiming()) {
             timing = *core;
@@ -655,6 +656,7 @@ private:
         /// The core holds a direct endpoint for this pair: its first proof completed (OnProbe) or a recovery returned
         /// it to direct. Until then its recovery openings go to the introduction's candidate (R835).
         bool proved_direct = false;
+        bool proved_local = false; ///< Exact appended tuple completed the proof on this pair handle.
         // A reliable OFFER may arrive before the last raw EDMP flight. Hold only one
         // opaque switch envelope and authenticate it through the adapter after proof.
         std::optional<std::array<std::uint8_t, EDEN_ROOM_M2_PAIR_OVERHEAD + 16>> early_offer;
@@ -751,15 +753,58 @@ private:
         return sink.relay && size != 0 &&
                sink.relay(std::span<const std::uint8_t, 16>{to}, std::span<const std::uint8_t>{frame, size});
     }
-    void Datagram(const Endpoint& to, const std::uint8_t* bytes, std::size_t size, Pair* direct = nullptr) {
+    static bool IsLocalHint(const Pair& pair, const Endpoint& to) {
+        return to.port != 0 && FromAbi(pair.candidates[1]) == to;
+    }
+
+    bool AllowPairDestination(const Pair& pair, const Endpoint& to, bool require_proof) const {
+        if (!IsLocalHint(pair, to)) {
+            return true;
+        }
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+        if (local_pair_lan && (!require_proof || pair.proved_local)) {
+            return RoomAbi::LocalPairAllowed(*local_pair_lan, to);
+        }
+#else
+        (void)require_proof;
+#endif
+        return false;
+    }
+
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+    std::function<bool()> LocalSendGuard(const Pair& pair, const Endpoint& to) const {
+        const std::weak_ptr alive{pair.send_failed};
+        return [lan = *local_pair_lan, to, alive] {
+            return !alive.expired() && RoomAbi::LocalPairAllowed(lan, to);
+        };
+    }
+#endif
+
+    void Datagram(const Endpoint& to, const std::uint8_t* bytes, std::size_t size, Pair* pair = nullptr,
+                  bool proof_flight = false) {
         if (!sink.datagram || size == 0 || to.port == 0) {
             return;
         }
-        std::function<void()> on_failure;
-        if (direct != nullptr) {
-            on_failure = [flag = direct->send_failed] { flag->store(true); }; // read on the next pass
+        std::function<bool()> allow;
+        if (pair != nullptr && IsLocalHint(*pair, to)) {
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+            if (!local_pair_lan || (!proof_flight && !pair->proved_local)) {
+                return;
+            }
+            allow = LocalSendGuard(*pair, to);
+#else
+            return;
+#endif
         }
-        sink.datagram(to, std::vector<std::uint8_t>(bytes, bytes + size), std::move(on_failure));
+        std::function<void()> on_failure;
+        if (pair != nullptr && !proof_flight) {
+            on_failure = [flag = std::weak_ptr{pair->send_failed}] {
+                if (auto alive = flag.lock()) {
+                    alive->store(true); // read on the next pass
+                }
+            };
+        }
+        sink.datagram(to, std::vector<std::uint8_t>(bytes, bytes + size), std::move(on_failure), std::move(allow));
     }
 
     // --- control channel -----------------------------------------------------------------------------------------
@@ -2377,8 +2422,23 @@ private:
         if (!sink.datagram || size == 0 || target.port == 0) {
             return false;
         }
+        std::function<bool()> allow;
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+        if (local_pair_lan) {
+            for (const auto& [id, leg] : pairs) {
+                if (leg.route == target && IsLocalHint(leg, target)) {
+                    if (!leg.proved_local) {
+                        return false;
+                    }
+                    allow = LocalSendGuard(leg, target);
+                    break;
+                }
+            }
+        }
+#endif
         auto refused = std::make_shared<std::atomic<bool>>(false);
-        sink.datagram(target, std::vector<std::uint8_t>(bytes, bytes + size), [refused] { refused->store(true); });
+        sink.datagram(target, std::vector<std::uint8_t>(bytes, bytes + size),
+                      [refused] { refused->store(true); }, std::move(allow));
         return !refused->load();
     }
 
@@ -3589,11 +3649,15 @@ private:
         std::uint8_t reply[EDEN_ROOM_M2_PROBE_BYTES];
         for (auto& [id, pair] : pairs) {
             eden_room_m2_result result{};
-            if (eden_room_m2_receive_probe(pair.handle, ToAbi(from), data, now, reply, &result) != EDEN_DHT_OK) {
+            if (!AllowPairDestination(pair, from, false) ||
+                eden_room_m2_receive_probe(pair.handle, ToAbi(from), data, now, reply, &result) != EDEN_DHT_OK) {
                 continue;
             }
             if (result.bytes != 0) {
-                Datagram(from, reply, sizeof(reply));
+                Datagram(from, reply, sizeof(reply), &pair, true);
+            }
+            if (result.kind == 1 && IsLocalHint(pair, FromAbi(result.endpoint))) {
+                pair.proved_local = true;
             }
             if (result.kind == 1 && !pair.route) {
                 pair.route = FromAbi(result.endpoint);
@@ -3645,7 +3709,7 @@ private:
         }
         const auto now = SteadyMs();
         for (auto& [id, pair] : pairs) {
-            if (!pair.ended ||
+            if (!pair.ended || !AllowPairDestination(pair, from, true) ||
                 eden_room_m3b_recovery_receive(pair.handle, ToAbi(from), data, now, &RoomAbi::OsEntropy, nullptr) !=
                     EDEN_DHT_OK) {
                 continue;
@@ -3739,15 +3803,13 @@ private:
             if (!pair.ended) {
                 continue;
             }
-            // The core opens toward the pair's last direct endpoint. A pair that never had one (R835: never direct)
-            // opens toward the introduction's first candidate, as its first flight did; otherwise no candidate, so
-            // the core's own endpoint is never overridden.
-            const eden_dht_endpoint* candidate = nullptr;
-            if (!pair.proved_direct) {
-                const auto first = std::find_if(pair.candidates.begin(), pair.candidates.end(),
-                                                [](const eden_dht_endpoint& entry) { return FromAbi(entry).port != 0; });
-                candidate = first != pair.candidates.end() ? &*first : nullptr;
-            }
+            // A never-direct pair recovers against slot 0 only. If direct once worked, let the core use its
+            // authenticated endpoint unless the local tuple's interface ceased to qualify.
+            const bool use_observed = !pair.proved_direct ||
+                                      (pair.route && !AllowPairDestination(pair, *pair.route, true));
+            const auto* candidate = use_observed && FromAbi(pair.candidates[0]).port != 0
+                                        ? &pair.candidates[0]
+                                        : nullptr;
             eden_dht_endpoint endpoint{};
             std::uint8_t out[EDEN_ROOM_M2_PROBE_BYTES];
             if (eden_room_m3b_recovery_poll(pair.handle, owner, candidate, now, &RoomAbi::OsEntropy, nullptr,
@@ -3756,6 +3818,9 @@ private:
             }
             static_assert(sizeof(out) <= std::tuple_size_v<decltype(send.bytes)>);
             const auto to = FromAbi(endpoint);
+            if (!AllowPairDestination(pair, to, true)) {
+                return; // This poll spent the core's slot. Do not poll a second pair in its place.
+            }
             send.ip = to.ip;
             send.port = to.port;
             std::memcpy(send.bytes.data(), out, sizeof(out));
@@ -3843,7 +3908,7 @@ private:
             return;
         }
         for (auto& [id, pair] : pairs) {
-            if (pair.route != from ||
+            if (pair.route != from || !AllowPairDestination(pair, from, true) ||
                 !std::equal(pair.introduction_id.begin(), pair.introduction_id.end(), fields.pair)) {
                 continue;
             }
@@ -3881,6 +3946,9 @@ private:
                 continue;
             }
             const auto to = FromAbi(endpoint);
+            if (!AllowPairDestination(it->second, to, true)) {
+                return;
+            }
             send.ip = to.ip;
             send.port = to.port;
             std::memcpy(send.bytes.data(), out, sizeof(out));
@@ -3960,7 +4028,7 @@ private:
                 std::uint8_t probe[EDEN_ROOM_M2_PROBE_BYTES];
                 if (eden_room_m2_probe(pair.handle, now, probe) == EDEN_DHT_OK) {
                     for (const auto& candidate : pair.candidates) {
-                        Datagram(FromAbi(candidate), probe, sizeof(probe));
+                        Datagram(FromAbi(candidate), probe, sizeof(probe), &pair, true);
                     }
                 }
             }
@@ -4029,6 +4097,7 @@ private:
 
     TakeGuestControl take;
     std::function<void(const std::string&)> trace;
+    std::optional<InterfaceInfo> local_pair_lan;
 
     mutable std::mutex mutex;
     Sink sink;
@@ -4175,8 +4244,9 @@ private:
 
 } // namespace
 
-std::shared_ptr<CodeRoomPairs> MakeGuestPairs(TakeGuestControl take, std::function<void(const std::string&)> trace) {
-    return std::make_shared<GuestPairs>(std::move(take), std::move(trace));
+std::shared_ptr<CodeRoomPairs> MakeGuestPairs(TakeGuestControl take, std::function<void(const std::string&)> trace,
+                                             std::optional<InterfaceInfo> local_pair_lan) {
+    return std::make_shared<GuestPairs>(std::move(take), std::move(trace), local_pair_lan);
 }
 
 } // namespace Network::P2P

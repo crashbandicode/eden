@@ -12,6 +12,7 @@ module;
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "network/adopted_socket.h"
@@ -149,6 +150,11 @@ public:
      * by the next Join. Safe outside the network thread.
      */
     std::optional<Error> GetJoinRefusal() const;
+    /// The last Error this member reported (refusal, lost connection, ...), or nothing; cleared by the next Join.
+    /// A PrepareNext shadow has no callbacks, so this is how its end reason is read. Any thread.
+    std::optional<Error> GetLastError() const;
+    /// The Error's enumerator name, for traces.
+    static std::string_view ErrorName(Error error);
 
     /**
      * Direct (P2P) joins: a raw-datagram hook installed on the punched client socket by the next Join with a
@@ -245,6 +251,10 @@ public:
         u64 departures = 0;      ///< Leaves that carried a departure vote (the front end saw Idle at once)
         u64 departure_votes = 0; ///< of those, votes ENet acknowledged before the disconnect
         bool lingering = false;  ///< a departure vote is being carried now
+        u64 challenges = 0;               ///< join challenges received
+        std::size_t challenge_length = 0; ///< the last challenge's length in bytes
+        u64 greetings = 0;    ///< channel-0 control delivered as the return greeting
+        u64 not_greeting = 0; ///< channel-0 control before the Join result dropped as not the greeting
     };
     ControlCounts CodeRoomControlCounts() const;
 
@@ -278,6 +288,9 @@ public:
     bool CodeSwapRunning() const;
     bool OwnsCodeVisit(const void* visit) const;
     bool SwapCodeVisit(const void* visit, const std::function<bool()>& swap);
+    /// A normal Leave, then `reason` to the error callbacks as when a room closes, if `visit` is still this member's
+    /// connected visit (a follower that could not return to the successor leaves the retired room). False otherwise.
+    bool LeaveCodeVisit(const void* visit, Error reason);
     /// Code rooms: `0x1b || member || frame` to the room, which forwards it to that member. Any thread. False when
     /// it was not queued. Overflow terminates the connection so later frames cannot overtake a lost head.
     bool SendCodeRoomRelay(std::span<const u8, 16> member, std::span<const u8> frame);

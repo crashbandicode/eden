@@ -61,12 +61,18 @@ public:
     }
 
     void SetError(const Error new_error) noexcept {
+        last_error = static_cast<int>(new_error);
         Invoke<Error>(new_error);
     }
 
     /// The room's answer ends this connection: a refusal while joining is kept for GetJoinRefusal, and
     /// recorded before the state change so that a caller polling the state sees the reason with it.
     void EndWith(const Error error) noexcept {
+        if (handover_shadow.load()) {
+            // A shadow has no callbacks: without this line its end reason reaches no log (C15).
+            LOG_INFO(Network, "Code room: hand-over join ended state={} error={}", static_cast<int>(state.load()),
+                     ErrorName(error));
+        }
         if (state == State::Joining) {
             join_refusal = static_cast<int>(error);
         }
@@ -273,6 +279,16 @@ public:
     std::atomic<State> state{State::Idle}; ///< Current state of the RoomMember.
     /// The Error the room refused the current Join with, or -1 (reset by every Join).
     std::atomic<int> join_refusal{-1};
+    /// The last Error this member reported, or -1 (reset by every Join), for GetLastError.
+    std::atomic<int> last_error{-1};
+    /// A PrepareNext shadow: EndWith logs its end reason.
+    std::atomic<bool> handover_shadow{false};
+    /// Code rooms (C15): challenges received and the last one's length; channel-0 control delivered as the return
+    /// greeting, and channel-0 control before the Join result dropped as not the greeting. Over this member's life.
+    std::atomic<u64> challenges{0};
+    std::atomic<std::size_t> challenge_length{0};
+    std::atomic<u64> greetings{0};
+    std::atomic<u64> not_greeting{0};
 
     std::string nickname; ///< The nickname of this member.
 
@@ -895,6 +911,8 @@ void RoomMember::RoomMemberImpl::SendJoinRequest(const std::string& nickname_,
 }
 
 void RoomMember::RoomMemberImpl::HandleJoinChallenge(const ENetEvent* event) {
+    challenges.fetch_add(1);
+    challenge_length = event->packet->dataLength;
     // Only a code-room Join expects a challenge, and only one per connection.
     if (!prover || challenge_answered || state != State::Joining) {
         return;
@@ -1032,11 +1050,18 @@ void RoomMember::RoomMemberImpl::HandleCodeRoomFrame(const ENetEvent* event) {
     // Control: channel 1 once admitted; before the Join result channel 0 is admission only and channel 1 waits.
     const bool admitted = state == State::Joined || state == State::Moderator || lingering.load();
     const bool greeting = held_challenge && join_gate && ReturnGreeting(whole.subspan(1));
+    const bool room_channel = event->channelID == RoomChannel;
     switch (MemberControlVerdict(event->channelID, admitted, greeting)) {
     case ControlVerdict::Deliver:
+        if (room_channel) {
+            greetings.fetch_add(1);
+        }
         (*handler)(whole[0], whole.subspan(1));
         return;
     case ControlVerdict::Drop:
+        if (room_channel && !admitted) {
+            not_greeting.fetch_add(1);
+        }
         control_wrong_channel.fetch_add(1);
         return;
     case ControlVerdict::Hold:
@@ -1335,6 +1360,44 @@ u32 RoomMember::GetMemberCount() const {
     return room_member_impl->member_count.load();
 }
 
+std::optional<RoomMember::Error> RoomMember::GetLastError() const {
+    const int error = room_member_impl->last_error.load();
+    if (error < 0) {
+        return std::nullopt;
+    }
+    return static_cast<Error>(error);
+}
+
+std::string_view RoomMember::ErrorName(const Error error) {
+    switch (error) {
+    case Error::LostConnection:
+        return "LostConnection";
+    case Error::HostKicked:
+        return "HostKicked";
+    case Error::UnknownError:
+        return "UnknownError";
+    case Error::NameCollision:
+        return "NameCollision";
+    case Error::IpCollision:
+        return "IpCollision";
+    case Error::WrongVersion:
+        return "WrongVersion";
+    case Error::WrongPassword:
+        return "WrongPassword";
+    case Error::CouldNotConnect:
+        return "CouldNotConnect";
+    case Error::RoomIsFull:
+        return "RoomIsFull";
+    case Error::HostBanned:
+        return "HostBanned";
+    case Error::PermissionDenied:
+        return "PermissionDenied";
+    case Error::NoSuchUser:
+        return "NoSuchUser";
+    }
+    return "Unknown";
+}
+
 std::optional<RoomMember::Error> RoomMember::GetJoinRefusal() const {
     const int refusal = room_member_impl->join_refusal.load();
     if (refusal < 0) {
@@ -1394,6 +1457,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     else if (room_member_impl->loop_thread) {
         room_member_impl->loop_thread.reset();
     }
+    room_member_impl->last_error = -1; // the old visit's ending is not this Join's
 
     // A nonzero client_port binds the local side (a punched port for direct connections). Recreate the
     // client when the wanted binding differs from the existing one, and always for an adopted socket.
@@ -1611,6 +1675,16 @@ bool RoomMember::SwapCodeVisit(const void* visit, const std::function<bool()>& s
     } clear{room_member_impl->swapping};
     room_member_impl->swapping.store(true);
     return swap();
+}
+
+bool RoomMember::LeaveCodeVisit(const void* visit, const Error reason) {
+    std::lock_guard lifecycle_lock(room_member_impl->lifecycle);
+    if (!OwnsCodeVisit(visit) || !IsConnected()) {
+        return false;
+    }
+    Leave();
+    room_member_impl->SetError(reason);
+    return true;
 }
 
 void RoomMember::SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router, const void* visit) {
@@ -1939,6 +2013,7 @@ std::shared_ptr<RoomMember> RoomMember::PrepareNext(bool share_socket) {
     }
     auto next = std::make_shared<RoomMember>();
     auto& n = *next->room_member_impl;
+    n.handover_shadow = true;
     if (share_socket) {
         auto inbox = YieldReads();
         if (!inbox) {
@@ -2037,6 +2112,7 @@ bool RoomMember::CommitNext(const std::function<void()>& rebind) {
     impl.pending_fake_ip = n.pending_fake_ip;
     impl.join_deadline = n.join_deadline;
     impl.join_refusal = -1;
+    impl.last_error = -1;
     impl.code_room_member = n.code_room_member.load();
     impl.visit_capacity = n.visit_capacity;
     impl.early_limit = n.early_limit.load();
@@ -2148,6 +2224,10 @@ RoomMember::ControlCounts RoomMember::CodeRoomControlCounts() const {
     counts.departures = impl.departures.load();
     counts.departure_votes = impl.departure_votes.load();
     counts.lingering = impl.lingering.load();
+    counts.challenges = impl.challenges.load();
+    counts.challenge_length = impl.challenge_length.load();
+    counts.greetings = impl.greetings.load();
+    counts.not_greeting = impl.not_greeting.load();
     return counts;
 }
 

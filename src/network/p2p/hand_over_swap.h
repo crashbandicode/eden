@@ -41,14 +41,27 @@ namespace Network::P2P {
 
 /// One trace line per swap step with its offset (no identities), through the session's trace when it has one.
 inline auto SwapMarker(const SessionOptions& options, const char* role) {
-    return [trace = options.trace, role, begun = std::chrono::steady_clock::now()](const char* step) {
+    return [trace = options.trace, role, begun = std::chrono::steady_clock::now()](const char* step,
+                                                                                   const std::string& detail = {}) {
         if (trace) {
             const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                                                                                   begun)
                                 .count();
-            trace(std::string{"swap role="} + role + " step=" + step + " ms=" + std::to_string(ms));
+            trace(std::string{"swap role="} + role + " step=" + step + detail + " ms=" + std::to_string(ms));
         }
     };
+}
+
+/// Why a shadow was not admitted (C15), from its own record: its last Error's class (none: no error, e.g. out of
+/// time), the join challenges it received and the last one's length, and its channel-0 control (return greetings
+/// delivered, others dropped). Classes, counts and lengths only.
+template <typename Member>
+std::string NotAdmittedDetail(const std::shared_ptr<Member>& next) {
+    const auto error = next->GetLastError();
+    const auto counts = next->CodeRoomControlCounts();
+    return std::string{" error="} + (error ? std::string{Member::ErrorName(*error)} : std::string{"none"}) +
+           " challenge=" + std::to_string(counts.challenges) + "/" + std::to_string(counts.challenge_length) +
+           " greeting=" + std::to_string(counts.greetings) + " not_greeting=" + std::to_string(counts.not_greeting);
 }
 
 inline std::string HandOverDottedIp(std::uint32_t ip) {
@@ -128,7 +141,11 @@ std::shared_ptr<CodeRoomHub> TakeOverRoom(Room& room, const std::shared_ptr<Memb
                [hub](std::uint16_t port) { return hub->BindCreator(port); });
     mark("connected");
     const bool admitted = WaitAdmitted(next, std::chrono::seconds(5));
-    mark(admitted ? "admitted" : "not_admitted");
+    if (admitted) {
+        mark("admitted");
+    } else {
+        mark("not_admitted", NotAdmittedDetail(next));
+    }
     if (!admitted || !member->CommitNext()) {
         member->AbortNext();
         failure = Failure::Cancelled;
@@ -176,7 +193,11 @@ bool ReturnToSuccessor(const std::shared_ptr<Member>& member, const std::shared_
     next->Join(nickname, HandOverDottedIp(route->ip).c_str(), route->port, 0, kept, "", "");
     mark(next->GetState() == Member::State::Joining ? "connected" : "not_connected");
     const bool admitted = WaitAdmitted(next, std::chrono::seconds(10));
-    mark(admitted ? "admitted" : "not_admitted");
+    if (admitted) {
+        mark("admitted");
+    } else {
+        mark("not_admitted", NotAdmittedDetail(next));
+    }
     if (!admitted || !member->CommitNext([&] { pairs->Bind(MemberSink(member)); })) {
         member->AbortNext();
         failure = Failure::Cancelled;
@@ -417,6 +438,9 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
             } else {
                 log("p2p succession role=guest state=failed reason=return failure=" +
                     std::to_string(static_cast<int>(failure)));
+                // C15: the old room is retired; staying on it shows a stale room. Leave it as when a room closes
+                // (the frontends' existing lost-connection state), unless the user already moved on.
+                member->LeaveCodeVisit(pairs.get(), Member::Error::LostConnection);
             }
             return;
         }

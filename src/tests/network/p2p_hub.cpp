@@ -29,6 +29,7 @@
 
 #include <enet/enet.h>
 
+#include "network/code_room_channels.h"
 #include "network/code_room_gate.h"
 #include "network/standby_leg_enet.h"
 #include "network/p2p/dht_node.h"
@@ -1686,11 +1687,12 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         Window,
         Replace,
         HandOver,
-        HandOverRun
+        HandOverRun,
+        HandOverRunRefused
     };
     const Case which = GENERATE(Case::Direct, Case::LateConfirmed, Case::LostConfirmed, Case::Stall, Case::Hold,
                                 Case::StrikeClear, Case::SendError, Case::Window, Case::Replace, Case::HandOver,
-                                Case::HandOverRun);
+                                Case::HandOverRun, Case::HandOverRunRefused);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -2301,12 +2303,56 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         REQUIRE(WaitFor([&] { return logs[follower].Received() == 2; }, std::chrono::seconds(5)));
         break;
     }
-    case Case::HandOverRun: {
+    case Case::HandOverRun:
+    case Case::HandOverRunRefused: {
         // The frontends' path (Ruling 704): the creator's HandOverRoom (the control, or a leave) and each guest's
         // FollowHandOver, with nothing else driving the hand-over; the creator returns once the successor attached
         // and the follower left for it.
+        // Refused (C15): the follower's return reaches a stand-in successor that answers its connection with a
+        // challenge of the wrong length. Its not_admitted line names the error class, and it leaves the retired room.
         if (!HandOverAvailable()) {
             break;
+        }
+        const bool refused = which == Case::HandOverRunRefused;
+        ENetHost* stand_in = nullptr;
+        std::uint16_t stand_in_port = 0;
+        if (refused) {
+            for (std::uint16_t candidate = 48300; candidate < 48360 && stand_in == nullptr; candidate += 3) {
+                ENetAddress bind{};
+                enet_address_set_host_ip(&bind, "127.0.0.1");
+                bind.port = candidate;
+                stand_in = enet_host_create(&bind, 1, Network::CodeRoomChannels, 0, 0);
+                stand_in_port = candidate;
+            }
+            REQUIRE(stand_in != nullptr);
+        }
+        std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> stand_in_owner{stand_in, &enet_host_destroy};
+        std::jthread stand_in_thread([stand_in](std::stop_token stop) {
+            while (stand_in != nullptr && !stop.stop_requested()) {
+                ENetEvent event{};
+                if (enet_host_service(stand_in, &event, 10) <= 0) {
+                    continue;
+                }
+                if (event.type == ENET_EVENT_TYPE_CONNECT) {
+                    const std::array<std::uint8_t, 4> challenge{static_cast<std::uint8_t>(Network::IdJoinChallenge),
+                                                                1, 2, 3}; // CodeRoomChallengeSize is 16
+                    enet_peer_send(event.peer, Network::RoomChannel,
+                                   enet_packet_create(challenge.data(), challenge.size(), ENET_PACKET_FLAG_RELIABLE));
+                    enet_host_flush(stand_in);
+                } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+                    enet_packet_destroy(event.packet);
+                }
+            }
+        });
+        auto errors = std::make_shared<std::array<std::atomic<int>, 2>>();
+        for (auto& error : *errors) {
+            error = -1;
+        }
+        std::array<Network::RoomMember::CallbackHandle<Network::RoomMember::Error>, 2> error_handles;
+        for (std::size_t i = 0; i < 2; ++i) {
+            error_handles[i] = guests[i]->BindOnError([errors, i](const Network::RoomMember::Error& error) {
+                (*errors)[i] = static_cast<int>(error);
+            });
         }
         REQUIRE(WaitFor([&] { return hub->VoterKeys() == 2; }, std::chrono::seconds(5)));
         auto run_options = Offline(dht);
@@ -2314,7 +2360,10 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
             std::lock_guard lock{hub_log->mutex};
             hub_log->traces.emplace_back("next " + line, std::chrono::steady_clock::now());
         };
-        run_options.test_room_tuple = [by_port, by_port_mutex](const Endpoint& proved) {
+        run_options.test_room_tuple = [by_port, by_port_mutex, refused, stand_in_port](const Endpoint& proved) {
+            if (refused) {
+                return Endpoint{0x7F000001u, stand_in_port};
+            }
             std::lock_guard lock{*by_port_mutex};
             for (const auto& [port, end] : *by_port) {
                 if (end == proved) {
@@ -2357,6 +2406,9 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         for (auto& thread : followers) {
             thread.join();
         }
+        for (std::size_t i = 0; i < 2; ++i) {
+            guests[i]->Unbind(error_handles[i]);
+        }
         const auto lines = [&said](std::size_t who) {
             std::lock_guard lock{said[who].mutex};
             std::string text;
@@ -2376,9 +2428,24 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         const std::size_t successor = engines[0]->HandOver().leased ? 0 : 1;
         const std::size_t follower = 1 - successor;
         CHECK(said[successor].texts == std::vector<HandOverText>{HandOverText::YouHost});
-        CHECK(said[follower].texts == std::vector<HandOverText>{HandOverText::NewHost});
         REQUIRE(said[successor].lines.size() == 1);
         CHECK(said[successor].lines[0].starts_with("p2p succession role=host ms="));
+        if (refused) {
+            // The shadow's end is named (UnknownError: the wrong-length challenge), with what it received.
+            CHECK(hub_log->Traced("next swap role=guest step=not_admitted error=UnknownError challenge=1/4 "
+                                  "greeting=0 not_greeting=0 ms=")
+                      .has_value());
+            CHECK(said[follower].texts.empty());
+            REQUIRE(said[follower].lines.size() == 1);
+            CHECK(said[follower].lines[0].starts_with("p2p succession role=guest state=failed reason=return"));
+            // It left the retired room as when a room closes: no stale membership, the lost-connection state shown.
+            CHECK_FALSE(guests[follower]->IsConnected());
+            CHECK(guests[follower]->GetState() == Network::RoomMember::State::Idle);
+            CHECK((*errors)[follower].load() == static_cast<int>(Network::RoomMember::Error::LostConnection));            CHECK(creator.GetMemberCount() == 1);
+            REQUIRE(Admitted(*guests[successor]));
+            break;
+        }
+        CHECK(said[follower].texts == std::vector<HandOverText>{HandOverText::NewHost});
         REQUIRE(said[follower].lines.size() == 1);
         CHECK(said[follower].lines[0].starts_with("p2p succession role=guest ms="));
         CHECK(hub->HandOver() == HubHandOver::Attached);

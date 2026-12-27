@@ -145,6 +145,10 @@ constexpr std::uint8_t PlannedRosterKind = 10; ///< The planned flow's live coho
 #ifdef EDEN_P2P_ROOM_RELAY
 constexpr std::uint8_t RelayConsentKind = 13; ///< The coordinator's relay consent snapshot (EDMI 13).
 constexpr std::uint8_t RelayGrantKind = 14;   ///< Relay grant material (EDMI 14).
+/// What this member forwards for others takes at most half of the member's raw queue (RoomMember's
+/// CodeQueueLimit of 128) between two of its drains, so that its own datagrams always find room: a full queue
+/// refuses them and sends their pairs back to the hub.
+constexpr std::size_t ForwardPerPass = 64;
 #endif
 /// A guest signs the creator's removal once its lease vote is no longer held (5 s), within this long.
 constexpr std::uint64_t RemovalWaitMs = 8'000;
@@ -3087,10 +3091,13 @@ private:
     static std::uint32_t ForwarderSubmit(void* context, eden_dht_endpoint to, const std::uint8_t* bytes,
                                          std::size_t size) {
         auto* self = static_cast<GuestPairs*>(context);
-        if (!self->RelayDatagram(to, bytes, size, true)) {
+        // Carried traffic never displaces this member's own: past the pass's share it is refused here, as a full
+        // queue would refuse it (a queued frame stays in the core, a gameplay frame is dropped and counted there).
+        if (self->forward_in_pass >= ForwardPerPass || !self->RelayDatagram(to, bytes, size, true)) {
             self->forward_backpressure = true;
             return 0;
         }
+        ++self->forward_in_pass;
         ++self->counters.forwarded;
         self->counters.forwarded_bytes += size;
         return 1;
@@ -4406,6 +4413,9 @@ private:
     static void OnIdle(void* context) noexcept {
         auto* self = static_cast<GuestPairs*>(context);
         std::lock_guard lock{self->mutex};
+#ifdef EDEN_P2P_ROOM_RELAY
+        self->forward_in_pass = 0; // the member's loop drained its raw queue since the last pass
+#endif
         if (self->departing) {
             self->Flush(); // retry only the same sealed departure reply
             return;
@@ -4705,6 +4715,7 @@ private:
     std::shared_ptr<const std::array<MemberId, 2>> forwarding;      ///< Its current grant's members, in the grant's order.
     std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).
     bool forward_backpressure = false;  ///< This pass's raw queue refused a forwarded datagram.
+    std::size_t forward_in_pass = 0;    ///< Forwarded datagrams put on the raw queue since the last idle pass.
 #endif
     std::atomic<std::uint32_t> relaying{0}; ///< Players relayed for now (2 while a grant is installed, else 0).
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.

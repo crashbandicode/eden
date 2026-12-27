@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <map>
@@ -473,9 +474,48 @@ TEST_CASE("P2P code display maps worker snapshots and fails closed", "[network][
     REQUIRE(std::string{Describe(Failure::CodeInvalidOrExpired)} == "Room not found. Check code and version.");
 }
 
+TEST_CASE("Product room options ignore legacy protocol and fault switches", "[network][p2p][r1-product]") {
+    struct Setting {
+        const char* name;
+        std::optional<std::string> previous;
+
+        explicit Setting(const char* variable) : name{variable} {
+            if (const char* value = std::getenv(name)) {
+                previous = value;
+            }
+        }
+        int Set(const char* value) const {
+#ifdef _WIN32
+            return _putenv_s(name, value ? value : "");
+#else
+            return value ? setenv(name, value, 1) : unsetenv(name);
+#endif
+        }
+        ~Setting() {
+            Set(previous ? previous->c_str() : nullptr);
+        }
+    };
+    const Setting mode{"EDEN_P2P_MODE"}, v2{"EDEN_P2P_V2"}, handoff{"EDEN_P2P_HANDOFF"};
+    const Setting backend{"EDEN_P2P_DHT"}, fault{"EDEN_P2P_TEST_DROP_FINAL_ACK"};
+    REQUIRE(mode.Set("b0") == 0);
+    REQUIRE(v2.Set("0") == 0);
+    REQUIRE(handoff.Set("linger") == 0);
+    REQUIRE(backend.Set("jech") == 0);
+    REQUIRE(fault.Set("1") == 0);
+
+    SessionOptions options;
+    options.ApplyTestEnvironment();
+    CHECK_FALSE(options.baseline_b0);
+    CHECK(options.punch.v2);
+    CHECK(options.punch.handoff_on_complete);
+    CHECK(options.dht_backend.empty());
+    CHECK_FALSE(options.test_drop_final_ack);
+}
+
 TEST_CASE("P2P session code display follows the session (legacy scheme)", "[network][p2p]") {
     using State = CodeDisplay::State;
     SessionOptions options;
+    options.allow_legacy_for_tests = true;
     options.dht_backend = "jech"; // the legacy EDP2 path: one fixed code (the secure room is p2p_room_v3.cpp)
     options.kdf = TestKdfParams;
     options.allow_loopback = true;

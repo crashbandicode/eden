@@ -458,6 +458,7 @@ int RunRoomCheck(const Args& args) {
 
 int RunSession(const Args& args) {
     P2P::SessionOptions options;
+    options.allow_legacy_for_tests = true;
     options.ApplyTestEnvironment();
     options.bootstrap_nodes = args.bootstrap;
     options.allow_loopback = args.loopback;

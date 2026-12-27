@@ -62,6 +62,13 @@ void SessionOptions::ApplyTestEnvironment() {
     if (const char* no_lan = std::getenv("EDEN_P2P_NO_LAN"); no_lan && std::string_view{no_lan} == "1") {
         same_nat_path = false;
     }
+    if (RoutingColdFromEnvironment()) {
+        routing_cold = true;
+    }
+#ifdef EDEN_P2P_TEST_TOOL
+    if (!allow_legacy_for_tests) {
+        return;
+    }
     if (const char* mode = std::getenv("EDEN_P2P_MODE"); mode && std::string_view{mode} == "b0") {
         baseline_b0 = true;
     }
@@ -76,9 +83,6 @@ void SessionOptions::ApplyTestEnvironment() {
     if (const char* v2 = std::getenv("EDEN_P2P_V2"); v2 && std::string_view{v2} == "0") {
         punch.v2 = false;
     }
-    if (RoutingColdFromEnvironment()) {
-        routing_cold = true;
-    }
     if (const char* drop = std::getenv("EDEN_P2P_TEST_DROP_FINAL_ACK"); drop && std::string_view{drop} == "1") {
         test_drop_final_ack = true;
     }
@@ -88,6 +92,7 @@ void SessionOptions::ApplyTestEnvironment() {
             dht_backend = std::string{name};
         } // anything else keeps the default
     }
+#endif
 }
 
 Failure DiscoveryTimeout(Role role, std::size_t punchable_values, std::size_t symmetric_values) {
@@ -239,6 +244,14 @@ namespace {
 bool UsesSecureRoom(const SessionOptions& options) {
     return RoomV3Available() && !options.baseline_b0 && ResolveDhtBackend(options.dht_backend) == "mainline";
 }
+
+bool AllowsLegacyRoom([[maybe_unused]] const SessionOptions& options) {
+#ifdef EDEN_P2P_TEST_TOOL
+    return options.allow_legacy_for_tests;
+#else
+    return false;
+#endif
+}
 } // namespace
 
 std::uint32_t CeilSeconds(std::uint64_t remaining_ms) {
@@ -309,7 +322,10 @@ const char* Describe(Phase phase) {
 std::unique_ptr<Session> Session::Host(SessionOptions options, ProgressFn on_progress,
                                        DoneFn on_done) {
     // The secure room's adapter draws its own (rotating) codes; only the legacy path has one fixed code.
-    auto code = UsesSecureRoom(options) ? std::optional<std::string>{} : GenerateRoomCode();
+    std::optional<std::string> code;
+    if (!UsesSecureRoom(options) && AllowsLegacyRoom(options)) {
+        code = GenerateRoomCode();
+    }
     std::unique_ptr<Session> session{new Session(Role::Host, code.value_or(std::string{}),
                                                  std::move(options), std::move(on_progress),
                                                  std::move(on_done))};
@@ -370,7 +386,14 @@ Session::~Session() {
 
 void Session::Run() {
     Failure failure = Failure::None;
-    auto connection = secure ? RunSecure(failure) : RunInner(failure);
+    std::optional<Connection> connection;
+    if (secure) {
+        connection = RunSecure(failure);
+    } else if (AllowsLegacyRoom(options)) {
+        connection = RunInner(failure);
+    } else {
+        failure = Failure::BackendUnavailable;
+    }
     // The code stops before the caller hears the result: admitted, failed or cancelled, nothing is shown or copied.
     PublishCodeDisplay(CodeDisplay{});
     if (on_done) {

@@ -128,11 +128,9 @@ struct SessionOptions {
     /// Tests only: replaces the adapter's routing calls (null: the shipped ones).
     std::shared_ptr<RoutingAdapter> routing_adapter;
 
-    /// Test switches from the environment: EDEN_P2P_LOCAL_PORT (fixed UDP port, so router rules can be scoped
-    /// to one seat), EDEN_P2P_NO_LAN=1 (no same-NAT path, so two seats on one LAN must use hairpinning),
-    /// EDEN_P2P_MODE=b0, EDEN_P2P_DHT=jech|mainline, EDEN_P2P_HANDOFF=event|linger (event is the default) and
-    /// EDEN_P2P_V2=0 (the pre-V2 candidate machine, for recovery; V2 is the default) and EDEN_P2P_COLD=1 (the
-    /// permanent routing-cache cold switch).
+    /// Only the tool and legacy tests opt in, even when they share a library with the frontends.
+    bool allow_legacy_for_tests = false;
+    /// Product callers read only EDEN_P2P_LOCAL_PORT, EDEN_P2P_NO_LAN and EDEN_P2P_COLD.
     void ApplyTestEnvironment();
 
     // Nothing waits for anything else: local discovery starts at once, the DHT announces and looks up as soon

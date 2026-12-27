@@ -353,6 +353,32 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
     if (reported) {
         return CreatorHandOver::Done;
     }
+    // The hub's own window starts when its service thread froze the room, after `begun`, so at our window's end
+    // a planned attempt can still be Collecting or Prepared: the hub decides at its own deadline. Wait for that
+    // verdict instead of calling it failed: a cancellation before Retire keeps the room (R987 D). Bounded by one
+    // more window, so a hub that stopped deciding still ends here as before.
+    if (planned && (last == HubHandOver::Collecting || last == HubHandOver::Prepared)) {
+        const auto until = steady_clock::now() + HandOverWindow;
+        auto stage = hub->HandOver();
+        while ((stage == HubHandOver::Collecting || stage == HubHandOver::Prepared) &&
+               hub->Admission() != HubAdmission::Stopped && steady_clock::now() < until) {
+            std::this_thread::sleep_for(milliseconds(20));
+            stage = hub->HandOver();
+        }
+        if (stage == HubHandOver::Cancelled) {
+            status(HandOverText::NotReady);
+            log("p2p handover state=cancelled at=window ms=" + ms());
+            return CreatorHandOver::Cancelled;
+        }
+        if (stage == HubHandOver::Attached) {
+            status(HandOverText::Done);
+            log("p2p handover state=done ms=" + ms());
+            return CreatorHandOver::Done;
+        }
+        if (stage != HubHandOver::Failed) {
+            last = stage;
+        }
+    }
     const char* at = "change";
     switch (last) {
     case HubHandOver::Leasing:

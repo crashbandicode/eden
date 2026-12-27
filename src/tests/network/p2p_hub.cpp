@@ -3042,6 +3042,9 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     //   over on its staged legs, the others follow it on theirs, and every survivor's messages reach every other
     //   under the new host.
     // ProductionCancelled: three guests and no direct edge: HandOverRoom returns Cancelled and the room carries on.
+    // ProductionWindow (R987 D): three linked guests, but every standby datagram to or from guest 2 is lost after the
+    //   Prepare, so its drain never completes and not every survivor reports Installed. The hub cancels at its own
+    //   window, before Retire; HandOverRoom must report that as Cancelled (room kept), not Failed (room closed).
     // LeaseByHub (R851 item 2): three linked guests; every direct path is lost after the reports, with no game data
     //   to show it (so nothing falls back): the sealed candidate's legs are not direct when the survivors' lease
     //   runs after Retire, and its authority must go through the fenced old hub's relay.
@@ -3061,11 +3064,12 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         ProductionCancelled,
         LeaseByHub,
         Carried,
-        OneWay
+        OneWay,
+        ProductionWindow
     };
     const Case which = GENERATE(Case::Idle, Case::Chain4, Case::Ring5, Case::Star, Case::Witnessed, Case::AllFell,
                                 Case::StaleLeg, Case::Production, Case::ProductionCancelled, Case::LeaseByHub,
-                                Case::Carried, Case::OneWay);
+                                Case::Carried, Case::OneWay, Case::ProductionWindow);
     INFO("case " << static_cast<int>(which));
     const std::size_t n = which == Case::Idle || which == Case::OneWay ? 2
                           : which == Case::Chain4 ? 4
@@ -3566,7 +3570,8 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     }
     case Case::Production:
     case Case::Carried:
-    case Case::ProductionCancelled: {
+    case Case::ProductionCancelled:
+    case Case::ProductionWindow: {
         captured->on.store(which == Case::Carried);
         Exchange(guests, received);
         captured->on.store(false);
@@ -3661,6 +3666,35 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             kept("no direct Leave qualifier");
             CHECK(creator.GetMemberCount() == n + 1);
             Exchange(guests, received);
+            break;
+        }
+        if (which == Case::ProductionWindow) {
+            // Guest 2's replacement carrier is cut both ways: its drain stalls and the attempt cannot retire. Nothing
+            // drives the followers here (no FollowHandOver): the hub's own window is the only way the attempt ends.
+            standby.SetPolicy([](std::size_t from, std::size_t to) { return from == 2 || to == 2 ? 0 : 1; });
+            const auto began = std::chrono::steady_clock::now();
+            const auto result = HandOverRoom(hub, creator_ref, logger(n), shower(n));
+            const auto took = std::chrono::steady_clock::now() - began;
+            standby.SetPolicy({});
+            INFO("creator:\n" << lines(n) << dump());
+            CHECK(result == CreatorHandOver::Cancelled);
+            CHECK(hub->HandOver() == HubHandOver::Cancelled);
+            CHECK(hub_log->Count("hand-over cancelled: no Installed reports") == 1);
+            CHECK(hub_log->Count("planned retire sent") == 0);
+            CHECK(took >= std::chrono::seconds(20));
+            CHECK(took < std::chrono::seconds(30));
+            stop_goodbye();
+            CHECK(goodbye_calls.load() == 0);
+            CHECK(said[n].texts == std::vector<HandOverText>{HandOverText::Running, HandOverText::NotReady});
+            REQUIRE(said[n].lines.size() == 3);
+            CHECK(said[n].lines[2].starts_with("p2p handover state=cancelled at=window ms="));
+            // The room carries on with every member, and admits again.
+            CHECK(Admitted(creator));
+            for (const auto& guest : guests) {
+                CHECK(Admitted(*guest));
+            }
+            CHECK(creator.GetMemberCount() == n + 1);
+            CHECK(WaitFor([&] { return hub->Admission() == HubAdmission::Open; }, std::chrono::seconds(3)));
             break;
         }
         // Carried: every engine's pairs before the hand-over, then sampled all through it.

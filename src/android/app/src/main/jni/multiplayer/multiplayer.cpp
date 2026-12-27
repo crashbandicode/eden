@@ -347,6 +347,7 @@ bool AndroidMultiplayer::NetPlayLeaveRoom() {
     // cleared only there, with the leave.
     if (AndroidP2P::HandOverOnLeave([] {
             if (auto member = Network::GetRoomMember().lock()) {
+                member->SendLdnGoodbye(); // after a hand-over it already went out (HandOverRoom): nothing is left
                 member->Leave();
             }
             ClearChat();
@@ -359,6 +360,7 @@ bool AndroidMultiplayer::NetPlayLeaveRoom() {
     if (auto room = Network::GetRoom().lock()) {
         // if you are in a room, leave it
         if (auto member = Network::GetRoomMember().lock()) {
+            member->SendLdnGoodbye(); // the game's native goodbye, while the room still carries it
             member->Leave();
         }
 

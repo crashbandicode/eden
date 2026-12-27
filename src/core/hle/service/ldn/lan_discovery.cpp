@@ -437,12 +437,19 @@ Result LANDiscovery::Initialize(LanEventFunc lan_event_, bool listening) {
         SetState(State::None);
         return ResultConnectionFailed;
     }
+    // Over the room, a frontend departure sends this session's own goodbye before the connection goes.
+    Network::SetLdnGoodbye(this, [weak = weak_from_this()](const auto& send) {
+        if (const auto self = weak.lock()) {
+            self->SendGoodbye(send);
+        }
+    });
     return ResultSuccess;
 }
 
 Result LANDiscovery::Finalize() {
     // Join and detach before taking the packet mutex or closing the service event.
     if (use_mitm && runtime) { runtime->Detach(this); }
+    Network::SetLdnGoodbye(this, {}); // before the packet mutex: a running goodbye takes it
     std::scoped_lock lock{packet_mutex};
     Result rc = ResultSuccess;
 
@@ -583,11 +590,29 @@ void LANDiscovery::SendBroadcast(Network::LDNPacketType type) {
 
 void LANDiscovery::SendPacket(const Network::LDNPacket& packet) {
     if (use_mitm) { return; }
+    if (goodbye_send != nullptr) {
+        (*goodbye_send)(packet);
+        return;
+    }
     if (auto room_member = Network::GetRoomMember().lock()) {
         if (room_member->IsConnected()) {
             room_member->SendLdnPacket(packet);
         }
     }
+}
+
+void LANDiscovery::SendGoodbye(const std::function<void(const Network::LDNPacket&)>& send) {
+    std::scoped_lock lock{packet_mutex};
+    if (!inited || use_mitm) {
+        return;
+    }
+    goodbye_send = &send;
+    if (state == State::StationConnected) {
+        DisconnectLocked(); // Disconnect to the host, then StationOpened
+    } else if (state == State::AccessPointCreated) {
+        DestroyNetworkLocked(); // DestroyNetwork to every station, then AccessPointOpened
+    }
+    goodbye_send = nullptr;
 }
 
 void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {

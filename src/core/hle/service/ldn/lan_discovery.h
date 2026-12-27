@@ -89,6 +89,11 @@ public:
     void ReceivePacket(const Network::LDNPacket& packet);
     void ReceiveMitm(const Mitm::Event& event);
 
+    /// A frontend departure from the room (Network::LdnGoodbye): what the game's own Disconnect (a connected
+    /// station) or DestroyNetwork (a created access point) would send goes to `send`, and the state ends as after
+    /// them. Nothing in any other state or over the LDN mitm transport.
+    void SendGoodbye(const std::function<void(const Network::LDNPacket&)>& send);
+
 protected:
     friend class LanStation;
 
@@ -141,6 +146,8 @@ protected:
     // TODO (flTobi): Should this be an std::set?
     std::vector<Ipv4Address> connected_clients;
     std::optional<Ipv4Address> host_ip;
+    /// While SendGoodbye runs (under packet_mutex): where SendPacket sends instead of the room member.
+    const std::function<void(const Network::LDNPacket&)>* goodbye_send{};
 
     LanEventFunc lan_event;
 };

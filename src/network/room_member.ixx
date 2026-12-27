@@ -51,6 +51,14 @@ struct LDNPacket {
     std::vector<u8> data;
 };
 
+/// The native LDN layer's own goodbye for a frontend departure: given where to send, it sends what its game would on
+/// leaving the native session (a station's Disconnect to its host, an access point's Destroy to its stations) and
+/// leaves its own state as after them; nothing in any other state.
+using LdnGoodbye = std::function<void(const std::function<void(const LDNPacket&)>& send)>;
+
+/// Registers `owner`'s goodbye (an empty one removes it). RoomMember::SendLdnGoodbye runs every registered one.
+void SetLdnGoodbye(const void* owner, LdnGoodbye goodbye);
+
 /// Information about the received proxy packets.
 struct ProxyPacket {
     SockAddrIn local_endpoint;
@@ -363,6 +371,13 @@ public:
      * @param packet The WiFi packet to send.
      */
     void SendLdnPacket(const LDNPacket& packet);
+
+    /**
+     * A frontend departure (a leave, a close, a hand-over), before the room connection goes: the native LDN layer's
+     * own goodbye (SetLdnGoodbye) goes out on this connection, and this returns once the room has acknowledged it,
+     * at most the wait the detach path gives its last packets, so the Leave that follows cannot drop it.
+     */
+    void SendLdnGoodbye();
 
     /**
      * Sends a chat message to the room.

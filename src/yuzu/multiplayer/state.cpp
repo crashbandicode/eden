@@ -283,6 +283,7 @@ bool MultiplayerState::OnCloseRoom() {
     if (auto room = Network::GetRoom().lock()) {
         // if you are in a room, leave it
         if (auto member = Network::GetRoomMember().lock()) {
+            member->SendLdnGoodbye(); // the game's native goodbye, while the room still carries it
             member->Leave();
             LOG_DEBUG(Frontend, "Left the room (as a client)");
         }

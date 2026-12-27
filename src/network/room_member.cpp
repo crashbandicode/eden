@@ -8,6 +8,7 @@ module;
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <list>
 #include <mutex>
@@ -50,6 +51,22 @@ namespace Network {
 constexpr u32 ConnectionTimeoutMs = 5000;
 constexpr u32 ConnectionSliceMs = 50;
 constexpr u32 InitialRoundTripMs = 50;
+/// How long a member waits for the room to acknowledge its last packets before it lets the connection go (the
+/// detach path's DropConnection, and the LDN goodbye before a Leave).
+constexpr auto LastPacketsWait = std::chrono::milliseconds(1000);
+
+namespace {
+std::mutex g_ldn_goodbye_mutex;
+std::vector<std::pair<const void*, LdnGoodbye>> g_ldn_goodbyes;
+} // namespace
+
+void SetLdnGoodbye(const void* owner, LdnGoodbye goodbye) {
+    std::lock_guard lock(g_ldn_goodbye_mutex);
+    std::erase_if(g_ldn_goodbyes, [owner](const auto& entry) { return entry.first == owner; });
+    if (goodbye) {
+        g_ldn_goodbyes.emplace_back(owner, std::move(goodbye));
+    }
+}
 
 class RoomMember::RoomMemberImpl {
 public:
@@ -165,6 +182,10 @@ public:
     bool ServiceLinger();
     /// Set by DetachSocket: the loop sends what is queued and ends the connection without waiting.
     std::atomic<bool> detaching{false};
+    /// SendLdnGoodbye: the loop clears it once nothing queued or unacknowledged is left for the room.
+    std::atomic<bool> goodbye_pending{false};
+    std::mutex goodbye_mutex;
+    std::condition_variable goodbye_sent;
 
     // --- M3b E2/E3 (see RoomMember::YieldReads) ---
     /// Set while this host does not read its socket: the new reader fills it (network_mutex for the pointer).
@@ -664,6 +685,20 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 }
             }
             enet_host_flush(client);
+            if (goodbye_pending.load() && server != nullptr && enet_list_empty(&server->sentReliableCommands) &&
+                enet_list_empty(&server->outgoingCommands) &&
+                enet_list_empty(&server->outgoingSendReliableCommands)) {
+                bool queued;
+                {
+                    std::lock_guard send_lock(send_list_mutex);
+                    queued = !send_list.empty();
+                }
+                if (!queued) {
+                    std::lock_guard lock(goodbye_mutex);
+                    goodbye_pending = false; // the room acknowledged the goodbye and everything before it
+                    goodbye_sent.notify_all();
+                }
+            }
             if (IsConnected() && !lingering.load() && !detaching.load() && !handing_off.load() &&
                 !outbound_failed.load()) {
                 RawInterceptRegistry::Spare(client);
@@ -858,7 +893,7 @@ void RoomMember::RoomMemberImpl::DropConnection() {
     // A disconnect that reaches the room in the same receive pass as the last packets resets the peer's queues there
     // and drops them (enet_protocol_handle_disconnect), so wait, briefly, until the room has acknowledged them: by
     // then they are dispatched ahead of anything read later. Events that arrive meanwhile belong to the old room.
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    const auto until = std::chrono::steady_clock::now() + LastPacketsWait;
     bool gone = false;
     while (!gone && std::chrono::steady_clock::now() < until &&
            (!enet_list_empty(&server->sentReliableCommands) || !enet_list_empty(&server->outgoingCommands) ||
@@ -1761,6 +1796,36 @@ void RoomMember::SendLdnPacket(const LDNPacket& ldn_packet) {
     packet.Write(ldn_packet.data);
 
     room_member_impl->Send(std::move(packet));
+}
+
+void RoomMember::SendLdnGoodbye() {
+    std::vector<LdnGoodbye> goodbyes;
+    {
+        std::lock_guard lock(g_ldn_goodbye_mutex);
+        for (const auto& entry : g_ldn_goodbyes) {
+            goodbyes.push_back(entry.second);
+        }
+    }
+    if (goodbyes.empty() || !IsConnected()) {
+        return;
+    }
+    bool sent = false;
+    for (const auto& goodbye : goodbyes) {
+        goodbye([this, &sent](const LDNPacket& packet) {
+            SendLdnPacket(packet);
+            sent = true;
+        });
+    }
+    if (!sent) {
+        return;
+    }
+    auto& impl = *room_member_impl;
+    std::unique_lock lock(impl.goodbye_mutex);
+    impl.goodbye_pending = true;
+    if (!impl.goodbye_sent.wait_for(lock, LastPacketsWait, [&impl] { return !impl.goodbye_pending.load(); })) {
+        impl.goodbye_pending = false;
+        LOG_WARNING(Network, "LDN goodbye: the room did not acknowledge it before the leave");
+    }
 }
 
 void RoomMember::SendChatMessage(const std::string& message) {

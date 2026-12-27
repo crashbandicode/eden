@@ -1356,6 +1356,9 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             },
             std::chrono::seconds(10));
         INFO(summary());
+        if (!done) {
+            UNSCOPED_INFO(hub_log.Dump()); // the allocation's trace (R1007: round-trip sums, no identity)
+        }
         REQUIRE(done);
         CHECK(relay().allocations == times);
     };

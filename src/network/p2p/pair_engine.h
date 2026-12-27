@@ -107,7 +107,14 @@ public:
         /// Failed opens under our route nonce, including proof declines (late flights and bad tags alike).
         std::uint64_t relay_rejected = 0;
         std::uint64_t relay_proof_rejected = 0; ///< Subset declined by the proof opener.
-        std::uint64_t forwarded = 0;       ///< Tests only: envelopes the fixture forwarder dispatched.
+        /// E-R5, the forwarder (this member as the relay of another pair; core bounds, see pair_engine.cpp).
+        std::uint32_t forward_grants = 0;       ///< Grants installed on this member's forwarder (replacements too).
+        std::uint32_t forward_ended = 0;        ///< Forwarding grants ended (consent, roster, pair, fence, release...).
+        std::uint64_t forward_queued = 0;       ///< Envelopes the core accepted for forwarding.
+        std::uint64_t forward_refused = 0;      ///< Envelopes under the grant's nonce the core refused (replays too).
+        std::uint64_t forwarded = 0;            ///< Envelopes dispatched onto the raw queue.
+        std::uint64_t forwarded_bytes = 0;      ///< Their bytes, spent on the core's forwarder window, not ours.
+        std::uint64_t forward_window_full = 0;  ///< Passes that left queued envelopes for the window to reopen.
     };
 
     virtual ~CodeRoomPairs() = default;
@@ -144,14 +151,10 @@ public:
     virtual void SetRelayConsentSource(std::function<bool()> source) {
         (void)source;
     }
-    /// Players this member currently relays for. Any thread. Zero until the forwarder exists (a later step).
+    /// Players this member currently relays for (its forwarder's grant, E-R5). Any thread.
     virtual std::uint32_t RelayingFor() const {
         return 0;
     }
-    /// Tests only (builds with the planned fixtures): this member forwards for a grant that names it as the relay,
-    /// over the core's own forwarder, while its consent source says On (read on every use). The loopback rig's
-    /// stand-in until the product forwarder (E-R5). A no-op elsewhere.
-    virtual void EnableTestRelayForwarder() {}
     /// Graceful leave, on the member's network thread under its lock: true when this member carries its departure
     /// vote on its current control (it certifies and no hand-over runs). From then on it answers only the
     /// electorate proposal, as a leaver; nothing else it sends matters any more.

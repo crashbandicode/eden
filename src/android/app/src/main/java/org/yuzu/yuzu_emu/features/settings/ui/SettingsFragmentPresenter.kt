@@ -521,6 +521,7 @@ class SettingsFragmentPresenter(
             if (!NativeConfig.isPerGameConfigLoaded()) {
                 add(HeaderSetting(R.string.network))
                 add(StringSetting.WEB_USERNAME.key)
+                add(BooleanSetting.P2P_RELAY_CONSENT.key)
             }
         }
     }

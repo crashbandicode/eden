@@ -231,10 +231,7 @@ public:
         TraceCounts("end");
 #ifdef EDEN_P2P_ROOM_RELAY
         StopRelayRoute();
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-        eden_room_m3b_relay_forwarder_stop(test_forwarder);
-        test_forwarder = nullptr;
-#endif
+        StopForwarder("end");
 #endif
         for (auto& [id, pair] : pairs) {
             eden_room_m2_pair_stop(pair.handle);
@@ -284,13 +281,6 @@ public:
 
     std::uint32_t RelayingFor() const override {
         return relaying.load();
-    }
-
-    void EnableTestRelayForwarder() override {
-#if defined(EDEN_P2P_ROOM_RELAY) && defined(EDEN_P2P_PLANNED_FIXTURES)
-        std::lock_guard lock{mutex};
-        test_forwarder_enabled = true;
-#endif
     }
 
     bool BeginDeparture() override {
@@ -472,9 +462,7 @@ public:
         TraceCounts("handover");
 #ifdef EDEN_P2P_ROOM_RELAY
         StopRelayRoute(); // a grant of the old control's relay pool
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-        StopTestForwarder();
-#endif
+        StopForwarder("handover");
 #endif
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
         StopHandOverAsk(); // before the admitted control it was opened on retires
@@ -2294,6 +2282,7 @@ private:
     // forwarder (E-R4, E-R5); here it is only counted.
 
     void ClearRelayConsent() {
+        StopForwarder("consent"); // its grant belongs to this snapshot's pool
         eden_room_m3b_relay_consent_stop(relay_consent);
         relay_consent = nullptr;
     }
@@ -2327,12 +2316,10 @@ private:
         if (InstallRelayRoute(frame)) {
             return;
         }
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-        if (InstallTestForwarder(frame)) {
+        if (InstallForwarder(frame)) {
             return;
         }
-#endif
-        Trace("relay grant material not for an endpoint of this member (forwarder: E-R5)");
+        Trace("relay grant not installed (not for this member, or its consent is off)");
     }
 
     // --- participant relay, the endpoint path (R797 item 4, R808; E-R4; SSC S4) ------------------------------------
@@ -2480,10 +2467,6 @@ private:
             return;
         }
         const eden_room_m3b_relay_path* paths[1] = {relay_route ? relay_route->path : nullptr};
-        eden_room_m3b_relay_forwarder* forwarder = nullptr;
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-        forwarder = test_forwarder;
-#endif
         std::uint32_t matched = 0;
         if (eden_room_m3b_relay_release_notice_open(control, frame.data(), paths, relay_route ? 1 : 0, forwarder,
                                                      &matched) != EDEN_DHT_OK) {
@@ -2493,6 +2476,9 @@ private:
         ++counters.relay_notices;
         if ((matched & 1u) != 0 && relay_route) {
             DropRelayRoute("released by the coordinator");
+        }
+        if ((matched & (1u << 8)) != 0) {
+            StopForwarder("released"); // bit 8: the core cleared the forwarder's grant and its queue
         }
     }
 
@@ -2504,6 +2490,9 @@ private:
             Trace("relay route lost: pair");
         } else if (relay_route && relay_route->relay == member) {
             DropRelayRoute("leg");
+        }
+        if (forwarding && ((*forwarding)[0] == member || (*forwarding)[1] == member)) {
+            StopForwarder("member"); // an endpoint of the forwarded pair left or was re-introduced
         }
     }
 
@@ -2673,9 +2662,7 @@ private:
                          std::vector<std::vector<std::uint8_t>>& deliveries) {
         if (!relay_route || relay_consent == nullptr || RelayFenced() ||
             !std::equal(relay_route->nonce.begin(), relay_route->nonce.end(), bytes.begin() + 8)) {
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-            TestForwarderReceive(from, bytes);
-#endif
+            ForwarderReceive(from, bytes); // another grant's envelope: this member may be its relay
             return;
         }
         auto& route = *relay_route;
@@ -2729,105 +2716,183 @@ private:
         crypto_wipe(inner.data(), inner.size());
     }
 
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-    // --- tests only: a pass-through forwarder over the core's own calls (the product forwarder is E-R5) -------------
+    // --- participant relay, the forwarder (E-R5, R889) -------------------------------------------------------------
     //
-    // Its permit is this member's setting, read on every use: a local Off stops it at once. No nonce slots are
-    // registered (E-R5): an envelope not for this member's own route is offered to it, and the core checks roster,
-    // consent, legs, sender, hop, replay and window. Dispatch runs after the pass's own sends, one physical datagram
-    // per accepted submit on the member's raw queue.
+    // A member whose player consents forwards for a grant that names it as the relay, over the core's own forwarder.
+    // The consent is the player's setting, read on every use: a local Off ends forwarding at once. Every bound and
+    // all forwarding state are the core's (95b8933), nothing of our own:
+    // - Grants: one RelayForwarder per engine, "the one consenting seat" (adapter/src/secure/relay.rs:1226-1238),
+    //   with one current grant and one standby slot (relay.rs:1232-1233); a newer grant replaces the current one
+    //   (relay.rs:1271-1277). The pool never gives one relay two pairs at once (relay_available, relay.rs:720-726;
+    //   "One held allocation per relay", eden_room_v3.h:640-641), and holds at most (capacity - 1) / 2 grants for the
+    //   room (relay.rs:617). The standby slot belongs to the planned hand-over (E-M1): this forwarder uses the current
+    //   grant only (standby 0).
+    // - Replay: each grant keeps one replay window per direction (RelayCarrier::rx, relay.rs:365, 398, 410), so an
+    //   envelope seen before is refused (forward_refused).
+    // - Budget: what it forwards spends the forwarder's own byte window, FORWARD_LIMIT (16 KiB) over 17 ticks of 63 ms
+    //   (relay.rs:34, 43-44, 321-347), shared by its grants (relay.rs:356-361) and apart from this member's own
+    //   traffic. A full window keeps the frame in the core's queue (at most 7, 4 per direction, relay.rs:45-46) for a
+    //   later pass (forward_window_full); nothing ends a grant for it. Each forwarded datagram goes once onto the
+    //   member's raw queue under the room's existing allowance (RelayDatagram), as before.
+    // The forwarder ends with the consent (local Off, a new snapshot, a roster change), with either endpoint's pair
+    // (ForgetRelayMember), when the core drops the grant on its own checks (roster, consent, legs), on the
+    // coordinator's release notice (E-R6), and at every fence (RelayFenced: a leave, a return, and a planned hand-over
+    // from its freeze on): nothing is forwarded across a hand-over. The coordinator never relays: the pool refuses its
+    // intent (relay.rs:631), and it runs no guest engine.
 
-    bool TestForwarderPermit() {
-        const bool permit = test_forwarder_enabled && relay_source && relay_source();
-        if (test_forwarder != nullptr) {
-            eden_room_m3b_relay_forwarder_consent(test_forwarder, permit ? 1u : 0u);
-        }
-        if (!permit) {
-            relaying.store(0);
-        }
-        return permit;
+    bool ForwarderPermit() const {
+        return relay_source && relay_source();
     }
 
-    void StopTestForwarder() {
-        eden_room_m3b_relay_forwarder_stop(test_forwarder);
-        test_forwarder = nullptr;
+    /// Ends the forwarder and its grant (the core purges what it queued); the next grant makes a new one.
+    void StopForwarder(const char* why) {
+        if (forwarder == nullptr) {
+            return;
+        }
+        eden_room_m3b_relay_forwarder_consent(forwarder, 0);
+        eden_room_m3b_relay_forwarder_stop(forwarder);
+        forwarder = nullptr;
+        forward_pending = 0;
         relaying.store(0);
+        if (forwarding) {
+            forwarding.reset();
+            ++counters.forward_ended;
+            Trace(std::string{"relay forwarder ended why="} + why +
+                  " forwarded=" + std::to_string(counters.forwarded) +
+                  " bytes=" + std::to_string(counters.forwarded_bytes) +
+                  " refused=" + std::to_string(counters.forward_refused) +
+                  " window_full=" + std::to_string(counters.forward_window_full));
+        }
     }
 
-    bool InstallTestForwarder(std::span<const std::uint8_t> frame) {
-        if (!TestForwarderPermit()) {
+    /// Grant material naming this member as the relay (not an endpoint of it).
+    bool InstallForwarder(std::span<const std::uint8_t> frame) {
+        if (!ForwarderPermit()) {
             return false;
         }
-        if (test_forwarder == nullptr) {
-            test_forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
-            if (test_forwarder == nullptr) {
+        if (forwarder == nullptr) {
+            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            if (forwarder == nullptr) {
                 return false;
             }
-            eden_room_m3b_relay_forwarder_consent(test_forwarder, 1);
         }
+        eden_room_m3b_relay_forwarder_consent(forwarder, 1);
         std::uint8_t members[2][16]{};
-        if (eden_room_m3b_relay_forwarder_install(test_forwarder, control, relay_consent, frame.data(), nullptr,
-                                                  members) != EDEN_DHT_OK) {
+        if (eden_room_m3b_relay_forwarder_install(forwarder, control, relay_consent, frame.data(), nullptr, members) !=
+            EDEN_DHT_OK) {
+            if (!forwarding) {
+                StopForwarder("refused"); // nothing installed: no forwarder is kept
+            }
             return false;
         }
+        const bool replaced = forwarding.has_value();
+        std::array<MemberId, 2> ends{};
         for (std::size_t i = 0; i < 2; ++i) {
-            std::copy(std::begin(members[i]), std::end(members[i]), test_forwarding[i].begin());
+            std::copy(std::begin(members[i]), std::end(members[i]), ends[i].begin());
         }
+        forwarding = ends;
+        forward_pending = 0; // the core purged the replaced grant's queue
         relaying.store(2);
-        Trace("test forwarder installed");
+        ++counters.forward_grants;
+        Trace(replaced ? "relay forwarder installed (replaced the current grant)" : "relay forwarder installed");
         return true;
     }
 
     /// Both legs of the forwarding grant, in the grant's member order.
-    std::optional<std::pair<Pair*, Pair*>> TestForwarderLegs() {
-        const auto a = pairs.find(test_forwarding[0]);
-        const auto b = pairs.find(test_forwarding[1]);
+    std::optional<std::pair<Pair*, Pair*>> ForwarderLegs() {
+        if (!forwarding) {
+            return std::nullopt;
+        }
+        const auto a = pairs.find((*forwarding)[0]);
+        const auto b = pairs.find((*forwarding)[1]);
         if (a == pairs.end() || b == pairs.end() || a == b) {
             return std::nullopt;
         }
         return std::pair{&a->second, &b->second};
     }
 
-    void TestForwarderReceive(const Endpoint& from, std::span<const std::uint8_t> bytes) {
-        if (test_forwarder == nullptr || !TestForwarderPermit() || relay_consent == nullptr || RelayFenced()) {
+    /// Ends the forwarder when it may no longer run; true when it still may.
+    bool ForwarderLive() {
+        if (forwarder == nullptr) {
+            return false;
+        }
+        if (RelayFenced()) {
+            StopForwarder("fenced");
+            return false;
+        }
+        if (!ForwarderPermit() || relay_consent == nullptr) {
+            StopForwarder("consent");
+            return false;
+        }
+        return forwarding.has_value();
+    }
+
+    /// An envelope not for this member's own route: under the current grant's nonce it is offered to the core, which
+    /// checks roster, consent, legs, sender, hop, replay and its queue.
+    void ForwarderReceive(const Endpoint& from, std::span<const std::uint8_t> bytes) {
+        if (!ForwarderLive() || bytes.size() < 24) {
             return;
         }
-        const auto legs = TestForwarderLegs();
+        std::array<std::uint8_t, 16> nonce{};
+        if (eden_room_m3b_relay_forwarder_nonce(forwarder, 0, nonce.data()) != EDEN_DHT_OK ||
+            !std::equal(nonce.begin(), nonce.end(), bytes.begin() + 8)) {
+            return; // not this grant's: authenticates nothing
+        }
+        const auto legs = ForwarderLegs();
         if (!legs) {
             return;
         }
         const auto state = RelayState();
-        (void)eden_room_m3b_relay_forwarder_receive(test_forwarder, legs->first->handle, legs->second->handle, &state,
-                                                    ToAbi(from), bytes.data(), bytes.size(), 0);
+        if (eden_room_m3b_relay_forwarder_receive(forwarder, legs->first->handle, legs->second->handle, &state,
+                                                  ToAbi(from), bytes.data(), bytes.size(), 0) == EDEN_DHT_OK) {
+            ++counters.forward_queued;
+            ++forward_pending;
+        } else {
+            ++counters.forward_refused;
+        }
     }
 
-    static std::uint32_t TestForwarderSubmit(void* context, eden_dht_endpoint to, const std::uint8_t* bytes,
-                                             std::size_t size) {
+    static std::uint32_t ForwarderSubmit(void* context, eden_dht_endpoint to, const std::uint8_t* bytes,
+                                         std::size_t size) {
         auto* self = static_cast<GuestPairs*>(context);
         if (!self->RelayDatagram(to, bytes, size)) {
+            self->forward_backpressure = true;
             return 0;
         }
         ++self->counters.forwarded;
+        self->counters.forwarded_bytes += size;
         return 1;
     }
 
-    void TestForwarderTurn(std::uint64_t now) {
-        // The permit first, on every pass: a local Off clears the forwarder at once.
-        if (test_forwarder == nullptr || !TestForwarderPermit() || relay_consent == nullptr || RelayFenced()) {
+    /// After the pass's own sends: what the core queued goes out while its byte window allows.
+    void ForwarderTurn(std::uint64_t now) {
+        if (!ForwarderLive()) {
             return;
         }
-        const auto legs = TestForwarderLegs();
+        const auto legs = ForwarderLegs();
         if (!legs) {
+            StopForwarder("pair");
             return;
         }
         const auto state = RelayState();
         std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> frame{};
-        while (eden_room_m3b_relay_forwarder_dispatch(test_forwarder, legs->first->handle, legs->second->handle,
-                                                      &state, now, frame.data(), 0, &GuestPairs::TestForwarderSubmit,
+        forward_backpressure = false;
+        while (eden_room_m3b_relay_forwarder_dispatch(forwarder, legs->first->handle, legs->second->handle, &state, now,
+                                                      frame.data(), 0, &GuestPairs::ForwarderSubmit,
                                                       this) == EDEN_DHT_OK) {
+            if (forward_pending != 0) {
+                --forward_pending;
+            }
+        }
+        std::array<std::uint8_t, 16> nonce{};
+        if (eden_room_m3b_relay_forwarder_nonce(forwarder, 0, nonce.data()) != EDEN_DHT_OK) {
+            StopForwarder("checks"); // the core dropped the grant (roster, consent or a leg)
+            return;
+        }
+        if (forward_pending != 0 && !forward_backpressure) {
+            ++counters.forward_window_full; // held for a later pass: the byte window is full
         }
     }
-#endif
 
     void OfferRouteReport(std::uint64_t now) {
         if (relay_consent == nullptr || control == nullptr || roster_count == 0 || failed || departing || returning ||
@@ -2996,6 +3061,7 @@ private:
 #endif
 #ifdef EDEN_P2P_ROOM_RELAY
         if (roster.generation != opened.generation) {
+            StopForwarder("roster"); // its grant left with the old pool
             ClearRelayConsent(); // a snapshot belongs to one roster; the new pool tells its own
             DiscardRelayQueued();
             DropRelayRoute("roster"); // its grant left with the old pool; a surviving pair is never re-routed by it
@@ -3944,11 +4010,9 @@ private:
             }
         }
 #ifdef EDEN_P2P_ROOM_RELAY
-        // After the pairs' own sends, acknowledgements included: the endpoint route, then (tests) the forwarder.
+        // After the pairs' own sends, acknowledgements included: the endpoint route, then the forwarder.
         RelayTurn(now);
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-        TestForwarderTurn(now);
-#endif
+        ForwarderTurn(now);
 #endif
     }
 
@@ -4073,13 +4137,12 @@ private:
     std::optional<std::vector<std::uint8_t>> relay_report_queued; ///< The last route report queued (maybe sent).
     std::optional<std::vector<std::uint8_t>> relay_answer_queued; ///< The last collection answer queued (maybe sent).
     std::optional<RelayRoute> relay_route; ///< The endpoint path's current route (E-R4); standby is E-M1's.
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-    bool test_forwarder_enabled = false;
-    eden_room_m3b_relay_forwarder* test_forwarder = nullptr;
-    std::array<MemberId, 2> test_forwarding{}; ///< The installed forwarding grant's members, in its order.
+    eden_room_m3b_relay_forwarder* forwarder = nullptr;      ///< E-R5: the core's one forwarder for this seat.
+    std::optional<std::array<MemberId, 2>> forwarding;      ///< Its current grant's members, in the grant's order.
+    std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).
+    bool forward_backpressure = false;  ///< This pass's raw queue refused a forwarded datagram.
 #endif
-#endif
-    std::atomic<std::uint32_t> relaying{0}; ///< Players relayed for now; the forwarder (a later step) sets it.
+    std::atomic<std::uint32_t> relaying{0}; ///< Players relayed for now (2 while a grant is installed, else 0).
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.
     bool voter_key_sent = false;
     bool departing = false;       ///< Graceful leave: this member carries its departure vote (BeginDeparture).

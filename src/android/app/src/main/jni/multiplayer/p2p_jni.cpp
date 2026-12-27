@@ -31,6 +31,7 @@
 #include "network/p2p/session.h"
 
 import common.android;
+import common.settings;
 import network;
 
 namespace P2P = Network::P2P;
@@ -265,6 +266,8 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
             member->SetCodeRoomProver(c.prover);
             member->SetCodeRoomCapacity(c.capacity); // the early control cap (R744)
             if (c.pairs) {
+                // The player's relay consent (off by default), read by the engine and sent on a change.
+                c.pairs->SetRelayConsentSource([] { return Settings::values.p2p_relay_consent.Published(); });
                 // With pairs: the same demux, plus direct paths to the other guests.
                 P2P::AttachCodeRoomPairs(member, c.pairs, c.peer);
             } else {

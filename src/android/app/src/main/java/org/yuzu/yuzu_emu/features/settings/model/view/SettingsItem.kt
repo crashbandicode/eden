@@ -1143,6 +1143,14 @@ abstract class SettingsItem(
 
             put(
                 SwitchSetting(
+                    BooleanSetting.P2P_RELAY_CONSENT,
+                    titleId = R.string.p2p_relay_consent,
+                    descriptionId = R.string.p2p_relay_consent_description
+                )
+            )
+
+            put(
+                SwitchSetting(
                     BooleanSetting.ENABLE_OVERLAY,
                     titleId = R.string.enable_overlay,
                     descriptionId = R.string.enable_overlay_description

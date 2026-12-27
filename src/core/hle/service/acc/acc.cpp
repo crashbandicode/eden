@@ -25,6 +25,7 @@
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/glue/glue_manager.h"
+#include "core/memory.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/internal_network/nso_lan.h"
@@ -826,8 +827,8 @@ private:
         ctx.WriteBufferC(OnlineCachedAccountInfo.data(), OnlineCachedAccountInfo.size(), 0);
 
         if (!ctx.BufferDescriptorB().empty()) {
-            std::vector<u8> resource(ctx.BufferDescriptorB()[0].Size(), 0);
-            ctx.WriteBufferB(resource.data(), resource.size(), 0);
+            const auto& resource = ctx.BufferDescriptorB()[0];
+            ctx.GetMemory().ZeroBlock(resource.Address(), resource.Size());
         }
         LOG_INFO(Service_ACC, "Returned 0x68-byte user base; birthday=2000-01-01, no country");
 

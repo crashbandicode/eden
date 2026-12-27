@@ -83,10 +83,11 @@ public:
                            std::function<bool()> allow)> datagram;
         /// A room message that arrived over a pair, delivered as if the room had sent it.
         std::function<bool(std::span<const std::uint8_t> message)> deliver;
-        /// R1002/R1005: addressed copies of one game broadcast through the room (the hub route), all or none; with
-        /// `reserve` only while the member's send list stays at its half mark. False when nothing was queued.
+        /// R1002/R1005: addressed copies of one game broadcast through the room (the hub route), all or none; with a
+        /// nonzero `reserve` (entries) only while the member's send list plus that many stays at its half mark.
+        /// False when nothing was queued.
         /// Unset: every broadcast stays one room broadcast.
-        std::function<bool(std::span<const std::vector<std::uint8_t>> copies, bool reserve)> room;
+        std::function<bool(std::span<const std::vector<std::uint8_t>> copies, std::size_t reserve)> room;
         /// `0x1a || frame` from this member to the hub (its voting key); false when not queued (offered again).
         std::function<bool(std::span<const std::uint8_t> frame)> control;
         /// M3b part 3b: a standby leg on the member's room socket (RoomMember::MakeStandbyLeg); null if none.
@@ -295,7 +296,7 @@ CodeRoomPairs::Sink MemberSink(const std::shared_ptr<Member>& member) {
         auto m = weak.lock();
         return m && m->DeliverCodeRoomMessage(message);
     };
-    sink.room = [weak](std::span<const std::vector<std::uint8_t>> copies, bool reserve) {
+    sink.room = [weak](std::span<const std::vector<std::uint8_t>> copies, std::size_t reserve) {
         auto m = weak.lock();
         return m && m->SendCodeRoomProxies(copies, reserve);
     };

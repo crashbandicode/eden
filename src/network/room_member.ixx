@@ -320,10 +320,11 @@ public:
     void SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
                          std::function<void()> failed = {}, std::function<bool()> allow = {});
     /// Code rooms: addressed copies of one game broadcast (`IdProxyPacket`, broadcast flag clear) through the room,
-    /// which hands each to its one member (R1002 C1). All or none, under the send list's lock; with `reserve`, only
-    /// while the list with them stays at or below the half mark (R1005 A). They are mandatory once queued, as the
-    /// broadcast they replace. Any thread. False when nothing was queued.
-    bool SendCodeRoomProxies(std::span<const std::vector<u8>> copies, bool reserve);
+    /// which hands each to its one member (R1002 C1). All or none, under the send list's lock; with a nonzero
+    /// `reserve` (entries; at least the copies), only while the list plus that many stays at or below the half mark
+    /// (R1005 A). They are mandatory once queued, as the broadcast they replace. Any thread. False when nothing was
+    /// queued.
+    bool SendCodeRoomProxies(std::span<const std::vector<u8>> copies, std::size_t reserve);
     /**
      * Code rooms: a room message that arrived over a pair path, delivered as if the room had sent it. Only
      * `IdProxyPacket` messages are accepted; returns false for anything else or a malformed message.

@@ -3452,7 +3452,9 @@ private:
                 stream_hub[hub++].assign(copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(message.size()));
             }
         }
-        if (hub != 0 && !sink.room(std::span<const std::vector<std::uint8_t>>{stream_hub.data(), hub}, true)) {
+        // The half mark is tested for one copy per other member, the worst case (every candidate may come back
+        // unsealed), before anything is queued or sealed (review 22:07Z item 2).
+        if (!sink.room(std::span<const std::vector<std::uint8_t>>{stream_hub.data(), hub}, stream_to.size())) {
             ++counters.single_for_reserve;
             if (!reserve_traced) {
                 reserve_traced = true;
@@ -3489,7 +3491,7 @@ private:
                 continue;
             }
             const std::vector<std::uint8_t> late(addressed().begin(), addressed().end());
-            if (sink.room(std::span<const std::vector<std::uint8_t>>{&late, 1}, false)) {
+            if (sink.room(std::span<const std::vector<std::uint8_t>>{&late, 1}, 0)) { // within the reserve tested
                 ++counters.hub_copies;
                 ++to.pair->hub_copies;
             }
@@ -3502,25 +3504,40 @@ private:
                   std::span<const std::uint8_t> plain, std::vector<std::vector<std::uint8_t>>& deliveries) {
         // C6 as the review defines it (21:39Z item 14): missing = highest accepted sequence - frames accepted, per
         // term, summed; bare acknowledgements share the sequence and count as accepted; a late frame lowers it.
-        if (!pair.stream_seen || result.incarnation != pair.stream_term) {
-            pair.stream_seen = true; // a new term: new keys, its sequence starts at 1
-            pair.stream_term = result.incarnation;
-            pair.stream_high = 0;
-            pair.stream_accepted = 0;
+        if (pair.stream_seen && result.incarnation < pair.stream_term) {
+            // Terms only rise. A frame of an older term (both open in the gap after a verified Retire) filled a gap
+            // of that term: late, and one fewer missing; the current term's figures stay (review 22:07Z item 3).
+            if (pair.stream_missing != 0) {
+                --pair.stream_missing;
+            }
+            if (counters.stream_missing != 0) {
+                --counters.stream_missing;
+            }
+            if (result.bytes != 0) {
+                ++pair.stream_late;
+                ++counters.stream_late;
+            }
+        } else {
+            if (!pair.stream_seen || result.incarnation > pair.stream_term) {
+                pair.stream_seen = true; // a new term: new keys, its sequence starts at 1
+                pair.stream_term = result.incarnation;
+                pair.stream_high = 0;
+                pair.stream_accepted = 0;
+            }
+            const bool late = result.first_sequence < pair.stream_high;
+            const auto before = pair.stream_high - pair.stream_accepted;
+            ++pair.stream_accepted;
+            pair.stream_high = std::max(pair.stream_high, result.first_sequence);
+            const auto after = pair.stream_high - pair.stream_accepted;
+            pair.stream_missing = pair.stream_missing + after - before;
+            counters.stream_missing = counters.stream_missing + after - before;
+            if (late && result.bytes != 0) {
+                ++pair.stream_late;
+                ++counters.stream_late;
+            }
         }
-        const bool late = result.first_sequence < pair.stream_high;
-        const auto before = pair.stream_high - pair.stream_accepted;
-        ++pair.stream_accepted;
-        pair.stream_high = std::max(pair.stream_high, result.first_sequence);
-        const auto after = pair.stream_high - pair.stream_accepted;
-        pair.stream_missing = pair.stream_missing + after - before;
-        counters.stream_missing = counters.stream_missing + after - before;
         if (result.bytes == 0) {
             return; // feedback only: the core took it, no game wake
-        }
-        if (late) {
-            ++pair.stream_late;
-            ++counters.stream_late;
         }
         const auto message = plain.first(result.bytes);
         const auto address = AddressOf(from);
@@ -3675,7 +3692,7 @@ private:
         }
 #ifdef EDEN_P2P_ROOM_STREAM
         // The stream lane has its own feedback (stream_ack); it owes no delivery acknowledgement of the data lane.
-        if (frame[5] != StreamFrameKind)
+        if (frame.size() > 5 && frame[5] != StreamFrameKind)
 #endif
         pair.ack_due = true; // also after a duplicate or a gap, which the adapter acknowledges without data
         std::array<std::uint8_t, PayloadMax> plain{};

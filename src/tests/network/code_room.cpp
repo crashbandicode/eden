@@ -778,8 +778,8 @@ namespace {
 template <typename Member>
 bool SendProxyCopy(Member& member, std::span<const std::uint8_t> message) {
     const std::vector<std::uint8_t> copy(message.begin(), message.end());
-    if constexpr (requires { member.SendCodeRoomProxies(std::span<const std::vector<std::uint8_t>>{&copy, 1}, true); }) {
-        return member.SendCodeRoomProxies(std::span<const std::vector<std::uint8_t>>{&copy, 1}, true);
+    if constexpr (requires { member.SendCodeRoomProxies(std::span<const std::vector<std::uint8_t>>{&copy, 1}, 1); }) {
+        return member.SendCodeRoomProxies(std::span<const std::vector<std::uint8_t>>{&copy, 1}, 1);
     }
     return false;
 }

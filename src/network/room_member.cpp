@@ -1783,7 +1783,7 @@ void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vec
     room_member_impl->raw_datagrams.push_back({to, std::move(bytes), std::move(failed), std::move(allow)});
 }
 
-bool RoomMember::SendCodeRoomProxies(std::span<const std::vector<u8>> copies, bool reserve) {
+bool RoomMember::SendCodeRoomProxies(std::span<const std::vector<u8>> copies, std::size_t reserve) {
     // Each one complete addressed proxy packet (type, the routing header, flag clear, a u32 length that matches).
     constexpr std::size_t fixed = 1 + 2 * (1 + 4 + 2) + 1 + 1 + 4;
     for (const auto& copy : copies) {
@@ -1801,7 +1801,7 @@ bool RoomMember::SendCodeRoomProxies(std::span<const std::vector<u8>> copies, bo
     }
     // R1005 A: a frame is split only while the list, its hub copies added, stays at the half mark `optional` uses;
     // checked and enqueued under the one lock, so a frame is never half split.
-    if (reserve && impl.send_list.size() + copies.size() > RoomMemberImpl::CodeQueueLimit / 2) {
+    if (reserve != 0 && impl.send_list.size() + std::max(reserve, copies.size()) > RoomMemberImpl::CodeQueueLimit / 2) {
         return false;
     }
     for (const auto& copy : copies) {

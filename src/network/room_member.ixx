@@ -319,9 +319,11 @@ public:
     /// allow, if set, revalidates the route at send time. failed can run on either thread and must be thread-safe.
     void SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
                          std::function<void()> failed = {}, std::function<bool()> allow = {});
-    /// Code rooms: one addressed copy of a game broadcast (`IdProxyPacket`, broadcast flag clear) through the room,
-    /// which hands it to that one member (R1002 C1). Any thread. False when it was not queued or is not one.
-    bool SendCodeRoomProxy(std::span<const u8> message);
+    /// Code rooms: addressed copies of one game broadcast (`IdProxyPacket`, broadcast flag clear) through the room,
+    /// which hands each to its one member (R1002 C1). All or none, under the send list's lock; with `reserve`, only
+    /// while the list with them stays at or below the half mark (R1005 A). They are mandatory once queued, as the
+    /// broadcast they replace. Any thread. False when nothing was queued.
+    bool SendCodeRoomProxies(std::span<const std::vector<u8>> copies, bool reserve);
     /**
      * Code rooms: a room message that arrived over a pair path, delivered as if the room had sent it. Only
      * `IdProxyPacket` messages are accepted; returns false for anything else or a malformed message.

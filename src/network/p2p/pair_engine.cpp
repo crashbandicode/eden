@@ -774,7 +774,8 @@ private:
 #ifdef EDEN_P2P_ROOM_STREAM_HOLD
               " stream_holds=" + std::to_string(eden_room_m3b_pair_stream_holds(pair.handle)) +
 #endif
-              " single_broadcasts=" + std::to_string(counters.single_broadcasts));
+              " single_broadcasts=" + std::to_string(counters.single_broadcasts) +
+              " single_for_reserve=" + std::to_string(counters.single_for_reserve));
         pair.max_gap_ms = 0;
     }
 
@@ -3421,47 +3422,76 @@ private:
         const auto address_copy = [&copy](const std::array<std::uint8_t, 4>& to) {
             std::copy(to.begin(), to.end(), copy.begin() + ProxyRemoteIp);
         };
+        const auto addressed = [&] { return std::span<const std::uint8_t>{copy.data(), message.size()}; };
         if (stream_frames.size() < stream_to.size()) {
             stream_frames.resize(stream_to.size());
         }
-        // Seal first: the core seals only on a committed outgoing direct path, never on a relay or the hub.
+        // The direct candidates: a pair whose outgoing direct path is active (the creator never is one). No pair
+        // direct: the one room broadcast (C2).
+        std::size_t candidates = 0;
+        for (auto& to : stream_to) {
+            const auto it = pairs.find(to.id);
+            const bool creator = std::equal(to.id.begin(), to.id.end(), std::begin(roster.coordinator));
+            to.pair = !creator && it != pairs.end() && (it->second.direct || it->second.recovery.activated)
+                          ? &it->second
+                          : nullptr;
+            candidates += to.pair != nullptr ? 1 : 0;
+        }
+        if (candidates == 0) {
+            return single();
+        }
+        // R1005 A: the hub part first, all or none, under the member's send-list lock and only while the list stays
+        // at its half mark; refused, the whole frame is the one room broadcast and nothing is sealed.
+        std::size_t hub = 0;
+        for (const auto& to : stream_to) {
+            if (to.pair == nullptr) {
+                address_copy(to.address);
+                if (stream_hub.size() <= hub) {
+                    stream_hub.emplace_back();
+                }
+                stream_hub[hub++].assign(copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(message.size()));
+            }
+        }
+        if (hub != 0 && !sink.room(std::span<const std::vector<std::uint8_t>>{stream_hub.data(), hub}, true)) {
+            ++counters.single_for_reserve;
+            if (!reserve_traced) {
+                reserve_traced = true;
+                Trace("stream frame kept whole: the send list is at its half mark");
+            }
+            return single();
+        }
+        reserve_traced = false;
+        for (const auto& to : stream_to) {
+            if (to.pair == nullptr) {
+                ++counters.hub_copies;
+                if (const auto it = pairs.find(to.id); it != pairs.end()) {
+                    ++it->second.hub_copies;
+                }
+            }
+        }
+        // Then the seals: the core seals only on a committed outgoing direct path, never on a relay or the hub. A
+        // candidate it does not seal (a hold, or a path that just ended) gets its plain hub copy (mandatory, as the
+        // broadcast this frame replaces): exactly one copy each, never none.
         const auto now = SteadyMs();
-        std::size_t sealed = 0;
         for (std::size_t r = 0; r < stream_to.size(); ++r) {
             auto& to = stream_to[r];
-            if (std::equal(to.id.begin(), to.id.end(), std::begin(roster.coordinator))) {
-                continue; // the creator: the addressed packet over the existing connection
-            }
-            const auto it = pairs.find(to.id);
-            if (it == pairs.end()) {
+            if (to.pair == nullptr) {
                 continue;
             }
             address_copy(to.address);
-            if (eden_room_m3b_pair_stream_seal(it->second.handle, copy.data(), message.size(), stream_frames[r].data(),
+            if (eden_room_m3b_pair_stream_seal(to.pair->handle, copy.data(), message.size(), stream_frames[r].data(),
                                                stream_frames[r].size(), &to.sealed, now) == EDEN_DHT_OK &&
                 to.sealed.kind == 1 && to.sealed.bytes != 0 && to.sealed.bytes <= stream_frames[r].size()) {
-                to.pair = &it->second;
-                ++sealed;
-            }
-        }
-        if (sealed == 0) {
-            return single(); // no pair is direct (C2)
-        }
-        for (std::size_t r = 0; r < stream_to.size(); ++r) {
-            auto& to = stream_to[r];
-            if (to.pair != nullptr) {
                 // Sent once: a copy the socket refuses is lost like any stream datagram (never resent on the hub).
                 Datagram(FromAbi(to.sealed.endpoint), stream_frames[r].data(), to.sealed.bytes, to.pair);
                 ++counters.stream_sent;
                 ++to.pair->stream_sent;
                 continue;
             }
-            address_copy(to.address);
-            if (sink.room(std::span<const std::uint8_t>{copy.data(), message.size()})) {
+            const std::vector<std::uint8_t> late(addressed().begin(), addressed().end());
+            if (sink.room(std::span<const std::vector<std::uint8_t>>{&late, 1}, false)) {
                 ++counters.hub_copies;
-                if (const auto it = pairs.find(to.id); it != pairs.end()) {
-                    ++it->second.hub_copies;
-                }
+                ++to.pair->hub_copies;
             }
         }
         return true;
@@ -4545,6 +4575,8 @@ private:
     };
     std::vector<StreamTo> stream_to;
     std::vector<std::array<std::uint8_t, FrameMax>> stream_frames;
+    std::vector<std::vector<std::uint8_t>> stream_hub; ///< One frame's hub copies (capacity kept).
+    bool reserve_traced = false; ///< The half-mark line is written once per run of whole frames.
 #endif
 };
 

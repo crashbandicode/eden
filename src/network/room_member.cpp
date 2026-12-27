@@ -1783,14 +1783,37 @@ void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vec
     room_member_impl->raw_datagrams.push_back({to, std::move(bytes), std::move(failed), std::move(allow)});
 }
 
-bool RoomMember::SendCodeRoomProxy(std::span<const u8> message) {
-    auto proxy_packet = RoomMemberImpl::ParseProxyPacket(message);
-    if (!proxy_packet || proxy_packet->broadcast || !room_member_impl->code_room_member.load()) {
+bool RoomMember::SendCodeRoomProxies(std::span<const std::vector<u8>> copies, bool reserve) {
+    // Each one complete addressed proxy packet (type, the routing header, flag clear, a u32 length that matches).
+    constexpr std::size_t fixed = 1 + 2 * (1 + 4 + 2) + 1 + 1 + 4;
+    for (const auto& copy : copies) {
+        if (copy.size() < fixed || copy[0] != IdProxyPacket || copy[fixed - 5] != 0) {
+            return false;
+        }
+    }
+    auto& impl = *room_member_impl;
+    if (!impl.code_room_member.load()) {
         return false;
     }
-    Packet packet;
-    packet.Append(message.data(), message.size());
-    return room_member_impl->Send(std::move(packet));
+    std::lock_guard lock(impl.send_list_mutex);
+    if (impl.lingering.load() || impl.outbound_failed.load()) {
+        return false;
+    }
+    // R1005 A: a frame is split only while the list, its hub copies added, stays at the half mark `optional` uses;
+    // checked and enqueued under the one lock, so a frame is never half split.
+    if (reserve && impl.send_list.size() + copies.size() > RoomMemberImpl::CodeQueueLimit / 2) {
+        return false;
+    }
+    for (const auto& copy : copies) {
+        if (impl.send_list.size() >= RoomMemberImpl::CodeQueueLimit) {
+            impl.outbound_failed.store(true); // mandatory, as the broadcast they replace
+            return false;
+        }
+        Packet packet;
+        packet.Append(copy.data(), copy.size());
+        impl.send_list.push_back(std::move(packet));
+    }
+    return true;
 }
 
 bool RoomMember::DeliverCodeRoomMessage(std::span<const u8> message) {

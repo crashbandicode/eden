@@ -774,11 +774,12 @@ TEST_CASE("Code room pair router takes unicast messages and delivery reproduces 
 }
 
 namespace {
-/// R1002: RoomMember::SendCodeRoomProxy where the member has it (false on the base, which has none).
+/// R1002: RoomMember::SendCodeRoomProxies where the member has it (false on the base, which has none).
 template <typename Member>
 bool SendProxyCopy(Member& member, std::span<const std::uint8_t> message) {
-    if constexpr (requires { member.SendCodeRoomProxy(message); }) {
-        return member.SendCodeRoomProxy(message);
+    const std::vector<std::uint8_t> copy(message.begin(), message.end());
+    if constexpr (requires { member.SendCodeRoomProxies(std::span<const std::vector<std::uint8_t>>{&copy, 1}, true); }) {
+        return member.SendCodeRoomProxies(std::span<const std::vector<std::uint8_t>>{&copy, 1}, true);
     }
     return false;
 }

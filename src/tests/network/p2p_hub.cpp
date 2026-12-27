@@ -229,11 +229,20 @@ private:
 template <typename Sink, typename Member>
 void BindRoomRoute(Sink& sink, const std::weak_ptr<Member>& weak) {
     if constexpr (requires { sink.room; }) {
-        sink.room = [weak](std::span<const std::uint8_t> message) {
+        sink.room = [weak](std::span<const std::vector<std::uint8_t>> copies, bool reserve) {
             auto m = weak.lock();
-            return m && m->SendCodeRoomProxy(message);
+            return m && m->SendCodeRoomProxies(copies, reserve);
         };
     }
+}
+
+/// R1005: single broadcasts sent because the hub copies would pass the half mark (0 without the counter).
+template <typename Counters>
+std::uint64_t SingleForReserveOf(const Counters& c) {
+    if constexpr (requires { c.single_for_reserve; }) {
+        return c.single_for_reserve;
+    }
+    return 0;
 }
 
 /// A stream-lane frame (EDMT v2 kind 9, R1002 C4) on the wire.
@@ -258,9 +267,11 @@ std::uint64_t WindowDroppedOf(const Counters& c) {
     return 0;
 }
 
-/// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`.
+/// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`. While `stall` is set the
+/// member's loop waits in its idle hook (R1005: a held loop, its send list filling).
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
-                    const Endpoint& room, PairWire& wire, std::size_t end) {
+                    const Endpoint& room, PairWire& wire, std::size_t end,
+                    std::shared_ptr<std::atomic<bool>> stall = nullptr) {
     std::weak_ptr<Network::RoomMember> weak = member;
     CodeRoomPairs::Sink sink;
     sink.relay = [weak](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
@@ -294,17 +305,21 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         Network::RawIntercept inner;
         PairWire& wire;
         std::size_t end;
+        std::shared_ptr<std::atomic<bool>> stall;
     };
     Network::RawIntercept outer;
-    outer.context = std::make_shared<Link>(Link{std::move(hook), wire, end});
+    outer.context = std::make_shared<Link>(Link{std::move(hook), wire, end, std::move(stall)});
     outer.on_datagram = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
                            std::size_t size, const std::uint8_t** reply, std::size_t* length) noexcept {
         auto& inner = static_cast<Link*>(ctx)->inner;
         return inner.on_datagram(inner.context.get(), ip, port, data, size, reply, length);
     };
     outer.on_idle = [](void* ctx) noexcept {
-        auto& inner = static_cast<Link*>(ctx)->inner;
-        inner.on_idle(inner.context.get());
+        auto& link = *static_cast<Link*>(ctx);
+        while (link.stall && link.stall->load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        link.inner.on_idle(link.inner.context.get());
     };
     outer.on_spare = [](void* ctx, Network::RawIntercept::Spare& out) noexcept {
         auto& link = *static_cast<Link*>(ctx);
@@ -1869,7 +1884,7 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
-        AttachOverWire(guest, joined->pairs, joined->peer, wire, i);
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, i, i == 0 ? stall0 : nullptr);
         handles.push_back(guest->BindOnProxyPacketReceived([&log = logs[i]](const Network::ProxyPacket& packet) {
             std::lock_guard lock{log.mutex};
             log.payloads.push_back(packet.data);
@@ -4349,8 +4364,8 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
     }
     // Rulings 1003 B / 1004 (loss and delay must not end a healthy path): LostOne, LostOneStream, Rtt300, Burst20,
     // BurstCut, Cut3s.
-    enum class Case { Mixed, Fallback, Oversize, LostOne, LostOneStream, Rtt300, Burst20, BurstCut, Cut3s };
-    const Case which = GENERATE(Case::Mixed, Case::Fallback, Case::Oversize, Case::LostOne, Case::LostOneStream,
+    enum class Case { Mixed, QueueReserve, Fallback, Oversize, LostOne, LostOneStream, Rtt300, Burst20, BurstCut, Cut3s };
+    const Case which = GENERATE(Case::Mixed, Case::QueueReserve, Case::Fallback, Case::Oversize, Case::LostOne, Case::LostOneStream,
                                 Case::Rtt300, Case::Burst20, Case::BurstCut, Case::Cut3s);
     INFO("case " << static_cast<int>(which));
 
@@ -4359,7 +4374,9 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
     LocalDht dht;
     REQUIRE(!dht.address.empty());
 
-    const std::size_t count = which == Case::Mixed ? 3 : 2;
+    const bool mixed = which == Case::Mixed || which == Case::QueueReserve;
+    const std::size_t count = mixed ? 3 : 2;
+    auto stall0 = std::make_shared<std::atomic<bool>>(false); // R1005: guest 0's loop held while set
     std::array<GuestLog, 3> logs;
     GuestLog creator_log;
     const std::vector<Endpoint> ends{{0x0A4D0001u, 41001}, {0x0A4D0002u, 41002}, {0x0A4D0003u, 41003}};
@@ -4373,7 +4390,7 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
     // datagram between 0 and 1 that long each way.
     auto lose = std::make_shared<std::atomic<int>>(0);
     auto delay_ms = std::make_shared<std::atomic<int>>(0);
-    const bool block_02 = which == Case::Mixed;
+    const bool block_02 = mixed;
     wire.SetPolicy([stream_seen, cut, wire_mutex, block_02, lose, delay_ms](std::size_t from, std::size_t to,
                                                                             std::span<const std::uint8_t> bytes) {
         if (IsStreamFrame(bytes) && bytes.size() > 64) {
@@ -4476,7 +4493,7 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
         }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
-        AttachOverWire(guest, joined->pairs, joined->peer, wire, i);
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, i, i == 0 ? stall0 : nullptr);
         handles.push_back(guest->BindOnProxyPacketReceived([&log = logs[i]](const Network::ProxyPacket& packet) {
             std::lock_guard lock{log.mutex};
             log.payloads.push_back(packet.data);
@@ -4490,7 +4507,7 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
     // Every open pair proved and switched both ways (Mixed: 0-1 and 1-2, never 0-2).
     REQUIRE(WaitFor(
         [&] {
-            if (which != Case::Mixed) {
+            if (!mixed) {
                 return engines[0]->Count().direct == 1 && engines[1]->Count().direct == 1;
             }
             return engines[0]->Count().direct == 1 && engines[1]->Count().direct == 2 &&
@@ -4567,6 +4584,33 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
     const auto fallbacks = [&] { return engines[0]->Count().fallbacks + engines[1]->Count().fallbacks; };
 
     switch (which) {
+    case Case::QueueReserve: {
+        // R1005 A: guest 0's loop is held while its game sends 85 frames (two hub copies each: guest 2 and the
+        // creator). Frames are split while the send list with their copies stays at the half mark (64 entries); from
+        // there each frame goes whole, one entry, as today's broadcast does, so the visit lives as it would today.
+        // Nothing missing, nothing twice, once the loop runs again.
+        constexpr std::uint16_t N = 85;
+        stall0->store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // the loop is in its idle hook now
+        broadcast(*guests[0], 0, N);
+        stall0->store(false);
+        exactly_once(logs[1], 0, N);
+        exactly_once(logs[2], 0, N);
+        exactly_once(creator_log, 0, N);
+        CHECK(Admitted(*guests[0]));
+        const auto c = engines[0]->Count();
+        const auto s0 = StreamOf(c);
+        INFO("split " << s0.sent << " whole " << SingleForReserveOf(c));
+        CHECK(SingleForReserveOf(c) >= 1);
+        CHECK(s0.sent >= 25);
+        CHECK(s0.sent + SingleForReserveOf(c) == N);
+        CHECK(s0.hub_copies == 2 * s0.sent);
+        // Normal load again: every frame split.
+        broadcast(*guests[0], 100, 10);
+        exactly_once(logs[1], 100, 10);
+        CHECK(StreamOf(engines[0]->Count()).sent == s0.sent + 10);
+        break;
+    }
     case Case::LostOne:
     case Case::LostOneStream: {
         // One lost one-to-one packet at 2/s: the hold copies it through the hub at 250 ms; the next packet goes

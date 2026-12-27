@@ -218,9 +218,9 @@ using ControlTap = std::function<void(std::span<const std::uint8_t> frame)>;
 template <typename Sink, typename Member>
 void BindRoomRoute(Sink& sink, const std::weak_ptr<Member>& weak) {
     if constexpr (requires { sink.room; }) {
-        sink.room = [weak](std::span<const std::uint8_t> message) {
+        sink.room = [weak](std::span<const std::vector<std::uint8_t>> copies, bool reserve) {
             auto m = weak.lock();
-            return m && m->SendCodeRoomProxy(message);
+            return m && m->SendCodeRoomProxies(copies, reserve);
         };
     }
 }

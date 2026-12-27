@@ -1888,6 +1888,12 @@ struct CodeRoomHub::Impl {
         }
         eden_room_m3b_installed_stop(p.installed);
         p.installed = nullptr;
+        // Committed: the creator leaves with this hand-over, so its own native goodbye (a station's Disconnect, an
+        // access point's Destroy) goes out now, routed by this room to its members ahead of the Retire and of the
+        // removal that later releases their connections (R902, R905). It only queues: this thread must go on.
+        if (link != nullptr) {
+            link->ForwardCreatorGoodbye();
+        }
         std::size_t sent = 0;
         for (auto& [seat, member] : controls) {
             if (SendAuthority(seat, member.control, EDEN_ROOM_M3B_PLANNED_RETIRE, retired)) {

@@ -481,7 +481,7 @@ bool P2PRoomWindow::HandOverOnClose(QWidget* state) {
             // A planned hand-over cancelled before Retire keeps the room: its guests stay and the creator keeps
             // hosting (R837 2(c)); only a hand-over that did not cancel ends in the close.
             if (!kept) {
-                member->SendLdnGoodbye(); // after a hand-over it already went out (HandOverRoom): nothing is left
+                member->SendLdnGoodbye(); // a committed hand-over already sent it (its commit): nothing is left
                 member->Leave();
                 if (room->GetState() == Network::Room::State::Open) {
                     room->Destroy();

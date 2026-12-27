@@ -56,8 +56,12 @@ struct LDNPacket {
 /// leaves its own state as after them; nothing in any other state.
 using LdnGoodbye = std::function<void(const std::function<void(const LDNPacket&)>& send)>;
 
-/// Registers `owner`'s goodbye (an empty one removes it). RoomMember::SendLdnGoodbye runs every registered one.
+/// Registers `owner`'s goodbye (an empty one removes it). RunLdnGoodbyes runs every registered one: before a leave or
+/// close (RoomMember::SendLdnGoodbye), and at a committed hand-over (CodeRoomLink::ForwardCreatorGoodbye).
 void SetLdnGoodbye(const void* owner, LdnGoodbye goodbye);
+
+/// Runs every registered goodbye with `send`, outside the registry's lock; true when any packet was sent.
+bool RunLdnGoodbyes(const std::function<void(const LDNPacket&)>& send);
 
 /// Information about the received proxy packets.
 struct ProxyPacket {
@@ -373,9 +377,10 @@ public:
     void SendLdnPacket(const LDNPacket& packet);
 
     /**
-     * A frontend departure (a leave, a close, a hand-over), before the room connection goes: the native LDN layer's
-     * own goodbye (SetLdnGoodbye) goes out on this connection, and this returns once the room has acknowledged it,
-     * at most the wait the detach path gives its last packets, so the Leave that follows cannot drop it.
+     * A frontend leave or close, before the room connection goes (a hand-over sends it at its commit): the native
+     * LDN layer's own goodbye (SetLdnGoodbye) goes out on this connection, and this returns once the room has
+     * acknowledged it, at most the wait the detach path gives its last packets, so the Leave that follows cannot
+     * drop it.
      */
     void SendLdnGoodbye();
 

@@ -1798,7 +1798,7 @@ void RoomMember::SendLdnPacket(const LDNPacket& ldn_packet) {
     room_member_impl->Send(std::move(packet));
 }
 
-void RoomMember::SendLdnGoodbye() {
+bool RunLdnGoodbyes(const std::function<void(const LDNPacket&)>& send) {
     std::vector<LdnGoodbye> goodbyes;
     {
         std::lock_guard lock(g_ldn_goodbye_mutex);
@@ -1806,17 +1806,19 @@ void RoomMember::SendLdnGoodbye() {
             goodbyes.push_back(entry.second);
         }
     }
-    if (goodbyes.empty() || !IsConnected()) {
-        return;
-    }
     bool sent = false;
     for (const auto& goodbye : goodbyes) {
-        goodbye([this, &sent](const LDNPacket& packet) {
-            SendLdnPacket(packet);
+        goodbye([&send, &sent](const LDNPacket& packet) {
+            send(packet);
             sent = true;
         });
     }
-    if (!sent) {
+    return sent;
+}
+
+void RoomMember::SendLdnGoodbye() {
+    if (!IsConnected() ||
+        !RunLdnGoodbyes([this](const LDNPacket& packet) { SendLdnPacket(packet); })) {
         return;
     }
     auto& impl = *room_member_impl;

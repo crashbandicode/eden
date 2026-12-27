@@ -47,6 +47,7 @@ import common.types;
 
 import :room;
 import :packet;
+import :member; // LDNPacket and the LDN goodbye (ForwardCreatorGoodbye)
 
 namespace Network {
 
@@ -385,6 +386,7 @@ public:
     std::optional<CodeRoomTuple> SeatTuple(u64 seat) override;
     std::optional<std::array<u8, 4>> CreatorAddress() override;
     void Retire(u64 seat) override;
+    void ForwardCreatorGoodbye() override;
     /// The room address of this peer's member, if it is in the room.
     std::optional<std::array<u8, 4>> MemberAddress(const ENetPeer* peer) const;
 
@@ -393,6 +395,8 @@ public:
      * @param event The ENet event containing the data
      */
     void HandleLdnPacket(const ENetEvent* event);
+    /// Routes one LDN message (its wire bytes) as sent by this peer's member.
+    void ForwardLdn(const ENetPeer* sender, const u8* data, std::size_t size);
 
     /**
      * Extracts a chat entry from a received ENet packet and adds it to the chat queue.
@@ -1650,22 +1654,56 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
     enet_host_flush(server);
 }
 
+void Room::RoomImpl::ForwardCreatorGoodbye() {
+    const ENetPeer* creator = nullptr;
+    if (code_creator) {
+        std::shared_lock lock(member_mutex);
+        const auto it = std::find_if(members.begin(), members.end(), [this](const Member& m) {
+            return m.peer != nullptr && m.peer->state == ENET_PEER_STATE_CONNECTED &&
+                   m.peer->connectID == creator_connect_id && m.peer->address.host == code_creator->host &&
+                   m.peer->address.port == code_creator->port;
+        });
+        if (it != members.end()) {
+            creator = it->peer;
+        }
+    }
+    if (creator == nullptr) {
+        return;
+    }
+    // The creator's LDN layer is in this process: its packets take the route they would from its member
+    // (RoomMember::SendLdnPacket's wire form), with the same sender check, queued before what this pass sends next.
+    (void)RunLdnGoodbyes([this, creator](const LDNPacket& goodbye) {
+        Packet message;
+        message.Write(static_cast<u8>(IdLdnPacket));
+        message.Write(static_cast<u8>(goodbye.type));
+        message.Write(goodbye.local_ip);
+        message.Write(goodbye.remote_ip);
+        message.Write(goodbye.broadcast);
+        message.Write(goodbye.data);
+        ForwardLdn(creator, static_cast<const u8*>(message.GetData()), message.GetDataSize());
+    });
+}
+
 void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+    ForwardLdn(event->peer, event->packet->data, event->packet->dataLength);
+}
+
+void Room::RoomImpl::ForwardLdn(const ENetPeer* sender, const u8* data, std::size_t size) {
     // Packet::Read(array) copies its element even on a short read. Check the whole
     // routing header before inspecting either address or the broadcast flag.
     constexpr std::size_t routing_header = 2 * sizeof(IPv4Address) + 3 * sizeof(u8);
-    if (event->packet->dataLength < routing_header) {
+    if (size < routing_header) {
         return;
     }
     Packet in_packet;
-    in_packet.Append(event->packet->data, event->packet->dataLength);
+    in_packet.Append(data, size);
 
     in_packet.IgnoreBytes(sizeof(u8)); // Message type
 
     in_packet.IgnoreBytes(sizeof(u8)); // LAN packet type
     IPv4Address local_ip;
     in_packet.Read(local_ip); // Local IP
-    if (!SourceIsSender(event->peer, local_ip)) {
+    if (!SourceIsSender(sender, local_ip)) {
         return;
     }
 
@@ -1676,7 +1714,7 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
     in_packet.Read(broadcast); // Broadcast
 
     Packet out_packet;
-    out_packet.Append(event->packet->data, event->packet->dataLength);
+    out_packet.Append(data, size);
     ENetPacket* enet_packet = enet_packet_create(out_packet.GetData(), out_packet.GetDataSize(),
                                                  ENET_PACKET_FLAG_RELIABLE);
 
@@ -1685,7 +1723,7 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
         std::lock_guard lock(member_mutex);
         bool sent_packet = false;
         for (const auto& member : members) {
-            if (member.peer != event->peer) {
+            if (member.peer != sender) {
                 sent_packet = true;
                 enet_peer_send(member.peer, 0, enet_packet);
             }

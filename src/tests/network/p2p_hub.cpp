@@ -3569,12 +3569,50 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             return text;
         };
         const std::shared_ptr<Network::RoomMember> creator_ref{std::shared_ptr<void>{}, &creator};
+        // R902/R905: the creator's own native goodbye (here a station's Disconnect to guest 0, standing for the native
+        // host) goes out only once the hand-over is committed, ahead of the Retire; a cancelled one sends none.
+        std::mutex goodbye_mutex;
+        std::vector<Network::LDNPacket> goodbyes_seen;
+        std::atomic<int> goodbye_calls{0};
+        std::atomic<bool> goodbye_prepared{false};      // the hub was Prepared (not cancelled) when it ran
+        std::atomic<std::size_t> retire_lines_then{0}; // Retire frames already sent when it ran
+        const auto creator_ip = creator.GetFakeIpAddress();
+        const auto guest_ip = guests[0]->GetFakeIpAddress();
+        const auto goodbye_seen = guests[0]->BindOnLdnPacketReceived([&](const Network::LDNPacket& seen_ldn) {
+            std::lock_guard seen_lock{goodbye_mutex};
+            goodbyes_seen.push_back(seen_ldn);
+        });
+        const int goodbye_owner = 0;
+        Network::SetLdnGoodbye(&goodbye_owner, [&](const std::function<void(const Network::LDNPacket&)>& to_room) {
+            ++goodbye_calls;
+            goodbye_prepared = hub->HandOver() == HubHandOver::Prepared;
+            retire_lines_then = hub_log->Count("planned retire sent");
+            Network::LDNPacket goodbye{};
+            goodbye.type = Network::LDNPacketType::Disconnect;
+            goodbye.local_ip = creator_ip;
+            goodbye.remote_ip = guest_ip;
+            goodbye.broadcast = false;
+            goodbye.data.assign(0x40, 0); // a NodeInfo's size
+            to_room(goodbye);
+        });
+        const auto stop_goodbye = [&] {
+            Network::SetLdnGoodbye(&goodbye_owner, {});
+            guests[0]->Unbind(goodbye_seen);
+        };
         if (which == Case::ProductionCancelled) {
             // Nobody reaches every other survivor directly: the front end's call returns Cancelled, which keeps the
             // room (the frontends then neither leave nor destroy it), and its members carry on in it.
             const auto result = HandOverRoom(hub, creator_ref, logger(n), shower(n));
             INFO("creator:\n" << lines(n) << dump());
             CHECK(result == CreatorHandOver::Cancelled);
+            // The creator stays in the room and in its game's native session: no goodbye ran or reached anyone.
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            stop_goodbye();
+            CHECK(goodbye_calls.load() == 0);
+            {
+                std::lock_guard seen_lock{goodbye_mutex};
+                CHECK(goodbyes_seen.empty());
+            }
             CHECK(said[n].texts == std::vector<HandOverText>{HandOverText::Running, HandOverText::NotReady});
             REQUIRE(said[n].lines.size() == 3);
             CHECK(said[n].lines[2].starts_with("p2p handover state=cancelled ms="));
@@ -3607,25 +3645,6 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             }
             return out;
         }();
-        // R902: the creator's native goodbye goes out over its room before the hand-over moves its guests, here a
-        // station's Disconnect to guest 0 standing for the native host.
-        std::mutex goodbye_mutex;
-        std::vector<Network::LDNPacket> goodbyes_seen;
-        const auto creator_ip = creator.GetFakeIpAddress();
-        const auto goodbye_seen = guests[0]->BindOnLdnPacketReceived([&](const Network::LDNPacket& seen_ldn) {
-            std::lock_guard seen_lock{goodbye_mutex};
-            goodbyes_seen.push_back(seen_ldn);
-        });
-        const int goodbye_owner = 0;
-        Network::SetLdnGoodbye(&goodbye_owner, [&](const std::function<void(const Network::LDNPacket&)>& to_room) {
-            Network::LDNPacket goodbye{};
-            goodbye.type = Network::LDNPacketType::Disconnect;
-            goodbye.local_ip = creator_ip;
-            goodbye.remote_ip = guests[0]->GetFakeIpAddress();
-            goodbye.broadcast = false;
-            goodbye.data.assign(0x40, 0); // a NodeInfo's size
-            to_room(goodbye);
-        });
         std::vector<std::thread> followers;
         for (std::size_t i = 0; i < n; ++i) {
             followers.emplace_back([&, i] {
@@ -3637,8 +3656,11 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         for (auto& thread : followers) {
             thread.join();
         }
-        Network::SetLdnGoodbye(&goodbye_owner, {});
-        guests[0]->Unbind(goodbye_seen);
+        stop_goodbye();
+        CHECK(goodbye_calls.load() == 1);
+        CHECK(goodbye_prepared.load());          // at the commit: past every cancel point of Prepared
+        CHECK(retire_lines_then.load() == 0u);   // ahead of the Retire
+        CHECK(hub_log->Count("planned retire sent") == 1);
         {
             std::lock_guard seen_lock{goodbye_mutex};
             REQUIRE(goodbyes_seen.size() == 1);

@@ -65,6 +65,9 @@ public:
     virtual std::optional<std::array<std::uint8_t, 4>> CreatorAddress() = 0;
     /// Ends this seat's member connection (a control frame it needed could not be queued); its Release follows.
     virtual void Retire(std::uint64_t seat) = 0;
+    /// A committed hand-over: the local creator's own native LDN goodbye (RunLdnGoodbyes, in this process) goes out
+    /// as that member's LDN packets, routed by this room now, ahead of anything queued after it. Never waits.
+    virtual void ForwardCreatorGoodbye() {}
 };
 
 class CodeRoomGate {

@@ -319,9 +319,7 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
         log("p2p handover state=refused ms=" + ms());
         return CreatorHandOver::NotReady;
     }
-    // The creator leaves this room with the hand-over: its own native goodbye goes out first, over this room, while
-    // its guests are still here to receive it (a station's Disconnect to its host, an access point's Destroy).
-    creator->SendLdnGoodbye();
+    // The creator's own native goodbye goes out at the commit (the hub's FinishRetire), never while this can cancel.
     log("p2p handover begun=1 members=" + std::to_string(members));
     status(HandOverText::Running);
     log("p2p handover state=running ms=" + ms());

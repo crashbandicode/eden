@@ -347,7 +347,7 @@ bool AndroidMultiplayer::NetPlayLeaveRoom() {
     // cleared only there, with the leave.
     if (AndroidP2P::HandOverOnLeave([] {
             if (auto member = Network::GetRoomMember().lock()) {
-                member->SendLdnGoodbye(); // after a hand-over it already went out (HandOverRoom): nothing is left
+                member->SendLdnGoodbye(); // a committed hand-over already sent it (its commit): nothing is left
                 member->Leave();
             }
             ClearChat();

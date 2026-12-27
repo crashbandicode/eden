@@ -2479,11 +2479,19 @@ private:
         std::uint64_t next_proof_ms = 0;
         bool proved = false;
         bool release_refused = false; ///< The core's release window refused a seal once (traced once).
+        bool receive_only = false;    ///< R1011 B2: a planned hand-over fences it; class 4 still opens here.
     };
 
     bool RelayFenced() const {
         return failed || departing || returning || control == nullptr || roster_count == 0 || planned_live ||
                PlannedFenced();
+    }
+
+    /// R1011 B2: fenced by a planned hand-over alone (no leave, failure, return or missing control/roster). Only the
+    /// endpoint's receive of class 4 passes this part of the fence; sending, feedback and forwarding stay fenced.
+    bool OnlyHandOverFenced() const {
+        return !(failed || departing || returning || control == nullptr || roster_count == 0) &&
+               (planned_live || PlannedFenced());
     }
 
     eden_room_m3b_relay_state RelayState() const {
@@ -2739,11 +2747,30 @@ private:
         if (!relay_route) {
             return;
         }
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+        if (relay_consent != nullptr && OnlyHandOverFenced()) {
+            // R1011 B2: a planned hand-over stops everything this route sends (its reliable frames go to the hub as
+            // at a loss), but keeps the route so that gameplay frames in flight to this endpoint still open once.
+            if (!relay_route->receive_only) {
+                relay_route->receive_only = true;
+                relay_route->waiting.reset();
+                if (const auto it = pairs.find(relay_route->far); it != pairs.end()) {
+                    eden_room_m3b_relay_lost(it->second.handle);
+                    DrainRelay(relay_route->far, it->second);
+                }
+                Trace("relay route receive only: hand-over");
+            }
+            return;
+        }
+#endif
         if (relay_consent == nullptr || RelayFenced()) {
             DropRelayRoute("fenced");
             return;
         }
         auto& route = *relay_route;
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+        route.receive_only = false; // the hand-over was cancelled: the route carries again
+#endif
         const auto far = pairs.find(route.far);
         if (far == pairs.end()) {
             StopRelayRoute();
@@ -2826,7 +2853,14 @@ private:
     /// alone authenticates nothing.
     void OnRelayDatagram(const Endpoint& from, std::span<const std::uint8_t> bytes,
                          std::vector<std::vector<std::uint8_t>>& deliveries) {
-        if (!relay_route || relay_consent == nullptr || RelayFenced() ||
+        bool fenced = RelayFenced();
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+        // R1011 B2: only class 4, only this endpoint's receive, passes the hand-over part of the fence.
+        if (fenced && bytes.size() > 6 && bytes[6] == EDEN_ROOM_M3B_RELAY_STREAM && OnlyHandOverFenced()) {
+            fenced = false;
+        }
+#endif
+        if (!relay_route || relay_consent == nullptr || fenced ||
             !std::equal(relay_route->nonce.begin(), relay_route->nonce.end(), bytes.begin() + 8)) {
             ForwarderReceive(from, bytes); // another grant's envelope: this member may be its relay
             return;

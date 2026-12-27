@@ -1928,8 +1928,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         // sends after the queue drained, with nothing refused and the same grant in between.
         REQUIRE(WaitFor(
             [&] {
-                const auto count = engines[2]->Count();
-                return count.forwarded == count.forward_queued;
+                const auto relay_now = engines[2]->Count();
+                return relay_now.forwarded == relay_now.forward_queued;
             },
             std::chrono::seconds(5)));
         const auto drained = engines[2]->Count();

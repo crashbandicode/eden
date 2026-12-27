@@ -3468,7 +3468,7 @@ private:
 
     /// R1002 C5/C6: a stream frame the core opened from the pair's proved tuple (result kind 7).
     void OnStream(const MemberId& from, Pair& pair, const eden_room_m2_result& result,
-                  std::span<std::uint8_t> plain, std::vector<std::vector<std::uint8_t>>& deliveries) {
+                  std::span<const std::uint8_t> plain, std::vector<std::vector<std::uint8_t>>& deliveries) {
         // C6 as the review defines it (21:39Z item 14): missing = highest accepted sequence - frames accepted, per
         // term, summed; bare acknowledgements share the sequence and count as accepted; a late frame lowers it.
         if (!pair.stream_seen || result.incarnation != pair.stream_term) {
@@ -3491,7 +3491,7 @@ private:
             ++pair.stream_late;
             ++counters.stream_late;
         }
-        const std::span<std::uint8_t> message = plain.first(result.bytes);
+        const auto message = plain.first(result.bytes);
         const auto address = AddressOf(from);
         const auto mine = AddressOf(self_id);
         // An addressed copy from the pair's member as mapped, to this member (C5).
@@ -3501,7 +3501,8 @@ private:
             ++counters.refused;
             return;
         }
-        message[ProxyBroadcast] = 1; // the game's socket filters it as it does a room broadcast
+        // R1004 C: delivered as the addressed packet it is (the flag clear), like a hub copy; a receiver cannot tell
+        // a hub copy from a one-to-one packet, so the socket's broadcast option applies to neither route.
         deliveries.emplace_back(message.begin(), message.end());
         ++counters.stream_received;
         ++pair.stream_received;

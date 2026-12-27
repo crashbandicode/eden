@@ -1795,7 +1795,7 @@ bool RoomMember::SendCodeRoomProxy(std::span<const u8> message) {
 
 bool RoomMember::DeliverCodeRoomMessage(std::span<const u8> message) {
     auto proxy_packet = RoomMemberImpl::ParseProxyPacket(message);
-    if (!proxy_packet || room_member_impl->lingering.load()) {
+    if (!proxy_packet || proxy_packet->broadcast || room_member_impl->lingering.load()) {
         return false; // a member that left delivers nothing to the game while its departure vote is carried
     }
     room_member_impl->Invoke<ProxyPacket>(*proxy_packet);

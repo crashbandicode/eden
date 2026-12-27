@@ -15,7 +15,8 @@
 // packet through the hub (the creator always so). It keeps the one hub broadcast when no pair seals direct, when the
 // packet is larger than the lane's payload, when the address map does not cover the roster, when it is the creator,
 // and during a hand-over's swap (RoomMember). A stream stall (the core's read) takes the pair's existing fallback.
-// A stream copy is delivered with the broadcast flag set again, so the game's socket filters it as a room broadcast.
+// Stream copies and hub copies arrive as addressed packets with the flag clear; the socket's broadcast option applies
+// to neither (R1004 C), only to the single hub broadcast as today.
 //
 // Fallback: a hard send failure, or the second strike (R1003/R1004): after the first 250 ms timeout, a frame that went
 // only straight since then and stayed unanswered for 250 ms, or a window still full 250 ms after that timeout. With

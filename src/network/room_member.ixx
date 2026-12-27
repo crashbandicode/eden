@@ -324,8 +324,7 @@ public:
     bool SendCodeRoomProxy(std::span<const u8> message);
     /**
      * Code rooms: a room message that arrived over a pair path, delivered as if the room had sent it. Only
-     * `IdProxyPacket` messages are accepted; returns false for anything else or a malformed message. A broadcast
-     * flag is the pair engine's (a direct stream copy, R1002 C5): the game's socket filters it as a room broadcast.
+     * `IdProxyPacket` messages are accepted; returns false for anything else or a malformed message.
      */
     bool DeliverCodeRoomMessage(std::span<const u8> message);
 

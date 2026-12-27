@@ -986,8 +986,12 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         RelayLost,
         RelayOff,
         Stream,
-        // R1002: the relay is granted and proved, and the game's broadcast stream never uses it.
+        // R1002/R1006: the game's broadcast stream with a granted, proved relay.
         BroadcastRelay,
+        // R1011 B3: the volunteer leaves mid-stream; a planned hand-over on a relay route; the sender's allowance.
+        VolunteerLeaves,
+        HandOverRelay,
+        StreamBudget,
         // E-R4c (R835): the pair 0-1 is blocked from the start, so it never proves direct.
         NeverDirect,
         NeverDirectNoConsent,
@@ -1004,7 +1008,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::EndpointConsents, Case::ConsentChange,
                                 Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
                                 Case::LateSnapshot, Case::IdleLegs, Case::Carry, Case::RelayLost, Case::RelayOff,
-                                Case::Stream, Case::BroadcastRelay, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn,
+                                Case::Stream, Case::BroadcastRelay, Case::VolunteerLeaves, Case::HandOverRelay,
+                                Case::StreamBudget, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn,
                                 Case::DirectBeatsProof, Case::SecondPair, Case::ForwardBudget, Case::ForwardReplay,
                                 Case::ForwardLeave, Case::ForwardFreeze, Case::ForwardWindowAcrossGrants);
     const bool race = which == Case::DirectBeatsProof;
@@ -1052,11 +1057,20 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     auto relay_out = std::make_shared<std::vector<std::pair<std::chrono::steady_clock::time_point, std::size_t>>>();
     // R1002: stream-lane data frames (EDMT v2 kind 9, longer than a bare feedback) per (from, to), delivered or not.
     auto stream_data = std::make_shared<std::map<std::pair<std::size_t, std::size_t>, int>>();
-    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples, openings, relay_out, stream_data,
-                    race](std::size_t from, std::size_t to, std::span<const std::uint8_t> bytes) {
+    // R1011 B3 (b): while `hold_stream` is set, the first relayed gameplay envelope (class 4) from the volunteer to
+    // guest 1 is kept off the wire, so the test can deliver it later, from the volunteer's tuple, as a frame in flight.
+    auto hold_stream = std::make_shared<std::atomic<bool>>(false);
+    auto held_stream = std::make_shared<std::vector<std::uint8_t>>();
+    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples, openings, relay_out, stream_data, hold_stream,
+                    held_stream, race](std::size_t from, std::size_t to, std::span<const std::uint8_t> bytes) {
         std::lock_guard lock{*blocked_mutex};
         if (IsKind(bytes, "EDMT\x02") && bytes.size() > 64 && bytes[5] == 9) {
             ++(*stream_data)[{from, to}];
+        }
+        if (hold_stream->load() && from == 2 && to == 1 && IsKind(bytes, "EDMR\x01") && bytes.size() > 64 &&
+            bytes[6] == 4 && held_stream->empty()) {
+            held_stream->assign(bytes.begin(), bytes.end());
+            return PairWire::Fate::Drop;
         }
         if (from == 2 && IsKind(bytes, "EDMR\x01")) {
             relay_out->emplace_back(std::chrono::steady_clock::now(), bytes.size());
@@ -1826,6 +1840,134 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         }
         break;
     }
+    case Case::VolunteerLeaves:
+    case Case::HandOverRelay:
+    case Case::StreamBudget: {
+        if (!RelayStreamAvailable()) {
+            SUCCEED("built without volunteers carrying the gameplay stream");
+            break;
+        }
+        relayed();
+        in_order(0, 1);
+        // Guest 0's game broadcasts, numbered from 6000 (`pad` bytes more each), one every `spacing`.
+        std::uint16_t numbered_next = 6000;
+        const auto broadcast = [&](std::uint16_t n, std::size_t pad, std::chrono::milliseconds spacing) {
+            Network::ProxyPacket packet{};
+            packet.local_endpoint = {Network::Domain::INET, guests[0]->GetFakeIpAddress(), 7000};
+            auto all = guests[0]->GetFakeIpAddress();
+            all[3] = 255;
+            packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+            packet.protocol = Network::Protocol::UDP;
+            packet.broadcast = true;
+            for (std::uint16_t k = 0; k < n; ++k) {
+                packet.data = Numbered(numbered_next++);
+                packet.data.resize(packet.data.size() + pad, 0x5A);
+                guests[0]->SendProxyPacket(packet);
+                std::this_thread::sleep_for(spacing);
+            }
+        };
+        std::array<std::uint8_t, 4> sender{};
+        const auto address = guests[0]->GetFakeIpAddress();
+        std::copy(address.begin(), address.end(), sender.begin());
+        const auto got = [&](std::size_t to) {
+            auto numbers = inboxes[to].From(sender);
+            std::erase_if(numbers, [](std::uint16_t n) { return n < 6000; });
+            return numbers;
+        };
+        // Each of [first, last) arrived at guest 1 exactly once (`all`), or at most once.
+        const auto once = [&](std::uint16_t first, std::uint16_t last, bool all) {
+            if (all) {
+                REQUIRE(WaitFor(
+                    [&] {
+                        const auto numbers = got(1);
+                        const auto in_range = std::count_if(numbers.begin(), numbers.end(), [&](std::uint16_t n) {
+                            return n >= first && n < last;
+                        });
+                        return static_cast<std::size_t>(in_range) >= static_cast<std::size_t>(last - first);
+                    },
+                    std::chrono::seconds(5)));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100)); // a late duplicate gets 100 ms to show
+            const auto numbers = got(1);
+            for (std::uint16_t n = first; n < last; ++n) {
+                const auto seen = std::count(numbers.begin(), numbers.end(), n);
+                INFO("frame " << n);
+                CHECK(seen <= 1);
+                if (all) {
+                    CHECK(seen == 1);
+                }
+            }
+        };
+        if (which == Case::VolunteerLeaves) {
+            // (a) The volunteer leaves mid-stream: its route ends, the copies to guest 1 take the hub (the single
+            // broadcast once no guest pair is direct), and no frame arrives twice.
+            broadcast(10, 0, std::chrono::milliseconds(16));
+            once(6000, 6010, true);
+            CHECK(engines[0]->Count().stream_sent_relay >= 10);
+            guests[2]->Leave();
+            broadcast(10, 0, std::chrono::milliseconds(16)); // across the leave: at most once each
+            REQUIRE(WaitFor([&] { return engines[0]->Count().relay_lost >= 1; }, std::chrono::seconds(5)));
+            const auto relayed_before = engines[0]->Count().stream_sent_relay;
+            broadcast(10, 0, std::chrono::milliseconds(16));
+            once(6010, 6020, false);
+            once(6020, 6030, true);
+            CHECK(engines[0]->Count().stream_sent_relay == relayed_before);
+        } else if (which == Case::HandOverRelay) {
+            // (b) A planned hand-over on a relay route: a gameplay frame the volunteer forwarded before the freeze
+            // and that reaches guest 1 after its freeze is delivered once (R1011 B2); a replay of it is refused; the
+            // sends during the hand-over take the hub (sending stays fenced). The after-the-swap old-term refusal is
+            // the core's row (ebb6135); this fixture cancels before Retire.
+            REQUIRE(WaitFor([&] { return hub->VoterKeys() == 3; }, std::chrono::seconds(10)));
+            hold_stream->store(true);
+            broadcast(1, 0, std::chrono::milliseconds(0)); // 6000: forwarded by guest 2, kept in flight
+            REQUIRE(WaitFor(
+                [&] {
+                    std::lock_guard lock{*blocked_mutex};
+                    return !held_stream->empty();
+                },
+                std::chrono::seconds(3)));
+            REQUIRE(hub->BeginHandOver(true));
+            // Guest 1 is fenced once its relay route stops sending (or, on a build without B2, drops it).
+            REQUIRE(WaitFor(
+                [&] {
+                    return logs[1].Traced("relay route receive only").has_value() ||
+                           logs[1].Traced("relay route lost: fenced").has_value();
+                },
+                std::chrono::seconds(10)));
+            std::vector<std::uint8_t> in_flight;
+            {
+                std::lock_guard lock{*blocked_mutex};
+                in_flight = *held_stream;
+            }
+            const auto received = engines[1]->Count().stream_received_relay;
+            wire.Send(2, ends[1], in_flight);
+            REQUIRE(WaitFor([&] { return got(1).size() >= 1; }, std::chrono::seconds(3)));
+            CHECK(engines[1]->Count().stream_received_relay == received + 1);
+            const auto rejected = engines[1]->Count().relay_rejected;
+            wire.Send(2, ends[1], in_flight); // the same frame again: refused, never twice
+            REQUIRE(WaitFor([&] { return engines[1]->Count().relay_rejected > rejected; }, std::chrono::seconds(3)));
+            once(6000, 6001, true);
+            // During the hand-over the copies take the hub: nothing more through the volunteer.
+            const auto relayed_before = engines[0]->Count().stream_sent_relay;
+            hold_stream->store(false);
+            broadcast(5, 0, std::chrono::milliseconds(16));
+            once(6001, 6006, true);
+            CHECK(engines[0]->Count().stream_sent_relay == relayed_before);
+            hub->CancelHandOver(); // before Retire: the room carries on
+        } else {
+            // (c) The sender's own allowance (32 KiB per 17 x 63 ms, R1007 2): a burst of large frames spends it; the
+            // copies over it take the hub, counted apart from a hold; one-to-one packets still arrive in order.
+            broadcast(60, 900, std::chrono::milliseconds(3)); // about 60 x 1 KB in 180 ms
+            CHECK(engines[0]->Count().stream_budget_hub > 0);
+            CHECK(engines[0]->Count().stream_sent_relay > 0);
+            send(0, 1, 3);
+            send(1, 0, 3);
+            in_order(0, 1);
+            in_order(1, 0);
+            CHECK(engines[2]->Count().forward_stream_budget_dropped == 0); // the sender spends first
+        }
+        break;
+    }
     case Case::Carry: {
         relayed();
         // What the pair sent before (some of it through the relay once it proved) is delivered and acknowledged first.
@@ -2501,7 +2643,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     }
 
     for (std::size_t i = 0; i < guests.size(); ++i) {
-        if (which == Case::ForwardFreeze || (which == Case::ForwardLeave && i == 1)) {
+        if (which == Case::ForwardFreeze || which == Case::HandOverRelay || (which == Case::ForwardLeave && i == 1) ||
+            (which == Case::VolunteerLeaves && i == 2 && RelayStreamAvailable())) {
             continue; // left on purpose, or in a cancelled hand-over
         }
         CHECK(Admitted(*guests[i]));

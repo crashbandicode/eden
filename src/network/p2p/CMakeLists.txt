@@ -203,8 +203,13 @@ if (_p2p_lib OR _p2p_inc)
         foreach (_p2p_local_call EDEN_ROOM_LOCAL_REPORT_BYTES eden_room_enable_local_reports eden_room_local_report_seal
                  eden_room_verify_attach_with_local_report eden_room_local_pair_candidate
                  eden_room_local_pair_candidate_allowed)
-            string(FIND "${_p2p_v3_header}" "${_p2p_local_call}" _p2p_local_at)
-            if (_p2p_local_at EQUAL -1)
+            # Check the definition or declaration, not a use or a longer name with the same prefix.
+            if (_p2p_local_call STREQUAL "EDEN_ROOM_LOCAL_REPORT_BYTES")
+                set(_p2p_local_pattern "#[ \t]*define[ \t]+${_p2p_local_call}[ \t]+")
+            else()
+                set(_p2p_local_pattern "uint32_t[ \t]+${_p2p_local_call}[ \t]*[(]")
+            endif()
+            if (NOT _p2p_v3_header MATCHES "(^|\n)[ \t]*${_p2p_local_pattern}")
                 message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no ${_p2p_local_call}. "
                                     "Stage the adapter of pin 6e1d93b or later.")
             endif()

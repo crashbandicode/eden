@@ -515,9 +515,12 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
 
         blocked->store(true);
         send(0, 3, 3);
+        // R1003 B2: after the hold, the next frame goes only straight; its own 250 ms is the second strike.
+        REQUIRE(WaitFor([&] { return logs[0].Traced("hold ack timeout").has_value(); }, std::chrono::seconds(3)));
+        send(0, 6, 1);
         REQUIRE(WaitFor([&] { return logs[0].Traced("fallback stall").has_value(); }, std::chrono::seconds(3)));
         send(1, 0, 3); // guest 1 is on the hub too once the control reaches it
-        expect_numbered(1, 6);
+        expect_numbered(1, 7);
         expect_numbered(0, 3);
         CHECK(engines[0]->Count().fallbacks == 1);
         CHECK(engines[1]->Count().fallbacks == 1);
@@ -533,14 +536,14 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
             CHECK(engine->Count().recovery_sent + engine->Count().recovery_received > 0);
         }
 
-        // Five more each way, direct. Pairs: guest 0 numbers 6..10, guest 1 numbers 3..7.
+        // Five more each way, direct. Pairs: guest 0 numbers 7..11, guest 1 numbers 3..7.
         const auto direct_before = std::array{engines[0]->Count().sent_direct, engines[1]->Count().sent_direct};
         for (std::uint16_t at = 0; at < 5; at += 1) {
-            send(0, static_cast<std::uint16_t>(6 + at), 1);
+            send(0, static_cast<std::uint16_t>(7 + at), 1);
             send(1, static_cast<std::uint16_t>(3 + at), 1);
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }
-        expect_numbered(1, 11);
+        expect_numbered(1, 12);
         expect_numbered(0, 8);
         for (std::size_t i = 0; i < 2; ++i) {
             const auto c = engines[i]->Count();
@@ -550,7 +553,7 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
             CHECK(c.recovered == 1);
             CHECK(c.refused == 0);
         }
-        CHECK(engines[1]->Count().delivered == 11);
+        CHECK(engines[1]->Count().delivered == 12);
         CHECK(engines[0]->Count().delivered == 8);
         break;
     }
@@ -612,6 +615,9 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
             blocked->store(true);
             send(0, next[0], 3);
             next[0] += 3;
+            // R1003 B2: the frame after the hold goes only straight; its own 250 ms is the second strike.
+            REQUIRE(WaitFor([&] { return logs[0].Count("hold ack timeout") >= round; }, std::chrono::seconds(3)));
+            send(0, next[0]++, 1);
             REQUIRE(WaitFor([&] { return fallbacks_traced(0) == static_cast<std::ptrdiff_t>(round); },
                             std::chrono::seconds(3)));
             {
@@ -689,6 +695,8 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
         // after its fallback), one datagram per opening, at least the 200 ms slot apart.
         blocked->store(true);
         send(0, 0, 3);
+        REQUIRE(WaitFor([&] { return logs[0].Traced("hold ack timeout").has_value(); }, std::chrono::seconds(3)));
+        send(0, 3, 1); // R1003 B2: the straight-only frame that makes the second strike
         REQUIRE(WaitFor([&] { return logs[0].Traced("fallback stall").has_value(); }, std::chrono::seconds(3)));
         const auto fell = *logs[0].Traced("fallback stall");
         const auto probes = [&](std::size_t end) {
@@ -718,16 +726,16 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
             CHECK(ms(at[1], at[2]) <= 4500);
         }
         // Still on the hub: later messages arrive there, in order, and nothing returned.
-        send(0, 3, 3);
-        expect_numbered(1, 6);
+        send(0, 4, 3);
+        expect_numbered(1, 7);
         const auto c = engines[0]->Count();
         CHECK(c.fallbacks == 1);
         CHECK(c.recovered == 0);
-        CHECK(c.sent_direct == 3);
-        CHECK(c.sent_hub == 6);
+        CHECK(c.sent_direct == 4);
+        CHECK(c.sent_hub == 7);
         CHECK(c.recovery_sent == 3);
         CHECK(engines[1]->Count().recovered == 0);
-        CHECK(engines[1]->Count().delivered == 6);
+        CHECK(engines[1]->Count().delivered == 7);
         break;
     }
     case Case::Flap: {
@@ -1258,8 +1266,12 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     // The pair from-to loses its direct path with data awaiting delivery: it falls back, then its data is on the hub.
     const auto fall = [&](std::size_t from, std::size_t to, std::uint64_t stranded) {
         const auto before = engines[from]->Count().fallbacks;
+        const auto held = engines[from]->Count().holds;
         block(from, to, true);
         send(from, to, 3);
+        // R1003 B2: after the hold the next frame goes only straight; its own 250 ms is the second strike.
+        REQUIRE(WaitFor([&] { return engines[from]->Count().holds > held; }, std::chrono::seconds(3)));
+        send(from, to, 1);
         REQUIRE(WaitFor([&] { return engines[from]->Count().fallbacks > before; }, std::chrono::seconds(3)));
         strand(from, to, stranded);
     };
@@ -1363,6 +1375,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(relay().collections == 0);
         block(0, 1, true);
         send(0, 1, 3);
+        REQUIRE(WaitFor([&] { return engines[0]->Count().holds > 0; }, std::chrono::seconds(3)));
+        send(0, 1, 1); // R1003 B2: the straight-only frame that makes the second strike
         REQUIRE(WaitFor([&] { return engines[0]->Count().fallbacks > 0; }, std::chrono::seconds(3)));
         send(0, 1, 2);
         REQUIRE(collected(1, 3, 3));

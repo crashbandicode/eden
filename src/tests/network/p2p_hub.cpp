@@ -4756,8 +4756,10 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
         CHECK(twice == 0);
         const auto s0 = StreamOf(engines[0]->Count());
         CHECK(s0.stalls == 1);
-        CHECK(s0.single == 0);
-        CHECK(s0.sent + s0.hub_copies == 2 * 60); // to 1 by one route each, to the creator by the hub
+        // Split while the pair was direct (one copy each to 1 and the creator); once no pair is direct the frame is
+        // the one room broadcast again (C2).
+        CHECK(s0.single >= 10);
+        CHECK(s0.sent + s0.hub_copies == 2 * (60 - s0.single));
         CHECK(logs[0].Traced("fallback stream stall").has_value());
         break;
     }

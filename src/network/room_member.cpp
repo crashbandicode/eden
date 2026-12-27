@@ -694,7 +694,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     queued = !send_list.empty();
                 }
                 if (!queued) {
-                    std::lock_guard lock(goodbye_mutex);
+                    std::lock_guard goodbye_lock(goodbye_mutex);
                     goodbye_pending = false; // the room acknowledged the goodbye and everything before it
                     goodbye_sent.notify_all();
                 }

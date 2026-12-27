@@ -15,8 +15,9 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
-#include <iphlpapi.h>
+// ws2tcpip.h before iphlpapi.h: netioapi.h declares MIB_IF_ROW2 and GetIfEntry2 only once ws2ipdef.h is in.
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #else
 #include <arpa/inet.h>
 #include <ifaddrs.h>

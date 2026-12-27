@@ -83,6 +83,11 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
+# Core 4b0f90764e76a9a038a0b8c1e44db887ade5fdb5 (SH1 and Ready-source admission).
+# Release archive SHA-256s
+#   x86_64-unknown-linux-gnu  79c4b35793caa4d66d9e752e667a626966dcab2b485feb6b2d492500bfe813da
+#   x86_64-pc-windows-msvc    edcd39a75b5a3c1e6e4845710e812d94587ec1e1d61a41f4d0ff361ebf8e87dd
+#   aarch64-linux-android      4875ee1dc903c80c9ee2c94689b7696c63e7d606cf3d97ab48d09aea1acfe08d
 # Without the adapter the configure step fails: the jech node is the slow path it replaced, and a build that
 # silently fell back to it would look normal. EDEN_P2P_ALLOW_JECH_ONLY=ON builds without it on purpose; the
 # P2P dialog then says so.
@@ -312,7 +317,7 @@ if (_p2p_lib OR _p2p_inc)
                                     message(STATUS "P2P: M3b on-demand hand-over check (eden_room_m3b_handover_ask)")
                                 endif()
                             endif()
-                            # Pinned to core 6e1d93b (R940: the sealed local pair report, SH1, additive), on
+                            # Core 4b0f907 adds bounded Ready-source admission to 6e1d93b (SH1), on
                             # e570595 (R926: the first-data install signal of d9c7ce2d21; headers byte-identical to
                             # 95b8933), on 95b8933 (R860: the room-full observer, additive; 414aca9 between), on
                             # e571aa5 (R855/R856: the timing config, additive), on 692daa4 (R854: the
@@ -341,7 +346,7 @@ if (_p2p_lib OR _p2p_inc)
                             endforeach()
                             if (_p2p_relay_ok)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY)
-                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin 6e1d93b)")
+                                message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin 4b0f907)")
                             else()
                                 message(STATUS "P2P: adapter older than pin df8d372; no participant relay")
                             endif()

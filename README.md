@@ -111,7 +111,7 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 
 **Not covered or not measured**
 
-- Joiner and creator both behind symmetric NAT: joining fails.
+- Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
 - Port-restricted NAT on both sides: not measured.
 - Rooms of more than two players, direct gameplay and connections through another player are not in this table.
 - The phone carrier's NAT type was not measured.

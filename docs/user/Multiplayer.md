@@ -79,7 +79,7 @@ On Android:
 | Enter the 8-character room code | What was typed is not a room code. |
 | Room not found. Check code and version. | Eden found no matching room. Check the current code and make sure both players use compatible builds. |
 | Could not connect. Check code, version and network. | Eden saw a possible match but could not verify the connection. The record may be stale. |
-| No direct path to the other player | Your network and the room creator's could not reach each other. This happens, for example, when both are behind strict (symmetric) NAT. |
+| No direct path to the other player | Your network and the room creator's could not reach each other. This happens when one side has symmetric NAT and the other has symmetric or port-restricted NAT. |
 | Could not reach the DHT | Eden could not reach the public DHT that carries room records. Check the internet connection. |
 | The room expired. | Shown to the host when the room ends without a guest. |
 | LAN Online is on. Turn it off in Eden's settings and restart Eden to use a room code. | LAN Online routes game datagrams outside the room. The desktop room-code window blocks new Create and Join attempts while this route is active. |
@@ -89,7 +89,7 @@ On Android:
 - Gameplay goes straight between two players who can connect directly.
 - Two guests who cannot connect directly reach each other through the room creator, or through a third guest who offered to help.
 - To offer, turn on **Let other players in this room connect through me** in the Network settings. It is off by default and uses up to about 0.6 Mbit/s up and down. You cannot read or change what you carry. The room window then shows **Relaying for N players**.
-- You still have to reach the creator: joining fails when your network and the creator's both use symmetric NAT.
+- You still have to reach the creator: joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
 
 <!-- OPEN G5: live check of direct gameplay. -->
 <!-- OPEN G7: the third-guest option is still being built. -->

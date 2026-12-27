@@ -17,6 +17,10 @@ class System;
 
 namespace Service::SPL {
 
+/// The csrng/spl generator: a set fixed seed (rng_seed_enabled) reproduces its sequence, otherwise it is seeded from the
+/// host's secure generator.
+std::mt19937 MakeCsrngGenerator();
+
 class Module final {
 public:
     class Interface : public ServiceFramework<Interface> {

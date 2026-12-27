@@ -5,8 +5,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
-#include <ctime>
+#include <functional>
+#include <random>
 #include <vector>
 #include "common/logging.h"
 #include "core/hle/api_version.h"
@@ -19,11 +21,22 @@ import common.settings;
 
 namespace Service::SPL {
 
+/// A set fixed seed reproduces today's sequence. Otherwise the whole generator state comes from the host's secure
+/// generator (std::random_device), not the clock, so another device cannot guess it from a start time.
+std::mt19937 MakeCsrngGenerator() {
+    if (Settings::values.rng_seed_enabled) {
+        return std::mt19937(Settings::values.rng_seed.GetValue());
+    }
+    std::random_device device;
+    std::array<std::random_device::result_type, std::mt19937::state_size> words{};
+    std::generate(words.begin(), words.end(), std::ref(device));
+    std::seed_seq seed(words.begin(), words.end());
+    return std::mt19937(seed);
+}
+
 Module::Interface::Interface(Core::System& system_, std::shared_ptr<Module> module_,
                              const char* name)
-    : ServiceFramework{system_, name}, module{std::move(module_)},
-      rng(Settings::values.rng_seed_enabled ? Settings::values.rng_seed.GetValue()
-                                            : static_cast<u32>(std::time(nullptr))) {}
+    : ServiceFramework{system_, name}, module{std::move(module_)}, rng(MakeCsrngGenerator()) {}
 
 Module::Interface::~Interface() = default;
 

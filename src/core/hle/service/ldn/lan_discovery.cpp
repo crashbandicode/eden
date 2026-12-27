@@ -592,6 +592,17 @@ void LANDiscovery::SendPacket(const Network::LDNPacket& packet) {
 
 void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
     std::scoped_lock lock{packet_mutex};
+    const auto read_network = [&](NetworkInfo& info) {
+        if (packet.data.size() != sizeof(info)) {
+            return false;
+        }
+        std::memcpy(&info, packet.data.data(), sizeof(info));
+        const auto& ssid = info.common.ssid;
+        const auto& ldn = info.ldn;
+        return ssid.length < ssid.raw.size() && ssid.raw[ssid.length] == 0 &&
+               ldn.advertise_data_size <= ldn.advertise_data.size() && ldn.node_count > 0 &&
+               ldn.node_count <= ldn.node_count_max && ldn.node_count_max <= ldn.nodes.size();
+    };
     switch (packet.type) {
     case Network::LDNPacketType::Scan: {
         LOG_INFO(Frontend, "Scan packet received!");
@@ -602,15 +613,19 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
         break;
     }
     case Network::LDNPacketType::ScanResp: {
-        LOG_INFO(Frontend, "ScanResp packet received!");
-
         NetworkInfo info{};
-        std::memcpy(&info, packet.data.data(), sizeof(NetworkInfo));
+        if (!read_network(info)) {
+            return;
+        }
+        LOG_INFO(Frontend, "ScanResp packet received!");
         scan_results.insert({info.common.bssid, info});
 
         break;
     }
     case Network::LDNPacketType::Connect: {
+        if (packet.data.size() != sizeof(NodeInfo)) {
+            return;
+        }
         LOG_INFO(Frontend, "Connect packet received!");
 
         NodeInfo info{};
@@ -633,6 +648,9 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
         break;
     }
     case Network::LDNPacketType::Disconnect: {
+        if (packet.data.size() != sizeof(NodeInfo)) {
+            return;
+        }
         LOG_INFO(Frontend, "Disconnect packet received!");
 
         connected_clients.erase(
@@ -659,9 +677,11 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
     }
     case Network::LDNPacketType::SyncNetwork: {
         if (state == State::StationOpened || state == State::StationConnected) {
-            LOG_INFO(Frontend, "SyncNetwork packet received!");
             NetworkInfo info{};
-            std::memcpy(&info, packet.data.data(), sizeof(NetworkInfo));
+            if (!read_network(info)) {
+                return;
+            }
+            LOG_INFO(Frontend, "SyncNetwork packet received!");
 
             OnSyncNetwork(info);
             if (state == State::StationConnected) {

@@ -177,6 +177,8 @@ TEST_CASE("Direct room still refuses a malformed nickname", "[network][room][p2p
 }
 
 TEST_CASE("Ordinary room still refuses a used nickname, and says so at once", "[network][room]") {
+    std::atomic<int> seen{-1};
+    std::atomic<int> error_when_idle{-1};
     Fixture f;
     REQUIRE(f.initialised);
     const auto port = f.Create(false, 4, "Eden");
@@ -187,7 +189,13 @@ TEST_CASE("Ordinary room still refuses a used nickname, and says so at once", "[
     a.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, Password);
     REQUIRE(WaitFor([&] { return Admitted(a); }, std::chrono::seconds(5)));
 
-    std::atomic<int> seen{-1};
+    const auto state_handle = b.BindOnStateChanged([&](const State& state) {
+        if (state == State::Idle) {
+            if (const auto error = b.GetLastError()) {
+                error_when_idle = static_cast<int>(*error);
+            }
+        }
+    });
     const auto handle = b.BindOnError([&](const Error& e) { seen = static_cast<int>(e); });
     b.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, Password);
     // The refusal is visible as soon as the state leaves Joining, with its reason.
@@ -197,6 +205,8 @@ TEST_CASE("Ordinary room still refuses a used nickname, and says so at once", "[
     // The error callback follows the state change on the member's thread.
     CHECK(WaitFor([&] { return seen.load() != -1; }, std::chrono::seconds(5)));
     b.Unbind(handle);
+    b.Unbind(state_handle);
+    CHECK(error_when_idle.load() == static_cast<int>(Error::NameCollision));
     CHECK(seen.load() == static_cast<int>(Error::NameCollision));
     CHECK(f.Nicknames() == std::vector<std::string>{"Eden"});
     CHECK(a.GetNickname() == "Eden");

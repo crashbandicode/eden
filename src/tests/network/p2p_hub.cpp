@@ -2706,8 +2706,11 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
     // Three: a 3-member room (two guests survive). Four: three guests, a follower-to-follower drain through the
     // candidate, with standby datagrams lost and duplicated. Blocked: a 3-member room whose one standby leg never
     // connects: the attempt cancels with the room kept.
-    enum class Case { Three, FourLossy, Blocked, LostBeforeFlush };
-    const Case which = GENERATE(Case::Three, Case::FourLossy, Case::Blocked, Case::LostBeforeFlush);
+    enum class Case { Three, FourLossy, Blocked, LostBeforeFlush, UnansweredOffer };
+    const Case which =
+        GENERATE(Case::Three, Case::FourLossy, Case::Blocked, Case::LostBeforeFlush, Case::UnansweredOffer);
+    const auto dropped_accept = std::make_shared<std::atomic<bool>>(false);
+    const auto offers = std::make_shared<std::atomic<unsigned>>(0);
     INFO("case " << static_cast<int>(which));
     const std::size_t n = which == Case::FourLossy ? 3 : 2;
 
@@ -2823,7 +2826,17 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
         {
             std::weak_ptr<Network::RoomMember> weak = guest;
             CodeRoomPairs::Sink sink;
-            sink.relay = [weak](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
+            sink.relay = [weak, which, i, dropped_accept, offers](std::span<const std::uint8_t, 16> id,
+                                                                  std::span<const std::uint8_t> frame) {
+                if (which == Case::UnansweredOffer && frame.size() > 5) {
+                    if (frame[5] == 2) {
+                        ++*offers;
+                    }
+                    // Guest 0 committed ingress. Leave guest 1's OFFER pending on the old hub.
+                    if (i == 0 && frame[5] == 3 && !dropped_accept->exchange(true)) {
+                        return true;
+                    }
+                }
                 auto m = weak.lock();
                 return m && m->SendCodeRoomRelay(id, frame);
             };
@@ -2874,6 +2887,12 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
                                [&](const auto& e) { return e->Count().proved == n - 1; });
         },
         std::chrono::seconds(10)));
+    if (which == Case::UnansweredOffer) {
+        REQUIRE(WaitFor([&] { return dropped_accept->load() && engines[0]->Count().direct == 1; },
+                        std::chrono::seconds(5)));
+        REQUIRE(engines[1]->Count().direct == 0);
+        REQUIRE(offers->load() == 2);
+    }
     // Game traffic just before the Leave: the qualifier needs fresh direct evidence on every survivor's edge (R842).
     Exchange(guests, received);
 
@@ -2959,6 +2978,20 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
         CHECK(count_all("stage declined") == 0);
         CHECK(count_all("stage refused") == 0);
         CHECK(count_all("retire refused") == 0);
+        if (which == Case::UnansweredOffer) {
+            // Both installs completed. Neither the old data nor installation itself retried.
+            REQUIRE(offers->load() == 2);
+            Exchange(guests, received);
+            REQUIRE(WaitFor([&] { return engines[1]->Count().direct == 1; }, std::chrono::seconds(5)));
+            Exchange(guests, received);
+            CHECK(offers->load() == 3);
+            for (const auto& engine : engines) {
+                const auto pairs = engine->PairsNow();
+                REQUIRE(pairs.size() == 1);
+                CHECK(pairs.front().retained);
+                CHECK(pairs.front().direct);
+            }
+        }
         if (which == Case::FourLossy) {
             CHECK(standby.Dropped() > 0);
             CHECK(standby.Duplicated() > 0);

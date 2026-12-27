@@ -700,6 +700,7 @@ private:
         /// A planned hand-over installed this pair in the next term (pair_install into the retained set): the same
         /// handle carries on past Retire, the commit and the return to the successor (Ruling 856 a).
         bool retained = false;
+        bool offer_after_install = false;
     };
 
     void Trace(const std::string& line) const {
@@ -1323,7 +1324,9 @@ private:
             if (!Has(m) || eden_room_m3b_pair_install(Handle(m), engine.planned_retained) != EDEN_DHT_OK) {
                 return false;
             }
-            engine.pairs.find(m)->second.retained = true;
+            auto& pair = engine.pairs.find(m)->second;
+            pair.retained = true;
+            pair.offer_after_install = pair.route && !pair.ended && !pair.direct;
             return true;
         }
         void Remove(const M3b::Id& m) override {
@@ -3392,6 +3395,11 @@ private:
                 !std::equal(mine->begin(), mine->end(), message.begin() + ProxyRemoteIp)) {
                 ++counters.refused;
                 break;
+            }
+            // The old ACCEPT could be in flight at install. Only new-term data proves the peer
+            // has installed too. The core still rejects a pending or already active cutover.
+            if (std::exchange(pair.offer_after_install, false) && pair.route && !pair.ended && !pair.direct) {
+                Offer(from, pair);
             }
             deliveries.emplace_back(message.begin(), message.end());
             ++counters.delivered;

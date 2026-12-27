@@ -176,7 +176,8 @@ bool IsUnicastMessage(std::span<const std::uint8_t> message) {
 // addressed proxy packet; at most the pair payload together. The core's open names it result kind 7.
 constexpr std::uint8_t StreamFrameKind = 9;
 constexpr std::uint32_t StreamOpened = 7;
-constexpr std::size_t StreamPayloadMax = PayloadMax - 8;
+constexpr std::size_t StreamPayloadMax = EDEN_ROOM_M3B_STREAM_PAYLOAD_MAX;
+static_assert(StreamPayloadMax == PayloadMax - 8);
 
 /// A game broadcast as the room member offers it (one complete proxy packet, broadcast flag set).
 bool IsBroadcastMessage(std::span<const std::uint8_t> message) {

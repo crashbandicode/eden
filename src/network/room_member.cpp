@@ -1180,34 +1180,9 @@ std::optional<ProxyPacket> RoomMember::RoomMemberImpl::ParseProxyPacket(std::spa
 }
 
 void RoomMember::RoomMemberImpl::HandleProxyPackets(const ENetEvent* event) {
-    ProxyPacket proxy_packet{};
-    Packet packet;
-    packet.Append(event->packet->data, event->packet->dataLength);
-
-    // Ignore the first byte, which is the message id.
-    packet.IgnoreBytes(sizeof(u8)); // Ignore the message type
-
-    // Parse the ProxyPacket from the packet
-    u8 local_family;
-    packet.Read(local_family);
-    proxy_packet.local_endpoint.family = static_cast<Domain>(local_family);
-    packet.Read(proxy_packet.local_endpoint.ip);
-    packet.Read(proxy_packet.local_endpoint.portno);
-
-    u8 remote_family;
-    packet.Read(remote_family);
-    proxy_packet.remote_endpoint.family = static_cast<Domain>(remote_family);
-    packet.Read(proxy_packet.remote_endpoint.ip);
-    packet.Read(proxy_packet.remote_endpoint.portno);
-
-    u8 protocol_type;
-    packet.Read(protocol_type);
-    proxy_packet.protocol = static_cast<Protocol>(protocol_type);
-
-    packet.Read(proxy_packet.broadcast);
-    packet.Read(proxy_packet.data);
-
-    Invoke<ProxyPacket>(proxy_packet);
+    if (auto proxy = ParseProxyPacket({event->packet->data, event->packet->dataLength})) {
+        Invoke<ProxyPacket>(*proxy);
+    }
 }
 
 void RoomMember::RoomMemberImpl::HandleLdnPackets(const ENetEvent* event) {
@@ -1218,7 +1193,7 @@ void RoomMember::RoomMemberImpl::HandleLdnPackets(const ENetEvent* event) {
     // Ignore the first byte, which is the message id.
     packet.IgnoreBytes(sizeof(u8)); // Ignore the message type
 
-    u8 packet_type;
+    u8 packet_type{};
     packet.Read(packet_type);
     ldn_packet.type = static_cast<LDNPacketType>(packet_type);
 
@@ -1226,7 +1201,9 @@ void RoomMember::RoomMemberImpl::HandleLdnPackets(const ENetEvent* event) {
     packet.Read(ldn_packet.remote_ip);
     packet.Read(ldn_packet.broadcast);
 
-    packet.Read(ldn_packet.data);
+    if (!packet.Read(ldn_packet.data) || !packet.EndOfPacket()) {
+        return;
+    }
 
     Invoke<LDNPacket>(ldn_packet);
 }

@@ -1588,7 +1588,7 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
     // Packet::Read(array) copies its element even on a short read. Check the whole
     // routing header before inspecting either address or the broadcast flag.
     constexpr std::size_t routing_header = 2 * (sizeof(u8) + sizeof(IPv4Address) + sizeof(u16)) + 3 * sizeof(u8);
-    if (event->packet->dataLength < routing_header) {
+    if (event->packet->dataLength < routing_header + sizeof(u32)) {
         return;
     }
     Packet in_packet;
@@ -1612,6 +1612,11 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
 
     bool broadcast;
     in_packet.Read(broadcast); // Broadcast
+
+    u32 payload_size{};
+    if (!in_packet.Read(payload_size) || payload_size != event->packet->dataLength - routing_header - sizeof(u32)) {
+        return;
+    }
 
     Packet out_packet;
     out_packet.Append(event->packet->data, event->packet->dataLength);
@@ -1692,7 +1697,7 @@ void Room::RoomImpl::ForwardLdn(const ENetPeer* sender, const u8* data, std::siz
     // Packet::Read(array) copies its element even on a short read. Check the whole
     // routing header before inspecting either address or the broadcast flag.
     constexpr std::size_t routing_header = 2 * sizeof(IPv4Address) + 3 * sizeof(u8);
-    if (size < routing_header) {
+    if (size < routing_header + sizeof(u32)) {
         return;
     }
     Packet in_packet;
@@ -1712,6 +1717,11 @@ void Room::RoomImpl::ForwardLdn(const ENetPeer* sender, const u8* data, std::siz
 
     bool broadcast;
     in_packet.Read(broadcast); // Broadcast
+
+    u32 payload_size{};
+    if (!in_packet.Read(payload_size) || payload_size != size - routing_header - sizeof(u32)) {
+        return;
+    }
 
     Packet out_packet;
     out_packet.Append(data, size);

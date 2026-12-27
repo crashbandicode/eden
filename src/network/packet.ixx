@@ -8,6 +8,8 @@ module;
 
 #include <array>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 export module network:packet;
@@ -128,16 +130,24 @@ Packet& Packet::Read(std::vector<T>& out_data) {
     // First extract the size
     u32 size = 0;
     Read(size);
+    out_data.clear();
     if (!CheckSize(size)) {
         return *this;
     }
-    out_data.resize(size);
-
-    // Then extract the data
-    for (std::size_t i = 0; i < out_data.size(); ++i) {
-        T character;
-        Read(character);
-        out_data[i] = character;
+    if constexpr (std::is_same_v<T, u8>) {
+        out_data.resize(size);
+        if (size != 0) {
+            Read(out_data.data(), size);
+        }
+        return *this;
+    }
+    for (u32 i = 0; i < size; ++i) {
+        T value{};
+        if (!Read(value)) {
+            out_data.clear();
+            return *this;
+        }
+        out_data.push_back(std::move(value));
     }
     return *this;
 }
@@ -145,8 +155,10 @@ Packet& Packet::Read(std::vector<T>& out_data) {
 template <typename T, std::size_t S>
 Packet& Packet::Read(std::array<T, S>& out_data) {
     for (std::size_t i = 0; i < out_data.size(); ++i) {
-        T character;
-        Read(character);
+        T character{};
+        if (!Read(character)) {
+            return *this;
+        }
         out_data[i] = character;
     }
     return *this;

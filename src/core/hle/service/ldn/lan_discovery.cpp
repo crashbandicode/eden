@@ -393,6 +393,7 @@ Result LANDiscovery::DisconnectLocked() {
         host_ip.reset();
     } else if (host_ip) {
         SendPacket(Network::LDNPacketType::Disconnect, node_info, *host_ip);
+        host_ip.reset();
     }
 
     SetState(State::StationOpened);
@@ -617,6 +618,13 @@ void LANDiscovery::SendGoodbye(const std::function<void(const Network::LDNPacket
 
 void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
     std::scoped_lock lock{packet_mutex};
+    if (!inited || use_mitm) {
+        return;
+    }
+    // NodeInfo encodes the IPv4 address in the opposite order to the room envelope.
+    const auto from_sender = [&](const NodeInfo& node) {
+        return std::equal(node.ipv4_address.rbegin(), node.ipv4_address.rend(), packet.local_ip.begin());
+    };
     const auto read_network = [&](NetworkInfo& info) {
         if (packet.data.size() != sizeof(info)) {
             return false;
@@ -626,12 +634,15 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
         const auto& ldn = info.ldn;
         return ssid.length < ssid.raw.size() && ssid.raw[ssid.length] == 0 &&
                ldn.advertise_data_size <= ldn.advertise_data.size() && ldn.node_count > 0 &&
-               ldn.node_count <= ldn.node_count_max && ldn.node_count_max <= ldn.nodes.size();
+               ldn.node_count <= ldn.node_count_max && ldn.node_count_max <= ldn.nodes.size() &&
+               from_sender(ldn.nodes.front());
     };
+    const bool from_host = (state == State::StationOpened || state == State::StationConnected) &&
+                           host_ip && *host_ip == packet.local_ip;
     switch (packet.type) {
     case Network::LDNPacketType::Scan: {
         LOG_INFO(Frontend, "Scan packet received!");
-        if (state == State::AccessPointCreated) {
+        if (state == State::AccessPointCreated && packet.data.empty()) {
             // Reply to the sender
             SendPacket(Network::LDNPacketType::ScanResp, network_info, packet.local_ip);
         }
@@ -643,51 +654,58 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
             return;
         }
         LOG_INFO(Frontend, "ScanResp packet received!");
-        scan_results.insert({info.common.bssid, info});
-
+        const auto prior = std::find_if(scan_results.begin(), scan_results.end(), [&](const auto& item) {
+            return from_sender(item.second.ldn.nodes.front());
+        });
+        if (prior != scan_results.end()) {
+            scan_results.erase(prior);
+        }
+        if (scan_results.size() < Network::MaxConcurrentConnections) {
+            scan_results.emplace(info.common.bssid, info);
+        }
         break;
     }
     case Network::LDNPacketType::Connect: {
-        if (packet.data.size() != sizeof(NodeInfo)) {
+        if (state != State::AccessPointCreated || packet.data.size() != sizeof(NodeInfo)) {
+            return;
+        }
+        NodeInfo info{};
+        std::memcpy(&info, packet.data.data(), sizeof(info));
+        if (!from_sender(info)) {
             return;
         }
         LOG_INFO(Frontend, "Connect packet received!");
-
-        NodeInfo info{};
-        std::memcpy(&info, packet.data.data(), sizeof(NodeInfo));
-
-        connected_clients.push_back(packet.local_ip);
-
+        const auto existing = std::find(connected_clients.begin(), connected_clients.end(), packet.local_ip);
+        if (existing != connected_clients.end()) {
+            SendPacket(Network::LDNPacketType::SyncNetwork, network_info, packet.local_ip);
+            return;
+        }
+        if (GetStationCount() + 1 >= network_info.ldn.node_count_max) {
+            return;
+        }
         for (LanStation& station : stations) {
             if (station.status != NodeStatus::Connected) {
                 *station.node_info = info;
                 station.status = NodeStatus::Connected;
+                connected_clients.push_back(packet.local_ip);
+                UpdateNodes();
+                Network::LdnSessionHook::NotifyConnected();
                 break;
             }
         }
-
-        UpdateNodes();
-        // Direct-room timing mark: a station joined this access point over the room.
-        Network::LdnSessionHook::NotifyConnected();
-
         break;
     }
     case Network::LDNPacketType::Disconnect: {
-        if (packet.data.size() != sizeof(NodeInfo)) {
+        if (state != State::AccessPointCreated || packet.data.size() != sizeof(NodeInfo)) {
             return;
         }
-        LOG_INFO(Frontend, "Disconnect packet received!");
-
-        connected_clients.erase(
-            std::remove(connected_clients.begin(), connected_clients.end(), packet.local_ip),
-            connected_clients.end());
-
         NodeInfo info{};
-        std::memcpy(&info, packet.data.data(), sizeof(NodeInfo));
-
+        std::memcpy(&info, packet.data.data(), sizeof(info));
         for (LanStation& station : stations) {
-            if (station.status == NodeStatus::Connected &&
+            if (station.status == NodeStatus::Connected && from_sender(*station.node_info) &&
                 station.node_info->mac_address == info.mac_address) {
+                LOG_INFO(Frontend, "Disconnect packet received!");
+                std::erase(connected_clients, packet.local_ip);
                 station.OnClose();
                 break;
             }
@@ -696,27 +714,23 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
         break;
     }
     case Network::LDNPacketType::DestroyNetwork: {
+        if (!from_host || !packet.data.empty()) {
+            return;
+        }
         ResetStations();
         OnDisconnectFromHost();
         break;
     }
     case Network::LDNPacketType::SyncNetwork: {
-        if (state == State::StationOpened || state == State::StationConnected) {
-            NetworkInfo info{};
-            if (!read_network(info)) {
-                return;
-            }
-            LOG_INFO(Frontend, "SyncNetwork packet received!");
-
-            OnSyncNetwork(info);
-            if (state == State::StationConnected) {
-                // Direct-room timing mark: connected to the host's LDN network over the room.
-                Network::LdnSessionHook::NotifyConnected();
-            }
-        } else {
-            LOG_INFO(Frontend, "SyncNetwork packet received but in wrong State!");
+        NetworkInfo info{};
+        if (!from_host || !read_network(info)) {
+            return;
         }
-
+        LOG_INFO(Frontend, "SyncNetwork packet received!");
+        OnSyncNetwork(info);
+        if (state == State::StationConnected) {
+            Network::LdnSessionHook::NotifyConnected();
+        }
         break;
     }
     default: {

@@ -28,6 +28,7 @@ struct Probe : LANDiscovery {
 
 constexpr Ipv4Address Host{10, 13, 0, 1};
 constexpr Ipv4Address Station{10, 13, 0, 2};
+constexpr Ipv4Address Third{10, 13, 0, 3};
 
 template <typename T>
 std::vector<u8> Bytes(const T& value) {
@@ -72,7 +73,7 @@ NetworkInfo Advertised(Ipv4Address host) {
 
 } // namespace
 
-TEST_CASE("LDN over a room: typed bodies are read only at full length", "[ldn][lan]") {
+TEST_CASE("LDN over a room: native controls come from their sender, at full length", "[ldn][lan]") {
     using Type = ::Network::LDNPacketType;
     Probe lan;
     REQUIRE(lan.Initialize().IsSuccess());
@@ -97,6 +98,7 @@ TEST_CASE("LDN over a room: typed bodies are read only at full length", "[ldn][l
 
     SECTION("a short Sync body is refused, a complete one is taken") {
         lan.SetState(State::StationOpened);
+        lan.host_ip = Host;
         lan.ReceivePacket(Ldn(Type::SyncNetwork, Host, Short(Bytes(Advertised(Host)))));
         CHECK(lan.GetState() == State::StationOpened);
         lan.ReceivePacket(Ldn(Type::SyncNetwork, Host, Bytes(Advertised(Host))));
@@ -108,6 +110,34 @@ TEST_CASE("LDN over a room: typed bodies are read only at full length", "[ldn][l
         CHECK(lan.scan_results.empty());
         lan.ReceivePacket(Ldn(Type::ScanResp, Host, Bytes(Advertised(Host))));
         CHECK(lan.scan_results.size() == 1u);
+    }
+
+    SECTION("a repeated Connect keeps one station and one Sync recipient") {
+        lan.network_info.ldn.node_count_max = NodeCountMax;
+        lan.SetState(State::AccessPointCreated);
+        const auto connect = Ldn(Type::Connect, Station, Bytes(Node(Station)));
+        lan.ReceivePacket(connect);
+        REQUIRE(lan.GetStationCount() == 1);
+        lan.ReceivePacket(connect);
+        lan.ReceivePacket(connect);
+        CHECK(lan.GetStationCount() == 1);
+        CHECK(lan.connected_clients.size() == 1u);
+    }
+
+    SECTION("Sync and Destroy are taken from the selected host only") {
+        lan.SetState(State::StationOpened);
+        lan.host_ip = Host;
+        lan.ReceivePacket(Ldn(Type::SyncNetwork, Third, Bytes(Advertised(Third))));
+        CHECK(lan.GetState() == State::StationOpened);
+        lan.ReceivePacket(Ldn(Type::SyncNetwork, Host, Bytes(Advertised(Host))));
+        REQUIRE(lan.GetState() == State::StationConnected);
+
+        lan.ReceivePacket(Ldn(Type::DestroyNetwork, Third, {}));
+        CHECK(lan.GetState() == State::StationConnected);
+        CHECK(lan.host_ip == Host);
+        lan.ReceivePacket(Ldn(Type::DestroyNetwork, Host, {}));
+        CHECK(lan.GetState() == State::StationOpened);
+        CHECK_FALSE(lan.host_ip.has_value());
     }
 }
 

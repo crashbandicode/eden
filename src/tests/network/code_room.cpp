@@ -1281,14 +1281,18 @@ TEST_CASE("Room drops a game or LDN datagram one byte short of its routing heade
     }
     REQUIRE(connected);
     // Proxy: type, domain, address, port, domain, address, port, protocol, broadcast. LDN: type, kind, two
-    // addresses, broadcast. The broadcast flag is the last header byte, so the short forms end just before it.
+    // addresses, broadcast. The broadcast flag is the last header byte, so the short forms end just before it. A
+    // complete datagram follows its header with the payload's 4-byte count, here zero (no data).
+    constexpr std::size_t ProxyHeader = 17;
+    constexpr std::size_t LdnHeader = 11;
     std::vector<std::uint8_t> proxy{static_cast<std::uint8_t>(Network::IdProxyPacket), 0, 10, 13, 0, 9, 0x1B, 0x58,
-                                    0, 10, 13, 0, 8, 0x1B, 0x59, 1, 1};
-    std::vector<std::uint8_t> ldn{static_cast<std::uint8_t>(Network::IdLdnPacket), 1, 10, 13, 0, 9, 10, 13, 0, 8, 1};
-    REQUIRE(proxy.size() == 17);
-    REQUIRE(ldn.size() == 11);
-    SendRaw(peer, Network::RoomChannel, {proxy.begin(), proxy.end() - 1});
-    SendRaw(peer, Network::RoomChannel, {ldn.begin(), ldn.end() - 1});
+                                    0, 10, 13, 0, 8, 0x1B, 0x59, 1, 1, 0, 0, 0, 0};
+    std::vector<std::uint8_t> ldn{static_cast<std::uint8_t>(Network::IdLdnPacket), 1, 10, 13, 0, 9, 10, 13, 0, 8, 1,
+                                  0, 0, 0, 0};
+    REQUIRE(proxy.size() == ProxyHeader + 4);
+    REQUIRE(ldn.size() == LdnHeader + 4);
+    SendRaw(peer, Network::RoomChannel, {proxy.begin(), proxy.begin() + ProxyHeader - 1});
+    SendRaw(peer, Network::RoomChannel, {ldn.begin(), ldn.begin() + LdnHeader - 1});
     SendRaw(peer, Network::RoomChannel, proxy);
     SendRaw(peer, Network::RoomChannel, ldn);
     enet_host_flush(host);

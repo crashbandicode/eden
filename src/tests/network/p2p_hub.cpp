@@ -1884,7 +1884,7 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
-        AttachOverWire(guest, joined->pairs, joined->peer, wire, i, i == 0 ? stall0 : nullptr);
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, i);
         handles.push_back(guest->BindOnProxyPacketReceived([&log = logs[i]](const Network::ProxyPacket& packet) {
             std::lock_guard lock{log.mutex};
             log.payloads.push_back(packet.data);

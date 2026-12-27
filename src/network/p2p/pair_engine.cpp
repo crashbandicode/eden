@@ -30,6 +30,9 @@ bool HandOverCheckAvailable() {
 bool RelayIntentAvailable() {
     return false;
 }
+bool RelayStreamAvailable() {
+    return false;
+}
 } // namespace Network::P2P
 
 #else
@@ -105,6 +108,14 @@ bool HandOverCheckAvailable() {
 
 bool RelayIntentAvailable() {
 #ifdef EDEN_P2P_ROOM_RELAY
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool RelayStreamAvailable() {
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
     return true;
 #else
     return false;
@@ -652,6 +663,16 @@ public:
         std::lock_guard lock{mutex};
         auto counted = counters;
         counted.pairs = static_cast<std::uint32_t>(pairs.size());
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+        if (forwarder != nullptr) {
+            eden_room_m3b_relay_stream_stats stats{};
+            if (eden_room_m3b_relay_forwarder_stream_stats(forwarder, &stats) == EDEN_DHT_OK) {
+                counted.forward_stream = stats.forwarded;
+                counted.forward_stream_budget_dropped = stats.budget_dropped;
+                counted.forward_stream_send_dropped = stats.send_dropped;
+            }
+        }
+#endif
 #ifdef EDEN_P2P_ROOM_STREAM_HOLD
         for (const auto& [id, pair] : pairs) {
             counted.stream_holds += eden_room_m3b_pair_stream_holds(pair.handle); // the live pairs' (core count)
@@ -740,6 +761,8 @@ private:
         std::uint64_t hub_copies = 0;
         std::uint32_t stream_stalls = 0;
         std::uint64_t stream_acks = 0;  ///< Bare stream acknowledgements sent.
+        std::uint64_t stream_sent_relay = 0;     ///< R1006: of stream_sent, through the volunteer.
+        std::uint64_t stream_received_relay = 0; ///< R1006: of stream_received, through the volunteer.
         bool stream_seen = false;      ///< A stream frame of `stream_term` opened.
         std::uint64_t stream_term = 0; ///< The authenticated term of the last stream frame.
         std::uint64_t stream_high = 0; ///< Its highest authenticated sequence.
@@ -769,6 +792,8 @@ private:
               " stream_late=" + std::to_string(pair.stream_late) + " hub_copies=" + std::to_string(pair.hub_copies) +
               " stream_stalls=" + std::to_string(pair.stream_stalls) +
               " stream_acks=" + std::to_string(pair.stream_acks) +
+              " stream_sent_relay=" + std::to_string(pair.stream_sent_relay) +
+              " stream_received_relay=" + std::to_string(pair.stream_received_relay) +
               " window_streamed=" + std::to_string(pair.window_streamed) +
               " window_dropped=" + std::to_string(pair.window_dropped) +
 #ifdef EDEN_P2P_ROOM_STREAM_HOLD
@@ -2758,6 +2783,20 @@ private:
             DropRelayRoute("leg");
             return;
         }
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+        {
+            // R1006/R1007 6c: feedback for copies that came by the volunteer goes back by it, and the held route's
+            // probes; the core paces both and returns nothing until one is due. Every pass, after the sends.
+            eden_room_m3b_relay_output out{};
+            if (eden_room_m3b_relay_stream_ack(route.path, pair.handle, leg->handle, &state, now, relay_outer.data(),
+                                               &out) == EDEN_DHT_OK &&
+                out.size != 0 && out.size <= relay_outer.size()) {
+                (void)RelayDatagram(out.endpoint, relay_outer.data(), out.size);
+                ++pair.stream_acks;
+                ++counters.stream_acks;
+            }
+        }
+#endif
         if (!OnHubPath(pair) || eden_room_m2_awaiting_delivery(pair.handle) == 0) {
             // Frames handed to the relay and not acknowledged stay the pair's oldest: a pair that leaves the hub path
             // resends them first on its next fallback.
@@ -2830,6 +2869,30 @@ private:
             }
             return;
         }
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+        if (bytes[6] == EDEN_ROOM_M3B_RELAY_STREAM) {
+            // R1006 B3: a gameplay copy (or its feedback) through the volunteer; the core authenticates both layers and
+            // consumes the inner on the clocked pair. Never direct evidence.
+            std::array<std::uint8_t, FrameMax> inner{};
+            std::array<std::uint8_t, PayloadMax> plain{};
+            eden_room_m2_result result{};
+            if (eden_room_m3b_relay_stream_open(route.path, far->second.handle, leg->second.handle, &state, source,
+                                                bytes.data(), bytes.size(), now, inner.data(), plain.data(),
+                                                plain.size(), &result) != EDEN_DHT_OK ||
+                result.kind != StreamOpened || result.bytes > plain.size()) {
+                ++counters.relay_rejected;
+                return;
+            }
+            const auto received = counters.stream_received;
+            OnStream(route.far, far->second, result, plain, deliveries);
+            if (counters.stream_received != received) {
+                ++counters.stream_received_relay;
+                ++far->second.stream_received_relay;
+            }
+            crypto_wipe(plain.data(), plain.size());
+            return;
+        }
+#endif
         std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_INNER> inner{};
         if (eden_room_m3b_relay_open(route.path, far->second.handle, leg->second.handle, &state, source, bytes.data(),
                                      bytes.size(), inner.data(), &out) != EDEN_DHT_OK) {
@@ -2968,6 +3031,16 @@ private:
             return;
         }
         const auto state = RelayState();
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+        if (bytes.size() > 6 && bytes[6] == EDEN_ROOM_M3B_RELAY_STREAM) {
+            // R1006 B7: gameplay is never queued. The core authenticates, charges its own per-direction allowance and
+            // hands exactly one datagram to the submit in this call, or drops and counts it.
+            (void)eden_room_m3b_relay_forwarder_stream(forwarder, legs->first->handle, legs->second->handle, &state,
+                                                       ToAbi(from), bytes.data(), bytes.size(), SteadyMs(),
+                                                       relay_outer.data(), &GuestPairs::ForwarderSubmit, this);
+            return;
+        }
+#endif
         if (eden_room_m3b_relay_forwarder_receive(forwarder, legs->first->handle, legs->second->handle, &state,
                                                   ToAbi(from), bytes.data(), bytes.size(), 0) == EDEN_DHT_OK) {
             ++counters.forward_queued;
@@ -3435,6 +3508,16 @@ private:
             to.pair = !creator && it != pairs.end() && (it->second.direct || it->second.recovery.activated)
                           ? &it->second
                           : nullptr;
+            to.leg = nullptr;
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+            // R1006 A2: otherwise the pair's existing volunteer route, when it is proved, carrying and not fenced.
+            if (to.pair == nullptr && !creator && it != pairs.end()) {
+                if (Pair* leg = RelayCarrying(to.id, it->second)) {
+                    to.pair = &it->second;
+                    to.leg = leg;
+                }
+            }
+#endif
             candidates += to.pair != nullptr ? 1 : 0;
         }
         if (candidates == 0) {
@@ -3481,6 +3564,31 @@ private:
                 continue;
             }
             address_copy(to.address);
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+            if (to.leg != nullptr) {
+                // R1006 A2: sealed end to end for the far member, wrapped for the one hop; the core's sender allowance
+                // and hold may give nothing, and then the copy takes the hub.
+                const auto state = RelayState();
+                const auto budget = eden_room_m3b_relay_stream_budget_dropped(relay_route->path);
+                eden_room_m3b_relay_output out{};
+                if (eden_room_m3b_relay_stream_seal(relay_route->path, to.pair->handle, to.leg->handle, &state,
+                                                    copy.data(), message.size(), now, relay_outer.data(), &out) ==
+                        EDEN_DHT_OK &&
+                    out.size != 0 && out.size <= relay_outer.size()) {
+                    if (!RelayDatagram(out.endpoint, relay_outer.data(), out.size)) {
+                        ++counters.stream_relay_refused; // sent once: a refused copy is lost, never resent
+                    }
+                    ++counters.stream_sent;
+                    ++counters.stream_sent_relay;
+                    ++to.pair->stream_sent;
+                    ++to.pair->stream_sent_relay;
+                    continue;
+                }
+                if (eden_room_m3b_relay_stream_budget_dropped(relay_route->path) != budget) {
+                    ++counters.stream_budget_hub; // the allowance, apart from a hold
+                }
+            } else
+#endif
             if (eden_room_m3b_pair_stream_seal(to.pair->handle, copy.data(), message.size(), stream_frames[r].data(),
                                                stream_frames[r].size(), &to.sealed, now) == EDEN_DHT_OK &&
                 to.sealed.kind == 1 && to.sealed.bytes != 0 && to.sealed.bytes <= stream_frames[r].size()) {
@@ -4587,9 +4695,13 @@ private:
     struct StreamTo {
         MemberId id;
         std::array<std::uint8_t, 4> address;
-        Pair* pair; ///< Set when the core sealed this member's copy on the stream lane.
+        Pair* pair; ///< A candidate: the pair's direct path is active, or (with `leg`) its volunteer route carries.
         eden_room_m2_result sealed;
+        Pair* leg = nullptr; ///< R1006: the proved volunteer leg that carries this member's copy.
     };
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+    std::array<std::uint8_t, 1144> relay_outer{}; ///< One relayed stream datagram (the contract's outer[1144]).
+#endif
     std::vector<StreamTo> stream_to;
     std::vector<std::array<std::uint8_t, FrameMax>> stream_frames;
     std::vector<std::vector<std::uint8_t>> stream_hub; ///< One frame's hub copies (capacity kept).

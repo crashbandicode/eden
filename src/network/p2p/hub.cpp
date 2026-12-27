@@ -1367,9 +1367,34 @@ struct CodeRoomHub::Impl {
             std::copy(ends.first.begin(), ends.first.end(), endpoints[0]);
             std::copy(ends.second.begin(), ends.second.end(), endpoints[1]);
             eden_room_m3b_relay_choice choice{};
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+            // R1006 B9 / R1007 4: the room's own ENet round trips to the two endpoints (0: no sample), so the core
+            // refuses a candidate whose legs are more than one game frame one way slower than the hub.
+            eden_room_m3b_relay_hub_rtt hub_rtt{};
+            for (std::size_t i = 0; i < 2; ++i) {
+                const auto& end = i == 0 ? ends.first : ends.second;
+                const auto seat = SeatOf(end);
+                const auto rtt = seat ? link->SeatRoundTrip(*seat) : 0u;
+                hub_rtt.hub_rtt_ms[i] = static_cast<std::uint16_t>(std::min<std::uint32_t>(rtt, 0xFFFF));
+            }
+            const auto allocated =
+                !ranked.empty() &&
+                eden_room_m3b_relay_allocate_reported_with_hub_rtt(relay_pool, endpoints, ranked.data(), ranked.size(),
+                                                                   nullptr, now, &RoomAbi::OsEntropy, nullptr,
+                                                                   &hub_rtt, &choice) == EDEN_DHT_OK;
+            if (!ranked.empty() && hub_rtt.rejected_sum_ms != 0) {
+                // A refused candidate is no error (R1007 4): the sums only, never an ID or address.
+                Trace("relay: candidate refused by round trip hub_sum_ms=" +
+                      std::to_string(hub_rtt.hub_rtt_ms[0] + hub_rtt.hub_rtt_ms[1]) +
+                      " lowest_refused_sum_ms=" + std::to_string(hub_rtt.rejected_sum_ms) +
+                      " selected_sum_ms=" + std::to_string(hub_rtt.selected_sum_ms));
+            }
+            if (!allocated) {
+#else
             if (ranked.empty() ||
                 eden_room_m3b_relay_allocate_reported(relay_pool, endpoints, ranked.data(), ranked.size(), nullptr,
                                                       now, &RoomAbi::OsEntropy, nullptr, &choice) != EDEN_DHT_OK) {
+#endif
                 if (kept_on_hub.insert(ends).second) {
                     ++counts.kept_on_hub;
                     Trace(std::string{"relay: the pair stays on the hub ("} +

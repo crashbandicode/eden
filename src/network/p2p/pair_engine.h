@@ -153,6 +153,15 @@ public:
         std::uint64_t single_broadcasts = 0; ///< Broadcasts this guest left as one room broadcast (per frame).
         std::uint64_t single_for_reserve = 0; ///< Of those, because the hub copies would pass the half mark (R1005).
         std::uint32_t stream_stalls = 0;     ///< Fallbacks the stream's stall started.
+        /// R1006 (G7): gameplay copies through a volunteer (DATA only; in stream_sent / stream_received too).
+        std::uint64_t stream_sent_relay = 0;
+        std::uint64_t stream_received_relay = 0;
+        std::uint64_t stream_budget_hub = 0;    ///< Copies the sender's relay allowance sent by the hub instead.
+        std::uint64_t stream_relay_refused = 0; ///< Relayed copies the raw queue refused (lost, never resent).
+        /// R1006 B8, this member as a volunteer (the core's forwarder stream stats).
+        std::uint64_t forward_stream = 0;
+        std::uint64_t forward_stream_budget_dropped = 0;
+        std::uint64_t forward_stream_send_dropped = 0;
     };
 
     virtual ~CodeRoomPairs() = default;
@@ -268,6 +277,8 @@ bool PlannedAbortAvailable();
 bool PlannedVerifyAvailable();
 /// True when the planned collection's on-demand check of each proved leg is built (kind 19, pin 692daa4, R854).
 bool HandOverCheckAvailable();
+/// True when volunteers also carry the gameplay stream (R1006 G7, eden_room_m3b_relay_stream_*).
+bool RelayStreamAvailable();
 /// True when this build links the participant-relay calls (intent, consent, grant, route report and the collection's
 /// graph; API of df8d372; pin 95b8933).
 bool RelayIntentAvailable();

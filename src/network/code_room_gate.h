@@ -66,6 +66,11 @@ public:
     virtual std::optional<CodeRoomTuple> SeatTuple(std::uint64_t seat) = 0;
     /// The room address of the local creator's member, once it joined.
     virtual std::optional<std::array<std::uint8_t, 4>> CreatorAddress() = 0;
+    /// R1006 B9/R1007 4: the room's own round trip (ms) to this seat's member, as ENet keeps it; 0 when unknown.
+    virtual std::uint32_t SeatRoundTrip(std::uint64_t seat) {
+        (void)seat;
+        return 0;
+    }
     /// Ends this seat's member connection (a control frame it needed could not be queued); its Release follows.
     virtual void Retire(std::uint64_t seat) = 0;
     /// A committed hand-over: the local creator's own native LDN goodbye (RunLdnGoodbyes, in this process) goes out

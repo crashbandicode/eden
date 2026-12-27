@@ -367,6 +367,23 @@ if (_p2p_lib OR _p2p_inc)
                             if (_p2p_relay_ok)
                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY)
                                 message(STATUS "P2P: participant relay consent and grants available (API of df8d372; pin 4b0f907)")
+                                # R1006 G7: a volunteer also carries the gameplay stream of a pair that cannot go
+                                # direct (class 4), and the allocation weighs the hub's round trips.
+                                set(_p2p_relay_stream_ok ON)
+                                foreach (_p2p_rs_call eden_room_m3b_relay_stream_seal eden_room_m3b_relay_stream_ack
+                                         eden_room_m3b_relay_stream_open eden_room_m3b_relay_stream_budget_dropped
+                                         eden_room_m3b_relay_forwarder_stream
+                                         eden_room_m3b_relay_allocate_reported_with_hub_rtt)
+                                    string(FIND "${_p2p_v3_header}" "${_p2p_rs_call}" _p2p_rs_at)
+                                    if (_p2p_rs_at EQUAL -1)
+                                        set(_p2p_relay_stream_ok OFF)
+                                    endif()
+                                endforeach()
+                                if (_p2p_relay_stream_ok AND NOT _p2p_stream_seal EQUAL -1)
+                                    target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY_STREAM)
+                                    set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_RELAY_STREAM ON)
+                                    message(STATUS "P2P: volunteers carry the gameplay stream (eden_room_m3b_relay_stream)")
+                                endif()
                             else()
                                 message(STATUS "P2P: adapter older than pin df8d372; no participant relay")
                             endif()

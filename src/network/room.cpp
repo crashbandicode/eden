@@ -384,6 +384,7 @@ public:
     bool SendControl(u64 seat, std::span<const u8> frame) override;
     std::optional<std::array<u8, 4>> SeatAddress(u64 seat) override;
     std::optional<CodeRoomTuple> SeatTuple(u64 seat) override;
+    std::uint32_t SeatRoundTrip(u64 seat) override;
     std::optional<std::array<u8, 4>> CreatorAddress() override;
     void Retire(u64 seat) override;
     void ForwardCreatorGoodbye() override;
@@ -1420,6 +1421,11 @@ const Room::RoomImpl::CodeConnection* Room::RoomImpl::SeatConnection(u64 seat) c
     const auto it = std::find_if(code_connections.begin(), code_connections.end(),
                                  [seat](const CodeConnection& c) { return c.seat == seat && c.connect_id == c.peer->connectID; });
     return it == code_connections.end() || !IsMember(it->peer) ? nullptr : &*it;
+}
+
+std::uint32_t Room::RoomImpl::SeatRoundTrip(u64 seat) {
+    const auto* connection = SeatConnection(seat);
+    return connection == nullptr ? 0 : connection->peer->roundTripTime;
 }
 
 bool Room::RoomImpl::SendControl(u64 seat, std::span<const u8> frame) {

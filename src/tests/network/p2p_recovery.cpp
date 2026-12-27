@@ -1754,8 +1754,9 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         break;
     }
     case Case::BroadcastRelay: {
-        // R1002 C1: the pair 0-1 is carried by guest 2's relay; guest 0's game broadcasts still go to guest 1 through
-        // the hub (never the relay, whose 16 KiB/s budget stays the pair's) and to guest 2 on their stream lane.
+        // The pair 0-1 is carried by guest 2's relay. Guest 0's game broadcasts go to guest 2 on their stream lane and
+        // to guest 1 through the volunteer (R1006, G7: class Stream, its own allowance), or through the hub on a build
+        // without it (R1002 C1); never as reliable pair data.
         relayed();
         in_order(0, 1);
         const auto before = std::array{engines[0]->Count(), engines[1]->Count()};
@@ -1796,9 +1797,33 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         CHECK(broadcasts(2) == want); // on the stream lane, once each
         CHECK(streamed(0, 2) - to_2 == 10);
         CHECK(streamed(0, 1) == 0);
-        CHECK(engines[0]->Count().sent_relay == before[0].sent_relay); // the relay carried no copy
+        CHECK(engines[0]->Count().sent_relay == before[0].sent_relay); // no reliable frame: copies are no pair data
         CHECK(engines[1]->Count().delivered_relay == before[1].delivered_relay);
         CHECK(engines[0]->Count().relay_lost == 0);
+        if (RelayStreamAvailable()) {
+            // R1006 A2 (G7): the copies to guest 1 went through its pair's volunteer (guest 2), sealed end to end; only
+            // the creator's copy took the hub.
+            const auto c0 = engines[0]->Count();
+            CHECK(c0.stream_sent_relay == 10);
+            CHECK(c0.hub_copies - before[0].hub_copies == 10);
+            CHECK(engines[1]->Count().stream_received_relay == 10);
+            CHECK(engines[2]->Count().forward_stream >= 10);
+            CHECK(engines[2]->Count().forward_stream_budget_dropped == 0);
+            // The volunteer turns relaying Off: the route ends, and the next copies to guest 1 take the hub. Nobody
+            // gets a frame twice.
+            consent[2]->store(false);
+            REQUIRE(WaitFor([&] { return engines[0]->Count().relay_lost >= 1; }, std::chrono::seconds(5)));
+            for (std::uint16_t k = 10; k < 20; ++k) {
+                want.push_back(static_cast<std::uint16_t>(5000 + k));
+                packet.data = Numbered(want.back());
+                guests[0]->SendProxyPacket(packet);
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            }
+            REQUIRE(WaitFor([&] { return broadcasts(1).size() >= want.size(); }, std::chrono::seconds(5)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            CHECK(broadcasts(1) == want);
+            CHECK(engines[0]->Count().stream_sent_relay == 10);
+        }
         break;
     }
     case Case::Carry: {

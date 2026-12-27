@@ -17,10 +17,14 @@
 // and during a hand-over's swap (RoomMember). A stream stall (the core's read) takes the pair's existing fallback.
 // A stream copy is delivered with the broadcast flag set again, so the game's socket filters it as a room broadcast.
 //
-// Fallback: a full direct window (the ninth unacknowledged frame), a hard send failure, or a second consecutive
-// 250 ms without direct evidence after the first timeout, even if the hub emptied the window. The pair then resends its unacknowledged frames in order
-// through the hub. The first such timeout holds the route (R828 item 1a, as SSC): the waiting frames go once more,
-// the same sealed bytes, through the hub, and only direct evidence (an ACK past them, or a repeat at their end) clears it.
+// Fallback: a hard send failure, or the second strike (R1003/R1004): after the first 250 ms timeout, a frame that went
+// only straight since then and stayed unanswered for 250 ms, or a window still full 250 ms after that timeout. With
+// nothing of the kind outstanding the timer stops and the strike stays. The pair then resends its unacknowledged
+// frames in order through the hub. The first timeout holds the route (R828 item 1a, as SSC): the waiting frames that
+// no earlier round carried go once more, the same sealed bytes, through the hub, and only direct evidence (an ACK past
+// them, a repeat at their end, or stream progress since the wait began) clears the strike. With eight unacknowledged
+// on a direct path the next one-to-one packets go sealed on the stream lane, or are dropped when it seals nothing; a
+// full window never falls back by itself (R1004 B). No strike crosses a hand-over's drain.
 // A pair that never proved direct (R835, adapters with recovery and the relay) falls back the same way at its first
 // proof's deadline (the introduction's lifetime), so the hub can strand and relay it while recovery keeps trying;
 // its recovery openings go to the introduction's candidate until it has a proved endpoint.
@@ -97,6 +101,12 @@ public:
         /// R828 item 1a: ACK timeouts a direct path was held through (its unacknowledged frames copied on the hub).
         std::uint32_t holds = 0;
         std::uint64_t sent_hold = 0; ///< Copies of direct frames those holds put on the hub (not in sent_hub).
+        /// R1004 B: one-to-one packets sent sealed on the stream lane because eight awaited acknowledgement on a
+        /// direct path (the path stays direct), and those the lane did not seal (dropped, no fallback).
+        std::uint64_t window_streamed = 0;
+        std::uint64_t window_dropped = 0;
+        std::uint32_t stream_unstrikes = 0; ///< R1003 B3: strikes cleared by stream progress.
+        std::uint64_t stream_holds = 0;     ///< R1003 B1: the core's stream holds on the pairs alive now.
         std::uint64_t recovery_sent = 0;     ///< Recovery datagrams this engine put on the socket.
         std::uint64_t recovery_received = 0; ///< Recovery datagrams a pair authenticated.
         std::uint64_t sent_direct = 0;

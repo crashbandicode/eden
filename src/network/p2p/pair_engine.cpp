@@ -651,6 +651,11 @@ public:
         std::lock_guard lock{mutex};
         auto counted = counters;
         counted.pairs = static_cast<std::uint32_t>(pairs.size());
+#ifdef EDEN_P2P_ROOM_STREAM_HOLD
+        for (const auto& [id, pair] : pairs) {
+            counted.stream_holds += eden_room_m3b_pair_stream_holds(pair.handle); // the live pairs' (core count)
+        }
+#endif
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
         counted.early_checks = std::count_if(pairs.begin(), pairs.end(),
                                              [](const auto& item) { return item.second.early_check.has_value(); });
@@ -708,6 +713,11 @@ private:
         std::deque<std::vector<std::uint8_t>> unacked;
         std::uint8_t strikes = 0; ///< Consecutive ACK timeouts on the direct path.
         std::uint64_t hedged = 0; ///< The highest sequence the last hold copied on the hub (the watermark if none).
+        /// R1003 B2: when the first frame after the hold went straight (only there); 0 while none is outstanding.
+        std::uint64_t straight_ms = 0;
+        std::uint64_t hold_ms = 0; ///< When the last hold copied (R1003 review a: a window still full 250 ms later).
+        std::uint64_t window_streamed = 0; ///< R1004 B: log only, one-to-one packets on the stream lane (full window).
+        std::uint64_t window_dropped = 0;  ///< R1004 B: log only, such packets the lane did not seal (dropped).
         // Log only: this pair's frames by path (the engine-wide Counters stay as they are).
         std::uint64_t sent_direct = 0;
         std::uint64_t sent_hub = 0;
@@ -758,6 +768,11 @@ private:
               " stream_late=" + std::to_string(pair.stream_late) + " hub_copies=" + std::to_string(pair.hub_copies) +
               " stream_stalls=" + std::to_string(pair.stream_stalls) +
               " stream_acks=" + std::to_string(pair.stream_acks) +
+              " window_streamed=" + std::to_string(pair.window_streamed) +
+              " window_dropped=" + std::to_string(pair.window_dropped) +
+#ifdef EDEN_P2P_ROOM_STREAM_HOLD
+              " stream_holds=" + std::to_string(eden_room_m3b_pair_stream_holds(pair.handle)) +
+#endif
               " single_broadcasts=" + std::to_string(counters.single_broadcasts));
         pair.max_gap_ms = 0;
     }
@@ -3305,6 +3320,27 @@ private:
         const bool was_waiting = eden_room_m2_awaiting_delivery(pair.handle) != 0;
         auto rc = eden_room_m2_seal_data(pair.handle, message.data(), message.size(), frame.data(),
                                          message.size() + EDEN_ROOM_M2_PAIR_OVERHEAD, &result);
+#ifdef EDEN_P2P_ROOM_STREAM
+        if (rc == EDEN_ROOM_M2_RELAY_REQUIRED && pair.direct && !pair.ended) {
+            // R1004 B (R1003 B4 changed): with eight unacknowledged on a direct path, the ninth and later one-to-one
+            // packets go sealed on the pair's stream lane, straight and once, with no order promise; the path stays
+            // direct. When the lane seals nothing (hold, stall, over 1,016 bytes) the packet is dropped and counted,
+            // as a UDP packet may be: no fallback and no plain copy.
+            eden_room_m2_result streamed{};
+            if (message.size() <= StreamPayloadMax &&
+                eden_room_m3b_pair_stream_seal(pair.handle, message.data(), message.size(), frame.data(), frame.size(),
+                                               &streamed, SteadyMs()) == EDEN_DHT_OK &&
+                streamed.kind == 1 && streamed.bytes != 0 && streamed.bytes <= frame.size()) {
+                Datagram(FromAbi(streamed.endpoint), frame.data(), streamed.bytes, &pair);
+                ++counters.window_streamed;
+                ++pair.window_streamed;
+            } else {
+                ++counters.window_dropped;
+                ++pair.window_dropped;
+            }
+            return;
+        }
+#endif
         if (rc == EDEN_ROOM_M2_RELAY_REQUIRED) {
             Fallback(other, pair, "window");
             if (pair.relay_blocked) {
@@ -3322,6 +3358,9 @@ private:
         if (result.kind == 1) {
             if (!was_waiting && pair.strikes == 0) {
                 pair.progress_ms = SteadyMs();
+                pair.stall_seen = false;
+            } else if (pair.strikes != 0 && pair.straight_ms == 0) {
+                pair.straight_ms = SteadyMs(); // R1003 B2: this frame goes only straight, after the hold
                 pair.stall_seen = false;
             }
             Datagram(FromAbi(result.endpoint), frame.data(), result.bytes, &pair);
@@ -3540,6 +3579,11 @@ private:
     // be delivered twice or out of order: the receiver takes only the next sequence after its contiguous watermark
     // (pair_delivery.rs receive) and acknowledges a duplicate without data. Its cost: at most direct_window copies
     // per timeout, and one hold between two fallbacks or two pieces of evidence.
+    //
+    // Ruling 1003 B2/B3 (loss and delay must not end a healthy path): the second strike needs a frame that went ONLY
+    // straight, sent after the hold, and itself unanswered for the ACK wait (`straight_ms`); with nothing of the kind
+    // outstanding the timer stops and the strike stays until the next straight frame decides. Stream progress since
+    // the wait began (the core's stream_last_progress) is evidence for the pair and clears the strike too.
 
     static std::uint64_t SequenceOf(const std::vector<std::uint8_t>& frame) {
         std::uint64_t value = 0;
@@ -3552,19 +3596,26 @@ private:
     static void Unstrike(Pair& pair) {
         pair.strikes = 0;
         pair.hedged = 0;
+        pair.straight_ms = 0;
         pair.unacked.clear();
     }
 
     /// The first ACK timeout: copy every frame past the watermark on the hub, stopping at the first the hub queue
-    /// refuses (the core still retains it for the fallback), and keep the original second deadline.
+    /// refuses (the core still retains it for the fallback). The second strike waits for a straight-only frame (B2).
     void Hold(const MemberId& other, Pair& pair) {
         ++pair.strikes;
-        pair.hedged = pair.watermark;
-        // Anchor the second timeout to the first deadline, even on a late service pass.
-        pair.progress_ms += timing.ack_wait_ms;
+        // A round copies only what no earlier round of this return to direct carried (review of R1003, b): the hub
+        // is ordered and reliable, a second copy buys nothing.
+        const auto carried = std::max(pair.hedged, pair.watermark);
+        pair.hedged = carried;
+        pair.straight_ms = 0;
+        pair.hold_ms = SteadyMs();
         pair.stall_seen = false;
         std::size_t copied = 0;
         for (const auto& copy : pair.unacked) {
+            if (SequenceOf(copy) <= carried) {
+                continue;
+            }
             if (!CarryFallback(other, copy.data(), copy.size())) {
                 break;
             }
@@ -3714,6 +3765,7 @@ private:
                 }
                 if (pair.watermark > pair.hedged) {
                     pair.strikes = 0; // past what the hub also carried: the direct path delivered (R828 item 1a)
+                    pair.straight_ms = 0;
                 }
                 // A hub-only ACK retires copies but cannot move the second deadline,
                 // even if it empties the window and no new game data follows.
@@ -3724,6 +3776,7 @@ private:
             } else if (pair.strikes != 0 && result.first_sequence == pair.watermark &&
                        pair.watermark == pair.hedged) {
                 pair.strikes = 0; // the peer acknowledged a duplicate or a gap: our direct frames reach it
+                pair.straight_ms = 0;
             }
             break;
 #ifdef EDEN_P2P_ROOM_M3
@@ -4234,22 +4287,51 @@ private:
                 pair.direct = false;
                 Fallback(id, pair, "send");
             }
+#ifdef EDEN_P2P_ROOM_STREAM_HOLD
+            // R1003 B3: stream progress since this wait began is evidence for the pair: it clears the strike (the
+            // hold's hub copies already went). The next ACK interval starts now.
+            if (pair.strikes != 0) {
+                std::uint64_t progressed = 0;
+                if (eden_room_m3b_pair_stream_last_progress(pair.handle, &progressed) == EDEN_DHT_OK &&
+                    progressed >= pair.progress_ms) {
+                    pair.strikes = 0;
+                    pair.straight_ms = 0;
+                    pair.progress_ms = now;
+                    pair.stall_seen = false;
+                    ++counters.stream_unstrikes;
+                }
+            }
+#endif
             // Wait for progress, then for direct evidence during a hold. The idle hook runs before the socket is
-            // read: decide on the pass after the deadline, so an advancing ACK already queued wins.
+            // read: decide on the pass after the deadline, so an advancing ACK already queued wins. After a hold
+            // (R1003 B2) only a straight-only frame sent since then, unanswered for the wait, makes the next strike.
+            // A window still full the wait after the hold is a strike too (review of R1003, a): on a dead path no
+            // frame of the reliable lane goes straight any more once its window is full.
+            const auto waited = [&](std::uint64_t since) {
+                return since != 0 && now >= since && now - since >= timing.ack_wait_ms;
+            };
             bool stalled = (pair.direct || pair.recovery.activated) &&
-                           (pair.strikes != 0 || eden_room_m2_awaiting_delivery(pair.handle) != 0) &&
-                           now >= pair.progress_ms && now - pair.progress_ms >= timing.ack_wait_ms;
+                           (pair.strikes == 0
+                                ? eden_room_m2_awaiting_delivery(pair.handle) != 0 && now >= pair.progress_ms &&
+                                      now - pair.progress_ms >= timing.ack_wait_ms
+                                : waited(pair.straight_ms) ||
+                                      (pair.unacked.size() >= timing.direct_window && waited(pair.hold_ms)));
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
-            // The drain owns delivery progress until install or cancellation (SSC): no stall fallback meanwhile.
-            stalled = stalled && !(stage && stage->Draining(id));
+            // The drain owns delivery progress until install or cancellation (SSC): no stall fallback meanwhile, and
+            // no strike crosses it (review of R1003, d).
+            if (stage && stage->Draining(id)) {
+                stalled = false;
+                pair.strikes = 0;
+                pair.hedged = 0;
+                pair.straight_ms = 0;
+            }
 #endif
             if (!stalled) {
                 pair.stall_seen = false;
             } else if (!pair.stall_seen) {
                 pair.stall_seen = true;
-            } else if (pair.strikes + 1u < timing.ack_strikes &&
-                       now - pair.progress_ms < std::uint64_t{timing.ack_strikes} * timing.ack_wait_ms) {
-                Hold(id, pair); // the first timeout: copies on the hub, the route stays (R828 item 1a)
+            } else if (pair.strikes + 1u < timing.ack_strikes) {
+                Hold(id, pair); // a timeout before the last strike: copies on the hub, the route stays (R828 1a)
             } else {
                 pair.direct = false;
                 Fallback(id, pair, "stall");

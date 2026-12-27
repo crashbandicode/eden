@@ -241,6 +241,23 @@ bool IsStreamFrame(std::span<const std::uint8_t> bytes) {
     return bytes.size() > 5 && std::equal(bytes.begin(), bytes.begin() + 5, "EDMT\x02") && bytes[5] == 9;
 }
 
+/// R1004 B: one-to-one packets sent on the stream lane on a full direct window (0 on a build without the counter).
+template <typename Counters>
+std::uint64_t WindowStreamedOf(const Counters& c) {
+    if constexpr (requires { c.window_streamed; }) {
+        return c.window_streamed;
+    }
+    return 0;
+}
+/// R1004 B: such packets the stream lane did not seal (dropped); 0 on a build without the counter.
+template <typename Counters>
+std::uint64_t WindowDroppedOf(const Counters& c) {
+    if constexpr (requires { c.window_dropped; }) {
+        return c.window_dropped;
+    }
+    return 0;
+}
+
 /// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`.
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
                     const Endpoint& room, PairWire& wire, std::size_t end) {
@@ -1962,9 +1979,10 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
     case Case::Stall: {
         // A dead direct path: every pair frame between the guests vanishes, data and ACKs (probes and the hub stay).
         // After 250 ms or more without an ACK, guest 0 holds the route (R828 item 1a): its three frames go once more,
-        // the same sealed bytes, on the hub, and reach guest 1 there. Its ACK cannot come back on the dead path, so
-        // the second timeout, two stall intervals from the start, falls back exactly as before: the core resends what is
-        // unacknowledged through the hub, and guest 1's watermark drops the copies it already has.
+        // the same sealed bytes, on the hub, and reach guest 1 there. Its ACK cannot come back on the dead path. The
+        // next frame goes only straight (R1003 B2); 250 ms without its ACK is the second strike, which falls back
+        // exactly as before: the core resends what is unacknowledged through the hub, and guest 1's watermark drops
+        // the copies it already has.
         const auto dead = [](std::size_t, std::size_t, std::span<const std::uint8_t> b) {
             return IsKind(b, "EDMT\x02");
         };
@@ -1977,26 +1995,29 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
                         std::chrono::seconds(3)));
         const auto held = *logs[0].Traced("hold ack timeout copies=3");
         CHECK(held - start >= std::chrono::milliseconds(250));
+        const auto straight = std::chrono::steady_clock::now();
+        send(0, 3, 1);
         REQUIRE(WaitFor([&] { return logs[0].Traced("fallback stall").has_value(); }, std::chrono::seconds(3)));
-        CHECK(*logs[0].Traced("fallback stall") - start >= std::chrono::milliseconds(500));
-        expect_numbered(1, 3); // once each and in order: copy, then the fallback's resend, dropped as duplicates
-        send(0, 3, 3); // later messages follow on the hub
-        expect_numbered(1, 6);
+        CHECK(*logs[0].Traced("fallback stall") - straight >= std::chrono::milliseconds(250));
+        expect_numbered(1, 4); // once each and in order: copy, then the fallback's resend, dropped as duplicates
+        send(0, 4, 3); // later messages follow on the hub
+        expect_numbered(1, 7);
         const auto c = engines[0]->Count();
         CHECK(c.holds == 1);
         CHECK(c.sent_hold == 3);
         CHECK(c.fallbacks == 1);
-        CHECK(c.sent_direct == 3);
-        CHECK(c.sent_hub == 6);
-        CHECK(engines[1]->Count().delivered == 6);
+        CHECK(c.sent_direct == 4);
+        CHECK(c.sent_hub == 7);
+        CHECK(engines[1]->Count().delivered == 7);
         CHECK(logs[0].Count("hold ack timeout") == 1);
         CHECK_FALSE(logs[0].Traced("fallback send").has_value());
         break;
     }
     case Case::Hold: {
         // R828 item 1a: one ACK timeout does not end the direct path. Guest 0's first three direct frames vanish
-        // (guest 1's ACKs pass). The copies reach guest 1 through the hub. Even if those ACKs
-        // empty the window, no further packet should be needed to end the one-way stall.
+        // (guest 1's ACKs pass). The copies reach guest 1 through the hub and their ACKs empty the window. R1003 B2:
+        // with nothing outstanding the timer stops and the strike stays; the next straight frame decides. Here it
+        // arrives, its ACK is past the copies, and the strike clears: no fallback.
         auto lose = std::make_shared<std::atomic<int>>(3);
         wire.SetPolicy([lose](std::size_t f, std::size_t, std::span<const std::uint8_t> b) {
             if (f == 0 && IsKind(b, "EDMT\x02") && b.size() > 5 && b[5] == 1 && lose->load() > 0) {
@@ -2011,15 +2032,18 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         const auto held = logs[0].Traced("hold ack timeout copies=3");
         REQUIRE(held.has_value());
         CHECK(*held - start >= std::chrono::milliseconds(250));
-        REQUIRE(WaitFor([&] { return logs[0].Traced("fallback stall").has_value(); }, std::chrono::seconds(3)));
-        CHECK(*logs[0].Traced("fallback stall") - start >= std::chrono::milliseconds(500));
+        std::this_thread::sleep_for(std::chrono::milliseconds(700)); // long past the old second deadline
+        CHECK_FALSE(logs[0].Traced("fallback stall").has_value());
+        send(0, 3, 1);
+        expect_numbered(1, 4);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
         const auto c = engines[0]->Count();
         CHECK(c.holds == 1);
         CHECK(c.sent_hold == 3);
-        CHECK(c.sent_hub == 0); // all copies acknowledged before fallback
-        CHECK(c.fallbacks == 1);
-        CHECK(c.sent_direct == 3);
-        CHECK(engines[1]->Count().delivered == 3);
+        CHECK(c.sent_hub == 0);
+        CHECK(c.fallbacks == 0);
+        CHECK(c.sent_direct == 4);
+        CHECK(engines[1]->Count().delivered == 4);
         break;
     }
     case Case::StrikeClear: {
@@ -2093,18 +2117,27 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         break;
     }
     case Case::Window: {
-        // Guest 1's direct ACKs vanish: eight frames fill guest 0's window, the ninth forces the fallback, and all
-        // nine arrive once and in order.
+        // Guest 1's direct ACKs vanish: eight frames fill guest 0's window. R1004 B: the ninth goes sealed on the
+        // pair's stream lane and the path stays direct (no "fallback window"); all nine arrive once (order between
+        // the two lanes is not promised).
         const auto lose = data_from(1);
         wire.SetPolicy([lose](std::size_t f, std::size_t t, std::span<const std::uint8_t> b) {
             return lose(f, t, b) ? Verdict{Fate::Drop} : Verdict{};
         });
         send(0, 0, 9);
-        REQUIRE(WaitFor([&] { return logs[0].Traced("fallback window").has_value(); }, std::chrono::seconds(3)));
-        expect_numbered(1, 9);
-        CHECK(engines[0]->Count().fallbacks == 1);
+        REQUIRE(WaitFor([&] { return logs[1].Received() >= 9; }, std::chrono::seconds(5)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        {
+            std::lock_guard lock{logs[1].mutex};
+            REQUIRE(logs[1].payloads.size() == 9);
+            for (std::uint16_t n = 0; n < 9; ++n) {
+                CHECK(std::count(logs[1].payloads.begin(), logs[1].payloads.end(), Numbered(n)) == 1);
+            }
+        }
+        CHECK_FALSE(logs[0].Traced("fallback window").has_value());
+        CHECK(WindowStreamedOf(engines[0]->Count()) == 1);
         CHECK(engines[0]->Count().sent_direct == 8);
-        CHECK(engines[1]->Count().delivered == 9);
+        CHECK(engines[1]->Count().delivered == 8); // the ninth came on the stream lane, not the data lane
         break;
     }
     case Case::Replace: {
@@ -4314,8 +4347,11 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
         SUCCEED("built without the pair calls");
         return;
     }
-    enum class Case { Mixed, Fallback, Oversize };
-    const Case which = GENERATE(Case::Mixed, Case::Fallback, Case::Oversize);
+    // Rulings 1003 B / 1004 (loss and delay must not end a healthy path): LostOne, LostOneStream, Rtt300, Burst20,
+    // BurstCut, Cut3s.
+    enum class Case { Mixed, Fallback, Oversize, LostOne, LostOneStream, Rtt300, Burst20, BurstCut, Cut3s };
+    const Case which = GENERATE(Case::Mixed, Case::Fallback, Case::Oversize, Case::LostOne, Case::LostOneStream,
+                                Case::Rtt300, Case::Burst20, Case::BurstCut, Case::Cut3s);
     INFO("case " << static_cast<int>(which));
 
     NetworkScope network;
@@ -4333,9 +4369,13 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
     auto stream_seen = std::make_shared<std::map<std::pair<std::size_t, std::size_t>, int>>();
     auto cut = std::make_shared<std::atomic<bool>>(false);
     auto wire_mutex = std::make_shared<std::mutex>();
+    // R1003: `lose` drops that many of guest 0's next one-to-one data frames (EDMT kind 1); `delay_ms` holds every
+    // datagram between 0 and 1 that long each way.
+    auto lose = std::make_shared<std::atomic<int>>(0);
+    auto delay_ms = std::make_shared<std::atomic<int>>(0);
     const bool block_02 = which == Case::Mixed;
-    wire.SetPolicy([stream_seen, cut, wire_mutex, block_02](std::size_t from, std::size_t to,
-                                                            std::span<const std::uint8_t> bytes) {
+    wire.SetPolicy([stream_seen, cut, wire_mutex, block_02, lose, delay_ms](std::size_t from, std::size_t to,
+                                                                            std::span<const std::uint8_t> bytes) {
         if (IsStreamFrame(bytes) && bytes.size() > 64) {
             std::lock_guard lock{*wire_mutex};
             ++(*stream_seen)[{from, to}];
@@ -4343,8 +4383,16 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
         if (block_02 && std::min(from, to) == 0 && std::max(from, to) == 2) {
             return PairWire::Verdict{PairWire::Fate::Drop};
         }
-        if (cut->load() && std::min(from, to) == 0 && std::max(from, to) == 1) {
+        const bool pair_01 = std::min(from, to) == 0 && std::max(from, to) == 1;
+        if (cut->load() && pair_01) {
             return PairWire::Verdict{PairWire::Fate::Drop};
+        }
+        if (from == 0 && IsKind(bytes, "EDMT\x02") && bytes.size() > 5 && bytes[5] == 1 && lose->load() > 0) {
+            --*lose;
+            return PairWire::Verdict{PairWire::Fate::Drop};
+        }
+        if (pair_01 && delay_ms->load() > 0) {
+            return PairWire::Verdict{PairWire::Fate::Deliver, std::chrono::milliseconds(delay_ms->load())};
         }
         return PairWire::Verdict{};
     });
@@ -4477,7 +4525,139 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
         CHECK(twice == 0);
     };
 
+    // R1003: one-to-one game packets 0 -> 1, numbered from `first`, `spacing` apart.
+    const auto unicast = [&](std::uint16_t first, std::uint16_t n, std::chrono::milliseconds spacing) {
+        Network::ProxyPacket packet{};
+        packet.local_endpoint = {Network::Domain::INET, guests[0]->GetFakeIpAddress(), 7000};
+        packet.remote_endpoint = {Network::Domain::INET, guests[1]->GetFakeIpAddress(), 7000};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = false;
+        for (std::uint16_t k = first; k < first + n; ++k) {
+            packet.data = Numbered(k);
+            guests[0]->SendProxyPacket(packet);
+            if (spacing.count() != 0) {
+                std::this_thread::sleep_for(spacing);
+            }
+        }
+    };
+    // R1003: the match stream both ways at the game's rate (60/s) while `streaming`, numbered from 20000 / 40000.
+    std::atomic<bool> streaming{false};
+    std::thread match;
+    const auto start_match = [&] {
+        streaming = true;
+        match = std::thread([&] {
+            std::uint16_t k = 0;
+            while (streaming.load()) {
+                broadcast(*guests[0], static_cast<std::uint16_t>(20000 + k), 1);
+                broadcast(*guests[1], static_cast<std::uint16_t>(40000 + k), 1);
+                ++k;
+            }
+        });
+    };
+    struct StopMatch {
+        std::atomic<bool>& streaming;
+        std::thread& match;
+        ~StopMatch() {
+            streaming = false;
+            if (match.joinable()) {
+                match.join();
+            }
+        }
+    } stop_match{streaming, match};
+    const auto fallbacks = [&] { return engines[0]->Count().fallbacks + engines[1]->Count().fallbacks; };
+
     switch (which) {
+    case Case::LostOne:
+    case Case::LostOneStream: {
+        // One lost one-to-one packet at 2/s: the hold copies it through the hub at 250 ms; the next packet goes
+        // straight and its ACK clears the strike (B2), or stream progress clears it first (B3). Never a fallback.
+        if (which == Case::LostOneStream) {
+            start_match();
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        lose->store(1);
+        unicast(0, 6, std::chrono::milliseconds(500));
+        exactly_once(logs[1], 0, 6);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(engines[0]->Count().holds >= 1);
+        CHECK(fallbacks() == 0);
+        CHECK_FALSE(logs[0].Traced("pairs fallback ").has_value());
+        break;
+    }
+    case Case::Rtt300: {
+        // A 300 ms round trip: every packet's ACK comes after the 250 ms wait. The holds copy, the duplicate's
+        // repeated ACK or the next straight packet clears the strike; the path never falls back.
+        delay_ms->store(150);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400)); // traffic in flight settles first
+        unicast(0, 6, std::chrono::milliseconds(500));
+        exactly_once(logs[1], 0, 6);
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        CHECK(fallbacks() == 0);
+        CHECK_FALSE(logs[0].Traced("pairs fallback ").has_value());
+        break;
+    }
+    case Case::Burst20: {
+        // Twenty one-to-one packets at once: eight fill the direct window, the rest go sealed on the stream lane
+        // (R1004 B), the path stays direct, and each arrives once; nothing is dropped.
+        unicast(0, 20, std::chrono::milliseconds(0));
+        exactly_once(logs[1], 0, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        CHECK(WindowStreamedOf(engines[0]->Count()) >= 1);
+        CHECK(WindowDroppedOf(engines[0]->Count()) == 0);
+        CHECK(fallbacks() == 0);
+        CHECK_FALSE(logs[0].Traced("pairs fallback ").has_value());
+        break;
+    }
+    case Case::BurstCut: {
+        // R1004 A1 (review a): twenty at once into a dead path, no stream. The window stays full after the hold, so
+        // that is the second strike: the path falls back at about 500 ms. The first eight arrive once (the hold and
+        // the fallback carry them through the hub); the streamed rest are lost, never duplicated.
+        cut->store(true);
+        const auto cut_at = std::chrono::steady_clock::now();
+        unicast(0, 20, std::chrono::milliseconds(0));
+        REQUIRE(WaitFor([&] { return logs[0].Traced("pairs fallback ").has_value(); }, std::chrono::seconds(3)));
+        const auto ended = *logs[0].Traced("pairs fallback ");
+        INFO("direct path ended after " << std::chrono::duration_cast<std::chrono::milliseconds>(ended - cut_at).count()
+                                        << " ms");
+        CHECK(ended - cut_at >= std::chrono::milliseconds(450));
+        CHECK(ended - cut_at <= std::chrono::milliseconds(900));
+        exactly_once(logs[1], 0, 8);
+        std::size_t twice = 0;
+        Arrived(NumbersIn(logs[1]), 0, 20, &twice);
+        CHECK(twice == 0);
+        CHECK(engines[0]->Count().fallbacks == 1);
+        break;
+    }
+    case Case::Cut3s: {
+        // A real 3 s cut during the match: the stream moves to the hub and the direct path ends at about 520 ms
+        // (R1003 B5). Nobody gets a frame twice; one-to-one packets arrive once each; the creator gets the stream.
+        start_match();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const auto cut_at = std::chrono::steady_clock::now();
+        cut->store(true);
+        unicast(0, 6, std::chrono::milliseconds(500)); // 3 s
+        cut->store(false);
+        exactly_once(logs[1], 0, 6);
+        streaming = false;
+        match.join();
+        // Either end may see the stall first (the other then follows its FALLBACK without a line of its own).
+        auto ended = logs[0].Traced("pairs fallback ");
+        if (const auto other = logs[1].Traced("pairs fallback "); other && (!ended || *other < *ended)) {
+            ended = other;
+        }
+        REQUIRE(ended.has_value());
+        INFO("direct path ended after " << std::chrono::duration_cast<std::chrono::milliseconds>(*ended - cut_at).count()
+                                        << " ms");
+        CHECK(*ended - cut_at >= std::chrono::milliseconds(250));
+        CHECK(*ended - cut_at <= std::chrono::milliseconds(900));
+        std::size_t twice = 0;
+        CHECK(Arrived(NumbersIn(logs[1]), 20000, 400, &twice) > 0);
+        CHECK(twice == 0);
+        twice = 0;
+        CHECK(Arrived(NumbersIn(logs[0]), 40000, 400, &twice) > 0);
+        CHECK(twice == 0);
+        break;
+    }
     case Case::Mixed: {
         constexpr std::uint16_t N = 12;
         broadcast(*guests[0], 0, N);

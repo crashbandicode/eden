@@ -719,7 +719,7 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         if (event->packet->dataLength == base_size + CodeRoomLocalReportSize) {
             report_size = CodeRoomLocalReportSize;
         }
-        if (!proof || join_fields_size + report_size > CodeRoomMaxJoinFields ||
+        if (!packet || !proof || join_fields_size + report_size > CodeRoomMaxJoinFields ||
             !token.empty() || event->channelID != 0 || event->packet->dataLength != base_size + report_size) {
             SendWrongPassword(event->peer);
             return;

@@ -896,7 +896,8 @@ TEST_CASE("Room verifies the complete SH1 Join trailer with its original signed 
     auto* peer = enet_host_connect(host.get(), &to, Network::CodeRoomChannels, 0);
     REQUIRE(peer != nullptr);
 
-    const bool corrupt = GENERATE(false, true);
+    enum class Shape { Authentic, ModifiedReport, InvalidToken, ShortReport };
+    const auto shape = GENERATE(Shape::Authentic, Shape::ModifiedReport, Shape::InvalidToken, Shape::ShortReport);
     bool success = false, refused = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (!success && !refused && std::chrono::steady_clock::now() < deadline) {
@@ -932,10 +933,14 @@ TEST_CASE("Room verifies the complete SH1 Join trailer with its original signed 
                 join.push_back(Hex[byte & 0xF]);
             }
             join.insert(join.end(), {0, 0, 0, 0}); // empty token
-            if (corrupt) {
+            if (shape == Shape::InvalidToken) {
+                join.back() = 0xFF; // claims bytes beyond the packet
+            }
+            if (shape == Shape::ModifiedReport) {
                 report.back() ^= 1;
             }
-            join.insert(join.end(), report.begin(), report.end());
+            const auto end = shape == Shape::ShortReport ? report.end() - 1 : report.end();
+            join.insert(join.end(), report.begin(), end);
             SendRaw(peer, Network::RoomChannel, std::move(join));
             break;
         }
@@ -949,8 +954,8 @@ TEST_CASE("Room verifies the complete SH1 Join trailer with its original signed 
             break;
         }
     }
-    CHECK(success == !corrupt);
-    CHECK(refused == corrupt);
+    CHECK(success == (shape == Shape::Authentic));
+    CHECK(refused == (shape != Shape::Authentic));
 }
 
 TEST_CASE("A room member signs and appends its report once for the Join", "[network][room][sh1]") {

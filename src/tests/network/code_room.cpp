@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <enet/enet.h>
 
@@ -119,6 +120,14 @@ public:
         spent.insert(it->second);
         last_fields.assign(join_fields.begin(), join_fields.end());
         return it->second;
+    }
+
+    std::optional<std::uint64_t> VerifyJoinWithReport(const Network::CodeRoomTuple& tuple,
+                                                       const CodeRoomChallenge& challenge,
+                                                       std::span<const std::uint8_t> fields,
+                                                       const CodeRoomProof& proof,
+                                                       std::size_t report_size) {
+        return report_size == 38 ? VerifyJoin(tuple, challenge, fields, proof) : std::nullopt;
     }
 
     bool Commit(std::uint64_t seat) override {
@@ -871,6 +880,78 @@ void SendRaw(ENetPeer* peer, std::uint8_t channel, std::vector<std::uint8_t> byt
 }
 
 } // namespace
+
+TEST_CASE("Room verifies the complete SH1 Join trailer with its original signed fields",
+          "[network][room][sh1]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    const auto seat = f.gate->Grant(f.GuestPort(0));
+    const auto bind = LoopbackTo(f.GuestPort(0));
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> host{
+        enet_host_create(&bind, 1, Network::CodeRoomChannels, 0, 0), &enet_host_destroy};
+    REQUIRE(host != nullptr);
+    const auto to = LoopbackTo(*port);
+    auto* peer = enet_host_connect(host.get(), &to, Network::CodeRoomChannels, 0);
+    REQUIRE(peer != nullptr);
+
+    const bool corrupt = GENERATE(false, true);
+    bool success = false, refused = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!success && !refused && std::chrono::steady_clock::now() < deadline) {
+        ENetEvent event{};
+        if (enet_host_service(host.get(), &event, 20) <= 0 || event.type != ENET_EVENT_TYPE_RECEIVE) {
+            continue;
+        }
+        std::unique_ptr<ENetPacket, decltype(&enet_packet_destroy)> packet{event.packet, &enet_packet_destroy};
+        if (packet->dataLength == 0) {
+            continue;
+        }
+        switch (packet->data[0]) {
+        case Network::IdJoinChallenge: {
+            CodeRoomChallenge challenge{};
+            REQUIRE(packet->dataLength == 1 + challenge.size());
+            std::copy_n(packet->data + 1, challenge.size(), challenge.begin());
+            const std::vector<std::uint8_t> prefix{
+                0, 0, 0, 5, 'G', 'u', 'e', 's', 't',
+                Network::NoPreferredIP[0], Network::NoPreferredIP[1],
+                Network::NoPreferredIP[2], Network::NoPreferredIP[3],
+                0, 0, 0, static_cast<std::uint8_t>(Network::network_version)};
+            std::array<std::uint8_t, 38> report{};
+            report.fill(0x5A);
+            auto fields = prefix;
+            fields.insert(fields.end(), report.begin(), report.end());
+            const auto proof = ProofFor(seat, challenge, fields);
+            std::vector<std::uint8_t> join{Network::IdJoinRequest};
+            join.insert(join.end(), prefix.begin(), prefix.end());
+            join.insert(join.end(), {0, 0, 0, 64});
+            constexpr char Hex[] = "0123456789abcdef";
+            for (const auto byte : proof) {
+                join.push_back(Hex[byte >> 4]);
+                join.push_back(Hex[byte & 0xF]);
+            }
+            join.insert(join.end(), {0, 0, 0, 0}); // empty token
+            if (corrupt) {
+                report.back() ^= 1;
+            }
+            join.insert(join.end(), report.begin(), report.end());
+            SendRaw(peer, Network::RoomChannel, std::move(join));
+            break;
+        }
+        case Network::IdJoinSuccess:
+            success = true;
+            break;
+        case Network::IdWrongPassword:
+            refused = true;
+            break;
+        default:
+            break;
+        }
+    }
+    CHECK(success == !corrupt);
+    CHECK(refused == corrupt);
+}
 
 TEST_CASE("Code room refuses a one-channel peer at admission with the wrong-version reply (R763)",
           "[network][room][p2p]") {

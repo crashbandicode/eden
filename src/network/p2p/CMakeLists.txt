@@ -83,11 +83,12 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 4b0f90764e76a9a038a0b8c1e44db887ade5fdb5 (SH1 and Ready-source admission).
+# Core ebb6135ef78d160dd6db66c557cc9640fc5e146a (R1011 A: 0.3.0 pin; direct gameplay stream, its hold, volunteers
+# carrying it, on 4b0f907).
 # Release archive SHA-256s
-#   x86_64-unknown-linux-gnu  79c4b35793caa4d66d9e752e667a626966dcab2b485feb6b2d492500bfe813da
-#   x86_64-pc-windows-msvc    edcd39a75b5a3c1e6e4845710e812d94587ec1e1d61a41f4d0ff361ebf8e87dd
-#   aarch64-linux-android      4875ee1dc903c80c9ee2c94689b7696c63e7d606cf3d97ab48d09aea1acfe08d
+#   x86_64-unknown-linux-gnu  1faba022109ee4c7c54063f6da6759169e467dd10d4e49c2e16976ee74ad4623
+#   x86_64-pc-windows-msvc    (built with the Eden gate, R1011 E)
+#   aarch64-linux-android      (built with the Eden gate, R1011 E)
 # Without the adapter the configure step fails: the jech node is the slow path it replaced, and a build that
 # silently fell back to it would look normal. EDEN_P2P_ALLOW_JECH_ONLY=ON builds without it on purpose; the
 # P2P dialog then says so.

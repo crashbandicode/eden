@@ -3200,9 +3200,10 @@ void CodeRoomHub::Release(std::uint64_t seat) {
 
 void CodeRoomHub::Linked(Network::CodeRoomLink* link) {
     impl->link = link;
-    if (!link) {
-        admission.store(HubAdmission::Stopped); // Room::Destroy joined the service thread
-    }
+    // Called before the service thread starts or after it joins. A staged Create
+    // can detach and retry on the same hub, with the same admission state.
+    const auto effective = impl->admission_open ? HubAdmission::Open : HubAdmission::Ended;
+    admission.store(link ? effective : HubAdmission::Stopped);
 }
 
 void CodeRoomHub::Joined(std::uint64_t seat) {

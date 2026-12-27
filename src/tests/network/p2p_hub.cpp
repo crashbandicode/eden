@@ -602,7 +602,10 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         SUCCEED("built without the pair calls");
         return;
     }
-    const std::size_t Guests = GENERATE(1, 2);
+    enum class Case { FirstLink, RelinkAfterRollback, TwoGuests };
+    const auto scenario = GENERATE(Case::FirstLink, Case::RelinkAfterRollback, Case::TwoGuests);
+    CAPTURE(static_cast<int>(scenario));
+    const std::size_t Guests = scenario == Case::TwoGuests ? 2 : 1;
     NetworkScope network;
     REQUIRE(network.ok);
     LocalDht dht;
@@ -740,26 +743,30 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
             }
             return guests[0]->DetachSocket();
         };
-        // Reject a mismatched bound port before reporting or consuming the loan.
-        REQUIRE(prepare());
-        const auto wrong_port = static_cast<std::uint16_t>(ports[0] == 1 ? 2 : 1);
-        CHECK_FALSE(successor_room.Create("Room by code", "", "", wrong_port, next->CreatorPassword(),
-                                          next->Capacity(), "Guest", {}, {}, {}, loan, transfer));
-        CHECK_FALSE(reached);
-        CHECK(guests[0]->NativeSocket() == loan);
-        CHECK(Admitted(*guests[0]));
-        CHECK(hub->HandOver() == HubHandOver::Removed);
-        // Roll back a declined transfer after thread creation without closing the old socket.
-        REQUIRE(prepare());
-        CHECK_FALSE(successor_room.Create("Room by code", "", "", ports[0], next->CreatorPassword(),
-                                          next->Capacity(), "Guest", {}, {}, {}, loan,
-                                          [] { return Network::AdoptedSocket{}; }));
-        CHECK(guests[0]->NativeSocket() == loan);
-        CHECK(hub->HandOver() == HubHandOver::Removed);
+        if (scenario == Case::RelinkAfterRollback) {
+            // Reject a mismatched bound port before reporting or consuming the loan.
+            REQUIRE(prepare());
+            const auto wrong_port = static_cast<std::uint16_t>(ports[0] == 1 ? 2 : 1);
+            CHECK_FALSE(successor_room.Create("Room by code", "", "", wrong_port, next->CreatorPassword(),
+                                              next->Capacity(), "Guest", {}, {}, {}, loan, transfer));
+            CHECK_FALSE(reached);
+            CHECK(guests[0]->NativeSocket() == loan);
+            CHECK(Admitted(*guests[0]));
+            CHECK(hub->HandOver() == HubHandOver::Removed);
+            // Roll back a declined transfer after thread creation without closing the old socket.
+            REQUIRE(prepare());
+            CHECK_FALSE(successor_room.Create("Room by code", "", "", ports[0], next->CreatorPassword(),
+                                              next->Capacity(), "Guest", {}, {}, {}, loan,
+                                              [] { return Network::AdoptedSocket{}; }));
+            CHECK(guests[0]->NativeSocket() == loan);
+            CHECK(hub->HandOver() == HubHandOver::Removed);
+            CHECK(next->Admission() == HubAdmission::Stopped);
+        }
         REQUIRE(prepare());
         REQUIRE(successor_room.Create("Room by code", "", "", ports[0], next->CreatorPassword(), next->Capacity(),
                                       "Guest", {}, {}, {}, loan, transfer));
         CHECK(reached);
+        CHECK(next->Admission() == HubAdmission::Ended);
         CHECK_FALSE(engines[0]->ReportInstalled());
         REQUIRE(WaitFor([&] { return hub->HandOver() == HubHandOver::Attached; }, std::chrono::seconds(3)));
         REQUIRE(WaitFor([&] { return creator.GetMemberCount() == 1; }, std::chrono::seconds(3)));
@@ -803,6 +810,9 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         CHECK(next->Seats().members <= 1);
         successor.Leave();
         successor_room.Destroy();
+        CHECK(next->Admission() == HubAdmission::Stopped);
+        next->RequestReopen();
+        CHECK(next->Admission() == HubAdmission::Stopped);
     } else {
         // Over loopback the guests' pair has no proved direct route: neither is ever the successor (the creator's
         // side gives up 20 s after the freeze; not waited for here).

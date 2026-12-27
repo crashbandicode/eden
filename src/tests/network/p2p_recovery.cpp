@@ -1921,6 +1921,24 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         relayed();
         send(0, 1, 3);
         in_order(0, 1);
+        // The core marks a sequence seen only when its forwarder queues the envelope (RelayCarrier::receive commits
+        // after has_space, relay.rs:392-411). One refused at intake, as the fourth data envelope of a burst in one
+        // direction can be (MAX_DIRECTION less the control reserve, relay.rs:373-380), stays new to the window, and a
+        // copy of it would be queued once. So the replayed envelope is one the forwarder queued: the only one guest 0
+        // sends after the queue drained, with nothing refused and the same grant in between.
+        REQUIRE(WaitFor(
+            [&] {
+                const auto count = engines[2]->Count();
+                return count.forwarded == count.forward_queued;
+            },
+            std::chrono::seconds(5)));
+        const auto drained = engines[2]->Count();
+        {
+            std::lock_guard lock{*blocked_mutex};
+            (*samples)[2].clear();
+        }
+        send(0, 1, 1);
+        in_order(0, 1);
         std::vector<std::uint8_t> replay;
         {
             std::lock_guard lock{*blocked_mutex};
@@ -1929,6 +1947,10 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(!replay.empty());
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         const auto relay_before = engines[2]->Count();
+        REQUIRE(relay_before.forward_queued > drained.forward_queued);
+        REQUIRE(relay_before.forward_refused == drained.forward_refused);
+        REQUIRE(relay_before.forward_grants == drained.forward_grants);
+        REQUIRE(relay_before.forward_ended == drained.forward_ended);
         const auto far_before = engines[1]->Count();
         wire.Send(0, ends[2], replay);
         wire.Send(0, ends[2], std::move(replay));

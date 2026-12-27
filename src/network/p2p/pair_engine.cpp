@@ -3803,9 +3803,11 @@ private:
             if (!pair.ended) {
                 continue;
             }
-            // A never-direct pair recovers against slot 0 only. If direct once worked, the core retains its
-            // authenticated endpoint. The local hint remains eligible only while that tuple is still on-link.
-            const auto* candidate = !pair.proved_direct && FromAbi(pair.candidates[0]).port != 0
+            // A never-direct pair recovers against slot 0 only. If direct once worked, let the core use its
+            // authenticated endpoint unless the local tuple's interface ceased to qualify.
+            const bool use_observed = !pair.proved_direct ||
+                                      (pair.route && !AllowPairDestination(pair, *pair.route, true));
+            const auto* candidate = use_observed && FromAbi(pair.candidates[0]).port != 0
                                         ? &pair.candidates[0]
                                         : nullptr;
             eden_dht_endpoint endpoint{};

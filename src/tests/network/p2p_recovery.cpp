@@ -616,7 +616,7 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
             send(0, next[0], 3);
             next[0] += 3;
             // R1003 B2: the frame after the hold goes only straight; its own 250 ms is the second strike.
-            REQUIRE(WaitFor([&] { return logs[0].Count("hold ack timeout") >= round; }, std::chrono::seconds(3)));
+            REQUIRE(WaitFor([&] { return engines[0]->Count().holds >= round; }, std::chrono::seconds(3)));
             send(0, next[0]++, 1);
             REQUIRE(WaitFor([&] { return fallbacks_traced(0) == static_cast<std::ptrdiff_t>(round); },
                             std::chrono::seconds(3)));

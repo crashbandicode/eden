@@ -21,6 +21,7 @@ add_executable(tests
     core/file_sys/program_metadata.cpp
     core/loader/extracted_nsp.cpp
     core/internal_network/network.cpp
+    core/lan_discovery.cpp
     video_core/memory_tracker.cpp
     video_core/nv01_timer.cpp
     input_common/calibration_configuration_job.cpp

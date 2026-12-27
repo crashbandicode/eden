@@ -369,3 +369,19 @@ TEST_CASE("Room address pool survives many hand-overs and turnover at capacity",
     CHECK(handovers > 300);
     CHECK(reissued > 30'000); // the cursor wrapped over 100 times in the long room life
 }
+
+TEST_CASE("Room packet counts cannot allocate past the received bytes", "[network][room]") {
+    Network::Packet packet;
+    packet.Write(std::uint32_t{8192});
+    packet.Write(std::uint8_t{0x35});
+    std::vector<std::uint8_t> data;
+    REQUIRE_FALSE(static_cast<bool>(packet.Read(data)));
+    REQUIRE(data.empty());
+
+    packet.Clear();
+    const std::vector<std::uint8_t> complete{0x35, 0x42};
+    packet.Write(complete);
+    REQUIRE(static_cast<bool>(packet.Read(data)));
+    REQUIRE(data == complete);
+    REQUIRE(packet.EndOfPacket());
+}

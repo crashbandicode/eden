@@ -2417,7 +2417,8 @@ private:
 
     /// One relay datagram onto the member's raw queue. False when the queue refused it at once; a later socket failure
     /// shows as no delivery progress.
-    bool RelayDatagram(const eden_dht_endpoint& to, const std::uint8_t* bytes, std::size_t size) {
+    bool RelayDatagram(const eden_dht_endpoint& to, const std::uint8_t* bytes, std::size_t size,
+                       bool transit = false) {
         const auto target = FromAbi(to);
         if (!sink.datagram || size == 0 || target.port == 0) {
             return false;
@@ -2436,6 +2437,13 @@ private:
             }
         }
 #endif
+        if (transit) {
+            // RoomMember drains its raw queue later. Recheck the player's setting and the exact
+            // grant at that boundary without keeping the engine or a retired grant alive.
+            allow = [grant = std::weak_ptr{forwarding}, permit = relay_source, local = std::move(allow)] {
+                return !grant.expired() && permit && permit() && (!local || local());
+            };
+        }
         auto refused = std::make_shared<std::atomic<bool>>(false);
         sink.datagram(target, std::vector<std::uint8_t>(bytes, bytes + size),
                       [refused] { refused->store(true); }, std::move(allow));
@@ -2848,12 +2856,12 @@ private:
             }
             return false;
         }
-        const bool replaced = forwarding.has_value();
+        const bool replaced = forwarding != nullptr;
         std::array<MemberId, 2> ends{};
         for (std::size_t i = 0; i < 2; ++i) {
             std::copy(std::begin(members[i]), std::end(members[i]), ends[i].begin());
         }
-        forwarding = ends;
+        forwarding = std::make_shared<const std::array<MemberId, 2>>(ends);
         forward_pending = 0; // the core purged the replaced grant's queue
         relaying.store(2);
         ++counters.forward_grants;
@@ -2918,7 +2926,7 @@ private:
     static std::uint32_t ForwarderSubmit(void* context, eden_dht_endpoint to, const std::uint8_t* bytes,
                                          std::size_t size) {
         auto* self = static_cast<GuestPairs*>(context);
-        if (!self->RelayDatagram(to, bytes, size)) {
+        if (!self->RelayDatagram(to, bytes, size, true)) {
             self->forward_backpressure = true;
             return 0;
         }
@@ -4218,7 +4226,7 @@ private:
     std::optional<std::vector<std::uint8_t>> relay_answer_queued; ///< The last collection answer queued (maybe sent).
     std::optional<RelayRoute> relay_route; ///< The endpoint path's current route (E-R4); standby is E-M1's.
     eden_room_m3b_relay_forwarder* forwarder = nullptr;      ///< E-R5: the core's one forwarder for this seat.
-    std::optional<std::array<MemberId, 2>> forwarding;      ///< Its current grant's members, in the grant's order.
+    std::shared_ptr<const std::array<MemberId, 2>> forwarding;      ///< Its current grant's members, in the grant's order.
     std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).
     bool forward_backpressure = false;  ///< This pass's raw queue refused a forwarded datagram.
 #endif

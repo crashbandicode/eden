@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <future>
@@ -216,7 +217,8 @@ using ControlTap = std::function<void(std::span<const std::uint8_t> frame)>;
 /// member takes no control frame (the engine keeps it queued, in order, as for a full reliable queue).
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
                     const Endpoint& room, PairWire& wire, std::size_t end, ControlTap tap = {},
-                    std::shared_ptr<std::atomic<bool>> hold = nullptr) {
+                    std::shared_ptr<std::atomic<bool>> hold = nullptr,
+                    std::function<void(std::function<bool()>)> capture_guard = {}) {
     std::weak_ptr<Network::RoomMember> weak = member;
     CodeRoomPairs::Sink sink;
     sink.relay = [weak, &wire](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
@@ -226,7 +228,11 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         }
         return m && m->SendCodeRoomRelay(id, frame);
     };
-    sink.datagram = [&wire, end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()>, std::function<bool()> allow) {
+    sink.datagram = [&wire, end, capture_guard](const Endpoint& to, std::vector<std::uint8_t> bytes,
+                                                std::function<void()>, std::function<bool()> allow) {
+        if (capture_guard && bytes.size() >= 5 && std::memcmp(bytes.data(), "EDMR\x01", 5) == 0) {
+            capture_guard(allow);
+        }
         if (allow && !allow()) {
             return;
         }
@@ -971,6 +977,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     std::array<GuestLog, 4> logs;
     GuestLog hub_log;
     std::array<ControlLog, 4> sent;
+    auto queued_guard = std::make_shared<std::function<bool()>>();
+    auto guard_mutex = std::make_shared<std::mutex>();
     std::array<std::shared_ptr<std::atomic<bool>>, 4> holds;
     for (auto& hold : holds) {
         hold = std::make_shared<std::atomic<bool>>(false);
@@ -1126,7 +1134,13 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         guests.push_back(guest); // left by the teardown from here on, whatever follows
         AttachOverWire(
             guest, joined->pairs, joined->peer, wire, i,
-            [&control_log = sent[i]](std::span<const std::uint8_t> frame) { control_log.Add(frame); }, holds[i]);
+            [&control_log = sent[i]](std::span<const std::uint8_t> frame) { control_log.Add(frame); }, holds[i],
+            [i, queued_guard, guard_mutex](std::function<bool()> guard) {
+                if (i == 2) {
+                    std::lock_guard lock{*guard_mutex};
+                    *queued_guard = std::move(guard);
+                }
+            });
         joined->pairs->SetRelayConsentSource([on = consent[i]] { return on->load(); });
         handles.push_back(guest->BindOnProxyPacketReceived(
             [&inbox = inboxes[i]](const Network::ProxyPacket& packet) { inbox.Add(packet); }));
@@ -1763,7 +1777,16 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         // room's consent, and the new snapshot ends both endpoints' routes. Data sent across it arrives once, in
         // order; afterwards it is on the hub.
         const auto intents = relay().intents;
+        // Model a forwarded envelope still in RoomMember's raw queue when the player opts out.
+        std::function<bool()> pending;
+        {
+            std::lock_guard lock{*guard_mutex};
+            pending = *queued_guard;
+        }
+        REQUIRE(static_cast<bool>(pending));
+        REQUIRE(pending());
         consent[2]->store(false);
+        CHECK_FALSE(pending());
         send(0, 1, 3);
         send(1, 0, 3);
         REQUIRE(WaitFor([&] { return relay().intents == intents + 1; }, std::chrono::seconds(5)));

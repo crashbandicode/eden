@@ -65,6 +65,13 @@ public:
         Invoke<Error>(new_error);
     }
 
+    void SetIdleWithError(const Error error) noexcept {
+        // A waiter or state callback that observes Idle must also see why the visit ended.
+        last_error = static_cast<int>(error);
+        SetState(State::Idle);
+        Invoke<Error>(error);
+    }
+
     /// The room's answer ends this connection: a refusal while joining is kept for GetJoinRefusal, and
     /// recorded before the state change so that a caller polling the state sees the reason with it.
     void EndWith(const Error error) noexcept {
@@ -76,8 +83,7 @@ public:
         if (state == State::Joining) {
             join_refusal = static_cast<int>(error);
         }
-        SetState(State::Idle);
-        SetError(error);
+        SetIdleWithError(error);
     }
 
     [[nodiscard]] bool IsConnected() const noexcept {
@@ -536,12 +542,10 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         if (OldRoomEndedDuringHandOver()) {
                             break;
                         }
-                        SetState(State::Idle);
-                        SetError(Error::LostConnection);
+                        SetIdleWithError(Error::LostConnection);
                         break;
                     case IdHostKicked:
-                        SetState(State::Idle);
-                        SetError(Error::HostKicked);
+                        SetIdleWithError(Error::HostKicked);
                         break;
                     case IdHostBanned:
                         EndWith(Error::HostBanned);
@@ -570,8 +574,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                         prover = nullptr;
                         EndWith(Error::CouldNotConnect);
                     } else if (state == State::Joined || state == State::Moderator) {
-                        SetState(State::Idle);
-                        SetError(Error::LostConnection);
+                        SetIdleWithError(Error::LostConnection);
                     }
                     break;
                 case ENET_EVENT_TYPE_NONE:
@@ -1481,8 +1484,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         if (!room_member_impl->client ||
             (borrowed_divert && !RawInterceptRegistry::InstallDivert(room_member_impl->client, borrowed_divert))) {
             room_member_impl->DestroyClient();
-            room_member_impl->SetState(State::Idle);
-            room_member_impl->SetError(Error::UnknownError);
+            room_member_impl->SetIdleWithError(Error::UnknownError);
             return;
         }
     } else if (adopting) {
@@ -1490,8 +1492,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         // failure adopted_socket still owns it and closes it once when Join returns.
         room_member_impl->client = AdoptEnetHost(adopted_socket, client_port, 1, NumChannels, 0, 0);
         if (!room_member_impl->client) {
-            room_member_impl->SetState(State::Idle);
-            room_member_impl->SetError(Error::UnknownError);
+            room_member_impl->SetIdleWithError(Error::UnknownError);
             return;
         }
         client_port = room_member_impl->client->address.port;
@@ -1502,16 +1503,14 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
         room_member_impl->client =
             enet_host_create((bind_creator || client_port != 0) ? &local : nullptr, 1, NumChannels, 0, 0);
         if (!room_member_impl->client && (bind_creator || client_port != 0)) {
-            room_member_impl->SetState(State::Idle);
-            room_member_impl->SetError(Error::UnknownError);
+            room_member_impl->SetIdleWithError(Error::UnknownError);
             return;
         }
         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
     }
     if (bind_creator && !bind_creator(room_member_impl->client->address.port)) {
         room_member_impl->DestroyClient();
-        room_member_impl->SetState(State::Idle);
-        room_member_impl->SetError(Error::CouldNotConnect);
+        room_member_impl->SetIdleWithError(Error::CouldNotConnect);
         return;
     }
     // Direct joins: answer the peer's late handshake PROBEs on the punched port from the first service on
@@ -1519,8 +1518,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     if (next_intercept && client_port != 0 &&
         !RawInterceptRegistry::Install(room_member_impl->client, std::move(next_intercept))) {
         room_member_impl->DestroyClient();
-        room_member_impl->SetState(State::Idle);
-        room_member_impl->SetError(Error::UnknownError);
+        room_member_impl->SetIdleWithError(Error::UnknownError);
         return;
     }
 
@@ -1539,8 +1537,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
 
     if (!room_member_impl->server) {
         RawInterceptRegistry::Remove(room_member_impl->client);
-        room_member_impl->SetState(State::Idle);
-        room_member_impl->SetError(Error::UnknownError);
+        room_member_impl->SetIdleWithError(Error::UnknownError);
         return;
     }
     // ENet resends an unanswered CONNECT after its round-trip estimate (500 ms by default, then doubling).
@@ -1613,8 +1610,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
                     net > 0 ? static_cast<int>(event.type) : -1);
         enet_peer_disconnect(room_member_impl->server, 0);
         RawInterceptRegistry::Remove(room_member_impl->client);
-        room_member_impl->SetState(State::Idle);
-        room_member_impl->SetError(Error::CouldNotConnect);
+        room_member_impl->SetIdleWithError(Error::CouldNotConnect);
     }
 }
 
@@ -2199,8 +2195,7 @@ void RoomMember::AbortNext() {
     }
     if (lost && impl.IsConnected()) {
         // The old room had ended this connection while the next one was being joined: now that is the outcome.
-        impl.SetState(State::Idle);
-        impl.SetError(Error::LostConnection);
+        impl.SetIdleWithError(Error::LostConnection);
     }
 }
 

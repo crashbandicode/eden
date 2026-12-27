@@ -34,6 +34,9 @@
 #include "network/p2p/hub.h"
 #include "network/p2p/room_v3.h"
 #include "network/p2p/session.h"
+#ifdef EDEN_P2P_ROOM_V3
+#include "network/p2p/room_v3_abi.h"
+#endif
 
 using namespace Network::P2P;
 
@@ -482,3 +485,79 @@ TEST_CASE("P2P first gameplay frame waits for admission and the LDN session", "[
     MarkFirstGameplayFrame();
     REQUIRE(other.Names().empty());
 }
+
+
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+TEST_CASE("Local pair hints are supplemental and scoped to the admitted interface", "[network][p2p][sh1]") {
+    const Endpoint observed_a{0x0B000001u, 40000};
+    const Endpoint observed_b{observed_a.ip, 40001};
+    const Endpoint local_a{0xC0A83202u, 48000};
+    const Endpoint local_b{0xC0A83203u, 48001};
+    const InterfaceInfo selected{local_a.ip, 0xFFFFFF00u, true, true, false, false, 0xC0A83201u, true};
+    const std::array interfaces{selected, InterfaceInfo{0xC0A83204u}};
+    const auto broker = [&](const Endpoint& seen, const Endpoint& report) -> Endpoint {
+        eden_dht_endpoint hint{};
+        (void)eden_room_local_pair_candidate(RoomAbi::ToAbi(observed_a), RoomAbi::ToAbi(seen),
+                                             RoomAbi::ToAbi(local_a), RoomAbi::ToAbi(report), &hint);
+        return RoomAbi::FromAbi(hint);
+    };
+    const auto allowed = [&](const Endpoint& hint) {
+        return RoomAbi::LocalPairAllowed(interfaces, selected, selected.ip, hint);
+    };
+    REQUIRE_FALSE(RoomAbi::LocalPairReportsEnabled);
+    REQUIRE(broker(observed_b, local_b) == local_b);
+    CHECK(allowed(local_b));
+
+    // The model supplies path delivery, not an interface or firewall override. A local route is selected
+    // only if the same tuple's authenticated proof completed. The original route gets the first turn.
+    enum class Path { Hub, PublicDirect, LocalDirect, Relay, NoPath };
+    struct Row {
+        const char* name;
+        Endpoint peer_observed;
+        Endpoint report;
+        bool slot_zero_proves;
+        bool local_proof;
+        Path fallback;
+        Path expected;
+    };
+    const std::array rows{
+        Row{"same router no hairpin", observed_b, local_b, false, true, Path::Hub, Path::LocalDirect},
+        Row{"same router hairpin", observed_b, local_b, true, true, Path::Hub, Path::PublicDirect},
+        Row{"equal exit separate LAN", observed_b, local_b, false, false, Path::Hub, Path::Hub},
+        Row{"VPN", {observed_b.ip + 1, observed_b.port}, local_b, true, false, Path::Hub, Path::PublicDirect},
+        Row{"S21 Wi-Fi", local_b, local_b, true, true, Path::Hub, Path::LocalDirect},
+        Row{"S21 mobile", {observed_b.ip + 2, observed_b.port}, local_b, true, false, Path::Hub, Path::PublicDirect},
+        Row{"fixed EIF", {observed_b.ip + 3, observed_b.port}, local_b, true, false, Path::Hub, Path::PublicDirect},
+        Row{"fixed ADF", {observed_b.ip + 3, observed_b.port}, local_b, true, false, Path::Hub, Path::PublicDirect},
+        Row{"fixed APDF", {observed_b.ip + 3, observed_b.port}, local_b, true, false, Path::Hub, Path::PublicDirect},
+        Row{"random APDF", {observed_b.ip + 3, observed_b.port}, local_b, false, false, Path::NoPath, Path::NoPath},
+        Row{"never direct", observed_b, {0xC0A83303u, local_b.port}, false, false, Path::Hub, Path::Hub},
+        Row{"participant relay", observed_b, local_b, false, false, Path::Relay, Path::Relay},
+        Row{"legacy", observed_b, {}, true, false, Path::Hub, Path::PublicDirect},
+    };
+    for (const auto& row : rows) {
+        CAPTURE(row.name);
+        const auto first = row.peer_observed == local_b ? Path::LocalDirect : Path::PublicDirect;
+        const auto before = row.slot_zero_proves ? first : row.fallback;
+        const auto hint = broker(row.peer_observed, row.report);
+        const auto after = row.slot_zero_proves ? before
+                         : allowed(hint) && row.local_proof ? Path::LocalDirect : before;
+        CHECK(after == row.expected);
+        CHECK((before != after) == (row.expected == Path::LocalDirect && !row.slot_zero_proves));
+    }
+
+    for (const Endpoint unsafe : {local_a, Endpoint{0xC0A83204u, local_b.port},
+                                  Endpoint{selected.gateway, local_b.port}, Endpoint{0xC0A83200u, local_b.port},
+                                  Endpoint{0xC0A832FFu, local_b.port}, Endpoint{local_b.ip, 1023},
+                                  Endpoint{0xC0A83303u, local_b.port}}) {
+        CHECK_FALSE(allowed(unsafe));
+    }
+    auto current = interfaces;
+    current[0].gateway = 0;
+    CHECK_FALSE(RoomAbi::LocalPairAllowed(current, selected, selected.ip, local_b));
+    current[0] = selected;
+    current[0].physical = false;
+    CHECK_FALSE(RoomAbi::LocalPairAllowed(current, selected, selected.ip, local_b));
+    CHECK_FALSE(RoomAbi::LocalPairAllowed(interfaces, selected, 0, local_b));
+}
+#endif

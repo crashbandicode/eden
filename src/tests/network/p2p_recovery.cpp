@@ -226,7 +226,10 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         }
         return m && m->SendCodeRoomRelay(id, frame);
     };
-    sink.datagram = [&wire, end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()>) {
+    sink.datagram = [&wire, end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()>, std::function<bool()> allow) {
+        if (allow && !allow()) {
+            return;
+        }
         if (inside_recovery_receive) {
             wire.sent_in_receive = true;
         }

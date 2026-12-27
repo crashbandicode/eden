@@ -24,10 +24,12 @@ struct InterfaceInfo {
     bool broadcast = false;      ///< Broadcast-capable (Ethernet, Wi-Fi).
     bool point_to_point = false; ///< Tunnels, PPP, most VPNs.
     bool loopback = false;
+    std::uint32_t gateway = 0; ///< Unambiguous IPv4 default gateway, if requested.
+    bool physical = false;
 };
 
 /// IPv4 interfaces of this machine (empty when they cannot be listed).
-std::vector<InterfaceInfo> ListInterfaces();
+std::vector<InterfaceInfo> ListInterfaces(bool include_local_pair_route = false);
 
 /// The directed broadcast address of the interface that owns `route_source` (the address the OS uses towards
 /// the internet), or nullopt if that interface does not qualify: RFC 1918 address (not 100.64/10), up,

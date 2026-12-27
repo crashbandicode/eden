@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "network/p2p/hub.h"
+#include "network/p2p/lan.h"
 #include "network/p2p/types.h"
 #include "network/raw_intercept.h"
 #include "network/standby_leg.h"
@@ -64,8 +65,8 @@ public:
         /// `0x1b || member || frame` to the hub for that member; false when it was not queued.
         std::function<bool(std::span<const std::uint8_t, 16> member, std::span<const std::uint8_t> frame)> relay;
         /// A raw datagram from the member's room socket; failed runs if the socket refuses it.
-        std::function<void(const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed)>
-            datagram;
+        std::function<void(const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed,
+                           std::function<bool()> allow)> datagram;
         /// A room message that arrived over a pair, delivered as if the room had sent it.
         std::function<bool(std::span<const std::uint8_t> message)> deliver;
         /// `0x1a || frame` from this member to the hub (its voting key); false when not queued (offered again).
@@ -244,13 +245,14 @@ CodeRoomPairs::Sink MemberSink(const std::shared_ptr<Member>& member) {
         auto m = weak.lock();
         return m && m->SendCodeRoomRelay(id, frame);
     };
-    sink.datagram = [weak](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed) {
+    sink.datagram = [weak](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed,
+                           std::function<bool()> allow) {
         if (auto m = weak.lock()) {
             const std::array<std::uint8_t, 4> ip{static_cast<std::uint8_t>(to.ip >> 24),
                                                  static_cast<std::uint8_t>(to.ip >> 16),
                                                  static_cast<std::uint8_t>(to.ip >> 8),
                                                  static_cast<std::uint8_t>(to.ip)};
-            m->SendRawDatagram(ip, to.port, std::move(bytes), std::move(failed));
+            m->SendRawDatagram(ip, to.port, std::move(bytes), std::move(failed), std::move(allow));
         }
     };
     sink.deliver = [weak](std::span<const std::uint8_t> message) {
@@ -291,6 +293,7 @@ struct eden_room_m2_control;
 namespace Network::P2P {
 /// take: called once, on the first control frame; returns the channel and fills its grant, or null.
 using TakeGuestControl = std::function<eden_room_m2_control*(void* member_info)>;
-std::shared_ptr<CodeRoomPairs> MakeGuestPairs(TakeGuestControl take, std::function<void(const std::string&)> trace);
+std::shared_ptr<CodeRoomPairs> MakeGuestPairs(TakeGuestControl take, std::function<void(const std::string&)> trace,
+                                             std::optional<InterfaceInfo> local_pair_lan = {});
 } // namespace Network::P2P
 #endif

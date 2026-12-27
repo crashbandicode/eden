@@ -126,7 +126,7 @@ public:
                                                        const CodeRoomChallenge& challenge,
                                                        std::span<const std::uint8_t> fields,
                                                        const CodeRoomProof& proof,
-                                                       std::size_t report_size) {
+                                                       std::size_t report_size) override {
         return report_size == 38 ? VerifyJoin(tuple, challenge, fields, proof) : std::nullopt;
     }
 
@@ -951,6 +951,33 @@ TEST_CASE("Room verifies the complete SH1 Join trailer with its original signed 
     }
     CHECK(success == !corrupt);
     CHECK(refused == corrupt);
+}
+
+TEST_CASE("A room member signs and appends its report once for the Join", "[network][room][sh1]") {
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+
+    Network::CodeRoomLocalReport report{};
+    report.fill(0x5A);
+    auto& guest = f.guests[0];
+    const auto seat = f.gate->Grant(f.GuestPort(0));
+    guest.SetCodeRoomProver(ProverFor(seat), report);
+    guest.Join("Guest", Loopback, *port, f.GuestPort(0), Network::NoPreferredIP, "");
+    REQUIRE(WaitFor([&] { return Admitted(guest); }, std::chrono::seconds(5)));
+    const auto fields = f.gate->LastFields();
+    REQUIRE(fields.size() == 17 + report.size());
+    CHECK(std::equal(report.begin(), report.end(), fields.end() - report.size()));
+    guest.Leave();
+    REQUIRE(WaitFor([&] { return f.gate->Released().size() == 1; }, std::chrono::seconds(2)));
+
+    // A later visit that offers no report uses precisely the old Join prefix.
+    f.JoinGuest(0, "Guest", ProverFor(f.gate->Grant(f.GuestPort(0))));
+    REQUIRE(WaitFor([&] { return Admitted(guest); }, std::chrono::seconds(5)));
+    CHECK(f.gate->LastFields().size() == 17);
 }
 
 TEST_CASE("Code room refuses a one-channel peer at admission with the wrong-version reply (R763)",

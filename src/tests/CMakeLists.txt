@@ -43,6 +43,7 @@ target_link_libraries(network-p2p-tests PRIVATE network_p2p Catch2::Catch2WithMa
 get_property(_p2p_tests_room_v3 GLOBAL PROPERTY EDEN_P2P_ROOM_V3)
 if (_p2p_tests_room_v3)
     target_compile_definitions(network-p2p-tests PRIVATE EDEN_P2P_ROOM_V3)
+    target_link_libraries(network-p2p-tests PRIVATE eden_mainline_adapter) # exercise the caller's interface filter
 endif()
 add_test(NAME network-p2p-tests COMMAND network-p2p-tests)
 # Room admission (direct-room nicknames, code-room seat proofs) and adoption of a bound socket on 127.0.0.1:

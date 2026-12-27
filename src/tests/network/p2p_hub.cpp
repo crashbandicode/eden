@@ -233,7 +233,10 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         auto m = weak.lock();
         return m && m->SendCodeRoomRelay(id, frame);
     };
-    sink.datagram = [&wire, end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed) {
+    sink.datagram = [&wire, end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed, std::function<bool()> allow) {
+        if (allow && !allow()) {
+            return;
+        }
         wire.Send(end, to, std::move(bytes), std::move(failed));
     };
     sink.deliver = [weak](std::span<const std::uint8_t> message) {
@@ -2841,7 +2844,10 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
                 return m && m->SendCodeRoomRelay(id, frame);
             };
             sink.datagram = [&wire, i](const Endpoint& to, std::vector<std::uint8_t> bytes,
-                                       std::function<void()> failed) {
+                                       std::function<void()> failed, std::function<bool()> allow) {
+                if (allow && !allow()) {
+                    return;
+                }
                 wire.Send(i, to, std::move(bytes), std::move(failed));
             };
             sink.deliver = [weak](std::span<const std::uint8_t> message) {
@@ -3267,7 +3273,10 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             // AttachOverWire's sink with this end's standby leg added.
             auto sink = MemberSink(guest);
             sink.datagram = [&wire, i](const Endpoint& to, std::vector<std::uint8_t> bytes,
-                                       std::function<void()> failed) {
+                                       std::function<void()> failed, std::function<bool()> allow) {
+                if (allow && !allow()) {
+                    return;
+                }
                 wire.Send(i, to, std::move(bytes), std::move(failed));
             };
             sink.standby = standby.Factory(i);

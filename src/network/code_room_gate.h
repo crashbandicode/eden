@@ -24,6 +24,8 @@ struct CodeRoomTuple {
 inline constexpr std::size_t CodeRoomChallengeSize = 16;
 /// Bytes of the Join proof (sent as 64 lowercase hexadecimal characters in the Join password field).
 inline constexpr std::size_t CodeRoomProofSize = 32;
+/// Optional sealed local endpoint trailer after the empty Join token.
+inline constexpr std::size_t CodeRoomLocalReportSize = 38;
 /// Upper bound of the authenticated Join fields (nickname length and bytes, preferred IPv4, version).
 inline constexpr std::size_t CodeRoomMaxJoinFields = 512;
 /// Socket reads per service turn on a code-room ENet host (room or member). Every read counts, whether ENet,
@@ -33,6 +35,7 @@ inline constexpr std::uint32_t CodeRoomReceiveBudget = 32;
 
 using CodeRoomChallenge = std::array<std::uint8_t, CodeRoomChallengeSize>;
 using CodeRoomProof = std::array<std::uint8_t, CodeRoomProofSize>;
+using CodeRoomLocalReport = std::array<std::uint8_t, CodeRoomLocalReportSize>;
 
 /**
  * Admission of remote members into a code room: a room reached by a room code, where each remote member
@@ -83,6 +86,13 @@ public:
                                                     const CodeRoomChallenge& challenge,
                                                     std::span<const std::uint8_t> join_fields,
                                                     const CodeRoomProof& proof) = 0;
+
+    /// The same Join with a report trailer. The signed fields are prefix || report.
+    virtual std::optional<std::uint64_t> VerifyJoinWithReport(const CodeRoomTuple&, const CodeRoomChallenge&,
+                                                              std::span<const std::uint8_t>,
+                                                              const CodeRoomProof&, std::size_t) {
+        return std::nullopt;
+    }
 
     /// The member of this seat is in the room (called once, after insertion and before anyone is told). False:
     /// the seat cannot be committed; the room then removes the member again and ends the connection.

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -108,6 +109,51 @@ inline bool AdapterLanMask(std::uint32_t mask) {
     const auto ones = std::popcount(mask);
     return ones >= 16 && ones <= 30 && mask == (0xFFFFFFFFu << (32 - ones));
 }
+
+#ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
+static_assert(EDEN_ROOM_LOCAL_REPORT_BYTES == CodeRoomLocalReportSize);
+/// The wire is staged for review; product rooms continue to negotiate their existing capabilities.
+inline constexpr bool LocalPairReportsEnabled = false;
+
+inline std::optional<InterfaceInfo> LocalPairInterface(std::span<const InterfaceInfo> interfaces,
+                                                        std::uint32_t source) {
+    if (!PickBroadcast(interfaces, source)) {
+        return std::nullopt;
+    }
+    const auto it = std::ranges::find(interfaces, source, &InterfaceInfo::ip);
+    if (!it->physical || !AdapterLanMask(it->mask) || !OnLanSubnet(interfaces, source, it->gateway) ||
+        ScopeOf(it->gateway) != AddressScope::Private) {
+        return std::nullopt;
+    }
+    return *it;
+}
+
+inline bool LocalPairAllowed(std::span<const InterfaceInfo> interfaces, const InterfaceInfo& admitted,
+                             std::uint32_t source, const Endpoint& candidate) {
+    const auto selected = LocalPairInterface(interfaces, source);
+    if (!selected || selected->ip != admitted.ip || selected->mask != admitted.mask ||
+        selected->gateway != admitted.gateway ||
+        std::ranges::any_of(interfaces, [&](const auto& i) { return i.ip == candidate.ip; })) {
+        return false;
+    }
+    std::uint8_t mask[4], gateway[4];
+    PutIpv4(mask, selected->mask);
+    PutIpv4(gateway, selected->gateway);
+    return eden_room_local_pair_candidate_allowed(ToAbi({selected->ip, 0}), mask, gateway, ToAbi(candidate)) ==
+           EDEN_DHT_OK;
+}
+
+/// The same route selection as ConfigureLan. The query gets the chosen source without sending a datagram.
+inline std::uint32_t LocalPairRouteSource() {
+    return LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
+}
+
+inline bool LocalPairAllowed(const InterfaceInfo& admitted, const Endpoint& candidate) {
+    const auto source = LocalPairRouteSource();
+    return LocalPairAllowed(ListInterfaces(true), admitted, source, candidate) &&
+           LocalAddressTowards(candidate) == source;
+}
+#endif
 
 /**
  * Fills the LAN part of an adapter config and picks the port to bind.

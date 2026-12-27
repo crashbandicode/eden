@@ -404,6 +404,7 @@ add_library(core STATIC
     hle/service/acc/acc.cpp
     hle/service/acc/nso_lan_token.cpp
     hle/service/acc/nso_lan_token.h
+    hle/service/acc/online_cached_account_info.h
     hle/service/acc/acc.h
     hle/service/acc/async_context.cpp
     hle/service/acc/async_context.h

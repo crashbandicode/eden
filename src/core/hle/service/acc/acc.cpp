@@ -21,6 +21,7 @@
 #include "core/hle/service/acc/async_context.h"
 #include "core/hle/service/acc/errors.h"
 #include "core/hle/service/acc/nso_lan_token.h"
+#include "core/hle/service/acc/online_cached_account_info.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/glue/glue_manager.h"
@@ -814,15 +815,21 @@ private:
     }
 
     void GetNintendoAccountUserResourceCacheForApplication(HLERequestContext& ctx) {
-        LOG_WARNING(Service_ACC, "(STUBBED) called");
-
-        std::vector<u8> nas_user_base_for_application(0x68);
-        ctx.WriteBuffer(nas_user_base_for_application);
-
-        if (ctx.CanWriteBuffer(1)) {
-            std::vector<u8> unknown_out_buffer(ctx.GetWriteBufferSize(1));
-            ctx.WriteBuffer(unknown_out_buffer, 1);
+        // NasUserBase is the fixed output pointer (C), not the B resource buffer.
+        if (ctx.BufferDescriptorC().empty() ||
+            ctx.BufferDescriptorC()[0].Size() < OnlineCachedAccountInfo.size()) {
+            LOG_ERROR(Service_ACC, "Missing or short user-base buffer");
+            IPC::ResponseBuilder rb{ctx, 2};
+            rb.Push(ResultInvalidArrayLength);
+            return;
         }
+        ctx.WriteBufferC(OnlineCachedAccountInfo.data(), OnlineCachedAccountInfo.size(), 0);
+
+        if (!ctx.BufferDescriptorB().empty()) {
+            std::vector<u8> resource(ctx.BufferDescriptorB()[0].Size(), 0);
+            ctx.WriteBufferB(resource.data(), resource.size(), 0);
+        }
+        LOG_INFO(Service_ACC, "Returned 0x68-byte user base; birthday=2000-01-01, no country");
 
         IPC::ResponseBuilder rb{ctx, 4};
         rb.Push(ResultSuccess);

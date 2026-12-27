@@ -941,13 +941,14 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         ForwardReplay,
         ForwardLeave,
         ForwardFreeze,
+        ForwardWindowAcrossGrants,
     };
     const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::EndpointConsents, Case::ConsentChange,
                                 Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
                                 Case::LateSnapshot, Case::IdleLegs, Case::Carry, Case::RelayLost, Case::RelayOff,
                                 Case::Stream, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn,
                                 Case::DirectBeatsProof, Case::SecondPair, Case::ForwardBudget, Case::ForwardReplay,
-                                Case::ForwardLeave, Case::ForwardFreeze);
+                                Case::ForwardLeave, Case::ForwardFreeze, Case::ForwardWindowAcrossGrants);
     const bool race = which == Case::DirectBeatsProof;
     INFO("case " << static_cast<int>(which));
     const bool never_direct =
@@ -987,9 +988,14 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         std::size_t to;
     };
     auto openings = std::make_shared<std::vector<Opening>>();
-    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples, openings, race](std::size_t from, std::size_t to,
-                                                                          std::span<const std::uint8_t> bytes) {
+    // Every relay envelope guest 2 put on the wire (its forwarder's dispatches; it is no endpoint): when, and its size.
+    auto relay_out = std::make_shared<std::vector<std::pair<std::chrono::steady_clock::time_point, std::size_t>>>();
+    wire.SetPolicy([blocked, blocked_mutex, envelopes, samples, openings, relay_out,
+                    race](std::size_t from, std::size_t to, std::span<const std::uint8_t> bytes) {
         std::lock_guard lock{*blocked_mutex};
+        if (from == 2 && IsKind(bytes, "EDMR\x01")) {
+            relay_out->emplace_back(std::chrono::steady_clock::now(), bytes.size());
+        }
         if (IsKind(bytes, "EDMP\x02") && bytes.size() > 5) {
             openings->push_back({{from, bytes[5], std::chrono::steady_clock::now()}, to});
         }
@@ -1977,6 +1983,111 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         std::this_thread::sleep_for(std::chrono::seconds(1));
         CHECK(engines[2]->Count().forwarded == forwarded);
         hub->CancelHandOver(); // before Retire: the room carries on
+        break;
+    }
+    case Case::ForwardWindowAcrossGrants: {
+        // R892: the forwarder's byte ceiling holds across a grant replacement. The core keeps one byte window per
+        // seat's forwarder (FORWARD_LIMIT, 16 KiB over 17 ticks of 63 ms); a grant that ends and a new grant on the
+        // same seat inside one window share it. A burst fills the window, the relay's player revokes (Off) and
+        // consents again at once, the pair, still sending, is granted the same relay afresh, and the burst goes on:
+        // what the relay put on the wire in any window stays within the limit.
+        relayed();
+        in_order(0, 1);
+        in_order(1, 0);
+        const auto send_bulk = [&](std::size_t from, std::size_t to) {
+            Network::ProxyPacket packet{};
+            packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
+            packet.remote_endpoint = {Network::Domain::INET, guests[to]->GetFakeIpAddress(), 7001};
+            packet.protocol = Network::Protocol::UDP;
+            packet.broadcast = false;
+            packet.data.assign(BulkSize, 0x5A);
+            packet.data[0] = 0xB0;
+            guests[from]->SendProxyPacket(packet);
+        };
+        // Bulk both ways on the pair every 10 ms; every 100 ms one message each way on the relay's legs, so a new
+        // collection finds them live.
+        std::size_t steps = 0;
+        const auto step = [&] {
+            send_bulk(0, 1);
+            send_bulk(1, 0);
+            if (++steps % 10 == 0) {
+                send(0, 2, 1);
+                send(2, 0, 1);
+                send(1, 2, 1);
+                send(2, 1, 1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        };
+        const auto run_until = [&](const std::function<bool()>& done, std::chrono::seconds limit) {
+            const auto until = std::chrono::steady_clock::now() + limit;
+            while (!done() && std::chrono::steady_clock::now() < until) {
+                step();
+            }
+            return done();
+        };
+        constexpr std::size_t Window = 16 * 1024; // the core's FORWARD_LIMIT, as a test bound only
+        // Any span this long meets at most 17 of the core's 63 ms ticks (with room for a pass's own time), and the
+        // core admits a spend only while its last 17 ticks stay within the limit.
+        constexpr auto Span = std::chrono::milliseconds(950);
+        constexpr std::size_t SpendOverhead = 28; // the core counts each frame with 28 bytes of UDP/IP overhead
+        // 1. The burst fills the window under the first grant.
+        const auto full = engines[2]->Count().forward_window_full;
+        REQUIRE(run_until([&] { return engines[2]->Count().forward_window_full > full; }, std::chrono::seconds(5)));
+        // 2. Revoke: the forwarder stops at once on the local Off, and the room's consent changes.
+        const auto intents = relay().intents;
+        consent[2]->store(false);
+        REQUIRE(run_until([&] { return engines[2]->RelayingFor() == 0 && relay().intents == intents + 1; },
+                          std::chrono::seconds(5)));
+        const auto revoked = std::chrono::steady_clock::now();
+        // 3. On again at once: a new grant for the same pair on the same relay, and the burst goes on through it.
+        consent[2]->store(true);
+        const bool regranted = run_until(
+            [&] { return engines[2]->Count().forward_grants == 2 && engines[2]->RelayingFor() == 2; },
+            std::chrono::seconds(15));
+        if (!regranted) {
+            UNSCOPED_INFO(summary() << "\n" << logs[2].Dump());
+        }
+        REQUIRE(regranted);
+        const auto refill = engines[2]->Count().forward_window_full;
+        REQUIRE(run_until([&] { return engines[2]->Count().forward_window_full > refill; }, std::chrono::seconds(5)));
+        for (int k = 0; k < 100; ++k) {
+            step(); // a whole window more under the new grant
+        }
+        std::vector<std::pair<std::chrono::steady_clock::time_point, std::size_t>> out;
+        {
+            std::lock_guard lock{*blocked_mutex};
+            out = *relay_out;
+        }
+        // The replacement is inside one window only if the new grant forwarded soon enough after the old one.
+        std::optional<std::chrono::steady_clock::time_point> old_last;
+        std::optional<std::chrono::steady_clock::time_point> new_first;
+        for (const auto& [at, size] : out) {
+            if (at <= revoked) {
+                old_last = at;
+            } else if (!new_first) {
+                new_first = at;
+            }
+        }
+        REQUIRE(old_last.has_value());
+        REQUIRE(new_first.has_value());
+        const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(*new_first - *old_last);
+        INFO("replacement gap ms=" << gap.count() << " relayed datagrams=" << out.size());
+        if (gap >= Span) {
+            SKIP("the new grant forwarded only after a whole window: the replacement did not share one");
+        }
+        std::size_t worst = 0;
+        std::size_t sum = 0;
+        std::size_t first = 0;
+        for (std::size_t last = 0; last < out.size(); ++last) {
+            sum += out[last].second + SpendOverhead;
+            while (out[last].first - out[first].first >= Span) {
+                sum -= out[first].second + SpendOverhead;
+                ++first;
+            }
+            worst = std::max(worst, sum);
+        }
+        INFO("most bytes in one window=" << worst);
+        CHECK(worst <= Window);
         break;
     }
     case Case::NeverDirect:

@@ -1051,7 +1051,8 @@ void RoomMember::RoomMemberImpl::HandleCodeRoomFrame(const ENetEvent* event) {
         return;
     }
     // Control: channel 1 once admitted; before the Join result channel 0 is admission only and channel 1 waits.
-    const bool admitted = state == State::Joined || state == State::Moderator || lingering.load();
+    const auto member_state = state.load();
+    const bool admitted = member_state == State::Joined || member_state == State::Moderator || lingering.load();
     const bool greeting = held_challenge && join_gate && ReturnGreeting(whole.subspan(1));
     const bool room_channel = event->channelID == RoomChannel;
     switch (MemberControlVerdict(event->channelID, admitted, greeting)) {
@@ -1062,7 +1063,7 @@ void RoomMember::RoomMemberImpl::HandleCodeRoomFrame(const ENetEvent* event) {
         (*handler)(whole[0], whole.subspan(1));
         return;
     case ControlVerdict::Drop:
-        if (room_channel && !admitted) {
+        if (room_channel && member_state == State::Joining && !admitted) {
             not_greeting.fetch_add(1);
         }
         control_wrong_channel.fetch_add(1);

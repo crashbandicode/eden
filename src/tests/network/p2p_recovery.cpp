@@ -235,12 +235,24 @@ std::uint64_t WindowLostAtMost(const Counters& c) {
     return 0;
 }
 
+/// R1014 A: RoomMember's raw queue as the member sees it (SendRawDatagram: at most 128 entries, a full queue runs
+/// `failed`), drained onto the wire at the start of each idle pass; while `stall` is set the member's loop waits in
+/// its idle hook before that drain, so what it queues meanwhile stays queued.
+struct RawQueue {
+    static constexpr std::size_t Limit = 128; ///< RoomMemberImpl::CodeQueueLimit
+    std::mutex mutex;
+    std::deque<std::pair<Endpoint, std::vector<std::uint8_t>>> queued;
+    std::atomic<bool> stall{false};
+};
+
 /// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`. While `hold` is set the
-/// member takes no control frame (the engine keeps it queued, in order, as for a full reliable queue).
+/// member takes no control frame (the engine keeps it queued, in order, as for a full reliable queue). With `raw`
+/// the datagrams pass through a model of the member's raw queue first.
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
                     const Endpoint& room, PairWire& wire, std::size_t end, ControlTap tap = {},
                     std::shared_ptr<std::atomic<bool>> hold = nullptr,
-                    std::function<void(std::function<bool()>)> capture_guard = {}) {
+                    std::function<void(std::function<bool()>)> capture_guard = {},
+                    std::shared_ptr<RawQueue> raw = nullptr) {
     std::weak_ptr<Network::RoomMember> weak = member;
     CodeRoomPairs::Sink sink;
     sink.relay = [weak, &wire](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
@@ -250,12 +262,24 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         }
         return m && m->SendCodeRoomRelay(id, frame);
     };
-    sink.datagram = [&wire, end, capture_guard](const Endpoint& to, std::vector<std::uint8_t> bytes,
-                                                std::function<void()>, std::function<bool()> allow) {
+    sink.datagram = [&wire, end, capture_guard, raw](const Endpoint& to, std::vector<std::uint8_t> bytes,
+                                                     std::function<void()> failed, std::function<bool()> allow) {
         if (capture_guard && bytes.size() >= 5 && std::memcmp(bytes.data(), "EDMR\x01", 5) == 0) {
             capture_guard(allow);
         }
         if (allow && !allow()) {
+            return;
+        }
+        if (raw) {
+            std::unique_lock lock{raw->mutex};
+            if (raw->queued.size() >= RawQueue::Limit) {
+                lock.unlock();
+                if (failed) {
+                    failed(); // as SendRawDatagram: the queue refuses it at once
+                }
+                return;
+            }
+            raw->queued.emplace_back(to, std::move(bytes));
             return;
         }
         if (inside_recovery_receive) {
@@ -290,17 +314,31 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         Network::RawIntercept inner;
         PairWire& wire;
         std::size_t end;
+        std::shared_ptr<RawQueue> raw;
     };
     Network::RawIntercept outer;
-    outer.context = std::make_shared<Link>(Link{std::move(hook), wire, end});
+    outer.context = std::make_shared<Link>(Link{std::move(hook), wire, end, std::move(raw)});
     outer.on_datagram = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
                            std::size_t size, const std::uint8_t** reply, std::size_t* length) noexcept {
         auto& inner = static_cast<Link*>(ctx)->inner;
         return inner.on_datagram(inner.context.get(), ip, port, data, size, reply, length);
     };
     outer.on_idle = [](void* ctx) noexcept {
-        auto& inner = static_cast<Link*>(ctx)->inner;
-        inner.on_idle(inner.context.get());
+        auto& link = *static_cast<Link*>(ctx);
+        if (link.raw) {
+            while (link.raw->stall.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            std::deque<std::pair<Endpoint, std::vector<std::uint8_t>>> drained;
+            {
+                std::lock_guard lock{link.raw->mutex};
+                drained.swap(link.raw->queued);
+            }
+            for (auto& [to, bytes] : drained) {
+                link.wire.Send(link.end, to, std::move(bytes));
+            }
+        }
+        link.inner.on_idle(link.inner.context.get());
     };
     outer.on_spare = [](void* ctx, Network::RawIntercept::Spare& out) noexcept {
         auto& link = *static_cast<Link*>(ctx);
@@ -992,6 +1030,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         VolunteerLeaves,
         HandOverRelay,
         StreamBudget,
+        // R1014 A: carried gameplay never fills the volunteer's raw queue past its own datagrams' room.
+        VolunteerQueue,
         // E-R4c (R835): the pair 0-1 is blocked from the start, so it never proves direct.
         NeverDirect,
         NeverDirectNoConsent,
@@ -1009,7 +1049,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
                                 Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
                                 Case::LateSnapshot, Case::IdleLegs, Case::Carry, Case::RelayLost, Case::RelayOff,
                                 Case::Stream, Case::BroadcastRelay, Case::VolunteerLeaves, Case::HandOverRelay,
-                                Case::StreamBudget, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn,
+                                Case::StreamBudget, Case::VolunteerQueue, Case::NeverDirect, Case::NeverDirectNoConsent, Case::NeverDirectReturn,
                                 Case::DirectBeatsProof, Case::SecondPair, Case::ForwardBudget, Case::ForwardReplay,
                                 Case::ForwardLeave, Case::ForwardFreeze, Case::ForwardWindowAcrossGrants);
     const bool race = which == Case::DirectBeatsProof;
@@ -1180,6 +1220,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         creator.Leave();
         room.Destroy();
     }};
+    // R1014 A: the volunteer's raw queue, modelled (VolunteerQueue only).
+    const auto volunteer_raw = std::make_shared<RawQueue>();
     const auto join = [&](std::size_t i) {
         auto options = Offline(dht);
         options.trace = [&log = logs[i]](const std::string& line) {
@@ -1208,7 +1250,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
                     std::lock_guard lock{*guard_mutex};
                     *queued_guard = std::move(guard);
                 }
-            });
+            },
+            i == 2 && which == Case::VolunteerQueue ? volunteer_raw : nullptr);
         joined->pairs->SetRelayConsentSource([on = consent[i]] { return on->load(); });
         handles.push_back(guest->BindOnProxyPacketReceived(
             [&inbox = inboxes[i]](const Network::ProxyPacket& packet) { inbox.Add(packet); }));
@@ -1840,6 +1883,77 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             CHECK(broadcasts(1) == want);
             CHECK(engines[0]->Count().stream_sent_relay == 10);
+        }
+        break;
+    }
+    case Case::VolunteerQueue: {
+        // R1014 A (rc-security-delta 23:23Z): the volunteer's loop is held (its raw queue of 128 is not drained) while
+        // guest 0 sends 130 small frames in a burst: each one guest 2 carries goes on its raw queue on the pass that
+        // read it. Then guest 2's own game sends one frame (its own direct copies). Without the share the queue is
+        // full, guest 2's own copies are refused and its pairs fall back ("send"); with it at most 64 carried
+        // datagrams wait, the rest are dropped and counted, and guest 2's own copies are queued.
+        if (!RelayStreamAvailable()) {
+            SUCCEED("built without volunteers carrying the gameplay stream");
+            break;
+        }
+        relayed();
+        in_order(0, 1);
+        const auto before = engines[2]->Count();
+        volunteer_raw->stall.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // guest 2's loop waits in its idle hook now
+        const auto broadcast = [&](std::size_t from, std::uint16_t first, std::uint16_t n,
+                                   std::chrono::microseconds spacing) {
+            Network::ProxyPacket packet{};
+            packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
+            auto all = guests[from]->GetFakeIpAddress();
+            all[3] = 255;
+            packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+            packet.protocol = Network::Protocol::UDP;
+            packet.broadcast = true;
+            for (std::uint16_t k = first; k < first + n; ++k) {
+                packet.data = Numbered(k);
+                guests[from]->SendProxyPacket(packet);
+                std::this_thread::sleep_for(spacing);
+            }
+        };
+        broadcast(0, 7000, 130, std::chrono::microseconds(1000)); // about 150 ms: inside the sender's first wait
+        const auto carried = [&] {
+            const auto c = engines[2]->Count();
+            return (c.forward_stream - before.forward_stream) +
+                   (c.forward_stream_send_dropped - before.forward_stream_send_dropped) +
+                   (c.forward_stream_budget_dropped - before.forward_stream_budget_dropped);
+        };
+        REQUIRE(WaitFor([&] { return carried() >= 100; }, std::chrono::seconds(3)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // the rest of the burst reaches guest 2
+        const auto own_before = engines[2]->Count().stream_sent;
+        broadcast(2, 7500, 1, std::chrono::microseconds(0)); // guest 2's own game frame: its own direct copies
+        CHECK(engines[2]->Count().stream_sent > own_before);
+        // Counted while the loop is still held: everything carried between these two drains.
+        const auto held = engines[2]->Count();
+        volunteer_raw->stall.store(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300)); // several idle passes
+        const auto c = engines[2]->Count();
+        INFO("carried " << carried() << " forwarded while held " << held.forward_stream - before.forward_stream
+                        << " send_dropped while held "
+                        << held.forward_stream_send_dropped - before.forward_stream_send_dropped);
+        CHECK_FALSE(logs[2].Traced("fallback send").has_value());
+        CHECK(c.fallbacks == before.fallbacks);
+        CHECK(held.forward_stream - before.forward_stream <= 64);
+        CHECK(held.forward_stream_send_dropped - before.forward_stream_send_dropped >= 1);
+        // Guest 2's own frame reached guest 0 (and guest 1), once.
+        std::array<std::uint8_t, 4> sender{};
+        const auto address = guests[2]->GetFakeIpAddress();
+        std::copy(address.begin(), address.end(), sender.begin());
+        for (const std::size_t to : {std::size_t{0}, std::size_t{1}}) {
+            INFO("to " << to);
+            REQUIRE(WaitFor(
+                [&] {
+                    const auto got = inboxes[to].From(sender);
+                    return std::count(got.begin(), got.end(), std::uint16_t{7500}) >= 1;
+                },
+                std::chrono::seconds(3)));
+            const auto got = inboxes[to].From(sender);
+            CHECK(std::count(got.begin(), got.end(), std::uint16_t{7500}) == 1);
         }
         break;
     }

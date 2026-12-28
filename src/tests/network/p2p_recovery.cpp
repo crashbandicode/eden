@@ -1367,7 +1367,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(WaitFor([&] { return relay().stranded == stranded; }, std::chrono::seconds(5)));
     };
     // The pair from-to loses its direct path with data awaiting delivery: it falls back, then its data is on the hub.
-    // Every live leg carries traffic as the pair falls, as in a match: the fallback's own hub data can open the
+    // Every live leg carries traffic as the pair falls, as in a match: the fallback's own hub data opens the
     // collection before `strand` runs, and a leg idle past DIRECT_EVIDENCE_MS is not proved.
     const auto fall = [&](std::size_t from, std::size_t to, std::uint64_t stranded) {
         warm();
@@ -1379,6 +1379,11 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(WaitFor([&] { return engines[from]->Count().holds > held; }, std::chrono::seconds(3)));
         send(from, to, 1);
         REQUIRE(WaitFor([&] { return engines[from]->Count().fallbacks > before; }, std::chrono::seconds(3)));
+        // R1172 A: always the order that failed. The fallback control is queued before any frame on the hub, so the
+        // pair's next frame is fallen-pair data: the hub counts it stranded and opens the collection now, before
+        // `strand` warms the legs.
+        send(from, to, 1);
+        REQUIRE(WaitFor([&] { return relay().stranded == stranded; }, std::chrono::seconds(5)));
         strand(from, to, stranded);
     };
     // The consenting guest 2 is granted: material to both endpoints and to it, each once.

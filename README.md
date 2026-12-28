@@ -121,13 +121,21 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | One player with 2 % packet loss added | Match to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
 
-<!-- OPEN Switch pass -->
+**0.3.0 with a Nintendo Switch** (Smash Switch Connect 0.3.0, December 28, 2026)
+
+| What was run | Result |
+| --- | --- |
+| The Switch creates a room; two Eden players and one SSC player in Eden join\* | Match of four to Results |
+| Eden on Windows creates a room; the Switch, Eden on Linux and one SSC player in Eden join\* | Match of four to Results, then the creator handed the room to the Switch and the other two stayed |
+| The Switch creates a room; Eden on Windows joins | Match of two to Results |
+
+\* These two ran an earlier 0.3.0 file of Smash Switch Connect. The released file differs from it only in how Pando's certificate is checked.
 
 **Not covered or not measured**
 
 - Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
 - Port-restricted NAT on both sides: not measured.
-- The 2026-12-23 table above has no 0.3.0 runs; they are listed below.
+- The 2026-12-23 table above has no 0.3.0 runs; those are in their own table.
 - The phone carrier's NAT type was not measured.
 - On one of our test machines, two windows running on that same machine did not connect to each other (4 of 4 attempts†). This is that one machine: players on the same network connect, as the table shows, and two windows on another machine did too.
 

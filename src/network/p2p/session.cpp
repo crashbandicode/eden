@@ -545,12 +545,17 @@ std::optional<Connection> Session::RunInner(Failure& failure) {
         send_all(out);
     };
 
-    // Our LAN endpoint: the interface the OS routes to the internet through (a route lookup, nothing sent).
-    const std::uint32_t route_source = LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
+    // Our LAN endpoint: the interface the OS routes to the internet through, or, when a tunnel owns that route, the
+    // one physical LAN it still routes (PickLanSource, R1152). Route lookups only, nothing sent.
+    const std::uint32_t internet_source = LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
+    std::uint32_t route_source = internet_source;
     std::optional<std::uint32_t> broadcast;
     std::vector<InterfaceInfo> interfaces;
     if (options.same_nat_path) {
-        interfaces = ListInterfaces();
+        interfaces = ListInterfaces(true);
+        if (const auto lan_source = SystemLanSource(interfaces, internet_source); lan_source != 0) {
+            route_source = lan_source;
+        }
         broadcast = PickBroadcast(interfaces, route_source);
     }
     progress.lan_broadcast = broadcast.has_value();

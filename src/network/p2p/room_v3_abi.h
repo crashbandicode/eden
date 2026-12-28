@@ -104,10 +104,9 @@ inline void PutIpv4(std::uint8_t (&out)[4], std::uint32_t ip) {
     out[3] = static_cast<std::uint8_t>(ip);
 }
 
-/// A contiguous prefix of /16 to /30, as the adapter's LanConfig requires.
-inline bool AdapterLanMask(std::uint32_t mask) {
-    const auto ones = std::popcount(mask);
-    return ones >= 16 && ones <= 30 && mask == (0xFFFFFFFFu << (32 - ones));
+/// The address the OS uses towards the internet (a route lookup towards TEST-NET-2, nothing sent).
+inline std::uint32_t InternetRouteSource() {
+    return LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
 }
 
 #ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
@@ -143,14 +142,15 @@ inline bool LocalPairAllowed(std::span<const InterfaceInfo> interfaces, const In
            EDEN_DHT_OK;
 }
 
-/// The same route selection as ConfigureLan. The query gets the chosen source without sending a datagram.
-inline std::uint32_t LocalPairRouteSource() {
-    return LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
+/// The same LAN as ConfigureLan (PickLanSource, R1152). Route lookups only, nothing sent.
+inline std::uint32_t LocalPairRouteSource(std::span<const InterfaceInfo> interfaces) {
+    return SystemLanSource(interfaces, InternetRouteSource());
 }
 
 inline bool LocalPairAllowed(const InterfaceInfo& admitted, const Endpoint& candidate) {
-    const auto source = LocalPairRouteSource();
-    return LocalPairAllowed(ListInterfaces(true), admitted, source, candidate) &&
+    const auto interfaces = ListInterfaces(true);
+    const auto source = LocalPairRouteSource(interfaces);
+    return source != 0 && LocalPairAllowed(interfaces, admitted, source, candidate) &&
            LocalAddressTowards(candidate) == source;
 }
 #endif
@@ -160,8 +160,9 @@ inline bool LocalPairAllowed(const InterfaceInfo& admitted, const Endpoint& cand
  *
  * Offline tests (allow_loopback) get a loopback transport with a synthetic private LAN: the adapter lets only
  * such a handle use loopback seeds and peers, and accepts loopback seeds only in LAN mode. Otherwise, with the
- * same-NAT path on, the on-link interface the internet route uses is the LAN when it qualifies (lan.h) and its
- * prefix is one the adapter accepts; the role's LAN port is then preferred unless a port was configured.
+ * same-NAT path on, the LAN is PickLanSource's (lan.h: the internet route's interface, or the one physical LAN the OS
+ * still routes when a tunnel owns that route) when its prefix is one the adapter accepts; the role's LAN port is
+ * then preferred unless a port was configured.
  * Returns the port to bind first (0: the OS picks).
  */
 inline std::uint16_t ConfigureLan(eden_room_v3_config& config, const SessionOptions& options, bool host) {
@@ -172,11 +173,11 @@ inline std::uint16_t ConfigureLan(eden_room_v3_config& config, const SessionOpti
         PutIpv4(config.lan_ipv4, 0x0AFFFF01u);
         PutIpv4(config.lan_mask, 0xFFFFFF00u);
     } else if (options.same_nat_path) {
-        const std::uint32_t route_source = LocalAddressTowards(Endpoint{0xC6336401u /* TEST-NET-2 */, 9});
-        const auto interfaces = ListInterfaces();
-        if (PickBroadcast(interfaces, route_source)) {
+        const auto interfaces = ListInterfaces(true);
+        const std::uint32_t lan_source = SystemLanSource(interfaces, InternetRouteSource());
+        if (lan_source != 0 && PickBroadcast(interfaces, lan_source)) {
             for (const auto& i : interfaces) {
-                if (i.ip == route_source && AdapterLanMask(i.mask)) {
+                if (i.ip == lan_source && AdapterLanMask(i.mask)) {
                     config.use_lan = 1;
                     PutIpv4(config.lan_ipv4, i.ip);
                     PutIpv4(config.lan_mask, i.mask);

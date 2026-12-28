@@ -3,6 +3,11 @@
 
 #include "network/p2p/lan.h"
 
+#include <algorithm>
+#include <bit>
+
+#include "network/p2p/dht_node.h"
+
 #if defined(__linux__)
 #include <filesystem>
 #include <fstream>
@@ -184,6 +189,53 @@ bool OnLanSubnet(std::span<const InterfaceInfo> interfaces, std::uint32_t route_
         }
     }
     return false;
+}
+
+bool AdapterLanMask(std::uint32_t mask) {
+    const auto ones = std::popcount(mask);
+    return ones >= 16 && ones <= 30 && mask == (0xFFFFFFFFu << (32 - ones));
+}
+
+std::uint32_t PickLanSource(std::span<const InterfaceInfo> interfaces, std::uint32_t route_source,
+                            const std::function<std::uint32_t(std::uint32_t)>& towards) {
+    // Rule 1: the internet route's own interface, exactly as before.
+    if (PickBroadcast(interfaces, route_source)) {
+        return route_source;
+    }
+    // Rule 2: a physical LAN the OS still routes its own subnet through.
+    const auto qualifies = [&](const InterfaceInfo& i) {
+        if (!i.physical || i.ip == 0 || !AdapterLanMask(i.mask) || !PickBroadcast(interfaces, i.ip)) {
+            return false; // PickBroadcast: up, broadcast, not point-to-point/loopback, RFC 1918, not 100.64/10
+        }
+        const std::uint32_t network = i.ip & i.mask;
+        const std::uint32_t broadcast = network | ~i.mask;
+        const std::uint32_t host = (network + 1) != i.ip ? network + 1 : network + 2;
+        return towards && towards(broadcast) == i.ip && towards(host) == i.ip;
+    };
+    std::vector<std::uint32_t> candidates;
+    std::vector<std::uint32_t> with_gateway;
+    for (const auto& i : interfaces) {
+        if (std::find(candidates.begin(), candidates.end(), i.ip) != candidates.end() || !qualifies(i)) {
+            continue; // the same address listed twice is one candidate
+        }
+        candidates.push_back(i.ip);
+        if (i.gateway != 0) {
+            with_gateway.push_back(i.ip);
+        }
+    }
+    // Rule 3: exactly one; else the only one with a default gateway of its own; else none (no guessing).
+    if (candidates.size() == 1) {
+        return candidates.front();
+    }
+    if (with_gateway.size() == 1) {
+        return with_gateway.front();
+    }
+    return 0;
+}
+
+std::uint32_t SystemLanSource(std::span<const InterfaceInfo> interfaces, std::uint32_t route_source) {
+    return PickLanSource(interfaces, route_source,
+                         [](std::uint32_t ip) { return LocalAddressTowards(Endpoint{ip, 9}); });
 }
 
 } // namespace Network::P2P

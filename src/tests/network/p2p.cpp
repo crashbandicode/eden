@@ -2159,3 +2159,126 @@ TEST_CASE("P2P local discovery broadcast address", "[network][p2p]") {
         REQUIRE_FALSE(PickBroadcast(list, Ip(10, 9, 9, 9)).has_value());
     }
 }
+
+// R1152: the LAN for rooms by code when a VPN owns the internet route. Interface tables as the OS lists them
+// (ListInterfaces(true)) and the OS's route lookups as a table: `towards(ip)` gives the source address it would use.
+TEST_CASE("P2P LAN choice while a VPN owns the internet route (R1152)", "[network][p2p]") {
+    const auto lan = [](std::uint32_t ip, std::uint32_t mask, bool physical, std::uint32_t gateway = 0) {
+        InterfaceInfo i;
+        i.ip = ip;
+        i.mask = mask;
+        i.up = true;
+        i.broadcast = true;
+        i.physical = physical;
+        i.gateway = gateway;
+        return i;
+    };
+    const auto tunnel = [](std::uint32_t ip) {
+        InterfaceInfo i;
+        i.ip = ip;
+        i.mask = 0xffffff00u;
+        i.up = true;
+        i.point_to_point = true;
+        return i;
+    };
+    const std::uint32_t m24 = 0xffffff00u;
+    const std::uint32_t m16 = 0xffff0000u;
+    const auto tun = Ip(10, 8, 0, 2);
+    // The OS routes each listed subnet (an interface's own address and mask) out of that interface; everything else
+    // goes through the tunnel.
+    const auto routes = [&](std::vector<std::pair<std::uint32_t, std::uint32_t>> subnets) {
+        return [subnets, tun](std::uint32_t target) {
+            for (const auto& [own, mask] : subnets) {
+                if ((target & mask) == (own & mask)) {
+                    return own;
+                }
+            }
+            return tun;
+        };
+    };
+    const auto eth = Ip(192, 168, 1, 20);
+    const auto wifi = Ip(10, 0, 0, 5);
+
+    SECTION("today: the route's own interface qualifies, the choice is unchanged") {
+        const InterfaceInfo list[] = {lan(eth, m24, true, Ip(192, 168, 1, 1)), lan(wifi, m16, true, Ip(10, 0, 0, 1))};
+        const auto towards = routes({{wifi, m16}});
+        CHECK(PickLanSource(list, eth, towards) == eth); // rule 1 wins whatever else is there
+        CHECK(PickLanSource(list, wifi, towards) == wifi);
+        const InterfaceInfo plain[] = {lan(eth, m24, false)}; // not physical: rule 1 does not ask
+        CHECK(PickLanSource(plain, eth, nullptr) == eth);
+    }
+    SECTION("tunnel + Ethernet") {
+        const InterfaceInfo list[] = {tunnel(tun), lan(eth, m24, true, Ip(192, 168, 1, 1))};
+        CHECK(PickLanSource(list, tun, routes({{eth, m24}})) == eth);
+        CHECK(OnLanSubnet(list, eth, Ip(192, 168, 1, 33)));
+        CHECK(PickBroadcast(list, eth) == Ip(192, 168, 1, 255));
+    }
+    SECTION("tunnel + Wi-Fi") {
+        const InterfaceInfo list[] = {tunnel(tun), lan(wifi, m16, true, Ip(10, 0, 0, 1))};
+        CHECK(PickLanSource(list, tun, routes({{wifi, m16}})) == wifi);
+    }
+    SECTION("tunnel + container bridge (not physical): none; with Ethernet as well: the Ethernet") {
+        const auto bridge = lan(Ip(172, 17, 0, 1), m16, false);
+        const InterfaceInfo only_bridge[] = {tunnel(tun), bridge};
+        CHECK(PickLanSource(only_bridge, tun, routes({{Ip(172, 17, 0, 1), m16}})) == 0);
+        const InterfaceInfo both[] = {tunnel(tun), bridge, lan(eth, m24, true, Ip(192, 168, 1, 1))};
+        CHECK(PickLanSource(both, tun, routes({{Ip(172, 17, 0, 1), m16}, {eth, m24}})) == eth);
+    }
+    SECTION("two physical LANs: the one with its own gateway, else none (rule 3)") {
+        const auto towards = routes({{eth, m24}, {wifi, m16}});
+        const InterfaceInfo one_gateway[] = {tunnel(tun), lan(eth, m24, true, Ip(192, 168, 1, 1)),
+                                             lan(wifi, m16, true)};
+        CHECK(PickLanSource(one_gateway, tun, towards) == eth);
+        const InterfaceInfo two_gateways[] = {tunnel(tun), lan(eth, m24, true, Ip(192, 168, 1, 1)),
+                                              lan(wifi, m16, true, Ip(10, 0, 0, 1))};
+        CHECK(PickLanSource(two_gateways, tun, towards) == 0);
+        const InterfaceInfo no_gateway[] = {tunnel(tun), lan(eth, m24, true), lan(wifi, m16, true)};
+        CHECK(PickLanSource(no_gateway, tun, towards) == 0);
+        // Exactly one candidate needs no gateway of its own.
+        const InterfaceInfo single[] = {tunnel(tun), lan(eth, m24, true)};
+        CHECK(PickLanSource(single, tun, towards) == eth);
+        // The same address listed twice is one candidate.
+        const InterfaceInfo twice[] = {tunnel(tun), lan(eth, m24, true), lan(eth, m24, true)};
+        CHECK(PickLanSource(twice, tun, towards) == eth);
+    }
+    SECTION("a VPN that captures the local subnet: no LAN (rule 2 asks the OS)") {
+        const InterfaceInfo list[] = {tunnel(tun), lan(eth, m24, true, Ip(192, 168, 1, 1))};
+        CHECK(PickLanSource(list, tun, routes({})) == 0);
+        // Broadcast routed locally but hosts through the tunnel, or the other way round: none either.
+        const auto broadcast_only = [&](std::uint32_t t) { return t == Ip(192, 168, 1, 255) ? eth : tun; };
+        CHECK(PickLanSource(list, tun, broadcast_only) == 0);
+        const auto hosts_only = [&](std::uint32_t t) {
+            return (t & m24) == (eth & m24) && t != Ip(192, 168, 1, 255) ? eth : tun;
+        };
+        CHECK(PickLanSource(list, tun, hosts_only) == 0);
+        CHECK(PickLanSource(list, tun, nullptr) == 0); // no route lookup: no LAN
+    }
+    SECTION("carrier-grade, public, odd prefixes, down or point-to-point physical interfaces: none") {
+        const auto towards = [](std::uint32_t t) {
+            // Each candidate's own subnet goes out of it.
+            if ((t & 0xffc00000u) == Ip(100, 64, 0, 0)) {
+                return Ip(100, 64, 1, 2);
+            }
+            if ((t & 0xffffff00u) == Ip(81, 2, 69, 0)) {
+                return Ip(81, 2, 69, 1);
+            }
+            if ((t & 0xff000000u) == Ip(10, 0, 0, 0)) {
+                return Ip(10, 1, 2, 3);
+            }
+            return Ip(10, 8, 0, 2);
+        };
+        auto down = lan(Ip(192, 168, 9, 2), m24, true);
+        down.up = false;
+        const InterfaceInfo list[] = {tunnel(tun), lan(Ip(100, 64, 1, 2), m16, true), lan(Ip(81, 2, 69, 1), m24, true),
+                                      lan(Ip(10, 1, 2, 3), 0xff000000u, true) /* /8: the adapter refuses */, down};
+        CHECK(PickLanSource(list, tun, towards) == 0);
+    }
+    SECTION("Android: the physical flag cannot be read, so the choice is as today") {
+        const InterfaceInfo list[] = {tunnel(tun), lan(wifi, m16, false, Ip(10, 0, 0, 1))};
+        CHECK(PickLanSource(list, tun, routes({{wifi, m16}})) == 0);
+    }
+    SECTION("no internet route at all: the one physical LAN") {
+        const InterfaceInfo list[] = {lan(eth, m24, true)};
+        CHECK(PickLanSource(list, 0, routes({{eth, m24}})) == eth);
+    }
+}

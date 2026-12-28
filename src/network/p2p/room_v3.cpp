@@ -403,8 +403,8 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     Endpoint local_pair_endpoint{};
     if (RoomAbi::LocalPairReportsEnabled && !host && options.same_nat_path && !options.allow_loopback &&
         config.use_lan == 1) {
-        const auto source = RoomAbi::LocalPairRouteSource();
         const auto interfaces = ListInterfaces(true);
+        const auto source = RoomAbi::LocalPairRouteSource(interfaces);
         eden_dht_endpoint bound{};
         if (const auto selected = RoomAbi::LocalPairInterface(interfaces, source);
             selected && eden_room_v3_bound(handle, &bound) == EDEN_DHT_OK && FromAbi(bound).port >= 1024 &&

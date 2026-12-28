@@ -357,6 +357,10 @@ std::uint32_t LocalAddressTowards(const Endpoint& remote) {
     to.sin_addr.s_addr = htonl(remote.ip);
     to.sin_port = htons(remote.port);
     std::uint32_t result = 0;
+    // A subnet's broadcast address is a route lookup too (R1152, PickLanSource): without SO_BROADCAST the OS
+    // refuses to connect to it. The socket never sends; for any other address the option changes nothing.
+    const int on = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on));
     // connect() on UDP only picks the route and source address.
     if (connect(s, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0) {
         sockaddr_in local{};

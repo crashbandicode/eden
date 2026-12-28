@@ -114,7 +114,7 @@ The new host's room keeps taking new players.
 
 A room can be handed over once: the new host cannot hand it over again. A room in a match is not carried over: the match ends with the old host.
 
-If the host leaves a local room with three or more players in Smash, the others can see an error window (2054-2618). OK returns them to the main menu.
+If the host leaves a local room in Smash, the others can see an error window (2054-2618). OK returns them to the main menu.
 
 ### Room addresses (known limitation)
 

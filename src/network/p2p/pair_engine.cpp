@@ -2442,7 +2442,7 @@ private:
         DiscardRelayQueued();
         // The coordinator tells a snapshot only for a new pool or a changed consent: the core dropped every grant of
         // the old one with it (S7). A relayed pair is on the hub from here.
-        DropRelayRoute("consent");
+        DropRelayRoutes("consent");
         relay_consent = opened;
         ++counters.relay_consents;
     }
@@ -2578,40 +2578,74 @@ private:
                 Trace("relay route refused: no nonce at install");
                 return true;
             }
-            // Replacement only after the new material authenticated: the old route's frames go to the hub.
-            DropRelayRoute("replaced");
-            relay_route.emplace();
-            relay_route->path = path;
-            relay_route->far = id;
-            relay_route->nonce = nonce;
+            bool room = false;
 #ifdef EDEN_P2P_ROOM_ROUTING
             // From the verified grant itself: a capable control can carry a legacy consent grant too (contract e52fd07).
-            relay_route->room = eden_room_m3b_relay_path_is_room_route(path) == EDEN_DHT_OK;
+            room = eden_room_m3b_relay_path_is_room_route(path) == EDEN_DHT_OK;
 #endif
+            // Replacement only after the new material authenticated: this pair's old route goes (its frames to the hub).
+            // Routes are per pair (EndpointPath is one pair incarnation, p2p-dht-libs 23:42:56Z item 5); a legacy
+            // consent grant still replaces any other legacy route, as the core gives one of those at a time.
+            DropRelayRoute(id, "replaced");
+            if (!room) {
+                std::vector<MemberId> legacy;
+                for (const auto& [far, route] : relay_routes) {
+                    if (!route.room) {
+                        legacy.push_back(far);
+                    }
+                }
+                for (const auto& far : legacy) {
+                    DropRelayRoute(far, "replaced");
+                }
+            }
+            auto& route = relay_routes[id];
+            route.path = path;
+            route.far = id;
+            route.nonce = nonce;
+            route.room = room;
             ++counters.relay_routes;
-            Trace(relay_route->room ? "relay route installed (room route)" : "relay route installed");
+            Trace(room ? "relay route installed (room route)" : "relay route installed");
             return true;
         }
         return false;
     }
 
-    /// Ends the route without touching its pairs (they end too, or the engine does).
-    void StopRelayRoute() {
-        if (relay_route) {
-            eden_room_m3b_relay_path_stop(relay_route->path);
-            relay_route.reset();
+    /// Ends one pair's route without touching its pairs (they end too, or the engine does).
+    void StopRelayRoute(const MemberId& far) {
+        if (const auto it = relay_routes.find(far); it != relay_routes.end()) {
+            eden_room_m3b_relay_path_stop(it->second.path);
+            relay_routes.erase(it);
         }
     }
 
-    /// The route is gone: what the pair handed to it and has no acknowledgement for goes on the hub now, as sealed and
-    /// in order.
-    void DropRelayRoute(const char* why) {
-        if (!relay_route) {
+    /// Every route is lost at once (its snapshot or pool went): each pair as at DropRelayRoute.
+    void DropRelayRoutes(const char* why) {
+        std::vector<MemberId> fars;
+        for (const auto& [far, route] : relay_routes) {
+            fars.push_back(far);
+        }
+        for (const auto& far : fars) {
+            DropRelayRoute(far, why);
+        }
+    }
+
+    /// Ends every route (engine end, hand-over).
+    void StopRelayRoute() {
+        for (auto& [far, route] : relay_routes) {
+            eden_room_m3b_relay_path_stop(route.path);
+        }
+        relay_routes.clear();
+    }
+
+    /// The pair's route is gone: what the pair handed to it and has no acknowledgement for goes on the hub now, as
+    /// sealed and in order.
+    void DropRelayRoute(const MemberId& far, const char* why) {
+        const auto found = relay_routes.find(far);
+        if (found == relay_routes.end()) {
             return;
         }
-        const MemberId far = relay_route->far;
-        const bool room = relay_route->room;
-        StopRelayRoute();
+        const bool room = found->second.room;
+        StopRelayRoute(far);
         if (const auto it = pairs.find(far); it != pairs.end()) {
             if (room && !OnHubPath(it->second)) {
                 // 0.3.2, a lost measured detour: only the stream went that way and nothing reliable was retained
@@ -2637,24 +2671,25 @@ private:
     // releases with notices what is otherwise unused (a party left, evidence lapsed, the pair is no longer stranded):
     // a notice for this member's route ends it here as a lost route.
 
-    void ReleaseRelayRoute(std::uint64_t now) {
+    void ReleaseRelayRoute(RelayRoute& route, std::uint64_t now) {
         std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_RELAY_RELEASE);
-        if (eden_room_m3b_relay_path_release_seal(relay_route->path, control, now, frame.data()) != EDEN_DHT_OK) {
-            if (!relay_route->release_refused) {
-                relay_route->release_refused = true;
+        if (eden_room_m3b_relay_path_release_seal(route.path, control, now, frame.data()) != EDEN_DHT_OK) {
+            if (!route.release_refused) {
+                route.release_refused = true;
                 Trace("relay release not sealed yet");
             }
             return;
         }
         outbox.push_back(std::move(frame));
         ++counters.relay_released;
-        if (relay_route->waiting) {
-            const auto far = pairs.find(relay_route->far);
+        const MemberId far_id = route.far;
+        if (route.waiting) {
+            const auto far = pairs.find(far_id);
             if (far != pairs.end()) {
                 eden_room_m3b_relay_lost(far->second.handle);
             }
         }
-        StopRelayRoute();
+        StopRelayRoute(far_id); // `route` is gone from here on
         Trace("relay route released: direct both ways");
     }
 
@@ -2663,7 +2698,16 @@ private:
             Trace("relay release notice refused");
             return;
         }
-        const eden_room_m3b_relay_path* paths[1] = {relay_route ? relay_route->path : nullptr};
+        // Every route of this member in one open: bit i is route i (at most 8: bits 0..7), bit 8 the forwarder.
+        std::vector<const eden_room_m3b_relay_path*> paths;
+        std::vector<MemberId> path_owner;
+        for (const auto& [far, route] : relay_routes) {
+            if (paths.size() == 8) {
+                break;
+            }
+            paths.push_back(route.path);
+            path_owner.push_back(far);
+        }
         std::uint32_t matched = 0;
         auto* notice_forwarder = forwarder;
 #ifdef EDEN_P2P_ROOM_ROUTING
@@ -2677,14 +2721,16 @@ private:
             notice_forwarder = room_forwarder;
         }
 #endif
-        if (eden_room_m3b_relay_release_notice_open(control, frame.data(), paths, relay_route ? 1 : 0,
-                                                     notice_forwarder, &matched) != EDEN_DHT_OK) {
+        if (eden_room_m3b_relay_release_notice_open(control, frame.data(), paths.empty() ? nullptr : paths.data(),
+                                                     paths.size(), notice_forwarder, &matched) != EDEN_DHT_OK) {
             Trace("relay release notice refused");
             return;
         }
         ++counters.relay_notices;
-        if ((matched & 1u) != 0 && relay_route) {
-            DropRelayRoute("released by the coordinator");
+        for (std::size_t i = 0; i < path_owner.size(); ++i) {
+            if ((matched & (1u << i)) != 0) {
+                DropRelayRoute(path_owner[i], "released by the coordinator");
+            }
         }
         if ((matched & (1u << 8)) != 0) {
 #ifdef EDEN_P2P_ROOM_ROUTING
@@ -2699,12 +2745,19 @@ private:
 
     /// A member's pair ends (it left, or a new introduction replaces it): a route through it or to it ends first.
     void ForgetRelayMember(const MemberId& member) {
-        if (relay_route && relay_route->far == member) {
-            StopRelayRoute(); // the relayed pair itself ends: nothing of it is carried any more
+        if (relay_routes.contains(member)) {
+            StopRelayRoute(member); // the relayed pair itself ends: nothing of it is carried any more
             ++counters.relay_lost;
             Trace("relay route lost: pair");
-        } else if (relay_route && relay_route->relay == member) {
-            DropRelayRoute("leg");
+        }
+        std::vector<MemberId> through;
+        for (const auto& [far, route] : relay_routes) {
+            if (route.relay == member) {
+                through.push_back(far);
+            }
+        }
+        for (const auto& far : through) {
+            DropRelayRoute(far, "leg");
         }
         if (forwarding && ((*forwarding)[0] == member || (*forwarding)[1] == member)) {
             StopForwarder("member"); // an endpoint of the forwarded pair left or was re-introduced
@@ -2719,23 +2772,30 @@ private:
     }
 
     /// The leg the core accepted for the route, while it is still on its direct path; null otherwise.
-    Pair* RelayLeg() {
-        if (!relay_route || !relay_route->relay) {
+    Pair* RelayLeg(const RelayRoute& route) {
+        if (!route.relay) {
             return nullptr;
         }
-        const auto it = pairs.find(*relay_route->relay);
+        const auto it = pairs.find(*route.relay);
         return it == pairs.end() || it->second.ended || !it->second.route ? nullptr : &it->second;
+    }
+
+    /// The pair's route, if it has one.
+    RelayRoute* RouteOf(const MemberId& far) {
+        const auto it = relay_routes.find(far);
+        return it == relay_routes.end() ? nullptr : &it->second;
     }
 
     /// The leg when the route carries `member`'s pair now: proved, current, and the pair on the hub path. A 0.3.2 room
     /// route on a pair that is still direct (a measured detour) carries the gameplay stream only (`stream`): reliable
     /// DATA, its delivery ACKs and control stay on the proved direct lane (p2p-dht-libs 23:42:56Z item 1).
     Pair* RelayCarrying(const MemberId& member, const Pair& pair, bool stream = false) {
-        if (!relay_route || relay_route->far != member || !relay_route->proved || relay_consent == nullptr ||
-            RelayFenced() || (!OnHubPath(pair) && !(relay_route->room && stream))) {
+        const RelayRoute* route = RouteOf(member);
+        if (route == nullptr || !route->proved || relay_consent == nullptr || RelayFenced() ||
+            (!OnHubPath(pair) && !(route->room && stream))) {
             return nullptr;
         }
-        return RelayLeg();
+        return RelayLeg(*route);
     }
 
     /// 0.3.2: a proved room route carries `member`'s gameplay stream while the pair stays direct.
@@ -2754,9 +2814,10 @@ private:
         }
         // A leg can fall back between two sends, before RelayTurn runs. A new hub frame isn't
         // retained, so put its entire missing prefix on that same ordered queue first.
-        if (OnHubPath(pair) && relay_route && relay_route->far == other && (leg || relay_route->waiting)) {
-            if (relay_route->waiting) {
-                relay_route->waiting.reset();
+        RelayRoute* route = RouteOf(other);
+        if (OnHubPath(pair) && route != nullptr && (leg || route->waiting)) {
+            if (route->waiting) {
+                route->waiting.reset();
                 eden_room_m3b_relay_lost(pair.handle);
             }
             DrainRelay(other, pair);
@@ -2771,19 +2832,23 @@ private:
     /// relay_flush). A frame the core will not wrap ends the route; one the queue refuses sends the unacknowledged
     /// prefix to the hub at once.
     void RelayFlush(const MemberId& other, Pair& pair, Pair& leg, std::uint64_t now) {
+        RelayRoute* route = RouteOf(other);
+        if (route == nullptr) {
+            return;
+        }
         const auto state = RelayState();
         std::array<std::uint8_t, FrameMax> inner{};
         std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> frame{};
         eden_room_m2_result result{};
         while (eden_room_m2_relay_peek(pair.handle, inner.data(), inner.size(), &result) == EDEN_DHT_OK) {
             eden_room_m3b_relay_output out{};
-            if (eden_room_m3b_relay_wrap(relay_route->path, pair.handle, leg.handle, &state, EDEN_ROOM_M3B_RELAY_DATA,
+            if (eden_room_m3b_relay_wrap(route->path, pair.handle, leg.handle, &state, EDEN_ROOM_M3B_RELAY_DATA,
                                          inner.data(), result.bytes, frame.data(), &out) != EDEN_DHT_OK) {
-                DropRelayRoute("wrap refused");
+                DropRelayRoute(other, "wrap refused");
                 return;
             }
             if (!RelayDatagram(out.endpoint, frame.data(), out.size)) {
-                relay_route->waiting.reset();
+                route->waiting.reset();
                 eden_room_m3b_relay_lost(pair.handle);
                 DrainRelay(other, pair);
                 return;
@@ -2792,8 +2857,8 @@ private:
                 break;
             }
             ++counters.sent_relay;
-            if (!relay_route->waiting) {
-                relay_route->waiting = std::pair{now, pair.watermark};
+            if (!route->waiting) {
+                route->waiting = std::pair{now, pair.watermark};
             }
         }
     }
@@ -2804,29 +2869,45 @@ private:
         if (leg == nullptr) {
             return false;
         }
+        const RelayRoute* route = RouteOf(member);
+        if (route == nullptr) {
+            return false;
+        }
         const auto state = RelayState();
         std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> frame{};
         eden_room_m3b_relay_output out{};
-        return eden_room_m3b_relay_wrap(relay_route->path, pair.handle, leg->handle, &state,
+        return eden_room_m3b_relay_wrap(route->path, pair.handle, leg->handle, &state,
                                         EDEN_ROOM_M3B_RELAY_CONTROL, ack, size, frame.data(), &out) == EDEN_DHT_OK &&
                RelayDatagram(out.endpoint, frame.data(), out.size);
     }
 
-    /// The route's part of the pass, after the pairs' own sends (SSC relay_turn).
+    /// Every route's part of the pass, after the pairs' own sends (SSC relay_turn). Routes are per pair; a turn may
+    /// end its own route, so the pairs are read first.
     void RelayTurn(std::uint64_t now) {
-        if (!relay_route) {
-            return;
+        std::vector<MemberId> fars;
+        fars.reserve(relay_routes.size());
+        for (const auto& [far, route] : relay_routes) {
+            fars.push_back(far);
         }
+        for (const auto& far : fars) {
+            if (relay_routes.contains(far)) {
+                RelayTurnOne(far, now);
+            }
+        }
+    }
+
+    void RelayTurnOne(const MemberId& far_id, std::uint64_t now) {
+        auto& route = relay_routes.at(far_id);
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
         if (relay_consent != nullptr && OnlyHandOverFenced()) {
             // R1011 B2: a planned hand-over stops everything this route sends (its reliable frames go to the hub as
             // at a loss), but keeps the route so that gameplay frames in flight to this endpoint still open once.
-            if (!relay_route->receive_only) {
-                relay_route->receive_only = true;
-                relay_route->waiting.reset();
-                if (const auto it = pairs.find(relay_route->far); it != pairs.end()) {
+            if (!route.receive_only) {
+                route.receive_only = true;
+                route.waiting.reset();
+                if (const auto it = pairs.find(route.far); it != pairs.end()) {
                     eden_room_m3b_relay_lost(it->second.handle);
-                    DrainRelay(relay_route->far, it->second);
+                    DrainRelay(route.far, it->second);
                 }
                 Trace("relay route receive only: hand-over");
             }
@@ -2834,16 +2915,15 @@ private:
         }
 #endif
         if (relay_consent == nullptr || RelayFenced()) {
-            DropRelayRoute("fenced");
+            DropRelayRoute(far_id, "fenced");
             return;
         }
-        auto& route = *relay_route;
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
         route.receive_only = false; // the hand-over was cancelled: the route carries again
 #endif
         const auto far = pairs.find(route.far);
         if (far == pairs.end()) {
-            StopRelayRoute();
+            StopRelayRoute(far_id);
             return;
         }
         auto& pair = far->second;
@@ -2853,7 +2933,7 @@ private:
         // 0.3.2: not a room route. A detour runs beside a direct path by design; the chair's route step returns the
         // pair (RETURN_DIRECT, release with notices), and a lost room route rewinds onto that direct path.
         if (!pair.ended && pair.direct && !route.room) {
-            ReleaseRelayRoute(now);
+            ReleaseRelayRoute(route, now);
             return;
         }
         if (!route.proved) {
@@ -2877,9 +2957,9 @@ private:
             }
             return;
         }
-        Pair* leg = RelayLeg();
+        Pair* leg = RelayLeg(route);
         if (leg == nullptr) {
-            DropRelayRoute("leg");
+            DropRelayRoute(far_id, "leg");
             return;
         }
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
@@ -2932,8 +3012,14 @@ private:
             fenced = false;
         }
 #endif
-        if (!relay_route || relay_consent == nullptr || fenced ||
-            !std::equal(relay_route->nonce.begin(), relay_route->nonce.end(), bytes.begin() + 8)) {
+        // The pair whose route carries this nonce (routes are per pair).
+        auto owner = relay_routes.end();
+        if (bytes.size() >= 24) {
+            owner = std::find_if(relay_routes.begin(), relay_routes.end(), [&](const auto& entry) {
+                return std::equal(entry.second.nonce.begin(), entry.second.nonce.end(), bytes.begin() + 8);
+            });
+        }
+        if (owner == relay_routes.end() || relay_consent == nullptr || fenced) {
 #ifdef EDEN_P2P_ROOM_ROUTING
             if (!fenced && RoomForwarderReceive(from, bytes)) {
                 return; // a room route's envelope through this member
@@ -2942,7 +3028,7 @@ private:
             ForwarderReceive(from, bytes); // another grant's envelope: this member may be its relay
             return;
         }
-        auto& route = *relay_route;
+        auto& route = owner->second;
         const auto far = pairs.find(route.far);
         // The leg is the pair whose proved tuple sent it; the core checks that it is the grant's relay.
         auto leg = std::find_if(pairs.begin(), pairs.end(), [&](const auto& entry) {
@@ -3602,7 +3688,7 @@ private:
             StopForwarder("roster"); // its grant left with the old pool
             ClearRelayConsent(); // a snapshot belongs to one roster; the new pool tells its own
             DiscardRelayQueued();
-            DropRelayRoute("roster"); // its grant left with the old pool; a surviving pair is never re-routed by it
+            DropRelayRoutes("roster"); // its grant left with the old pool; a surviving pair is never re-routed by it
         }
 #endif
         roster = opened;
@@ -3851,7 +3937,9 @@ private:
             // 0.3.2: a room route (a detour) takes the copy even while the pair is direct.
             bool detour = false;
 #ifdef EDEN_P2P_ROOM_ROUTING
-            detour = relay_route && relay_route->room && relay_route->far == to.id;
+            if (const RelayRoute* route = RouteOf(to.id)) {
+                detour = route->room;
+            }
 #endif
             if ((to.pair == nullptr || detour) && !creator && it != pairs.end()) {
                 if (Pair* leg = RelayCarrying(to.id, it->second, true)) {
@@ -3906,14 +3994,17 @@ private:
                 continue;
             }
             address_copy(to.address);
+            bool try_direct = true;
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
-            if (to.leg != nullptr) {
+            const RelayRoute* via = to.leg != nullptr ? RouteOf(to.id) : nullptr;
+            if (via != nullptr) {
                 // R1006 A2: sealed end to end for the far member, wrapped for the one hop; the core's sender allowance
-                // and hold may give nothing, and then the copy takes the hub.
+                // and hold may give nothing, and then the copy takes the hub (a stranded pair) or, on a 0.3.2 detour,
+                // the pair's still-proved direct lane.
                 const auto state = RelayState();
-                const auto budget = eden_room_m3b_relay_stream_budget_dropped(relay_route->path);
+                const auto budget = eden_room_m3b_relay_stream_budget_dropped(via->path);
                 eden_room_m3b_relay_output out{};
-                if (eden_room_m3b_relay_stream_seal(relay_route->path, to.pair->handle, to.leg->handle, &state,
+                if (eden_room_m3b_relay_stream_seal(via->path, to.pair->handle, to.leg->handle, &state,
                                                     copy.data(), message.size(), now, relay_outer.data(), &out) ==
                         EDEN_DHT_OK &&
                     out.size != 0 && out.size <= relay_outer.size()) {
@@ -3926,12 +4017,14 @@ private:
                     ++to.pair->stream_sent_relay;
                     continue;
                 }
-                if (eden_room_m3b_relay_stream_budget_dropped(relay_route->path) != budget) {
+                if (eden_room_m3b_relay_stream_budget_dropped(via->path) != budget) {
                     ++counters.stream_budget_hub; // the allowance, apart from a hold
                 }
-            } else
+                try_direct = !OnHubPath(*to.pair);
+            }
 #endif
-            if (eden_room_m3b_pair_stream_seal(to.pair->handle, copy.data(), message.size(), stream_frames[r].data(),
+            if (try_direct &&
+                eden_room_m3b_pair_stream_seal(to.pair->handle, copy.data(), message.size(), stream_frames[r].data(),
                                                stream_frames[r].size(), &to.sealed, now) == EDEN_DHT_OK &&
                 to.sealed.kind == 1 && to.sealed.bytes != 0 && to.sealed.bytes <= stream_frames[r].size()) {
                 // Sent once: a copy the socket refuses is lost like any stream datagram (never resent on the hub).
@@ -4234,8 +4327,8 @@ private:
                 pair.recovery.activated = true; // a returning route: the fallback ends with the peer's side too
 #ifdef EDEN_P2P_ROOM_RELAY
                 // A fallback can also precede the next RelayTurn. Preserve the prefix immediately.
-                if (relay_route && relay_route->far == from && relay_route->waiting) {
-                    relay_route->waiting.reset();
+                if (RelayRoute* route = RouteOf(from); route != nullptr && route->waiting) {
+                    route->waiting.reset();
                     eden_room_m3b_relay_lost(pair.handle);
                 }
 #endif
@@ -5023,7 +5116,9 @@ private:
     eden_room_m3b_relay_consent* relay_consent = nullptr; ///< The coordinator's snapshot for the current roster.
     std::optional<std::vector<std::uint8_t>> relay_report_queued; ///< The last route report queued (maybe sent).
     std::optional<std::vector<std::uint8_t>> relay_answer_queued; ///< The last collection answer queued (maybe sent).
-    std::optional<RelayRoute> relay_route; ///< The endpoint path's current route (E-R4); standby is E-M1's.
+    /// The endpoint paths' routes, one per far member (EndpointPath is one pair incarnation; 0.3.2 item 5). A legacy
+    /// consent grant still gives at most one; room routes may give one per peer. Standby is E-M1's.
+    std::map<MemberId, RelayRoute> relay_routes;
     eden_room_m3b_relay_forwarder* forwarder = nullptr;      ///< E-R5: the core's one forwarder for this seat.
     std::shared_ptr<const std::array<MemberId, 2>> forwarding;      ///< Its current grant's members, in the grant's order.
     std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).

@@ -94,9 +94,8 @@ And everyone who continues or had contributed to the project! <3
 
 This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through a guest who offered to help, see [how players connect](./docs/user/Multiplayer.md#how-players-connect).
 
-<!-- OPEN G7: live match where a third guest carries gameplay. -->
 
-These network layouts were tested for the 2026-12-23 release, with two players per room. <!-- OPEN R1: add 0.3.0 rows from the release runs. --> Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.
+These network layouts were tested for the 2026-12-23 release, with two players per room. Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.
 
 | Layout | What was run | Result |
 | --- | --- | --- |
@@ -109,11 +108,24 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | Simulated symmetric NAT | One side gets a new source port for every destination (simulated in network namespaces on one Linux machine). The other side uses endpoint-independent mapping, with open filtering and with address-restricted filtering; 2 rows for each filter and hosting direction. Every row showed the real port differing from the advertised one, and the other side learning, authenticating and using it, with no relay (that release had none) | 8 of 8 connected |
 | One live contact | Every default bootstrap server and all but one remembered contact muted, both roles, 5 rows each, over the internet path | 10 of 10 connected |
 
+**0.3.0 rooms and matches** (December 27 and 28, 2026; test builds made before the released files)
+
+| What was run | Result |
+| --- | --- |
+| Four players, SSC and Eden, in an Eden room; some connected directly | Match to Results |
+| Eight Eden players in one room | Match to Results, then a hand-over with seven staying |
+| Four players, one pair relayed by a third guest who turned it on | Two matches to Results |
+| Four players, a volunteer relaying between an SSC player and an Android player | About 2 min 18 s of battle with nothing missing; our test tool cut the match short |
+| One player with 2 % packet loss added | Match to Results |
+| Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
+
+<!-- OPEN seven-player match, room of four created by SSC, S21 place name, Switch pass -->
+
 **Not covered or not measured**
 
 - Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
 - Port-restricted NAT on both sides: not measured.
-- Rooms of more than two players, direct gameplay and connections through another player are not in this table.
+- The 2026-12-23 table above has no 0.3.0 runs; they are listed below.
 - The phone carrier's NAT type was not measured.
 - On one of our test machines, two windows running on that same machine did not connect to each other (4 of 4 attempts†). This is that one machine: players on the same network connect, as the table shows, and two windows on another machine did too.
 

@@ -504,7 +504,7 @@ TEST_CASE("Local pair hints are supplemental and scoped to the admitted interfac
     const auto allowed = [&](const Endpoint& hint) {
         return RoomAbi::LocalPairAllowed(interfaces, selected, selected.ip, hint);
     };
-    REQUIRE_FALSE(RoomAbi::LocalPairReportsEnabled);
+    REQUIRE(RoomAbi::LocalPairReportsEnabled);
     REQUIRE(broker(observed_b, local_b) == local_b);
     CHECK(allowed(local_b));
 

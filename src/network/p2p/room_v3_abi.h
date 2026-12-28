@@ -112,8 +112,8 @@ inline bool AdapterLanMask(std::uint32_t mask) {
 
 #ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
 static_assert(EDEN_ROOM_LOCAL_REPORT_BYTES == CodeRoomLocalReportSize);
-/// The wire is staged for review; product rooms continue to negotiate their existing capabilities.
-inline constexpr bool LocalPairReportsEnabled = false;
+/// Same-router pairs (SH1, Ruling 1034): product rooms negotiate the sealed local pair report.
+inline constexpr bool LocalPairReportsEnabled = true;
 
 inline std::optional<InterfaceInfo> LocalPairInterface(std::span<const InterfaceInfo> interfaces,
                                                         std::uint32_t source) {

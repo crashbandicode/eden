@@ -204,8 +204,8 @@ if (_p2p_lib OR _p2p_inc)
         endif()
         target_link_libraries(network_p2p PRIVATE common) # LOG_INFO for the room-full counts
         # The sealed local pair report (pin 6e1d93b, SH1, R926/R940). The callers compile only with it, so an older
-        # adapter must stop the configure instead of building without them. The capability itself stays off in the
-        # product (LocalPairReportsEnabled).
+        # adapter must stop the configure instead of building without them. The product enables the capability
+        # (LocalPairReportsEnabled, Ruling 1034).
         foreach (_p2p_local_call EDEN_ROOM_LOCAL_REPORT_BYTES eden_room_enable_local_reports eden_room_local_report_seal
                  eden_room_verify_attach_with_local_report eden_room_local_pair_candidate
                  eden_room_local_pair_candidate_allowed)

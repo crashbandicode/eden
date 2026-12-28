@@ -129,9 +129,9 @@ Each player gets a room address. When the room forwards a game or local-wireless
 
 ### Compatibility
 
-Everyone in a room needs 0.3.0: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. An SSC creator's room holds four players.
+Everyone in a room needs 0.3.0: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. An SSC creator's room holds four players. An SSC player in an Eden room of more than four has not been tried yet.
 
-<!-- OPEN R2: what an older build sees when joining. -->
+Older builds and 0.3.0 cannot share a room. If a 0.3.0 player tries an older room, the message is usually **Update required**. Eden 2026.12.26 trying a 0.3.0 room says the other player's Eden uses an incompatible direct-connection version. SSC 0.2.8 says **Could not connect. Check code, version and network.**
 
 ### Remembered contacts
 

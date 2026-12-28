@@ -119,4 +119,4 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 
 **Matches.** The counts above are connection attempts. Once a room is connected, games run as in any LAN room; the maintainer played matches by hand over rooms by code on the same network and on the hardware above.
 
-**Tested with upstream Eden.** SSC v0.2.6 was tested on stock upstream Eden v0.2.1 for Linux on 2026-12-23, with Skyline, ARCropolis and SSC only. Upstream on a VPN exit ↔ upstream on the home network, upstream ↔ Switch, and upstream ↔ phone on mobile data all connected (the operator's hand test). Upstream Eden's own room dialog has no room codes; there the codes come from SSC.
+**Tested with upstream Eden.** SSC v0.2.6 was tested on stock upstream Eden v0.2.1 for Linux on 2026-12-23, with Skyline, ARCropolis and SSC only. Upstream on a VPN exit ↔ upstream on the home network, upstream ↔ Switch, and upstream ↔ phone on mobile data all connected (the maintainer's hand test). Upstream Eden's own room dialog has no room codes; there the codes come from SSC.

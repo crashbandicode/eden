@@ -397,7 +397,8 @@ if (_p2p_lib OR _p2p_inc)
                                              eden_room_m3b_relay_forwarder_stream_room
                                              eden_room_m3b_relay_forwarder_dispatch_room
                                              eden_room_m3b_relay_report_v2_seal eden_room_m3b_relay_report_v2_accept
-                                             eden_room_m3b_relay_observe_local)
+                                             eden_room_m3b_relay_observe_local
+                                             eden_room_m3b_relay_note_stream_dispatch)
                                         string(FIND "${_p2p_v3_header}" "${_p2p_rt_call}" _p2p_rt_at)
                                         if (_p2p_rt_at EQUAL -1)
                                             set(_p2p_routing_ok OFF)

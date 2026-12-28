@@ -129,8 +129,8 @@ public:
 
     ~ISslConnection() {
         shared_data->connection_count--;
-        // SetSocketDescriptor sets fd_to_close only while do_not_close_socket is false: the connection then
-        // owns the duplicated fd and closes it here, whatever the option says now.
+        // SetSocketDescriptor sets fd_to_close only while do_not_close_socket is false: the
+        // connection then owns the duplicated fd and closes it here, whatever the option says now.
         if (fd_to_close.has_value()) {
             const s32 fd = *fd_to_close;
             if (do_not_close_socket) {

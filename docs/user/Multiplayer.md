@@ -87,13 +87,13 @@ On Android:
 ### How players connect
 
 - Gameplay goes straight between two players who can connect directly.
+- Two players in the same house can connect directly, even when the room's creator is somewhere else.
 - Two guests who cannot connect directly reach each other through the room creator, or through a third guest who offered to help.
 - To offer, turn on **Let other players in this room connect through me** in the Network settings. It is off by default and uses up to about 0.6 Mbit/s up and down. You cannot read or change what you carry. The room window then shows **Relaying for N players**.
 - You still have to reach the creator: joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
 
-<!-- OPEN G5: live check of direct gameplay. -->
-<!-- OPEN G7: the third-guest option is still being built. -->
-<!-- OPEN SH1: two guests behind the same router. -->
+<!-- OPEN G7: live match where a third guest carries gameplay. -->
+<!-- OPEN SH1: live check of two players in the same house. -->
 
 ### Handing the room over
 

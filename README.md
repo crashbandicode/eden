@@ -94,7 +94,7 @@ And everyone who continues or had contributed to the project! <3
 
 This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through a guest who offered to help, see [how players connect](./docs/user/Multiplayer.md#how-players-connect).
 
-<!-- OPEN G7: the guest option is still being built. -->
+<!-- OPEN G7: live match where a third guest carries gameplay. -->
 
 These network layouts were tested for the 2026-12-23 release, with two players per room. <!-- OPEN R1: add 0.3.0 rows from the release runs. --> Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.
 

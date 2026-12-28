@@ -114,8 +114,6 @@ The new host's room keeps taking new players.
 
 A room can be handed over once: the new host cannot hand it over again. A room in a match is not carried over: the match ends with the old host.
 
-<!-- OPEN C15: hand-over in a room with Eden and SSC players. -->
-
 ### Room addresses (known limitation)
 
 Each player gets a room address. When the room forwards a game or local-wireless message to one player, it checks the sender and looks up the destination separately.
@@ -127,7 +125,7 @@ Each player gets a room address. When the room forwards a game or local-wireless
 
 ### Compatibility
 
-Everyone in a room needs 0.3.0: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. An SSC creator's room holds four players. An SSC player in an Eden room of more than four has not been tried yet.
+Everyone in a room needs 0.3.0: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. An SSC creator's room holds four players. SSC players have played in an Eden room of five; a larger room with SSC players has not been tried.
 
 Older builds and 0.3.0 cannot share a room. If a 0.3.0 player tries an older room, the message is usually **Update required**. Eden 2026.12.26 trying a 0.3.0 room says the other player's Eden uses an incompatible direct-connection version. SSC 0.2.8 says **Could not connect. Check code, version and network.**
 

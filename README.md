@@ -108,18 +108,19 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | Simulated symmetric NAT | One side gets a new source port for every destination (simulated in network namespaces on one Linux machine). The other side uses endpoint-independent mapping, with open filtering and with address-restricted filtering; 2 rows for each filter and hosting direction. Every row showed the real port differing from the advertised one, and the other side learning, authenticating and using it, with no relay (that release had none) | 8 of 8 connected |
 | One live contact | Every default bootstrap server and all but one remembered contact muted, both roles, 5 rows each, over the internet path | 10 of 10 connected |
 
-**0.3.0 rooms and matches** (December 27 and 28, 2026; test builds made before the released files)
+**0.3.0 rooms and matches** (December 27 and 28, 2026; most on test builds made before the released files)
 
 | What was run | Result |
 | --- | --- |
 | Four players, SSC and Eden, in an Eden room; some connected directly | Match to Results |
 | Eight Eden players in one room | Match to Results, then a hand-over with seven staying |
+| Five players (two Eden, three SSC) in an Eden room; the creator hands over after two matches | Matches of four to Results, two before and one after the hand-over |
 | Four players, one pair relayed by a third guest who turned it on | Two matches to Results |
 | Four players, a volunteer relaying between an SSC player and an Android player | About 2 min 18 s of battle with nothing missing; our test tool cut the match short |
 | One player with 2 % packet loss added | Match to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
 
-<!-- OPEN room of <n> with matches of four (n from TIP3 ROW RESULT), room of four created by SSC, Switch pass -->
+<!-- OPEN room of four created by SSC, Switch pass -->
 
 **Not covered or not measured**
 

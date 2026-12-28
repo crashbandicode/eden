@@ -119,7 +119,7 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | One player with 2 % packet loss added | Match to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
 
-<!-- OPEN seven-player match, room of four created by SSC, S21 place name, Switch pass -->
+<!-- OPEN room of <n> with matches of four (n from TIP3 ROW RESULT), room of four created by SSC, S21 place name, Switch pass -->
 
 **Not covered or not measured**
 

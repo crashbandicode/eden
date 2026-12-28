@@ -2500,6 +2500,10 @@ private:
         bool proved = false;
         bool release_refused = false; ///< The core's release window refused a seal once (traced once).
         bool receive_only = false;    ///< R1011 B2: a planned hand-over fences it; class 4 still opens here.
+        /// 0.3.2: installed on a routing-capable control, so a room route: once proved it carries the pair's frames,
+        /// acknowledgements and stream copies even while the pair's direct path stays up (a detour), and the direct
+        /// path is not torn down under it.
+        bool room = false;
     };
 
     bool RelayFenced() const {
@@ -2580,8 +2584,11 @@ private:
             relay_route->path = path;
             relay_route->far = id;
             relay_route->nonce = nonce;
+#ifdef EDEN_P2P_ROOM_ROUTING
+            relay_route->room = eden_room_m3b_relay_control_capable(control) != 0;
+#endif
             ++counters.relay_routes;
-            Trace("relay route installed");
+            Trace(relay_route->room ? "relay route installed (room route)" : "relay route installed");
             return true;
         }
         return false;
@@ -2708,10 +2715,12 @@ private:
         return it == pairs.end() || it->second.ended || !it->second.route ? nullptr : &it->second;
     }
 
-    /// The leg when the route carries `member`'s pair now: proved, current, and the pair on the hub path.
+    /// The leg when the route carries `member`'s pair now: proved, current, and the pair on the hub path; or, for a
+    /// 0.3.2 room route, whatever the pair's direct path does (the chair chose the detour; the direct path stays
+    /// proved underneath and is where a lost route rewinds to).
     Pair* RelayCarrying(const MemberId& member, const Pair& pair) {
         if (!relay_route || relay_route->far != member || !relay_route->proved || relay_consent == nullptr ||
-            RelayFenced() || !OnHubPath(pair)) {
+            RelayFenced() || (!relay_route->room && !OnHubPath(pair))) {
             return nullptr;
         }
         return RelayLeg();
@@ -2823,7 +2832,9 @@ private:
         const auto state = RelayState();
         // E-R6: a pair direct both ways again (both cutovers complete) does not use its route, proved or not (direct
         // recovery can beat the relay proof): its grant is released before anything else.
-        if (!pair.ended && pair.direct) {
+        // 0.3.2: not a room route. A detour runs beside a direct path by design; the chair's route step returns the
+        // pair (RETURN_DIRECT, release with notices), and a lost room route rewinds onto that direct path.
+        if (!pair.ended && pair.direct && !route.room) {
             ReleaseRelayRoute(now);
             return;
         }
@@ -3814,7 +3825,12 @@ private:
             to.leg = nullptr;
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
             // R1006 A2: otherwise the pair's existing volunteer route, when it is proved, carrying and not fenced.
-            if (to.pair == nullptr && !creator && it != pairs.end()) {
+            // 0.3.2: a room route (a detour) takes the copy even while the pair is direct.
+            bool detour = false;
+#ifdef EDEN_P2P_ROOM_ROUTING
+            detour = relay_route && relay_route->room && relay_route->far == to.id;
+#endif
+            if ((to.pair == nullptr || detour) && !creator && it != pairs.end()) {
                 if (Pair* leg = RelayCarrying(to.id, it->second)) {
                     to.pair = &it->second;
                     to.leg = leg;

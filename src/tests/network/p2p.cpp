@@ -2186,14 +2186,14 @@ TEST_CASE("P2P LAN choice while a VPN owns the internet route (R1152)", "[networ
     const auto tun = Ip(10, 8, 0, 2);
     // The OS routes each listed subnet (an interface's own address and mask) out of that interface; everything else
     // goes through the tunnel.
-    const auto routes = [&](std::vector<std::pair<std::uint32_t, std::uint32_t>> subnets) {
-        return [subnets, tun](std::uint32_t target) {
+    const auto routes = [](std::vector<std::pair<std::uint32_t, std::uint32_t>> subnets) {
+        return [subnets](std::uint32_t target) {
             for (const auto& [own, mask] : subnets) {
                 if ((target & mask) == (own & mask)) {
                     return own;
                 }
             }
-            return tun;
+            return Ip(10, 8, 0, 2); // the tunnel's address
         };
     };
     const auto eth = Ip(192, 168, 1, 20);

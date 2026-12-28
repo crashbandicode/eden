@@ -384,6 +384,30 @@ if (_p2p_lib OR _p2p_inc)
                                     target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RELAY_STREAM)
                                     set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_RELAY_STREAM ON)
                                     message(STATUS "P2P: volunteers carry the gameplay stream (eden_room_m3b_relay_stream)")
+                                    # 0.3.2 (R1224, R1228): in-room latency-aware routing. Live leg timing in route
+                                    # report v2, the coordinator's per-pair route step, room grants (automatic, apart
+                                    # from the opt-in volunteer setting) and the chair as a choice.
+                                    set(_p2p_routing_ok ON)
+                                    foreach (_p2p_rt_call eden_room_enable_room_routing eden_room_m3b_relay_control_capable
+                                             eden_room_m3b_relay_stream_sample eden_room_m3b_relay_route_step
+                                             eden_room_m3b_relay_allocate_room_route
+                                             eden_room_m3b_relay_forwarder_install_room
+                                             eden_room_m3b_relay_forwarder_clear_room
+                                             eden_room_m3b_relay_forwarder_receive_room
+                                             eden_room_m3b_relay_forwarder_stream_room
+                                             eden_room_m3b_relay_forwarder_dispatch_room
+                                             eden_room_m3b_relay_report_v2_seal eden_room_m3b_relay_report_v2_accept
+                                             eden_room_m3b_relay_observe_local)
+                                        string(FIND "${_p2p_v3_header}" "${_p2p_rt_call}" _p2p_rt_at)
+                                        if (_p2p_rt_at EQUAL -1)
+                                            set(_p2p_routing_ok OFF)
+                                        endif()
+                                    endforeach()
+                                    if (_p2p_routing_ok)
+                                        target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_ROUTING)
+                                        set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_ROUTING ON)
+                                        message(STATUS "P2P: in-room latency-aware routing (route report v2, route step)")
+                                    endif()
                                 endif()
                             else()
                                 message(STATUS "P2P: adapter older than pin df8d372; no participant relay")

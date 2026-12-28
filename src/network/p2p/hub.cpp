@@ -850,6 +850,10 @@ struct CodeRoomHub::Impl {
         std::vector<MemberId> candidates; ///< The core chose among these.
         std::optional<MemberId> relay;    ///< Known once the core sealed its material (it names the relay only so).
         std::uint8_t told = 0;
+        /// 0.3.2 (R1224): a room route from the core's route step (a detour of a pair that may be direct, or a pair
+        /// with no direct route), automatic and without consent. Released by the step's RETURN_DIRECT or when a party
+        /// leaves its seat; never for "no longer stranded".
+        bool room_route = false;
     };
 
     /// The open reachability collection: its core reports, which seats were asked, and the legs that fell back
@@ -1097,6 +1101,18 @@ struct CodeRoomHub::Impl {
             return;
         }
         if (frame[5] == EDEN_ROOM_M3B_ROUTE_REPORT_KIND) {
+#ifdef EDEN_P2P_ROOM_ROUTING
+            // 0.3.2: a capable member's report v2 (live leg timing); a v1 row from an older member as before.
+            if (relay_pool != nullptr && frame.size() == EDEN_ROOM_M3B_ROUTE_REPORT_V2) {
+                if (eden_room_m3b_relay_report_v2_accept(relay_pool, member.control, frame.data(), frame.size(),
+                                                         clock()) == EDEN_DHT_OK) {
+                    ++counts.reports;
+                } else {
+                    ++counts.reports_refused;
+                }
+                return;
+            }
+#endif
             if (relay_pool != nullptr && frame.size() == EDEN_ROOM_M3B_ROUTE_REPORT &&
                 eden_room_m3b_relay_report_accept(relay_pool, member.control, frame.data(), clock()) == EDEN_DHT_OK) {
                 ++counts.reports;
@@ -1274,6 +1290,104 @@ struct CodeRoomHub::Impl {
         }
     }
 
+#ifdef EDEN_P2P_ROOM_ROUTING
+    /// 0.3.2 (R1224): the evidence the core's route step reads, in the pool's roster order: which members negotiated
+    /// routing (capability bit 2) and hold a seat, and per row the mutual legs proved, the stranded pairs and the
+    /// pairs already on a grant. The costs (RTT, jitter, loss) are the core's, from the members' reports v2.
+    eden_room_m3b_route_evidence RouteEvidence(const std::set<MemberId>& seated) const {
+        eden_room_m3b_route_evidence evidence{};
+        evidence.roster_generation = relay_generation;
+        const auto members = RelayMembers();
+        const auto bit = [&](std::uint8_t (&rows)[8], std::size_t i, std::size_t j) {
+            rows[i] = static_cast<std::uint8_t>(rows[i] | (1u << j));
+            rows[j] = static_cast<std::uint8_t>(rows[j] | (1u << i));
+        };
+        for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
+            if (!members[i] || !seated.contains(*members[i])) {
+                continue;
+            }
+            const auto seat = SeatOf(*members[i]);
+            if (seat && eden_room_m3b_relay_control_capable(controls.at(*seat).control) != 0) {
+                evidence.capable = static_cast<std::uint8_t>(evidence.capable | (1u << i));
+            }
+        }
+        for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
+            for (std::size_t j = i + 1; j < members.size() && j < 8; ++j) {
+                if (!members[i] || !members[j]) {
+                    continue;
+                }
+                const auto leg = Ordered(*members[i], *members[j]);
+                if (proved.contains(leg)) {
+                    bit(evidence.proved, i, j);
+                }
+                if (stranded.contains(leg)) {
+                    bit(evidence.stranded, i, j);
+                }
+                if (std::any_of(relay_grants.begin(), relay_grants.end(),
+                                [&](const RelayGrant& g) { return g.endpoints == leg; })) {
+                    bit(evidence.forwarding, i, j);
+                }
+            }
+        }
+        return evidence;
+    }
+
+    /// The core's route step, once per pass, until it has nothing more to say (bounded by the pairs of a room of
+    /// eight). A detour request is revalidated and allocated by the core and becomes a grant here, distributed below
+    /// like any other; RETURN_DIRECT releases the pair's room route with notices. No number of ours: margin,
+    /// hysteresis and limits are the core's named constants (R1224 change 5).
+    void ServiceRoomRoutes(CodeRoomHub& hub, const std::set<MemberId>& seated, std::uint64_t now) {
+        auto& counts = hub.relay_counts;
+        const auto id_of = [](const std::uint8_t (&raw)[16]) {
+            MemberId id{};
+            std::copy(std::begin(raw), std::end(raw), id.begin());
+            return id;
+        };
+        for (int step = 0; step < 28; ++step) {
+            const auto evidence = RouteEvidence(seated);
+            if (evidence.capable == 0) {
+                return; // no capable member: today's rules only
+            }
+            eden_room_m3b_route_decision decision{};
+            if (eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision) != EDEN_DHT_OK) {
+                return;
+            }
+            const auto ends = Ordered(id_of(decision.endpoints[0]), id_of(decision.endpoints[1]));
+            if (decision.action == EDEN_ROOM_M3B_ROUTE_REQUEST_DETOUR) {
+                eden_room_m3b_relay_choice choice{};
+                if (eden_room_m3b_relay_allocate_room_route(relay_pool, &evidence, &decision, now, &RoomAbi::OsEntropy,
+                                                            nullptr, &choice) != EDEN_DHT_OK) {
+                    Trace("room route: request not allocated");
+                    return; // the core revalidated and declined: no second ask in this pass
+                }
+                RelayGrant grant;
+                grant.slot = static_cast<std::uint8_t>(choice.slot);
+                grant.serial = choice.serial;
+                grant.room = relay_room;
+                grant.term = relay_term;
+                grant.roster_generation = relay_generation;
+                grant.endpoints = ends;
+                grant.candidates = {id_of(decision.relay)};
+                grant.room_route = true;
+                relay_grants.push_back(std::move(grant));
+                ++counts.allocations;
+                Trace(std::string{"room route: detour allocated"} +
+                      (id_of(decision.relay) == creator_id ? " (chair)" : ""));
+            } else if (decision.action == EDEN_ROOM_M3B_ROUTE_RETURN_DIRECT) {
+                const auto it = std::find_if(relay_grants.begin(), relay_grants.end(), [&](const RelayGrant& g) {
+                    return g.room_route && g.endpoints == ends;
+                });
+                if (it != relay_grants.end()) {
+                    ReleaseGrant(hub, *it, "room route: direct again");
+                    relay_grants.erase(it);
+                }
+            } else {
+                return; // nothing to do
+            }
+        }
+    }
+#endif
+
     /// One pass, after the room's own work: the consent snapshot, the collection, the grants' evidence, selection
     /// and distribution. Only seats that hold the current snapshot take part.
     void ServiceRelay(CodeRoomHub& hub, std::uint64_t now) {
@@ -1317,6 +1431,16 @@ struct CodeRoomHub::Impl {
         // deadline at this pin).
         std::erase_if(relay_grants, [&](const RelayGrant& grant) {
             bool holds = seated.contains(grant.endpoints.first) && seated.contains(grant.endpoints.second);
+            if (grant.room_route) {
+                // The route step owns its evidence (legs, loss, cost) and returns the pair itself; here only a party
+                // that left its seat ends it at once (a lost route is never delayed, R1224 change 3).
+                if (!holds || (grant.relay && !seated.contains(*grant.relay) && *grant.relay != creator_id)) {
+                    ++counts.release_due;
+                    ReleaseGrant(hub, grant, "room route party left");
+                    return true;
+                }
+                return false;
+            }
             if (holds && grant.relay) {
                 holds = qualified(grant.endpoints, *grant.relay);
             } else if (holds) {
@@ -1336,10 +1460,10 @@ struct CodeRoomHub::Impl {
             return false;
         });
         counts.proved = proved.size();
-        if (consenting.empty()) {
-            return; // an all-Off room grants nothing
-        }
-        for (const auto& ends : stranded) {
+        // An all-Off room grants nothing by consent (the stranded loop below); 0.3.2 room routes need no consent.
+        static const std::set<MemberPair> no_pairs;
+        const auto& consent_stranded = consenting.empty() ? no_pairs : stranded;
+        for (const auto& ends : consent_stranded) {
             if (proved.contains(ends) || !seated.contains(ends.first) || !seated.contains(ends.second)) {
                 continue;
             }
@@ -1415,6 +1539,9 @@ struct CodeRoomHub::Impl {
             ++counts.allocations;
             Trace("relay allocated candidates=" + std::to_string(relay_grants.back().candidates.size()));
         }
+#ifdef EDEN_P2P_ROOM_ROUTING
+        ServiceRoomRoutes(hub, seated, now);
+#endif
         // Material only on a control that already holds the current consent snapshot (it precedes the grant there).
         std::uint8_t material[EDEN_ROOM_M3B_RELAY_GRANT];
         const auto tell = [&](RelayGrant& grant, const MemberId& id, std::uint8_t bit) {

@@ -397,6 +397,13 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         return fail(Failure::SocketError);
     }
     HandleGuard guard{raw};
+#ifdef EDEN_P2P_ROOM_ROUTING
+    // 0.3.2 (R1224): offer in-room routing (handshake capability bit 2, agreed by AND). An older peer never agrees,
+    // and its pairs keep today's rules; a refusal here only leaves this room on today's rules too.
+    if (const auto routing = eden_room_enable_room_routing(raw); routing != EDEN_DHT_OK) {
+        strace("room routing not enabled rc=" + std::to_string(routing));
+    }
+#endif
     eden_room_v3_handle* const handle = raw;
 #ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
     std::optional<InterfaceInfo> local_pair_interface;

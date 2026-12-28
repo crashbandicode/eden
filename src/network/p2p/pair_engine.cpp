@@ -3141,6 +3141,15 @@ private:
             planned_live || PlannedFenced() || voter_key || !outbox.empty()) {
             return;
         }
+#ifdef EDEN_P2P_ROOM_ROUTING
+        // 0.3.2 (R1224): on a routing-capable control the report is v2: per roster member the live timing of the
+        // direct leg, read from the core after this turn's gameplay ACKs (no probe of our own). In-room routing is
+        // automatic, so the spare forwarding offered does not depend on the volunteer setting; the core clamps it.
+        if (eden_room_m3b_relay_control_capable(control) != 0) {
+            OfferRouteReportV2(now);
+            return;
+        }
+#endif
         std::uint16_t rtt[8]{};
         for (std::size_t i = 0; i < roster_count; ++i) {
             MemberId id{};
@@ -3160,6 +3169,47 @@ private:
         outbox.push_back(std::move(frame));
         ++counters.route_reports;
     }
+
+#ifdef EDEN_P2P_ROOM_ROUTING
+    /// Route report v2 (R1224, R1228): one leg sample per roster place (zeroed for ourselves and for a member without
+    /// a live direct leg), the mean ACK delay of the sampled legs (so the chair compares like with like, R1224 change
+    /// 4), and the local time of the newest gameplay observation. The core decides whether one is due.
+    void OfferRouteReportV2(std::uint64_t now) {
+        eden_room_m3b_relay_leg_sample legs[8]{};
+        std::uint32_t ack_delay_sum = 0;
+        std::uint32_t ack_delay_count = 0;
+        std::uint64_t sampled_at = 0;
+        for (std::size_t i = 0; i < roster_count && i < 8; ++i) {
+            MemberId id{};
+            std::copy(std::begin(roster.members[i]), std::end(roster.members[i]), id.begin());
+            const auto it = pairs.find(id);
+            if (id == self_id || it == pairs.end() || it->second.handle == nullptr) {
+                continue;
+            }
+            eden_room_m3b_relay_stream_timing timing{};
+            if (eden_room_m3b_relay_stream_sample(it->second.handle, now, &timing) != EDEN_DHT_OK) {
+                continue; // no live direct leg: the place stays zero ("no sample")
+            }
+            legs[i] = timing.leg;
+            if (timing.mean_ack_delay_ms != EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN) {
+                ack_delay_sum += timing.mean_ack_delay_ms;
+                ++ack_delay_count;
+            }
+            sampled_at = std::max(sampled_at, timing.sampled_at_ms);
+        }
+        const std::uint16_t ack_delay =
+            ack_delay_count == 0 ? EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN
+                                 : static_cast<std::uint16_t>(ack_delay_sum / ack_delay_count);
+        std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_ROUTE_REPORT_V2);
+        if (eden_room_m3b_relay_report_v2_seal(control, relay_consent, legs, 0xFFFF, ack_delay, sampled_at, now,
+                                               frame.data()) != EDEN_DHT_OK) {
+            return; // not due
+        }
+        relay_report_queued = frame;
+        outbox.push_back(std::move(frame));
+        ++counters.route_reports;
+    }
+#endif
 
     // --- the coordinator's reachability collection, the member (R812 ii, R820; SSC S6c) ---------------------------
     //

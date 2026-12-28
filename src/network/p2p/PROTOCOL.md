@@ -28,7 +28,9 @@ byte order. Strings are ASCII bytes without a terminator. IPv4 only.
    port. The host runs a two-member room with a password derived from both nonces, and the guest
    joins it (section 8).
 
-There is no relay, no server of ours, and no public listing. At most two peers.
+There is no server of ours and no public listing. The exchange described here has no relay and connects two peers.
+
+**Scope.** Rooms by code now hold up to eight members through the shared room adapter (`hub.h`), and a member can carry traffic for two others that cannot connect directly. This note does not specify that multi-member path; its statements about two peers or two members describe the two-peer exchange.
 
 ## 2. Room code
 

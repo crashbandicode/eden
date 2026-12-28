@@ -48,7 +48,7 @@ While it would be nice if everything always worked perfectly - that is not reali
 
 ## Direct Connection (P2P) with a Room Code
 
-Two players can connect directly, without a room server: one creates a room and gets a short code, the other types that code. Eden tries a direct connection without manual port forwarding. Some network combinations block it.
+Up to eight players can play together without a room server: one creates a room and gets a short code, the others type that code. Eden connects without manual port forwarding. Some network combinations block it.
 
 <video src="assets/p2p-room/create-and-join.mp4" controls width="640"></video>
 
@@ -64,7 +64,7 @@ On Android:
 
 1. Open **Multiplayer → Direct Connection (P2P)...**, enter a nickname and press **Create Room**.
 2. Eden shows the room code as `XXXX-XXXX`, with **New code in m:ss** below it. Press **Copy** or read the code out to the other player.
-3. The code changes every 5 minutes. The previous code has a 60-second grace period from its original deadline. The room admits one player.
+3. The code changes every 5 minutes. The previous code has a 60-second grace period from its original deadline. A room holds up to eight players, you included.
 
 ### Join a room
 
@@ -79,18 +79,31 @@ On Android:
 | Enter the 8-character room code | What was typed is not a room code. |
 | Room not found. Check code and version. | Eden found no matching room. Check the current code and make sure both players use compatible builds. |
 | Could not connect. Check code, version and network. | Eden saw a possible match but could not verify the connection. The record may be stale. |
-| No direct path to the other player | The two networks could not reach each other directly. There is no relay, so this happens, for example, when both sides are behind strict (symmetric) NAT. |
+| No direct path to the other player | Your network and the room creator's could not reach each other. This happens when one side has symmetric NAT and the other has symmetric or port-restricted NAT. |
 | Could not reach the DHT | Eden could not reach the public DHT that carries room records. Check the internet connection. |
 | The room expired. | Shown to the host when the room ends without a guest. |
 | LAN Online is on. Turn it off in Eden's settings and restart Eden to use a room code. | LAN Online routes game datagrams outside the room. The desktop room-code window blocks new Create and Join attempts while this route is active. |
 
+### How players connect
+
+- Gameplay goes straight between two players who can connect directly.
+- Two guests who cannot connect directly reach each other through the room creator, or through a third guest who offered to help.
+- To offer, turn on **Let other players in this room connect through me** in the Network settings. It is off by default and uses up to about 0.6 Mbit/s up and down. You cannot read or change what you carry. The room window then shows **Relaying for N players**.
+- You still have to reach the creator: joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
+
+<!-- OPEN G5: live check of direct gameplay. -->
+<!-- OPEN G7: the third-guest option is still being built. -->
+<!-- OPEN SH1: two guests behind the same router. -->
+
 ### Handing the room over
 
-In a room with several players, the player who created it can leave without ending it for the others. On Switch (SSC) the creator holds the Left Stick button for one second in the waiting room. In Eden the creator presses **Hand over room** in the room window. This button appears to the creator once at least one guest is in the room. In Eden, leaving or closing the room does the same automatically.
+A creator using Eden can leave without ending the room for the others: press **Hand over room** in the room window, or just leave or close the room. The button appears once at least one guest is in the room. The room pauses for about a second.
+
+A creator using the Switch plugin (SSC) cannot hand a room over: its room closes for everyone when the creator leaves.
 
 One of the guests takes the room over and the others follow. Each keeps its place and room address. The creator stays in the room until the hand-over is done, for at most 20 seconds, and then leaves.
 
-A room that was handed over keeps the players who return to it and takes no new ones: it shows no code and offers no **New Code**. To let more players in, the new host closes the room and creates a new one.
+The new host's room keeps taking new players.
 
 | Message | Who sees it | What it means |
 | --- | --- | --- |
@@ -98,10 +111,12 @@ A room that was handed over keeps the players who return to it and takes no new 
 | Room handed over · you can leave | Creator | A guest has set up the room as its new host. The others join it there. |
 | Hand-over did not finish · the room closes when you leave | Creator | No guest could take the room in time, or a player left meanwhile. |
 | Not ready to hand over · try again in a moment | Creator | A player has just joined and is not set up yet. |
-| You host this room now | The guest that took the room | The players who return stay. The room takes no new players. |
+| You host this room now | The guest that took the room | The players who return stay, and new players can join. |
 | Room has a new host | The other guests | Shown for three seconds. |
 
 A room can be handed over once: the new host cannot hand it over again. A room in a match is not carried over: the match ends with the old host.
+
+<!-- OPEN C15: hand-over in a room with Eden and SSC players. -->
 
 ### Room addresses (known limitation)
 
@@ -114,7 +129,9 @@ Each player gets a room address. When the room forwards a game or local-wireless
 
 ### Compatibility
 
-Both players need a build with 8-character codes (2026-12-23 or later); builds that used digit codes cannot join these rooms. The Smash Switch Connect (SSC) plugin v0.2.6 uses the same codes, so Eden and SSC players can join each other.
+Everyone in a room needs 0.3.0: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. An SSC creator's room holds four players.
+
+<!-- OPEN R2: what an older build sees when joining. -->
 
 ### Remembered contacts
 

@@ -92,7 +92,11 @@ And everyone who continues or had contributed to the project! <3
 
 ## Topologies covered
 
-This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). These network layouts were tested for the 2026-12-23 release. Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.
+This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through a guest who offered to help, see [how players connect](./docs/user/Multiplayer.md#how-players-connect).
+
+<!-- OPEN G7: the guest option is still being built. -->
+
+These network layouts were tested for the 2026-12-23 release, with two players per room. <!-- OPEN R1: add 0.3.0 rows from the release runs. --> Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.
 
 | Layout | What was run | Result |
 | --- | --- | --- |
@@ -102,12 +106,14 @@ This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2
 | Internet through a VPN exit | SSC ↔ Eden, each side hosting once | 2 of 2 connected |
 | Phone on mobile data (carrier NAT) | Switch (SSC) ↔ Android phone (Eden), 2 rows each way; desktop Eden ↔ phone, 1 row each way; Switch SSC ↔ phone SSC, 1 row | 7 of 7 connected |
 | Switch ↔ phone | The phone on mobile data hosts and the Switch joins: 1 row. The Switch hosts and a second phone joins: 1 row†. These two checks are separate from the seven above | 2 of 2 connected |
-| Simulated symmetric NAT | One side gets a new source port for every destination (simulated in network namespaces on one Linux machine). The other side uses endpoint-independent mapping, with open filtering and with address-restricted filtering; 2 rows for each filter and hosting direction. Every row showed the real port differing from the advertised one, and the other side learning, authenticating and using it, with no relay | 8 of 8 connected |
+| Simulated symmetric NAT | One side gets a new source port for every destination (simulated in network namespaces on one Linux machine). The other side uses endpoint-independent mapping, with open filtering and with address-restricted filtering; 2 rows for each filter and hosting direction. Every row showed the real port differing from the advertised one, and the other side learning, authenticating and using it, with no relay (that release had none) | 8 of 8 connected |
 | One live contact | Every default bootstrap server and all but one remembered contact muted, both roles, 5 rows each, over the internet path | 10 of 10 connected |
 
 **Not covered or not measured**
 
-- Both sides behind symmetric or port-restricted NAT: not tested, and not expected to connect, because there is no relay.
+- Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
+- Port-restricted NAT on both sides: not measured.
+- Rooms of more than two players, direct gameplay and connections through another player are not in this table.
 - The phone carrier's NAT type was not measured.
 - Two seats on the same Wi-Fi machine did not connect to each other (4 of 4 attempts). The same builds connected between two machines. Both checks used the earlier Eden build†.
 

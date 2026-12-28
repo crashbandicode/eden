@@ -2500,9 +2500,9 @@ private:
         bool proved = false;
         bool release_refused = false; ///< The core's release window refused a seal once (traced once).
         bool receive_only = false;    ///< R1011 B2: a planned hand-over fences it; class 4 still opens here.
-        /// 0.3.2: installed on a routing-capable control, so a room route: once proved it carries the pair's frames,
-        /// acknowledgements and stream copies even while the pair's direct path stays up (a detour), and the direct
-        /// path is not torn down under it.
+        /// 0.3.2: the grant is a room route (eden_room_m3b_relay_path_is_room_route). On a pair that is still direct
+        /// (a measured detour) it carries the gameplay stream only, once proved; the direct path stays up beneath.
+        /// On a stranded pair it carries like any route.
         bool room = false;
     };
 
@@ -2585,7 +2585,8 @@ private:
             relay_route->far = id;
             relay_route->nonce = nonce;
 #ifdef EDEN_P2P_ROOM_ROUTING
-            relay_route->room = eden_room_m3b_relay_control_capable(control) != 0;
+            // From the verified grant itself: a capable control can carry a legacy consent grant too (contract e52fd07).
+            relay_route->room = eden_room_m3b_relay_path_is_room_route(path) == EDEN_DHT_OK;
 #endif
             ++counters.relay_routes;
             Trace(relay_route->room ? "relay route installed (room route)" : "relay route installed");
@@ -2609,8 +2610,17 @@ private:
             return;
         }
         const MemberId far = relay_route->far;
+        const bool room = relay_route->room;
         StopRelayRoute();
         if (const auto it = pairs.find(far); it != pairs.end()) {
+            if (room && !OnHubPath(it->second)) {
+                // 0.3.2, a lost measured detour: only the stream went that way and nothing reliable was retained
+                // there, so the route goes and the stream resumes on the still-proved direct lane with its next
+                // frame (the first direct seal resets the stream wait). No rewind, no hub (p2p-dht-libs item 2).
+                ++counters.relay_lost;
+                Trace(std::string{"room route lost: "} + why + "; stream back on the direct lane");
+                return;
+            }
             eden_room_m3b_relay_lost(it->second.handle);
             DrainRelay(far, it->second);
         }
@@ -2657,9 +2667,11 @@ private:
         std::uint32_t matched = 0;
         auto* notice_forwarder = forwarder;
 #ifdef EDEN_P2P_ROOM_ROUTING
-        // OPEN QUESTION to the core (R1230 follow-up): the notice names one forwarder and reports bit 8 only. With no
-        // consent grant held, the room forwarder is offered; afterwards every room grant whose nonce the core no longer
-        // holds is cleared (RevalidateRoomGrants).
+        // The open takes the owning forwarder (p2p-dht-libs 23:42:56Z item 3): the room forwarder while it holds room
+        // grants and no volunteer grant is held; the volunteer one otherwise. After bit 8 the room entries are
+        // reconciled by nonce (RevalidateRoomGrants), never cleared wholesale. RESIDUAL: a member holding a volunteer
+        // grant AND room grants at once (an older peer in the room) offers the volunteer forwarder; a notice for one
+        // of its room grants is then refused here, and that grant ends with its legs or the next roster.
         const bool room_notice = forwarding == nullptr && room_forwarder != nullptr && !room_grants.empty();
         if (room_notice) {
             notice_forwarder = room_forwarder;
@@ -2715,15 +2727,21 @@ private:
         return it == pairs.end() || it->second.ended || !it->second.route ? nullptr : &it->second;
     }
 
-    /// The leg when the route carries `member`'s pair now: proved, current, and the pair on the hub path; or, for a
-    /// 0.3.2 room route, whatever the pair's direct path does (the chair chose the detour; the direct path stays
-    /// proved underneath and is where a lost route rewinds to).
-    Pair* RelayCarrying(const MemberId& member, const Pair& pair) {
+    /// The leg when the route carries `member`'s pair now: proved, current, and the pair on the hub path. A 0.3.2 room
+    /// route on a pair that is still direct (a measured detour) carries the gameplay stream only (`stream`): reliable
+    /// DATA, its delivery ACKs and control stay on the proved direct lane (p2p-dht-libs 23:42:56Z item 1).
+    Pair* RelayCarrying(const MemberId& member, const Pair& pair, bool stream = false) {
         if (!relay_route || relay_route->far != member || !relay_route->proved || relay_consent == nullptr ||
-            RelayFenced() || (!relay_route->room && !OnHubPath(pair))) {
+            RelayFenced() || (!OnHubPath(pair) && !(relay_route->room && stream))) {
             return nullptr;
         }
         return RelayLeg();
+    }
+
+    /// 0.3.2: a proved room route carries `member`'s gameplay stream while the pair stays direct.
+    bool DetourCarriesStream(const MemberId& member) {
+        const auto it = pairs.find(member);
+        return it != pairs.end() && !OnHubPath(it->second) && RelayCarrying(member, it->second, true) != nullptr;
     }
 
     /// A room message for a pair on the hub path whose route is proved (SSC `via`). nullopt leaves it to the hub.
@@ -3268,11 +3286,19 @@ private:
         }
     }
 
-    /// After a release notice opened on the room forwarder (bit 8): the core cleared one of its grants but does not
-    /// say which. OPEN QUESTION to the core: a per-nonce read would let only that one end. Until then all room grants
-    /// end here, and the chair re-grants any route still chosen on its next pass.
+    /// After a release notice opened on the room forwarder (bit 8): the core already cleared exactly the noticed
+    /// allocation. Each local entry is read back by nonce (eden_room_m3b_relay_forwarder_has_room, contract e52fd07);
+    /// the one the core no longer holds is dropped here without another clear, the other stays.
     void RevalidateRoomGrants(const char* why) {
-        ClearRoomGrants(why); // until the core says which nonce: all room grants end; the chair re-grants next pass
+        for (std::size_t i = room_grants.size(); i-- > 0;) {
+            if (eden_room_m3b_relay_forwarder_has_room(room_forwarder, room_grants[i].nonce.data()) == EDEN_DHT_OK) {
+                continue;
+            }
+            room_grants.erase(room_grants.begin() + static_cast<std::ptrdiff_t>(i));
+            ++counters.forward_ended;
+            Trace(std::string{"room route forwarder ended why="} + why);
+        }
+        UpdateRelaying();
     }
 
     std::optional<std::pair<Pair*, Pair*>> RoomLegs(const RoomGrant& grant) {
@@ -3718,10 +3744,7 @@ private:
                                                &streamed, SteadyMs()) == EDEN_DHT_OK &&
                 streamed.kind == 1 && streamed.bytes != 0 && streamed.bytes <= frame.size()) {
                 Datagram(FromAbi(streamed.endpoint), frame.data(), streamed.bytes, &pair);
-#ifdef EDEN_P2P_ROOM_ROUTING
-                (void)eden_room_m3b_relay_note_stream_dispatch(pair.handle, frame.data(), streamed.bytes, SteadyMs());
-#endif
-                ++counters.window_streamed;
+                ++counters.window_streamed; // no dispatch note: see the stream copy site (sample omitted)
                 ++pair.window_streamed;
             } else {
                 ++counters.window_dropped;
@@ -3831,7 +3854,7 @@ private:
             detour = relay_route && relay_route->room && relay_route->far == to.id;
 #endif
             if ((to.pair == nullptr || detour) && !creator && it != pairs.end()) {
-                if (Pair* leg = RelayCarrying(to.id, it->second)) {
+                if (Pair* leg = RelayCarrying(to.id, it->second, true)) {
                     to.pair = &it->second;
                     to.leg = leg;
                 }
@@ -3913,12 +3936,10 @@ private:
                 to.sealed.kind == 1 && to.sealed.bytes != 0 && to.sealed.bytes <= stream_frames[r].size()) {
                 // Sent once: a copy the socket refuses is lost like any stream datagram (never resent on the hub).
                 Datagram(FromAbi(to.sealed.endpoint), stream_frames[r].data(), to.sealed.bytes, to.pair);
-#ifdef EDEN_P2P_ROOM_ROUTING
-                // Live leg timing (core 2b1d128): noted at hand-off to the member's raw queue, before the next seal
-                // on this pair. The UDP send itself follows on the room loop within the same pass.
-                (void)eden_room_m3b_relay_note_stream_dispatch(to.pair->handle, stream_frames[r].data(),
-                                                               to.sealed.bytes, now);
-#endif
+                // 0.3.2: no eden_room_m3b_relay_note_stream_dispatch here. The socket send happens later on the room
+                // loop's thread, and a note must follow the successful send before this pair's next seal. Eden cannot
+                // give both, so the frame's sample is omitted (p2p-dht-libs 23:42:56Z item 4). The direct leg's
+                // stream Probe and ACK keep the sample fresh.
                 ++counters.stream_sent;
                 ++to.pair->stream_sent;
                 continue;
@@ -4827,6 +4848,11 @@ private:
             if ((pair.direct || pair.recovery.activated)
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
                 && !(stage && stage->Draining(id))
+#endif
+#ifdef EDEN_P2P_ROOM_ROUTING
+                // 0.3.2: while a proved room route carries this pair's stream, the direct lane carries no stream
+                // frames by design; its health is the reliable lane's (stall above) and the stream ACK below.
+                && !DetourCarriesStream(id)
 #endif
                 && eden_room_m3b_pair_stream_stalled(pair.handle, now) != 0) {
                 pair.direct = false;

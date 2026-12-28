@@ -184,8 +184,8 @@
         <item quantity="other">Play with up to %d other people without a room server. One player creates a room and tells the others the 8-character code (like ABCD-1234); they join with it.</item>
     </plurals>
     <plurals name="multiplayer_p2p_privacy">
-        <item quantity="one">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The room code changes regularly; the previous code keeps working for a short time after it changes, and the room admits one player. There is no relay: if both networks use symmetric NAT, a direct connection is not possible.</item>
-        <item quantity="other">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The room code changes regularly; the previous code keeps working for a short time after it changes, and the room admits up to %d players. There is no relay: if both networks use symmetric NAT, a direct connection is not possible.</item>
+        <item quantity="one">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The room code changes regularly; the previous code keeps working for a short time after it changes, and the room admits one player. Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.</item>
+        <item quantity="other">Privacy: creating or joining publishes your public IP address and port on the BitTorrent DHT, where anyone who looks up the code can see them. The room code changes regularly; the previous code keeps working for a short time after it changes, and the room admits up to %d players. Joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.</item>
     </plurals>
     <string name="multiplayer_p2p_slow_backend">This build lacks the mainline DHT backend. Rooms use the older, slower DHT node and can take much longer to connect.</string>
     <string name="multiplayer_p2p_create">Create room</string>
@@ -1454,7 +1454,7 @@
     <string name="airplane_mode">Airplane Mode</string>
     <string name="airplane_mode_description">Passes Airplane Mode to the Switch OS</string>
     <string name="p2p_relay_consent">Let other players in this room connect through me</string>
-    <string name="p2p_relay_consent_description">In a room by code, allow the room to route other players\' connections through this device when they cannot reach each other directly. Off by default. Takes effect in the current room within a moment.</string>
+    <string name="p2p_relay_consent_description">In a room by code, allow the room to route other players\' connections through this device when they cannot reach each other directly. Off by default. Takes effect in the current room within a moment. This includes their gameplay and can use up to about 0.6 Mbit/s up and down.</string>
 
     <string name="enable_overlay">Enable Overlay Applet</string>
     <string name="enable_overlay_description">Enables Horizon\'s built-in overlay applet. Press and hold the home button for 1 second to show it.</string>

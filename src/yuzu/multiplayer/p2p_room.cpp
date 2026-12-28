@@ -229,8 +229,8 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
         tr("<small>Privacy: creating or joining a room publishes your public IP address and "
            "port on the BitTorrent DHT, where anyone who looks up the code can see them. The "
            "room code changes regularly; the previous code keeps working for a short time "
-           "after it changes, and the room admits up to %n player(s). There is no relay: if both "
-           "networks use symmetric NAT, a direct connection is not possible.</small>", nullptr, others),
+           "after it changes, and the room admits up to %n player(s). Joining fails if one side "
+           "has symmetric NAT and the other has symmetric or port-restricted NAT.</small>", nullptr, others),
         this);
     privacy->setWordWrap(true);
     layout->addWidget(privacy);

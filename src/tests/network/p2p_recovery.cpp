@@ -1367,7 +1367,10 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(WaitFor([&] { return relay().stranded == stranded; }, std::chrono::seconds(5)));
     };
     // The pair from-to loses its direct path with data awaiting delivery: it falls back, then its data is on the hub.
+    // Every live leg carries traffic as the pair falls, as in a match: the fallback's own hub data can open the
+    // collection before `strand` runs, and a leg idle past DIRECT_EVIDENCE_MS is not proved.
     const auto fall = [&](std::size_t from, std::size_t to, std::uint64_t stranded) {
+        warm();
         const auto before = engines[from]->Count().fallbacks;
         const auto held = engines[from]->Count().holds;
         block(from, to, true);

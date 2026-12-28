@@ -114,6 +114,9 @@ static_assert(EDEN_ROOM_LOCAL_REPORT_BYTES == CodeRoomLocalReportSize);
 /// Same-router pairs (SH1, Ruling 1034): product rooms negotiate the sealed local pair report.
 inline constexpr bool LocalPairReportsEnabled = true;
 
+/// The interface of `source` when it may carry same-router pairs: physical, with a private default gateway of
+/// its own on its subnet. A VPN that removes the LAN's default route leaves the gateway unread (0): the rooms are
+/// still found in the house (PickLanSource), and the pair goes through the room's creator instead (R1154 A3).
 inline std::optional<InterfaceInfo> LocalPairInterface(std::span<const InterfaceInfo> interfaces,
                                                         std::uint32_t source) {
     if (!PickBroadcast(interfaces, source)) {

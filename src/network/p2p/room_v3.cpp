@@ -405,8 +405,13 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         config.use_lan == 1) {
         const auto interfaces = ListInterfaces(true);
         const auto source = RoomAbi::LocalPairRouteSource(interfaces);
+        // The interfaces are listed again here: a VPN that went up or down since ConfigureLan may give another
+        // LAN. Only the LAN the room was opened with may be reported.
+        const auto& octets = config.lan_ipv4;
+        const std::uint32_t opened = (std::uint32_t{octets[0]} << 24) | (std::uint32_t{octets[1]} << 16) |
+                                     (std::uint32_t{octets[2]} << 8) | std::uint32_t{octets[3]};
         eden_dht_endpoint bound{};
-        if (const auto selected = RoomAbi::LocalPairInterface(interfaces, source);
+        if (const auto selected = source == opened ? RoomAbi::LocalPairInterface(interfaces, source) : std::nullopt;
             selected && eden_room_v3_bound(handle, &bound) == EDEN_DHT_OK && FromAbi(bound).port >= 1024 &&
             eden_room_enable_local_reports(handle) == EDEN_DHT_OK) {
             local_pair_interface = selected;

@@ -198,9 +198,15 @@ bool AdapterLanMask(std::uint32_t mask) {
 
 std::uint32_t PickLanSource(std::span<const InterfaceInfo> interfaces, std::uint32_t route_source,
                             const std::function<std::uint32_t(std::uint32_t)>& towards) {
-    // Rule 1: the internet route's own interface, exactly as before.
-    if (PickBroadcast(interfaces, route_source)) {
-        return route_source;
+    // Rule 1: the internet route's own interface, exactly as before. On real hardware nothing else is asked.
+    const bool route_qualifies = PickBroadcast(interfaces, route_source).has_value();
+    if (route_qualifies) {
+        // PickBroadcast judged the first interface with this address; so does this.
+        const auto owner = std::find_if(interfaces.begin(), interfaces.end(),
+                                        [&](const InterfaceInfo& i) { return i.ip == route_source; });
+        if (owner != interfaces.end() && owner->physical) {
+            return route_source;
+        }
     }
     // Rule 2: a physical LAN the OS still routes its own subnet through.
     const auto qualifies = [&](const InterfaceInfo& i) {
@@ -224,13 +230,19 @@ std::uint32_t PickLanSource(std::span<const InterfaceInfo> interfaces, std::uint
         }
     }
     // Rule 3: exactly one; else the only one with a default gateway of its own; else none (no guessing).
+    std::uint32_t physical_lan = 0;
     if (candidates.size() == 1) {
-        return candidates.front();
+        physical_lan = candidates.front();
+    } else if (with_gateway.size() == 1) {
+        physical_lan = with_gateway.front();
     }
-    if (with_gateway.size() == 1) {
-        return with_gateway.front();
+    // Rule 1b (R1154 A2): the route's interface looks like a LAN but is not hardware (a TAP adapter of a VPN reports
+    // Ethernet). With exactly one physical LAN by rules 2 and 3 that one is the house; otherwise rule 1 as before
+    // (a bridge whose member has no address, a container, a platform that cannot read the flag).
+    if (route_qualifies) {
+        return physical_lan != 0 ? physical_lan : route_source;
     }
-    return 0;
+    return physical_lan;
 }
 
 std::uint32_t SystemLanSource(std::span<const InterfaceInfo> interfaces, std::uint32_t route_source) {

@@ -52,6 +52,9 @@ bool AdapterLanMask(std::uint32_t mask);
  *
  * 1. The interface owning `route_source` (the address the OS uses towards the internet) qualifies as in
  *    PickBroadcast: `route_source`, unchanged.
+ * 1b. (R1154) That interface qualifies but is not physical, as a VPN's TAP adapter that reports Ethernet: if rules 2
+ *    and 3 name a physical LAN, that one; otherwise `route_source` as in rule 1. An interface on real hardware
+ *    never gets here, and `towards` is not called for it.
  * 2. Otherwise (a tunnel owns the route, or there is none): a physical, up, broadcast-capable, not point-to-point
  *    interface with an RFC 1918 address (not 100.64/10) and a prefix the adapter accepts, but only while the OS itself
  *    sends that subnet's broadcast address and its hosts out of it: `towards(ip)` (the OS's source address for `ip`,

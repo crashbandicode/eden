@@ -2281,4 +2281,54 @@ TEST_CASE("P2P LAN choice while a VPN owns the internet route (R1152)", "[networ
         const InterfaceInfo list[] = {lan(eth, m24, true)};
         CHECK(PickLanSource(list, 0, routes({{eth, m24}})) == eth);
     }
+
+    // R1154 A2, rule 1b: a VPN's TAP adapter reports Ethernet (broadcast, not point-to-point), owns the internet
+    // route and passes rule 1, but is not hardware.
+    const auto tap = lan(tun, m24, false);
+    SECTION("1b: tap-like tunnel + Ethernet: the Ethernet") {
+        const InterfaceInfo list[] = {tap, lan(eth, m24, true, Ip(192, 168, 1, 1))};
+        CHECK(PickLanSource(list, tun, routes({{eth, m24}})) == eth);
+        // The VPN took the old default route away, so the Ethernet's gateway reads 0: still the one physical LAN.
+        const InterfaceInfo no_gateway[] = {tap, lan(eth, m24, true)};
+        CHECK(PickLanSource(no_gateway, tun, routes({{eth, m24}})) == eth);
+        // The VPN captures the house's subnet, or the OS cannot be asked: rule 1 as before.
+        CHECK(PickLanSource(list, tun, routes({})) == tun);
+        CHECK(PickLanSource(list, tun, nullptr) == tun);
+    }
+    SECTION("1b: tap-like tunnel alone: rule 1 as before") {
+        const InterfaceInfo list[] = {tap};
+        CHECK(PickLanSource(list, tun, routes({})) == tun);
+    }
+    SECTION("1b: a bridge whose member has no address: the bridge, as before") {
+        const auto bridge = lan(eth, m24, false, Ip(192, 168, 1, 1));
+        const InterfaceInfo list[] = {bridge, lan(0, 0, true) /* the member, were it listed */};
+        CHECK(PickLanSource(list, eth, routes({{eth, m24}})) == eth);
+        // A container bridge beside it is not physical either.
+        const InterfaceInfo containers[] = {bridge, lan(Ip(172, 17, 0, 1), m16, false)};
+        CHECK(PickLanSource(containers, eth, routes({{eth, m24}, {Ip(172, 17, 0, 1), m16}})) == eth);
+    }
+    SECTION("1b: two physical LANs beside the tap: the only one with a gateway of its own, else rule 1") {
+        const auto towards = routes({{eth, m24}, {wifi, m16}});
+        const InterfaceInfo one_gateway[] = {tap, lan(eth, m24, true, Ip(192, 168, 1, 1)), lan(wifi, m16, true)};
+        CHECK(PickLanSource(one_gateway, tun, towards) == eth);
+        const InterfaceInfo two_gateways[] = {tap, lan(eth, m24, true, Ip(192, 168, 1, 1)),
+                                              lan(wifi, m16, true, Ip(10, 0, 0, 1))};
+        CHECK(PickLanSource(two_gateways, tun, towards) == tun);
+        const InterfaceInfo no_gateway[] = {tap, lan(eth, m24, true), lan(wifi, m16, true)};
+        CHECK(PickLanSource(no_gateway, tun, towards) == tun);
+    }
+    SECTION("1b: the physical flag cannot be read: rule 1 as before") {
+        const InterfaceInfo list[] = {tap, lan(wifi, m16, false, Ip(10, 0, 0, 1))};
+        CHECK(PickLanSource(list, tun, routes({{wifi, m16}})) == tun);
+    }
+    SECTION("1b: a route on real hardware asks the OS nothing") {
+        bool asked = false;
+        const auto towards = [&](std::uint32_t) {
+            asked = true;
+            return wifi;
+        };
+        const InterfaceInfo list[] = {lan(eth, m24, true, Ip(192, 168, 1, 1)), lan(wifi, m16, true, Ip(10, 0, 0, 1))};
+        CHECK(PickLanSource(list, eth, towards) == eth);
+        CHECK_FALSE(asked);
+    }
 }

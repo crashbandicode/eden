@@ -115,12 +115,13 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | Four players, SSC and Eden, in an Eden room; some connected directly | Match to Results |
 | Eight Eden players in one room | Match to Results, then a hand-over with seven staying |
 | Five players (two Eden, three SSC) in an Eden room; the creator hands over after two matches | Matches of four to Results, two before and one after the hand-over |
+| Room created by an SSC player: two SSC and two Eden players, all in Eden | One match of four to Results |
 | Four players, one pair relayed by a third guest who turned it on | Two matches to Results |
 | Four players, a volunteer relaying between an SSC player and an Android player | About 2 min 18 s of battle with nothing missing; our test tool cut the match short |
 | One player with 2 % packet loss added | Match to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |
 
-<!-- OPEN room of four created by SSC, Switch pass -->
+<!-- OPEN Switch pass -->
 
 **Not covered or not measured**
 

@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include <vector>
+#include <map>
 
 #include <boost/icl/interval_set.hpp>
 
@@ -26,15 +26,18 @@ public:
     ::Common::unordered_set<IR::LocationDescriptor> InvalidateRanges(const boost::icl::interval_set<P>& invalidated);
 
 private:
-    /// The guest code [first, last] a block was translated from. Code is invalidated rarely (when
-    /// it is unmapped or reprotected), so a list scanned then costs least: an interval map of
-    /// block sets held ~300 bytes per block.
+    /// The guest code [first, last] a block was translated from, indexed by first so that
+    /// invalidating a small range (the guest invalidates one cache line per call) does not scan
+    /// every block. Entries overlapping an invalidated range are erased. An interval map of block
+    /// sets held ~300 bytes per block.
     struct Range {
-        P first;
         P last;
         IR::LocationDescriptor location;
     };
-    std::vector<Range> ranges;
+    std::multimap<P, Range> ranges;
+    /// Upper bound of last - first over all held ranges; bounds how far below an invalidated
+    /// range a start can lie and still overlap it.
+    P max_span = 0;
 };
 
 }  // namespace Dynarmic::Backend

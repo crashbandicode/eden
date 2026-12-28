@@ -113,7 +113,7 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | What was run | Result |
 | --- | --- |
 | Four players, SSC and Eden, in an Eden room; some connected directly | Match to Results |
-| Eight Eden players in one room | Match to Results, then a hand-over with seven staying |
+| Eight in one room (all on Eden in this run) | All eight joined by code; three of them played a match to Results; then a hand-over with seven staying |
 | Five players (two Eden, three SSC) in an Eden room; the creator hands over after two matches | Matches of four to Results, two before and one after the hand-over |
 | Room created by an SSC player: two SSC and two Eden players, all in Eden | One match of four to Results |
 | Four players, one pair relayed by a third guest who turned it on | Two matches to Results |

@@ -1207,12 +1207,6 @@ struct CodeRoomHub::Impl {
             if (options.allow_loopback && options.test_pair_candidate && address.ip == LoopbackIpv4) {
                 return Candidate(options.test_pair_candidate(address));
             }
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-            if (options.allow_loopback && options.test_loopback_pair_candidates && address.ip == LoopbackIpv4 &&
-                address.port != 0) {
-                return ToAbi(address); // test builds: guests on loopback sockets prove their pairs directly
-            }
-#endif
             return Candidate(address);
         };
         for (auto& [other, member] : controls) {

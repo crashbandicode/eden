@@ -121,10 +121,6 @@ struct SessionOptions {
     /// Tests only (0.3.2), with allow_loopback, on a host: datagrams from a peer this says yes to are dropped at the
     /// room socket and none is sent to it, so a joiner can reach the room only through a member.
     std::function<bool(const Endpoint& peer)> test_drop_peer;
-    /// Tests only (0.3.2), with allow_loopback, on a host: guests' introductions keep a loopback tuple as the pair
-    /// candidate (normally no candidate), so guests on loopback sockets can prove a direct pair with each other.
-    /// Builds with EDEN_P2P_PLANNED_FIXTURES only.
-    bool test_loopback_pair_candidates = false;
     /// Tests only (R1250 A), with allow_loopback, on the creator: where the creator's own pair datagrams go instead of
     /// the room socket (a test wire); the test feeds what arrives back through CodeRoomHub::CreatorDatagram.
     std::function<void(const Endpoint& to, std::vector<std::uint8_t> bytes)> test_creator_datagram;

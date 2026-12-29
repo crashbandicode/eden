@@ -89,6 +89,9 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
+# The published 0.3.1 (d4177d18af) pins core eeb75d6d6ab53c731ed62a9b23bb2382734d3561 (Ruling 1277 D: ff3c86f + the direct path
+# and a detour judged on one basis, 0c2022a loss figure only from enough frames); its two commits are not in the 0.3.2 core
+# line above (git cherry, integration R15); the next 0.3.2 core pin must carry them.
 # Core 72e5a413e5357a793947f9724547b5d6a7f7c1a5, the final 0.3.2 core (Ruling 1306; bundle
 # release-0.3.2/core-r1303/core-0.3.2-final-72e5a41.bundle; adapter tree 1bd5d83b; a04230c + eab2609 detour
 # qualification + 72e5a41 no speculative Ready after a carried commit; header equal to a04230c's).

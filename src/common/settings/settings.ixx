@@ -1000,7 +1000,7 @@ struct Values {
     // Network
     Setting<std::string> network_interface{linkage, std::string(), "network_interface",
                                            Category::Network};
-    SwitchableSetting<bool> airplane_mode{linkage, true, "airplane_mode", Category::Network};
+    SwitchableSetting<bool> airplane_mode{linkage, false, "airplane_mode", Category::Network};
     Setting<bool> lan_online{linkage, false, "lan_online", Category::Network};
     // Outside hostnames the guest may reach while LAN Online is on: "host", "host:443",
     // "host:8000-8100", "*.example.com" or an IPv4 literal, separated by spaces, commas or

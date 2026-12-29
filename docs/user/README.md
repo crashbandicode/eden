@@ -31,6 +31,8 @@ A copy of this handbook is [available online](https://git.eden-emu.dev/eden-emu/
 - **[Installing Atmosphere Mods](./InstallingAtmosphereMods.md)**
 - **[Installing Updates & DLCs](./InstallingUpdatesDLC.md)**
 - **[Multiplayer](./Multiplayer.md)**
+    - **[Room codes in detail](./MultiplayerDetails.md)**
+    - **[Room servers and local co-op](./MultiplayerServerRooms.md)**
 
 ## 3rd-party Integration
 

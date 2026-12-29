@@ -3130,6 +3130,16 @@ private:
             return;
         }
         Trace("relay grant not installed (not for this member, or its consent is off)");
+        // Ruling 1343: a grant naming this member as relay that no path took goes back at once with the existing
+        // release (EDMI 16), so the coordinator frees the pair's slot and tries the next way. The core seals it once
+        // per grant and nothing for a grant that is not this member's to carry.
+        std::vector<std::uint8_t> release(EDEN_ROOM_M3B_RELAY_RELEASE);
+        if (forwarder != nullptr &&
+            eden_room_m3b_relay_forwarder_refusal_seal(forwarder, control, relay_consent, frame.data(), SteadyMs(),
+                                                       release.data()) == EDEN_DHT_OK) {
+            outbox.push_back(std::move(release));
+            Trace("relay grant refused: release sent");
+        }
     }
 
     // --- participant relay, the endpoint path (R797 item 4, R808; E-R4; SSC S4) ------------------------------------

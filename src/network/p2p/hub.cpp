@@ -1896,6 +1896,14 @@ struct CodeRoomHub::Impl {
     }
 #endif
 
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    /// A seated member whose room connection is carried (by a member or an outside volunteer).
+    bool CarriedMember(const MemberId& id) const {
+        const auto seat = SeatOf(id);
+        return seat && carried.contains(*seat);
+    }
+#endif
+
     /// A member left: nothing proved of its pairs remains (ForgetObserved drops what was observed).
     void ForgetRelayMember(const MemberId& gone) {
         const auto involves = [&](const MemberPair& pair) { return pair.first == gone || pair.second == gone; };
@@ -2259,6 +2267,23 @@ struct CodeRoomHub::Impl {
             fallen.erase(key);
             stranded.erase(key);
             kept_on_hub.erase(key);
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            // Ruling 1342 3: a carried seat's pair went direct (first that with its carrier, the one member it can
+            // reach): the legs a member route needs can be proved now, so while the seat's creator pair still waits
+            // for its route, the collection opens at once instead of after the steady window. Steady rooms keep
+            // theirs: this asks only for a carried seat without a grant, at most once per accept of its pairs.
+            for (const auto& end : {key.first, key.second}) {
+                const auto creator_leg = Ordered(creator_id, end);
+                if (CarriedMember(end) && stranded.contains(creator_leg) &&
+                    std::none_of(relay_grants.begin(), relay_grants.end(),
+                                 [&](const RelayGrant& g) { return g.endpoints == creator_leg; })) {
+                    collection_wanted = true;
+                    wanted_by_resume = false;
+                    Trace("relay: a carried seat's pair is direct; collection wanted");
+                    break;
+                }
+            }
+#endif
         } else if (kind == PairData && fallen.contains(key)) {
             if (stranded.insert(key).second) {
                 collection_wanted = true; // a new observation of a pair without a direct path asks for a collection
@@ -2302,6 +2327,32 @@ struct CodeRoomHub::Impl {
         return false;
 #endif
     }
+
+#ifdef EDEN_P2P_ROOM_ROUTING
+    /// Ruling 1342 1: a pair the room-route step serves (both ends and at least one more member negotiated in-room
+    /// routing, as the step reads them) gets its route from that step only, whatever a member's volunteering switch
+    /// says. The consent path stays for a pair with an older member and for outside volunteers.
+    bool RouteStepPair(const eden_room_m3b_route_evidence& evidence, const MemberPair& ends) const {
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        if (options.allow_loopback && options.test_consent_room_pairs) {
+            return false;
+        }
+#endif
+        if (std::popcount(static_cast<unsigned>(evidence.capable)) < 3) {
+            return false;
+        }
+        const auto members = RelayMembers();
+        const auto capable = [&](const MemberId& id) {
+            for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
+                if (members[i] && *members[i] == id) {
+                    return (evidence.capable >> i & 1u) != 0;
+                }
+            }
+            return false;
+        };
+        return capable(ends.first) && capable(ends.second);
+    }
+#endif
 
     /// Whether some stranded pair of `seated` members has a candidate, another of `seated`: a consenting one, or
     /// (0.3.2: connectivity fallback inside the room is automatic) a routing-capable one when both endpoints are
@@ -2777,10 +2828,18 @@ struct CodeRoomHub::Impl {
         // An all-Off room grants nothing by consent (the stranded loop below); 0.3.2 room routes need no consent.
         static const std::set<MemberPair> no_pairs;
         const auto& consent_stranded = consenting.empty() ? no_pairs : stranded;
+#ifdef EDEN_P2P_ROOM_ROUTING
+        const auto room_evidence = RouteEvidence(seated);
+#endif
         for (const auto& ends : consent_stranded) {
             if (proved.contains(ends) || !seated.contains(ends.first) || !seated.contains(ends.second)) {
                 continue;
             }
+#ifdef EDEN_P2P_ROOM_ROUTING
+            if (RouteStepPair(room_evidence, ends)) {
+                continue; // Ruling 1342 1: a pair of the room takes its route from the room-route step only
+            }
+#endif
             // Both endpoints stay occupied until release notices precede replacement material (R816).
             if (std::any_of(relay_grants.begin(), relay_grants.end(), [&](const RelayGrant& grant) {
                     return grant.endpoints.first == ends.first || grant.endpoints.first == ends.second ||

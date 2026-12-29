@@ -578,6 +578,15 @@ struct CodeRoomHub::Impl {
         }
         pending_nominations.clear();
     }
+
+    /// A seat that is gone: its nomination mark and a frame still waiting for its control go with it.
+    void ForgetNomination(std::uint64_t seat) {
+        nominated.erase(seat);
+        if (const auto it = pending_nominations.find(seat); it != pending_nominations.end()) {
+            crypto_wipe(it->second.data(), it->second.size());
+            pending_nominations.erase(it);
+        }
+    }
     std::map<std::uint64_t, Endpoint> carried;          ///< Carried seat -> its synthetic ENet address.
     std::map<std::uint64_t, std::uint64_t> carried_at;  ///< Synthetic address key -> carried seat.
     /// Carried seat -> where its carrier saw it (the core's filtered, untrusted hint; zero when absent). The only
@@ -4573,7 +4582,7 @@ void CodeRoomHub::Release(std::uint64_t seat) {
         // Its connection is gone now: until here a carried seat's ENet datagrams still went to its tunnel entry
         // (sealed or dropped), never to the synthetic address.
         impl->ForgetCarried(seat);
-        impl->nominated.erase(seat);
+        impl->ForgetNomination(seat);
 #endif
         return; // the seat was freed at the leave notice; only its vote carrier ended now
     }
@@ -4595,7 +4604,7 @@ void CodeRoomHub::Release(std::uint64_t seat) {
     impl->seats.erase(seat);
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     impl->ForgetCarried(seat);
-    impl->nominated.erase(seat);
+    impl->ForgetNomination(seat);
 #endif
 #ifdef EDEN_P2P_ROOM_M2
     // The adapter has committed the release: the remaining guests get the new roster, which revokes their pairs

@@ -225,6 +225,14 @@ inline std::string OfferRoomRouting(eden_room_v3_handle* handle, const SessionOp
         }
     }
 #endif
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    // 0.3.2: admission through a room member (capability bit 4), only where the caller asks for it.
+    if (options.member_admission) {
+        if (const auto enabled = eden_room_m3b_member_admission_enable(handle, 1); enabled != EDEN_DHT_OK) {
+            return "member admission not enabled rc=" + std::to_string(enabled);
+        }
+    }
+#endif
     return {};
 }
 #endif

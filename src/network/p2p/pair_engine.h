@@ -62,10 +62,13 @@
 #include "network/p2p/hub.h"
 #include "network/p2p/lan.h"
 #include "network/p2p/types.h"
+#include "network/admission_tunnel.h"
 #include "network/raw_intercept.h"
 #include "network/standby_leg.h"
 
 namespace Network::P2P {
+
+class AdmissionGuest; // admission_guest.h (0.3.2)
 
 /// True when this build links the pair calls (an adapter with eden_room_m2).
 bool PairsAvailable();
@@ -180,6 +183,18 @@ public:
         std::uint64_t forward_stream = 0;
         std::uint64_t forward_stream_budget_dropped = 0;
         std::uint64_t forward_stream_send_dropped = 0;
+        // 0.3.2, this member as an admission carrier (R1265 D; counts only).
+        std::uint32_t carrier_begun = 0;              ///< 1 once the core took this member as a possible carrier.
+        std::uint64_t carrier_controls = 0;           ///< Nominations and route grants/closes applied (EDMI 22/24).
+        std::uint64_t carrier_controls_refused = 0;   ///< ... refused.
+        std::uint64_t carrier_datagrams = 0;          ///< EDRA datagrams the carrier took (handshake or tunnel).
+        std::uint64_t carrier_datagrams_refused = 0;  ///< ... it did not take (forged, foreign, over budget).
+        std::uint64_t carrier_udp_sent = 0;           ///< Datagrams it sent on (guest or creator leg).
+        std::uint64_t carrier_udp_refused = 0;        ///< ... the socket queue refused.
+        std::uint64_t carrier_udp_bytes = 0;          ///< UDP payload bytes of carrier_udp_sent.
+        std::uint64_t carrier_flights = 0;            ///< Handshake flights put on the control (EDMI 23).
+        std::uint64_t carrier_flights_refused = 0;    ///< ... the control queue refused: dropped, the seat stays.
+        std::uint32_t carrier_ticks = 0;              ///< Worker ticks while a nomination was live (R1270).
     };
 
     virtual ~CodeRoomPairs() = default;
@@ -193,6 +208,15 @@ public:
     /// The member's raw intercept: the guest demux for the room's tuple, probes and direct frames of the pairs, and
     /// the engine's timers on the idle hook.
     virtual Network::RawIntercept MakeIntercept(const Endpoint& room) = 0;
+    /// 0.3.2: this guest's room connection runs in a member's tunnel (admission through a member). Set before
+    /// MakeIntercept: the intercept then opens the tunnel's datagrams for ENet. Null for everyone else.
+    virtual void SetAdmission(std::shared_ptr<AdmissionGuest> admission) {
+        (void)admission;
+    }
+    /// The tunnel the room member's next Join runs in (AttachCodeRoomPairs stages it), or null.
+    virtual std::shared_ptr<Network::AdmissionTunnel> Tunnel() const {
+        return nullptr;
+    }
     virtual Counters Count() const = 0;
     /// One pair as the engine holds it now (tests and diagnostics; no member id, key or handle address).
     struct PairView {
@@ -363,6 +387,9 @@ void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::share
     member->SetNextCodeRoomDeparture({[pairs] { return pairs->BeginDeparture(); },
                                       [pairs] { return pairs->DepartureVoted(); }});
     member->SetRawIntercept(pairs->MakeIntercept(room));
+    if (auto tunnel = pairs->Tunnel()) {
+        member->SetNextAdmissionTunnel(std::move(tunnel)); // 0.3.2: the room connection in a member's tunnel
+    }
 }
 
 /// R1250 A: the room creator's own member (Member: Network::RoomMember) and the hub's creator pair engine. The member
@@ -398,10 +425,15 @@ void AttachCreatorPairs(const std::shared_ptr<Member>& member, const std::shared
 #ifdef EDEN_P2P_ROOM_M2
 // network_p2p only: the guest engine over the adapter's control channel (taken with seat 0 after Join success).
 struct eden_room_m2_control;
+struct eden_room_v3_handle;
 namespace Network::P2P {
 /// take: called once, on the first control frame; returns the channel and fills its grant, or null.
 using TakeGuestControl = std::function<eden_room_m2_control*(void* member_info)>;
+/// 0.3.2: runs `use` with the guest's own room handle (the DHT worker it joined with), under that handle's lock;
+/// empty when the guest kept none.
+using WithGuestWorker = std::function<void(const std::function<void(eden_room_v3_handle*)>& use)>;
 std::shared_ptr<CodeRoomPairs> MakeGuestPairs(TakeGuestControl take, std::function<void(const std::string&)> trace,
-                                             std::optional<InterfaceInfo> local_pair_lan = {});
+                                             std::optional<InterfaceInfo> local_pair_lan = {},
+                                             WithGuestWorker worker = {});
 } // namespace Network::P2P
 #endif

@@ -420,6 +420,35 @@ public:
     void HandleClientDisconnection(ENetPeer* client);
 };
 
+namespace {
+/// 0.3.2: the room's ENet outgoing hook while a carried seat exists. A carried seat's datagram goes through the
+/// gate's tunnel; every other peer's is ENet's own send.
+int ENET_CALLBACK CarriedOutgoing(ENetHost* host, void* context, const ENetAddress* address, const ENetBuffer* buffers,
+                                  std::size_t count) {
+    auto* gate = static_cast<CodeRoomGate*>(context);
+    if (gate != nullptr) {
+        std::array<u8, ENET_PROTOCOL_MAXIMUM_MTU> flat;
+        std::size_t size = 0;
+        bool fits = true;
+        for (std::size_t i = 0; i < count && fits; ++i) {
+            fits = buffers[i].dataLength <= flat.size() - size;
+            if (fits) {
+                std::memcpy(flat.data() + size, buffers[i].data, buffers[i].dataLength);
+                size += buffers[i].dataLength;
+            }
+        }
+        if (fits) {
+            const int sent = gate->CarriedSend(static_cast<std::uintptr_t>(host->socket),
+                                               ENET_NET_TO_HOST_32(address->host), address->port, flat.data(), size);
+            if (sent != -2) {
+                return sent;
+            }
+        }
+    }
+    return enet_socket_send(host->socket, address, buffers, count);
+}
+} // namespace
+
 // RoomImpl
 void Room::RoomImpl::StartLoop() {
     room_thread.emplace([&](std::stop_token stoken) {
@@ -436,6 +465,15 @@ void Room::RoomImpl::StartLoop() {
                 SweepCodeConnections(); // expire old vote routes before another control submission
             }
             RawInterceptRegistry::Idle(server);
+            // 0.3.2: while a carried seat exists (a guest in a member's tunnel), ENet's sends go through the gate,
+            // which seals that seat's datagrams and leaves every other peer's to ENet's own send.
+            if (code_gate && code_gate->CarriedSeats()) {
+                server->outgoing = &CarriedOutgoing;
+                server->outgoingContext = code_gate.get();
+            } else {
+                server->outgoing = nullptr;
+                server->outgoingContext = nullptr;
+            }
             if (enet_host_service(server, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:

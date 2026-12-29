@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// 0.3.2 admission through a room member, the guest's side (CONTRACT-admission-through-member, R1267): a guest whose
+// handshake the creator accepted through a member keeps its room connection in that member's tunnel. This owns the
+// core's tunnel endpoint (eden_room_m3b_guest_admission_take) and is the room member's AdmissionTunnel: ENet's
+// datagrams to the room are sealed for the tunnel (endpoint_seal) and sent to the member the core names; the
+// member's datagrams are opened (endpoint_open) in the member's receive intercept and handled by ENet as the room's.
+// A direct guest has no endpoint and no tunnel.
+//
+// R1267 rules: an open that gives no result is also a forged, repeated or foreign datagram, so it is dropped and
+// never ends the connection (a dead tunnel shows at the next seal or as silence); `Attached` is the one-time
+// transition when the room accepts the Join; buffers never overlap. Everything runs on the member's servicing
+// thread (the ENet outgoing hook, the receive intercept and the Join result); a mutex keeps a stray caller safe.
+
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include "network/admission_tunnel.h"
+#include "network/p2p/session.h"
+
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+struct eden_room_m3b_admission_endpoint; // eden_room_v3.h (the adapter's, network_p2p only)
+
+namespace Network::P2P {
+
+class AdmissionGuest final : public Network::AdmissionTunnel {
+public:
+    /// Counts only: what the tunnel took, sealed, sent, opened and dropped (R1265 D).
+    struct Counts {
+        std::uint64_t sealed = 0;         ///< ENet datagrams the endpoint sealed.
+        std::uint64_t seal_refused = 0;   ///< ... it refused (not sent; ENet resends reliable data).
+        std::uint64_t sent = 0;           ///< Sealed datagrams the socket took whole.
+        std::uint64_t send_failed = 0;    ///< ... it refused (would block or error).
+        std::uint64_t sent_bytes = 0;     ///< UDP payload bytes of `sent`.
+        std::uint64_t opened = 0;         ///< Tunnel datagrams that opened into a room ENet datagram.
+        std::uint64_t open_dropped = 0;   ///< Tunnel datagrams that gave no result (forged, repeated, foreign).
+        std::uint64_t received_bytes = 0; ///< UDP payload bytes of tunnel datagrams received.
+        std::uint32_t attached = 0;       ///< 1 once the room accepted the Join.
+    };
+
+    /// `endpoint` is owned from here. `room` is the room's address as this member's ENet connects to it.
+    AdmissionGuest(eden_room_m3b_admission_endpoint* endpoint, const Endpoint& room,
+                   std::function<void(const std::string&)> trace);
+    ~AdmissionGuest() override;
+    AdmissionGuest(const AdmissionGuest&) = delete;
+    AdmissionGuest& operator=(const AdmissionGuest&) = delete;
+
+    std::uint32_t PeerIp() const override {
+        return room.ip;
+    }
+    std::uint16_t PeerPort() const override {
+        return room.port;
+    }
+    int Send(std::uintptr_t native, const std::uint8_t* data, std::size_t size) noexcept override;
+    void Attached() noexcept override;
+
+    /// The receive intercept's tunnel step (RawIntercept::on_tunnel): -1 not the tunnel's (no EDRA framing), 0
+    /// dropped, 1 opened into `out` as the room's datagram (from the room's address).
+    int Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint8_t* data, std::size_t size, std::uint8_t* out,
+               std::size_t capacity, std::size_t* written, std::uint32_t* from_ip,
+               std::uint16_t* from_port) noexcept;
+
+    Counts Count() const;
+
+private:
+    void Trace(const std::string& line) const {
+        if (trace) {
+            trace("admission tunnel: " + line);
+        }
+    }
+
+    mutable std::mutex mutex;
+    eden_room_m3b_admission_endpoint* endpoint = nullptr;
+    const Endpoint room;
+    std::function<void(const std::string&)> trace;
+    Counts counts;
+    bool attached = false;
+    bool seal_refused_traced = false;
+};
+
+} // namespace Network::P2P
+#endif // EDEN_P2P_MEMBER_ADMISSION

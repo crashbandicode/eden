@@ -271,6 +271,18 @@ public:
     std::optional<std::array<std::uint8_t, 4>> RestoredCreatorAddress() const override;
     void ControlBefore(const Network::CodeRoomTuple& tuple, const Network::CodeRoomChallenge& challenge, std::span<const std::uint8_t> frame) override;
     bool AddressReserved(const std::array<std::uint8_t, 4>& address, const Network::CodeRoomTuple& joining) override;
+    /// 0.3.2 admission through a member: carried seats exist now; their ENet datagrams go through the tunnel.
+    bool CarriedSeats() override;
+    int CarriedSend(std::uintptr_t native, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                    std::size_t size) override;
+    /// Counts only (R1265 D): the creator's side of admission through a member.
+    struct MemberAdmissionCounts {
+        std::uint64_t nominations = 0, nominations_refused = 0, flights = 0, flights_refused = 0, submitted = 0,
+                      submit_refused = 0, carried_attachments = 0, carried_committed = 0, carried_refused = 0,
+                      sealed = 0, seal_refused = 0, sent_bytes = 0, opened = 0, open_unmatched = 0,
+                      received_bytes = 0;
+    };
+    MemberAdmissionCounts MemberAdmission() const;
     /// Any thread: staying guests of the predecessor this successor still waits for (zero in an ordinary room).
     std::size_t Returning() const {
         return returning.load();
@@ -341,6 +353,10 @@ private:
     static bool OnDatagram(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
                            std::size_t size, const std::uint8_t** reply, std::size_t* reply_size) noexcept;
     static void OnIdle(void* context) noexcept;
+    /// 0.3.2: the receive intercept's tunnel step (RawIntercept::on_tunnel): a carried seat's ENet datagram.
+    static int OnTunnel(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                        std::size_t size, std::uint8_t* out, std::size_t out_capacity, std::size_t* written,
+                        std::uint32_t* from_ip, std::uint16_t* from_port) noexcept;
     /// R1250 A (Ruling 1264): the room's spare datagram, last in its pass: the creator's pair recovery.
     static void OnSpare(void* context, Network::RawIntercept::Spare& out) noexcept;
 

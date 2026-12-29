@@ -46,6 +46,7 @@ namespace Network::P2P {
 
 class CodeRoomHub;
 class CodeRoomPairs;
+class AdmissionGuest;
 
 struct SessionOptions {
     std::vector<std::string> bootstrap_nodes;     ///< Empty: DefaultBootstrapNodes().
@@ -114,6 +115,12 @@ struct SessionOptions {
     /// Tests only (Ruling 1263 B), also without allow_loopback: the creator's hub traces each route step whose inputs or
     /// result changed ("route step ..."). Builds with EDEN_P2P_PLANNED_FIXTURES only.
     bool test_route_trace = false;
+    /// 0.3.2: offer admission through a room member (capability bit 4). Off until the guest, creator, carrier and
+    /// routing parts are all in; tests turn it on.
+    bool member_admission = false;
+    /// Tests only (0.3.2), with allow_loopback, on a host: datagrams from a peer this says yes to are dropped at the
+    /// room socket and none is sent to it, so a joiner can reach the room only through a member.
+    std::function<bool(const Endpoint& peer)> test_drop_peer;
     /// Tests only (R1250 A), with allow_loopback, on the creator: where the creator's own pair datagrams go instead of
     /// the room socket (a test wire); the test feeds what arrives back through CodeRoomHub::CreatorDatagram.
     std::function<void(const Endpoint& to, std::vector<std::uint8_t> bytes)> test_creator_datagram;
@@ -347,6 +354,9 @@ struct Connection {
     std::shared_ptr<CodeRoomPairs> pairs;
     /// Multi-member guest only: the room's capacity from the host's authenticated Grant (host included).
     std::uint32_t capacity = 0;
+    /// 0.3.2: a guest whose handshake the room accepted through a member: its room connection runs in that member's
+    /// tunnel (the pair engine installs it with AttachCodeRoomPairs). Null for a direct guest and everyone else.
+    std::shared_ptr<AdmissionGuest> admission;
 };
 
 class Session {

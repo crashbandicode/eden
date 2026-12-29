@@ -137,6 +137,9 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
 #include "network/p2p/lan.h"
 #include "network/p2p/os_random.h"
 #include "network/p2p/pair_engine.h"
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+#include "network/p2p/admission_guest.h"
+#endif
 #include "network/p2p/room_code.h"
 #include "network/p2p/room_v3_abi.h"
 
@@ -577,10 +580,33 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         // again. The handle stays with the prover: it answers the room's challenge for this Join only.
         eden_room_m1_guest guest{};
         std::uintptr_t native = Network::AdoptedSocket::Invalid;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        // 0.3.2: with member admission offered the guest takes its socket with the admission call; the guest whose
+        // handshake went through a member gets that tunnel's endpoint too. R1267 rule 2: outputs only on OK.
+        eden_room_m3b_admission_endpoint* tunnel_endpoint = nullptr;
+        if (options.member_admission) {
+            eden_room_m1_guest taken{};
+            std::uintptr_t taken_native = Network::AdoptedSocket::Invalid;
+            rc = eden_room_m3b_take_guest_with_admission(handle, &taken, &taken_native);
+            if (rc == EDEN_DHT_OK) {
+                guest = taken;
+                native = taken_native;
+                if (eden_room_m3b_guest_admission_take(handle, &tunnel_endpoint) != EDEN_DHT_OK) {
+                    tunnel_endpoint = nullptr; // a direct guest: no tunnel
+                }
+            }
+        } else {
+            rc = eden_room_m1_take_guest(handle, &guest, &native);
+        }
+#else
         rc = eden_room_m1_take_guest(handle, &guest, &native);
+#endif
         drain();
         if (rc != EDEN_DHT_OK || native == Network::AdoptedSocket::Invalid) {
             strace("take guest rc=" + std::to_string(rc));
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            eden_room_m3b_admission_endpoint_stop(tunnel_endpoint);
+#endif
             return fail(Failure::SocketError);
         }
         connection.socket = Network::AdoptedSocket{native};
@@ -619,7 +645,32 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
                 }
                 return control;
             },
-            options.trace, local_pair_lan);
+            options.trace, local_pair_lan,
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            // 0.3.2: the guest's own room handle stays its DHT worker for a later nomination as a carrier (R1270:
+            // used only with bit 4 agreed, and ticked only while a nomination is live).
+            options.member_admission
+                ? WithGuestWorker{[holder](const std::function<void(eden_room_v3_handle*)>& use) {
+                      std::lock_guard lock{holder->mutex};
+                      if (holder->handle != nullptr) {
+                          use(holder->handle);
+                      }
+                  }}
+                : WithGuestWorker{}
+#else
+            WithGuestWorker{}
+#endif
+        );
+#endif
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        if (tunnel_endpoint != nullptr) {
+            connection.admission = std::make_shared<AdmissionGuest>(tunnel_endpoint, connection.peer, options.trace);
+            tunnel_endpoint = nullptr; // owned by the tunnel from here
+#ifdef EDEN_P2P_ROOM_M2
+            connection.pairs->SetAdmission(connection.admission);
+#endif
+            strace("handoff guest through a member's tunnel");
+        }
 #endif
         strace("handoff guest capacity=" + std::to_string(guest.capacity) +
                " ms=" + std::to_string(connection.punch_ms));

@@ -235,6 +235,24 @@ public:
         (void)joining;
         return false;
     }
+    /// 0.3.2 admission through a member: whether a carried seat (a guest whose room connection runs in a member's
+    /// tunnel) exists now. On the room's thread, once per pass: only then does the room's ENet ask CarriedSend.
+    virtual bool CarriedSeats() {
+        return false;
+    }
+    /// One outgoing ENet datagram of the room to `to` (host order), on the room's thread: when `to` is a carried
+    /// seat's ENet address, sealed for its tunnel and sent on `native` (the room's socket), returning as
+    /// enet_socket_send does (bytes sent, 0 not sent, negative error); -2 when `to` is no carried seat (the room
+    /// then sends it as ENet would).
+    virtual int CarriedSend(std::uintptr_t native, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                            std::size_t size) {
+        (void)native;
+        (void)ip;
+        (void)port;
+        (void)data;
+        (void)size;
+        return -2;
+    }
 };
 
 /**

@@ -15,6 +15,7 @@ module;
 #include <string_view>
 #include <vector>
 
+#include "network/admission_tunnel.h"
 #include "network/adopted_socket.h"
 #include "network/code_room_gate.h"
 #include "network/datagram_inbox.h"
@@ -304,6 +305,10 @@ public:
     /// engine;
     /// false: the room carries it as before), and SendCodeRoomProxies takes its split broadcasts. Any thread.
     void SetCreatorRouter(CodeRoomPairRouter router);
+    /// 0.3.2: the next Join's room connection runs in a member's tunnel (admission through a member): its ENet
+    /// datagrams to the room go through the tunnel at its MTU, and the tunnel is told once when the room accepts the
+    /// Join. Stage before Join, like the code-room hooks; a Leave clears it.
+    void SetNextAdmissionTunnel(std::shared_ptr<AdmissionTunnel> tunnel);
     /// A watcher holds the pair engine alive. Only the visit that installed it may move the socket.
     bool CodeSwapRunning() const;
     bool OwnsCodeVisit(const void* visit) const;

@@ -140,6 +140,19 @@ bool CodeRoomHub::OnDatagram(void*, std::uint32_t, std::uint16_t, const std::uin
     return false;
 }
 void CodeRoomHub::OnIdle(void*) noexcept {}
+bool CodeRoomHub::CarriedSeats() {
+    return false;
+}
+int CodeRoomHub::CarriedSend(std::uintptr_t, std::uint32_t, std::uint16_t, const std::uint8_t*, std::size_t) {
+    return -2;
+}
+CodeRoomHub::MemberAdmissionCounts CodeRoomHub::MemberAdmission() const {
+    return {};
+}
+int CodeRoomHub::OnTunnel(void*, std::uint32_t, std::uint16_t, const std::uint8_t*, std::size_t, std::uint8_t*,
+                          std::size_t, std::size_t*, std::uint32_t*, std::uint16_t*) noexcept {
+    return -1;
+}
 
 } // namespace Network::P2P
 
@@ -387,6 +400,11 @@ struct CodeRoomHub::Impl {
             return 2;
         }
         const Endpoint destination = FromAbi(to);
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        if (self->options.allow_loopback && self->options.test_drop_peer && self->options.test_drop_peer(destination)) {
+            return 0; // test builds: this peer reaches the room only through a member
+        }
+#endif
         sockaddr_in sin{};
         sin.sin_family = AF_INET;
         sin.sin_addr.s_addr = htonl(destination.ip);
@@ -522,6 +540,187 @@ struct CodeRoomHub::Impl {
 #endif
     };
     std::map<std::uint64_t, MemberControl> controls;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    // --- 0.3.2: admission through a room member, the creator's side (CONTRACT-admission-through-member) ----------
+    //
+    // Every seat whose control agreed bit 4 is nominated (EDMI 22) at room open and again at each code renewal; the
+    // core keeps the expiry and refuses an ineligible seat. A member's kind 23 (a carried handshake flight) goes to
+    // admission_control and each pass ticks admission_service for every such seat; their replies go back on that
+    // member's control through a submit callback that drops a refused frame and never sends the member away. A
+    // committed carried seat joins like any other: its ENet runs in the member's tunnel, which the room reaches through
+    // a synthetic ENet address per carried seat (never an address on the wire): the room's ENet outgoing hook seals
+    // that seat's datagrams (seal_carried) and the receive intercept opens the tunnel's (open_carried).
+    struct AdmissionCounts {
+        std::atomic<std::uint64_t> nominations{0}, nominations_refused{0}, flights{0}, flights_refused{0},
+            submitted{0}, submit_refused{0}, carried_attachments{0}, carried_committed{0}, carried_refused{0},
+            sealed{0}, seal_refused{0}, sent_bytes{0}, opened{0}, open_unmatched{0}, received_bytes{0};
+    };
+    AdmissionCounts admission_counts;
+    std::set<std::uint64_t> nominated;                  ///< Seats nominated for the current code.
+    std::array<std::uint8_t, 8> nominated_code{};       ///< The code they were nominated under (renewal: again).
+    std::map<std::uint64_t, Endpoint> carried;          ///< Carried seat -> its synthetic ENet address.
+    std::map<std::uint64_t, std::uint64_t> carried_at;  ///< Synthetic address key -> carried seat.
+    std::uint32_t carried_serial = 0;
+
+    /// The synthetic ENet address of a carried seat: 198.18.0.0/15 (benchmarking, never routed), one per seat.
+    Endpoint CarriedAddress(std::uint64_t seat) {
+        if (const auto it = carried.find(seat); it != carried.end()) {
+            return it->second;
+        }
+        const Endpoint address{0xC6120000u + (++carried_serial & 0x1FFFFu), 1};
+        carried[seat] = address;
+        carried_at[(std::uint64_t{address.ip} << 16) | address.port] = seat;
+        return address;
+    }
+
+    std::optional<std::uint64_t> CarriedSeatAt(std::uint32_t ip, std::uint16_t port) const {
+        const auto it = carried_at.find((std::uint64_t{ip} << 16) | port);
+        return it == carried_at.end() ? std::nullopt : std::optional{it->second};
+    }
+
+    void ForgetCarried(std::uint64_t seat) {
+        if (const auto it = carried.find(seat); it != carried.end()) {
+            carried_at.erase((std::uint64_t{it->second.ip} << 16) | it->second.port);
+            carried.erase(it);
+        }
+    }
+
+    /// The submit callback: one frame onto the carrier's ordered control. A refused frame is dropped and counted;
+    /// the carrier keeps its seat (R1267 a0d9: never sent away). It never re-enters the adapter.
+    struct Submit {
+        Impl* impl = nullptr;
+        std::uint64_t seat = 0;
+    };
+    static std::uint32_t SubmitControl(void* context, const std::uint8_t* frame, std::size_t size) {
+        auto* submit = static_cast<Submit*>(context);
+        auto& d = *submit->impl;
+        if (d.link == nullptr || size == 0 ||
+            !d.link->SendControl(submit->seat, std::span<const std::uint8_t>{frame, size})) {
+            ++d.admission_counts.submit_refused;
+            return 1;
+        }
+        ++d.admission_counts.submitted;
+        return 0;
+    }
+
+    bool AdmissionCapable(const MemberControl& member) const {
+        return member.control != nullptr && eden_room_m3b_member_admission_capable(member.control) != 0;
+    }
+
+    /// Nominations at open and renewal, the carriers' service, then the carried seats on their way in.
+    void ServiceAdmission(std::uint64_t utc, std::uint64_t now) {
+        std::array<std::uint8_t, 8> code{};
+        eden_room_v3_display_state shown{};
+        if (eden_room_v3_display(handle, &shown) == EDEN_DHT_OK) {
+            std::copy(std::begin(shown.code), std::end(shown.code), code.begin());
+            crypto_wipe(shown.code, sizeof(shown.code));
+        }
+        if (code != nominated_code) {
+            nominated.clear(); // a renewed code: every carrier is nominated again under it
+            nominated_code = code;
+        }
+        crypto_wipe(code.data(), code.size());
+        for (auto& [seat, member] : controls) {
+            if (!AdmissionCapable(member)) {
+                continue;
+            }
+            if (!nominated.contains(seat)) {
+                std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_NOMINATION_BYTES> frame{};
+                if (eden_room_m3b_admission_nominate(handle, seat, member.control, utc, now, frame.data()) ==
+                    EDEN_DHT_OK) {
+                    nominated.insert(seat);
+                    Submit submit{this, seat};
+                    if (SubmitControl(&submit, frame.data(), frame.size()) == 0) {
+                        ++admission_counts.nominations;
+                        Trace("admission: a member nominated");
+                    }
+                } else {
+                    ++admission_counts.nominations_refused; // not eligible now (no proved leg, no place): next pass
+                }
+            }
+            Submit submit{this, seat};
+            (void)eden_room_m3b_admission_service(handle, seat, member.control, now, &Impl::SubmitControl, &submit);
+        }
+        eden_room_m3b_admission_attachment attachment{};
+        while (eden_room_m3b_next_carried_attachment(handle, now, &attachment) == EDEN_DHT_OK) {
+            ++admission_counts.carried_attachments;
+            seats[attachment.seat] = Seat{CarriedAddress(attachment.seat), false};
+            Trace("admission: a carried seat on its way in");
+        }
+    }
+
+    /// A member's kind 23 (a carried handshake flight) on its own control.
+    void OnAdmissionFlight(std::uint64_t seat, MemberControl& member, std::span<const std::uint8_t> frame) {
+        Submit submit{this, seat};
+        if (eden_room_m3b_admission_control(handle, seat, member.control, frame.data(), frame.size(), UtcSeconds(),
+                                            clock(), &Impl::SubmitControl, &submit) == EDEN_DHT_OK) {
+            ++admission_counts.flights;
+        } else {
+            ++admission_counts.flights_refused;
+        }
+    }
+
+    /// The room's ENet datagram to a carried seat, sealed for its tunnel and sent on the room socket.
+    int CarriedSend(std::uintptr_t socket_native, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                    std::size_t size) {
+        const auto seat = CarriedSeatAt(ip, port);
+        if (!seat) {
+            return -2;
+        }
+        std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_WIRE_MAX> wire;
+        eden_dht_endpoint target{};
+        std::size_t written = 0;
+        if (eden_room_m3b_seal_carried(handle, *seat, clock(), data, size, wire.data(), wire.size(), &target,
+                                       &written) != EDEN_DHT_OK ||
+            written == 0 || written > wire.size()) {
+            ++admission_counts.seal_refused;
+            return 0; // not sent: ENet treats it as lost
+        }
+        ++admission_counts.sealed;
+        const auto to = FromAbi(target);
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(to.ip);
+        sin.sin_port = htons(to.port);
+#ifdef _WIN32
+        const int sent = sendto(static_cast<SOCKET>(socket_native), reinterpret_cast<const char*>(wire.data()),
+                                static_cast<int>(written), 0, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
+#else
+        const auto sent = sendto(static_cast<int>(socket_native), wire.data(), written, 0,
+                                 reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
+#endif
+        if (sent >= 0 && static_cast<std::size_t>(sent) == written) {
+            admission_counts.sent_bytes += written;
+            return static_cast<int>(size);
+        }
+        return sent < 0 && !WouldBlock() ? -1 : 0;
+    }
+
+    /// The tunnel step of the room's receive intercept: a carried seat's datagram from its member, opened as that
+    /// seat's ENet datagram. -1 for anything open_carried does not take (the adapter's ingress then sees it).
+    int CarriedOpen(std::uint32_t ip, std::uint16_t port, const std::uint8_t* data, std::size_t size,
+                    std::uint8_t* out, std::size_t out_capacity, std::size_t* written, std::uint32_t* from_ip,
+                    std::uint16_t* from_port) {
+        if (carried.empty() || size < 5 || std::memcmp(data, "EDRA\x01", 5) != 0) {
+            return -1;
+        }
+        std::uint64_t seat = 0;
+        std::size_t opened = 0;
+        if (eden_room_m3b_open_carried(handle, ToAbi(Endpoint{ip, port}), clock(), data, size, out, out_capacity,
+                                       &seat, &opened) != EDEN_DHT_OK ||
+            opened == 0 || opened > out_capacity || !carried.contains(seat)) {
+            ++admission_counts.open_unmatched;
+            return -1;
+        }
+        ++admission_counts.opened;
+        admission_counts.received_bytes += size;
+        const auto address = carried.at(seat);
+        *written = opened;
+        *from_ip = address.ip;
+        *from_port = address.port;
+        return 1;
+    }
+#endif
     /// The creator's stable member ID for this room's rosters (random, nonzero).
     std::array<std::uint8_t, 16> creator_id{};
     std::uint64_t rosters_sent = 0;
@@ -2048,7 +2247,17 @@ struct CodeRoomHub::Impl {
                 return; // a route needs two capable endpoints and a capable intermediary: today's rules only
             }
             eden_room_m3b_route_decision decision{};
-            if (eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision) != EDEN_DHT_OK) {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            // 0.3.2: the admission-aware step: a carried seat's creator pair has no direct leg and may take a member
+            // route on connectivity (the handle supplies the live carried seats); every other pair as before.
+            const std::uint64_t worker_now = now; // the hub ticks its worker and its pool on the one clock
+            const std::uint64_t pool_now = now;
+            const auto stepped = eden_room_m3b_admission_route_step(handle, relay_pool, &evidence, worker_now, pool_now,
+                                                                    &decision);
+#else
+            const auto stepped = eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision);
+#endif
+            if (stepped != EDEN_DHT_OK) {
 #if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
                 TraceRouteStep(evidence, seated, nullptr, now, nullptr);
 #endif
@@ -2060,8 +2269,15 @@ struct CodeRoomHub::Impl {
             const auto ends = Ordered(id_of(decision.endpoints[0]), id_of(decision.endpoints[1]));
             if (decision.action == EDEN_ROOM_M3B_ROUTE_REQUEST_DETOUR) {
                 eden_room_m3b_relay_choice choice{};
-                if (eden_room_m3b_relay_allocate_room_route(relay_pool, &evidence, &decision, now, &RoomAbi::OsEntropy,
-                                                            nullptr, &choice) != EDEN_DHT_OK) {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+                const auto allocated = eden_room_m3b_admission_allocate_route(handle, relay_pool, &evidence, &decision,
+                                                                              worker_now, pool_now, &RoomAbi::OsEntropy,
+                                                                              nullptr, &choice);
+#else
+                const auto allocated = eden_room_m3b_relay_allocate_room_route(relay_pool, &evidence, &decision, now,
+                                                                               &RoomAbi::OsEntropy, nullptr, &choice);
+#endif
+                if (allocated != EDEN_DHT_OK) {
                     Trace("room route: request not allocated");
                     return; // the core revalidated and declined: no second ask in this pass
                 }
@@ -3797,6 +4013,9 @@ Network::RawIntercept CodeRoomHub::MakeIntercept() {
     hook.on_datagram = &CodeRoomHub::OnDatagram;
     hook.on_idle = &CodeRoomHub::OnIdle;
     hook.on_spare = &CodeRoomHub::OnSpare;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    hook.on_tunnel = &CodeRoomHub::OnTunnel;
+#endif
     hook.context = shared_from_this();
     return hook;
 }
@@ -3817,6 +4036,11 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
     auto* self = static_cast<CodeRoomHub*>(context);
     auto& impl = *self->impl;
     const Endpoint from{ip, port};
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    if (impl.options.allow_loopback && impl.options.test_drop_peer && impl.options.test_drop_peer(from)) {
+        return true; // test builds: this peer reaches the room only through a member
+    }
+#endif
     // Every datagram goes to the adapter first: rendezvous, DHT and Grant traffic never reach ENet, and a full
     // inbox reports CONSUMED, never NOT_MINE.
     std::uint32_t disposition = EDEN_ROOM_M1_NOT_MINE;
@@ -3843,6 +4067,63 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
     return true;
 }
 
+bool CodeRoomHub::CarriedSeats() {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    return !impl->carried.empty(); // the room's thread, as the hub's own passes
+#else
+    return false;
+#endif
+}
+
+int CodeRoomHub::CarriedSend(std::uintptr_t socket_native, std::uint32_t ip, std::uint16_t port,
+                             const std::uint8_t* data, std::size_t size) {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    return impl->CarriedSend(socket_native, ip, port, data, size);
+#else
+    (void)socket_native;
+    (void)ip;
+    (void)port;
+    (void)data;
+    (void)size;
+    return -2;
+#endif
+}
+
+CodeRoomHub::MemberAdmissionCounts CodeRoomHub::MemberAdmission() const {
+    MemberAdmissionCounts c;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    const auto& a = impl->admission_counts;
+    c.nominations = a.nominations.load();
+    c.nominations_refused = a.nominations_refused.load();
+    c.flights = a.flights.load();
+    c.flights_refused = a.flights_refused.load();
+    c.submitted = a.submitted.load();
+    c.submit_refused = a.submit_refused.load();
+    c.carried_attachments = a.carried_attachments.load();
+    c.carried_committed = a.carried_committed.load();
+    c.carried_refused = a.carried_refused.load();
+    c.sealed = a.sealed.load();
+    c.seal_refused = a.seal_refused.load();
+    c.sent_bytes = a.sent_bytes.load();
+    c.opened = a.opened.load();
+    c.open_unmatched = a.open_unmatched.load();
+    c.received_bytes = a.received_bytes.load();
+#endif
+    return c;
+}
+
+int CodeRoomHub::OnTunnel(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                          std::size_t size, std::uint8_t* out, std::size_t out_capacity, std::size_t* written,
+                          std::uint32_t* from_ip, std::uint16_t* from_port) noexcept {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    auto* self = static_cast<CodeRoomHub*>(context);
+    return self->impl->CarriedOpen(ip, port, data, size, out, out_capacity, written, from_ip, from_port);
+#else
+    (void)context, (void)ip, (void)port, (void)data, (void)size, (void)out, (void)out_capacity, (void)written;
+    (void)from_ip, (void)from_port;
+    return -1;
+#endif
+}
 void CodeRoomHub::CreatorBound(const Network::CodeRoomTuple& tuple) {
     creator_tuple.store(CreatorKey(tuple.ipv4, tuple.port));
 }
@@ -3944,9 +4225,17 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
         }
         impl.seats[attachment.seat] = Impl::Seat{FromAbi(attachment.peer), false};
     }
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    if (!self->successor_room && impl.link != nullptr) {
+        impl.ServiceAdmission(utc, now); // 0.3.2: nominations, carriers' service, carried seats on their way in
+    }
+#endif
     // A grant whose attach deadline passed is gone; the room then disconnects its connection.
     for (auto it = impl.seats.begin(); it != impl.seats.end();) {
         if (!it->second.member && eden_room_m1_seat(impl.handle, it->first, SeatCheck, now) != EDEN_DHT_OK) {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            impl.ForgetCarried(it->first);
+#endif
             it = impl.seats.erase(it);
         } else {
             ++it;
@@ -4088,6 +4377,19 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoinWithReport(const Network::Co
             continue;
         }
 #endif
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        if (impl->carried.contains(seat)) {
+            // A carried seat: its Join came through a member's tunnel; the proof is checked on the carried seat.
+            if (report_size == 0 &&
+                eden_room_m3b_verify_carried_attach(impl->handle, seat, impl->clock(), challenge.data(), join_fields.data(),
+                                                    join_fields.size(), proof.data()) == EDEN_DHT_OK) {
+                return seat;
+            }
+            ++impl->admission_counts.carried_refused;
+            impl->Trace("admission: a carried attach refused");
+            return std::nullopt;
+        }
+#endif
         const auto rc = eden_room_m1_verify_attach(
             impl->handle, seat, ToAbi(peer), impl->clock(), reinterpret_cast<Challenge*>(challenge.data()),
             join_fields.data(), join_fields.size(), reinterpret_cast<Proof*>(proof.data()));
@@ -4131,8 +4433,21 @@ bool CodeRoomHub::Commit(std::uint64_t seat) {
     }
 #endif
     const auto it = impl->seats.find(seat);
-    if (it == impl->seats.end() ||
-        eden_room_m1_seat(impl->handle, seat, SeatCommit, impl->clock()) != EDEN_DHT_OK) {
+    bool committed = false;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    if (impl->carried.contains(seat)) {
+        committed = it != impl->seats.end() &&
+                    eden_room_m3b_commit_carried(impl->handle, seat, impl->clock()) == EDEN_DHT_OK;
+        if (committed) {
+            ++impl->admission_counts.carried_committed;
+        }
+    } else
+#endif
+    {
+        committed = it != impl->seats.end() &&
+                    eden_room_m1_seat(impl->handle, seat, SeatCommit, impl->clock()) == EDEN_DHT_OK;
+    }
+    if (!committed) {
         return false;
     }
     it->second.member = true;
@@ -4170,6 +4485,10 @@ void CodeRoomHub::Release(std::uint64_t seat) {
 #endif
     (void)eden_room_m1_seat(impl->handle, seat, SeatRelease, impl->clock());
     impl->seats.erase(seat);
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    impl->ForgetCarried(seat);
+    impl->nominated.erase(seat);
+#endif
 #ifdef EDEN_P2P_ROOM_M2
     // The adapter has committed the release: the remaining guests get the new roster, which revokes their pairs
     // with the departed member. Pairs between the others stay.
@@ -4342,6 +4661,12 @@ void CodeRoomHub::ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> 
         impl->OnCertification(it->second, frame, impl->clock()); // typed: spends no other reader's sequence
         return;
     }
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    if (frame[5] == EDEN_ROOM_WIRE_MEMBER_ADMISSION_FLIGHT) {
+        impl->OnAdmissionFlight(seat, it->second, frame); // a carried handshake flight from this member
+        return;
+    }
+#endif
 #ifdef EDEN_P2P_ROOM_RELAY
     if (frame[5] == Impl::RelayIntentKind || frame[5] == EDEN_ROOM_M3B_ROUTE_REPORT_KIND ||
         frame[5] == EDEN_ROOM_M3B_RELAY_RELEASE_KIND) {

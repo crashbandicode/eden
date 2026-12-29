@@ -43,6 +43,15 @@ struct RawIntercept {
     };
     void (*on_spare)(void*, Spare&) noexcept = nullptr;
 
+    /// 0.3.2 admission tunnel (admission_tunnel.h): tried before on_datagram. Returns -1 when the datagram is not the
+    /// tunnel's, 0 when it was the tunnel's and is dropped (forged, repeated or foreign: never the end of the
+    /// connection), or 1 when it opened: *written bytes of the room's own ENet datagram in out, which ENet then
+    /// handles as if it came from (*from_ip, *from_port) (host order). out is never ENet's own receive buffer.
+    using TunnelFn = int (*)(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                             std::size_t size, std::uint8_t* out, std::size_t capacity, std::size_t* written,
+                             std::uint32_t* from_ip, std::uint16_t* from_port) noexcept;
+    TunnelFn on_tunnel = nullptr;
+
     explicit operator bool() const {
         return on_datagram != nullptr && context != nullptr;
     }
@@ -104,6 +113,30 @@ inline int ENET_CALLBACK Trampoline(ENetHost* host, ENetEvent* event) noexcept t
     const RawIntercept hook = Find(host);
     if (!hook) {
         return 0;
+    }
+    if (hook.on_tunnel) {
+        // 0.3.2: the room's ENet datagram inside a member's tunnel is opened and handled in this same pass (no added
+        // wait), as if the room had sent it; anything else of the tunnel's is dropped here.
+        static thread_local std::array<std::uint8_t, ENET_PROTOCOL_MAXIMUM_MTU> opened;
+        std::size_t written = 0;
+        std::uint32_t from_ip = 0;
+        std::uint16_t from_port = 0;
+        const int tunneled = hook.on_tunnel(hook.context.get(), ENET_NET_TO_HOST_32(host->receivedAddress.host),
+                                            host->receivedAddress.port, host->receivedData,
+                                            host->receivedDataLength, opened.data(), opened.size(), &written,
+                                            &from_ip, &from_port);
+        if (tunneled >= 0) {
+            if (tunneled > 0 && written != 0 && written <= opened.size()) {
+                ENetAddress from{};
+                from.host = ENET_HOST_TO_NET_32(from_ip);
+                from.port = from_port;
+                (void)enet_host_inject(host, &from, opened.data(), written); // events queue for this service
+            }
+            if (event != nullptr) {
+                event->type = ENET_EVENT_TYPE_NONE;
+            }
+            return 1;
+        }
     }
     const std::uint8_t* reply = nullptr;
     std::size_t reply_size = 0;

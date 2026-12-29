@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// 0.3.2 admission through a room member (CONTRACT-admission-through-member): a guest that reached the room only
+// through a member keeps its room connection in that member's tunnel. ENet still runs end to end with the creator;
+// every ENet datagram to the creator is sealed for the tunnel (ENet's outgoing hook, .patch/enet/0003) and every
+// tunnel datagram from the member is opened and fed to ENet as if the creator had sent it (enet_host_inject on the
+// receive intercept, on the member's servicing thread: RawIntercept::on_tunnel). The room member sees only this
+// interface for its sends and its Join; the p2p library implements it.
+//
+// Plain header (not part of the network module) so the p2p library can implement it without importing the module.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace Network {
+
+class AdmissionTunnel {
+public:
+    /// ENet's MTU on the tunnel (the contract's 1,024 B; ordinary peers keep ENet's 1,392 B).
+    static constexpr std::uint32_t Mtu = 1024;
+
+    virtual ~AdmissionTunnel() = default;
+
+    /// The ENet peer the tunnel carries: the room's address as the member's ENet connects to it (host order).
+    virtual std::uint32_t PeerIp() const = 0;
+    virtual std::uint16_t PeerPort() const = 0;
+
+    /// One outgoing ENet datagram to the peer: sealed and sent on the member's socket (`native`), to the destination
+    /// the tunnel names. Returns as enet_socket_send does: the bytes sent, 0 when nothing was sent (ENet treats it
+    /// as lost and resends reliable data), negative for a socket error. On the member's servicing thread; never
+    /// blocks and never calls into ENet.
+    virtual int Send(std::uintptr_t native, const std::uint8_t* data, std::size_t size) noexcept = 0;
+
+    /// The room accepted this member's Join. The one-time transition (until it, the tunnel ends 5 s after the
+    /// confirmation): call exactly once, when the room's Join result says accepted.
+    virtual void Attached() noexcept = 0;
+};
+
+} // namespace Network

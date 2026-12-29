@@ -50,6 +50,9 @@ bool RelayStreamAvailable() {
 
 #include "monocypher.h"
 #include "network/p2p/creator_pairs.h"
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+#include "network/p2p/admission_guest.h"
+#endif
 #include "network/p2p/os_random.h"
 #include "network/p2p/room_v3_abi.h"
 #include "network/p2p/stage_3b.h"
@@ -248,8 +251,13 @@ private:
 class GuestPairs final : public CreatorPairs, public std::enable_shared_from_this<GuestPairs> {
 public:
     GuestPairs(TakeGuestControl take_, std::function<void(const std::string&)> trace_,
-               std::optional<InterfaceInfo> local_pair_lan_)
+               std::optional<InterfaceInfo> local_pair_lan_, WithGuestWorker worker_ = {})
         : take{std::move(take_)}, trace{std::move(trace_)}, local_pair_lan{local_pair_lan_} {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        worker = std::move(worker_);
+#else
+        (void)worker_;
+#endif
         // Fatal for the engine without the core's timing (Ruling 855): this guest stays on the hub.
         if (const auto& core = RoomAbi::PairTiming()) {
             timing = *core;
@@ -274,6 +282,9 @@ public:
 
     ~GuestPairs() override {
         TraceCounts("end");
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        ClearCarrier(); // forwarding and publication end before the forwarder and the control
+#endif
 #ifdef EDEN_P2P_ROOM_RELAY
         StopRelayRoute();
         StopForwarder("end");
@@ -551,6 +562,9 @@ public:
         }
 #endif
         Trace("pairs carried=" + std::to_string(kept));
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        ClearCarrier(); // the old term's control goes: nothing carried survives it (R1265 B: a term change)
+#endif
         if (control != nullptr) {
             eden_room_m2_control_stop(control);
         }
@@ -671,6 +685,157 @@ public:
         return true; // once a pair exists, its member's messages stay on it in order
     }
 
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    // --- 0.3.2: this member as an admission carrier (CONTRACT-admission-through-member) -------------------------
+    //
+    // A member whose control agreed bit 4 offers the core its one forwarder for carried joins (admission_member_begin).
+    // The creator's nomination and route grants/closes (EDMI 22, 24) are applied with admission_member_control; a
+    // joiner's EDRA handshake datagrams go to admission_member_receive (its flights onto this member's control,
+    // EDMI 23, through a submit callback that drops a refused frame: the carried join fails, the seat stays); a bound
+    // route's datagrams in either direction go to admission_member_forward. Every UDP send is the core's chosen
+    // destination, queued on the member's socket like any relay datagram. The guest's own DHT worker publishes the
+    // nomination (sync_publications) and is ticked, and fed the DHT replies from unknown nodes, only while a
+    // nomination is live (R1270 A1-A6): idle otherwise. Before the control goes, member_clear tears it all down.
+
+    static std::uint32_t CarrierUdp(void* context, eden_dht_endpoint to, const std::uint8_t* bytes,
+                                    std::size_t size) {
+        auto* self = static_cast<GuestPairs*>(context);
+        if (!self->RelayDatagram(to, bytes, size)) {
+            ++self->counters.carrier_udp_refused;
+            return 1; // not queued now
+        }
+        ++self->counters.carrier_udp_sent;
+        self->counters.carrier_udp_bytes += size;
+        return 0;
+    }
+
+    static std::uint32_t CarrierSubmit(void* context, const std::uint8_t* frame, std::size_t size) {
+        auto* self = static_cast<GuestPairs*>(context);
+        if (!self->sink.control || !self->sink.control(std::span<const std::uint8_t>{frame, size})) {
+            ++self->counters.carrier_flights_refused; // dropped: that carried join fails, this seat stays
+            return 1;
+        }
+        ++self->counters.carrier_flights;
+        return 0;
+    }
+
+    /// Once the control is taken and agreed bit 4: the core takes this member's forwarder as a possible carrier.
+    void BeginCarrier(std::uint64_t now) {
+        if (carrier_begun || creator_role || control == nullptr ||
+            eden_room_m3b_member_admission_capable(control) == 0) {
+            return;
+        }
+        if (forwarder == nullptr) {
+            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            if (forwarder == nullptr) {
+                return;
+            }
+        }
+        if (eden_room_m3b_admission_member_begin(forwarder, control, now, &RoomAbi::OsEntropy, nullptr) ==
+            EDEN_DHT_OK) {
+            carrier_begun = true;
+            counters.carrier_begun = 1;
+            Trace("admission: this member may carry a join");
+        }
+    }
+
+    /// The creator's nomination (22) or route grant/close (24) for this member.
+    void OnCarrierControl(std::uint8_t kind, std::span<const std::uint8_t> frame) {
+        const auto now = SteadyMs();
+        BeginCarrier(now);
+        if (!carrier_begun ||
+            eden_room_m3b_admission_member_control(forwarder, control, now, frame.data(), frame.size(),
+                                                   &GuestPairs::CarrierUdp, this) != EDEN_DHT_OK) {
+            ++counters.carrier_controls_refused;
+            return;
+        }
+        ++counters.carrier_controls;
+        (void)kind; // whether a nomination is live is the core's answer after the next sync (ServiceCarrier)
+    }
+
+    /// An EDRA datagram at this member: a bound route's (either direction) or a joiner's handshake.
+    void OnCarrierDatagram(const Endpoint& from, std::span<const std::uint8_t> bytes) {
+        if (!carrier_begun) {
+            ++counters.carrier_datagrams_refused;
+            return;
+        }
+        const auto now = SteadyMs();
+        if (eden_room_m3b_admission_member_forward(forwarder, control, now, ToAbi(from), bytes.data(), bytes.size(),
+                                                   &GuestPairs::CarrierUdp, this) == EDEN_DHT_OK ||
+            eden_room_m3b_admission_member_receive(forwarder, control, now, ToAbi(from), bytes.data(), bytes.size(),
+                                                   &GuestPairs::CarrierUdp, &GuestPairs::CarrierSubmit,
+                                                   this) == EDEN_DHT_OK) {
+            ++counters.carrier_datagrams;
+        } else {
+            ++counters.carrier_datagrams_refused;
+        }
+    }
+
+    /// The idle pass: publications on the guest's own worker, and its tick only while a nomination is live.
+    void ServiceCarrier(std::uint64_t now) {
+        if (!carrier_begun || !worker) {
+            return;
+        }
+        worker([&](eden_room_v3_handle* handle) {
+            (void)eden_room_m3b_admission_sync_publications(handle, forwarder, control, now);
+            // R1270 A / R1272 3: the core says after the sync whether a nomination is published on this worker.
+            nomination_live = eden_room_m3b_admission_publishing(handle) != 0;
+            if (nomination_live) {
+                eden_room_v3_poll polled{};
+                (void)eden_room_v3_tick(handle, RoomAbi::UtcSeconds(), now, &polled);
+                ++counters.carrier_ticks;
+            }
+        });
+    }
+
+    /// A datagram from an unknown node for the worker (its DHT replies), only while a nomination is live.
+    bool IngestForWorker(const Endpoint& from, const std::uint8_t* data, std::size_t size) {
+        if (!carrier_begun || !nomination_live || !worker) {
+            return false;
+        }
+        bool consumed = false;
+        worker([&](eden_room_v3_handle* handle) {
+            std::uint32_t disposition = EDEN_ROOM_M1_NOT_MINE;
+            consumed = eden_room_m1_ingest(handle, ToAbi(from), data, size, &disposition) == EDEN_DHT_OK &&
+                       disposition != EDEN_ROOM_M1_NOT_MINE;
+        });
+        return consumed;
+    }
+
+    /// Before the control goes (or the roster changes term): forwarding and publication torn down.
+    void ClearCarrier() {
+        if (!carrier_begun) {
+            return;
+        }
+        if (worker) {
+            worker([&](eden_room_v3_handle* handle) { eden_room_m3b_admission_member_clear(handle, forwarder); });
+        }
+        carrier_begun = false;
+        nomination_live = false;
+        counters.carrier_begun = 0;
+        Trace("admission: this member carries no join any more");
+    }
+#endif
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    void SetAdmission(std::shared_ptr<AdmissionGuest> admission_) override {
+        admission = std::move(admission_);
+    }
+
+    std::shared_ptr<Network::AdmissionTunnel> Tunnel() const override {
+        return admission;
+    }
+
+    /// The receive intercept's tunnel step: before anything else, on the member's servicing thread.
+    static int OnTunnel(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                        std::size_t size, std::uint8_t* out, std::size_t capacity, std::size_t* written,
+                        std::uint32_t* from_ip, std::uint16_t* from_port) noexcept {
+        auto* self = static_cast<GuestPairs*>(context);
+        return self->admission
+                   ? self->admission->Tunnel(ip, port, data, size, out, capacity, written, from_ip, from_port)
+                   : -1;
+    }
+#endif
+
     Network::RawIntercept MakeIntercept(const Endpoint& room_) override {
         {
             std::lock_guard lock{mutex};
@@ -679,6 +844,11 @@ public:
         Network::RawIntercept hook;
         hook.on_datagram = &GuestPairs::OnDatagram;
         hook.on_idle = &GuestPairs::OnIdle;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        if (admission) {
+            hook.on_tunnel = &GuestPairs::OnTunnel; // 0.3.2: the room connection in a member's tunnel
+        }
+#endif
 #ifdef EDEN_P2P_ROOM_RECOVERY
         hook.on_spare = &GuestPairs::OnSpare;
 #endif
@@ -1256,6 +1426,9 @@ private:
             }
             std::copy(std::begin(grant.member), std::end(grant.member), self_id.begin());
             OpenVoter();
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            BeginCarrier(SteadyMs());
+#endif
         }
 #ifdef EDEN_P2P_ROOM_PLANNED
         // No old roster, map, introduction, legacy cohort, certification or snapshot
@@ -1315,6 +1488,12 @@ private:
         case RelayGrantKind:
             OnRelayGrant(frame);
             break;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        case EDEN_ROOM_WIRE_MEMBER_ADMISSION_NOMINATION:
+        case EDEN_ROOM_WIRE_MEMBER_ADMISSION_ROUTE:
+            OnCarrierControl(frame[5], frame);
+            break;
+#endif
         case EDEN_ROOM_M3B_RELAY_RELEASE_KIND:
             OnRelayReleaseNotice(frame);
             break;
@@ -5343,6 +5522,15 @@ private:
             if (self->departing && from != self->room) {
                 return true; // no probes, pair data or authority over a departed member
             }
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            if (self->carrier_begun && size >= 5 && std::memcmp(data, "EDRA\x01", 5) == 0) {
+                self->OnCarrierDatagram(from, bytes); // a carried join's handshake or a bound route's datagram
+                return true;
+            }
+            if (from != self->room && self->IngestForWorker(from, data, size)) {
+                return true; // the worker's DHT reply while this member's nomination is live
+            }
+#endif
 #ifdef EDEN_P2P_ROOM_RECOVERY
             if (size == EDEN_ROOM_M2_PROBE_BYTES && eden_room_m3b_recovery_frame(data, size) != 0) {
                 // Ruling 1264: the creator recovers its pair from the room's own tuple; taken from there only while
@@ -5763,6 +5951,9 @@ private:
             return;
         }
         self->Tick(SteadyMs());
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        self->ServiceCarrier(SteadyMs());
+#endif
     }
 
     void Tick(std::uint64_t now) {
@@ -5947,6 +6138,13 @@ private:
     std::function<void(const std::string&)> trace;
     /// 0.3.1 (R1250 A): the room creator's own engine (no member control; the hub feeds it). False: a guest's.
     bool creator_role = false;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    /// 0.3.2: this guest's room connection in a member's tunnel (set once, before MakeIntercept); null otherwise.
+    std::shared_ptr<AdmissionGuest> admission;
+    WithGuestWorker worker;        ///< The guest's own room handle (its DHT worker), or empty.
+    bool carrier_begun = false;    ///< The core took this member's forwarder as a possible carrier.
+    bool nomination_live = false;  ///< The worker publishes a nomination now (eden_room_m3b_admission_publishing).
+#endif
     /// The creator's own routes it gave up (far member, dead), for the hub to free (TakeOwnReleases).
     std::vector<std::pair<MemberId, bool>> own_releases;
     bool creator_handover = false; ///< The hub's hand-over is under way: creator pairs stay on the hub path.
@@ -6134,8 +6332,8 @@ private:
 } // namespace
 
 std::shared_ptr<CodeRoomPairs> MakeGuestPairs(TakeGuestControl take, std::function<void(const std::string&)> trace,
-                                             std::optional<InterfaceInfo> local_pair_lan) {
-    return std::make_shared<GuestPairs>(std::move(take), std::move(trace), local_pair_lan);
+                                             std::optional<InterfaceInfo> local_pair_lan, WithGuestWorker worker) {
+    return std::make_shared<GuestPairs>(std::move(take), std::move(trace), local_pair_lan, std::move(worker));
 }
 
 std::shared_ptr<CreatorPairs> MakeCreatorPairs(std::function<void(const std::string&)> trace) {

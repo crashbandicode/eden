@@ -9,6 +9,7 @@ module;
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <array>
 #include <cstring>
 #include <list>
 #include <mutex>
@@ -35,6 +36,7 @@ module;
 #include "network/code_room_gate.h"
 #include "network/enet_adopt.h"
 #define EDEN_RAW_INTERCEPT_ENET
+#include "network/admission_tunnel.h"
 #include "network/raw_intercept.h"
 #include "network/standby_leg_enet.h"
 
@@ -57,6 +59,27 @@ constexpr u32 InitialRoundTripMs = 50;
 constexpr auto LastPacketsWait = std::chrono::milliseconds(1000);
 
 namespace {
+/// 0.3.2: ENet's outgoing hook on a member whose room connection runs in a tunnel. The room's peer goes through the
+/// tunnel (sealed, to the destination it names); every other peer of the host keeps ENet's own send.
+int ENET_CALLBACK TunnelOutgoing(ENetHost* host, void* context, const ENetAddress* address, const ENetBuffer* buffers,
+                                 std::size_t count) {
+    auto* tunnel = static_cast<AdmissionTunnel*>(context);
+    if (tunnel == nullptr || ENET_NET_TO_HOST_32(address->host) != tunnel->PeerIp() ||
+        address->port != tunnel->PeerPort()) {
+        return enet_socket_send(host->socket, address, buffers, count);
+    }
+    std::array<u8, ENET_PROTOCOL_MAXIMUM_MTU> flat;
+    std::size_t size = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (buffers[i].dataLength > flat.size() - size) {
+            return 0; // larger than any MTU: not sent (ENet treats it as lost)
+        }
+        std::memcpy(flat.data() + size, buffers[i].data, buffers[i].dataLength);
+        size += buffers[i].dataLength;
+    }
+    return tunnel->Send(static_cast<std::uintptr_t>(host->socket), flat.data(), size);
+}
+
 std::mutex g_ldn_goodbye_mutex;
 std::vector<std::pair<const void*, LdnGoodbye>> g_ldn_goodbyes;
 } // namespace
@@ -258,6 +281,8 @@ public:
         client = nullptr;
         socket_borrowed = false;
         inbox.reset();
+        tunnel.reset(); // the outgoing hook's context, gone with the host
+        tunnel_attached = false;
     }
     /// Leaves the uncommitted next room (its connection says goodbye on the shared socket) and frees the shadow.
     void DropShadow() {
@@ -290,6 +315,11 @@ public:
     /// R1250 A: the creator's router as SetCreatorRouter staged it for the next Join (guarded as the two above). Join
     /// installs it again after it ended a previous visit, whose Leave clears the current router.
     std::shared_ptr<const CodeRoomPairRouter> next_creator_router;
+    /// 0.3.2: the member's tunnel for its room connection, staged for the next Join (SetNextAdmissionTunnel) and
+    /// that visit's (its ENet outgoing hook's context; cleared with the client). Attached once at the Join result.
+    std::shared_ptr<Network::AdmissionTunnel> next_tunnel;
+    std::shared_ptr<Network::AdmissionTunnel> tunnel;
+    bool tunnel_attached = false;
     struct RawDatagram {
         ENetAddress to;
         std::vector<u8> bytes;
@@ -542,6 +572,11 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                                 "We have not yet received member information.");
                         prover = nullptr;
                         HandleJoinPacket(&event); // Get the MAC Address for the client
+                        if (tunnel && !tunnel_attached) {
+                            // 0.3.2: the room accepted this Join over a member's tunnel: the one-time transition.
+                            tunnel_attached = true;
+                            tunnel->Attached();
+                        }
                         if (client->intercept && member_count.load() == 2) {
                             RawInterceptRegistry::Admitted(client);
                         }
@@ -1595,8 +1630,23 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     ENetAddress address{};
     enet_address_set_host(&address, server_addr);
     address.port = server_port;
+    {
+        std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+        room_member_impl->tunnel = std::move(room_member_impl->next_tunnel);
+        room_member_impl->next_tunnel = nullptr;
+    }
+    room_member_impl->tunnel_attached = false;
+    if (room_member_impl->tunnel) {
+        // 0.3.2: this room connection runs in a member's tunnel: its ENet datagrams to the room are sealed for it
+        // (the outgoing hook decides per destination), at the tunnel's MTU for this peer only. This thread services
+        // the host until the loop starts, so the host's MTU is swapped around this one connect.
+        room_member_impl->client->outgoing = &TunnelOutgoing;
+        room_member_impl->client->outgoingContext = room_member_impl->tunnel.get();
+        room_member_impl->client->mtu = Network::AdmissionTunnel::Mtu;
+    }
     room_member_impl->server =
         enet_host_connect(room_member_impl->client, &address, NumChannels, 0);
+    room_member_impl->client->mtu = ENET_HOST_DEFAULT_MTU;
 
     if (!room_member_impl->server) {
         RawInterceptRegistry::Remove(room_member_impl->client);
@@ -1754,6 +1804,11 @@ bool RoomMember::LeaveCodeVisit(const void* visit, const Error reason) {
 
 void RoomMember::SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router, const void* visit) {
     room_member_impl->next_hooks = {std::move(handler), std::move(router), visit, {}};
+}
+
+void RoomMember::SetNextAdmissionTunnel(std::shared_ptr<AdmissionTunnel> tunnel) {
+    std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+    room_member_impl->next_tunnel = std::move(tunnel);
 }
 
 void RoomMember::SetCreatorRouter(CodeRoomPairRouter router) {
@@ -2023,6 +2078,7 @@ void RoomMember::Leave() {
         room_member_impl->code_room_handler.reset();
         room_member_impl->code_room_router.reset();
         room_member_impl->next_creator_router.reset();
+        room_member_impl->next_tunnel.reset();
         room_member_impl->creator_router.store(false);
     }
     {
@@ -2070,6 +2126,7 @@ AdoptedSocket RoomMember::DetachSocket() {
         impl.code_room_handler.reset();
         impl.code_room_router.reset();
         impl.next_creator_router.reset();
+        impl.next_tunnel.reset();
         impl.creator_router.store(false);
     }
     {

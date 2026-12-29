@@ -2249,11 +2249,14 @@ struct CodeRoomHub::Impl {
             eden_room_m3b_route_decision decision{};
 #ifdef EDEN_P2P_MEMBER_ADMISSION
             // 0.3.2: the admission-aware step: a carried seat's creator pair has no direct leg and may take a member
-            // route on connectivity (the handle supplies the live carried seats); every other pair as before.
+            // route on connectivity (the handle supplies the live carried seats); every other pair as before. A room
+            // that does not offer member admission keeps the 0.3.1 step and allocation, which ask the handle nothing.
             const std::uint64_t worker_now = now; // the hub ticks its worker and its pool on the one clock
             const std::uint64_t pool_now = now;
-            const auto stepped = eden_room_m3b_admission_route_step(handle, relay_pool, &evidence, worker_now, pool_now,
-                                                                    &decision);
+            const auto stepped =
+                options.member_admission
+                    ? eden_room_m3b_admission_route_step(handle, relay_pool, &evidence, worker_now, pool_now, &decision)
+                    : eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision);
 #else
             const auto stepped = eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision);
 #endif
@@ -2270,9 +2273,12 @@ struct CodeRoomHub::Impl {
             if (decision.action == EDEN_ROOM_M3B_ROUTE_REQUEST_DETOUR) {
                 eden_room_m3b_relay_choice choice{};
 #ifdef EDEN_P2P_MEMBER_ADMISSION
-                const auto allocated = eden_room_m3b_admission_allocate_route(handle, relay_pool, &evidence, &decision,
-                                                                              worker_now, pool_now, &RoomAbi::OsEntropy,
-                                                                              nullptr, &choice);
+                const auto allocated =
+                    options.member_admission
+                        ? eden_room_m3b_admission_allocate_route(handle, relay_pool, &evidence, &decision, worker_now,
+                                                                 pool_now, &RoomAbi::OsEntropy, nullptr, &choice)
+                        : eden_room_m3b_relay_allocate_room_route(relay_pool, &evidence, &decision, now,
+                                                                  &RoomAbi::OsEntropy, nullptr, &choice);
 #else
                 const auto allocated = eden_room_m3b_relay_allocate_room_route(relay_pool, &evidence, &decision, now,
                                                                                &RoomAbi::OsEntropy, nullptr, &choice);
@@ -4226,7 +4232,7 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
         impl.seats[attachment.seat] = Impl::Seat{FromAbi(attachment.peer), false};
     }
 #ifdef EDEN_P2P_MEMBER_ADMISSION
-    if (!self->successor_room && impl.link != nullptr) {
+    if (impl.options.member_admission && !self->successor_room && impl.link != nullptr) {
         impl.ServiceAdmission(utc, now); // 0.3.2: nominations, carriers' service, carried seats on their way in
     }
 #endif

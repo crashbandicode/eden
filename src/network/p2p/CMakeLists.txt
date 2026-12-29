@@ -89,7 +89,10 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core a94f31b3338fc5632cc6adf301bd3d0ad4ae7adf, the 0.3.2 core (Rulings 1342-1346; p23/core-0.3.2-slots, bundle
+# Core c2e2f57a8e87150b8f14e90ba4460ef4e895d07e, the final 0.3.2 core (Ruling 1354; p23/core-0.3.2-slots, bundle
+# release-0.3.2/pin-core-0.3.2-c2e2f57.bundle sha256 18fda1b2..., adapter tree 65814e9f; headers and crates unchanged):
+# a94f31b + the clock fix of the shared helper limit (Rulings 1352/1353: 951593d, c2e2f57).
+# Before it: a94f31b3338fc5632cc6adf301bd3d0ad4ae7adf (Rulings 1342-1346; p23/core-0.3.2-slots, bundle
 # release-0.3.2/pin-core-0.3.2-a94f31b.bundle sha256 10e406aa..., adapter tree 4f2c9d64): 6c50557 + defaa97/0f06fc5
 # (R34: game data over a new route only after hearing the far end) + 8d4cc0a (helper limit 350,000 B/s, one
 # allowance for both directions; TunnelBudget mirrors it).

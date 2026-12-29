@@ -4812,6 +4812,8 @@ struct AdmissionRoom {
     NetworkScope network;
     LocalDht dht;
     std::shared_ptr<std::atomic<bool>> drop = std::make_shared<std::atomic<bool>>(false);
+    /// Datagrams the room dropped to or from the newcomer's tuple (its direct attempts).
+    std::shared_ptr<std::atomic<std::uint64_t>> dropped = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::uint16_t newcomer_port = 0;
     std::shared_ptr<GuestLog> hub_log = std::make_shared<GuestLog>();
     std::vector<std::shared_ptr<GuestLog>> logs;
@@ -4840,8 +4842,12 @@ struct AdmissionRoom {
         REQUIRE(newcomer_port != 0);
         auto options = Admitting();
         options.trace = [log = hub_log](const std::string& line) { TraceInto(log, line); };
-        options.test_drop_peer = [drop = drop, port = newcomer_port](const Endpoint& peer) {
-            return drop->load() && peer.port == port;
+        options.test_drop_peer = [drop = drop, dropped = dropped, port = newcomer_port](const Endpoint& peer) {
+            const bool hit = drop->load() && peer.port == port;
+            if (hit) {
+                dropped->fetch_add(1);
+            }
+            return hit;
         };
         Outcome done;
         host = Session::Host(options, nullptr, done.Fn());
@@ -5177,5 +5183,27 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
     CHECK(routed);
     CHECK(proved);
     CHECK(r.engines[0]->Count().forward_grants >= 1); // the carrier carries it
+}
+// R1284 1: the carried guest's creator pair has no direct leg and no candidate on either engine: after the carried
+// join nothing goes between the newcomer and the room's own tuple (the room drops and counts it), and nothing is ever
+// addressed to a synthetic 198.18.0.0/15 address (the room swallows and counts that).
+TEST_CASE("Admission: the carried guest's creator pair probes nobody on either side (0.3.2)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    INFO(r.Dump());
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(WaitFor([&] { return r.hub->CreatorEngine() != nullptr; }, std::chrono::seconds(5)));
+    const auto direct = r.dropped->load();
+    std::this_thread::sleep_for(std::chrono::seconds(4)); // several probe intervals
+    CHECK(r.dropped->load() == direct);                       // no probe to or from the room's own tuple
+    CHECK(r.hub->MemberAdmission().synthetic_swallowed == 0); // nobody even tried a synthetic address
+    CHECK(Admitted(*r.guests[1]));
 }
 #endif

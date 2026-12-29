@@ -262,13 +262,11 @@ public:
 #ifdef EDEN_P2P_ROOM_RELAY
         StopRelayRoute();
         StopForwarder("end");
+#ifdef EDEN_P2P_ROOM_ROUTING
+        ClearRoomGrants("end"); // on the same forwarder, before it stops
+#endif
         eden_room_m3b_relay_forwarder_stop(forwarder);
         forwarder = nullptr;
-#endif
-#ifdef EDEN_P2P_ROOM_ROUTING
-        ClearRoomGrants("end");
-        eden_room_m3b_relay_forwarder_stop(room_forwarder);
-        room_forwarder = nullptr;
 #endif
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
         StopChairStreams(nullptr);
@@ -2787,12 +2785,13 @@ private:
         }
         std::uint32_t matched = 0;
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
-        // 0.3.2 (R1235, f995703): one open for everything this member holds. Bit i is route i; bit 8 the volunteer
-        // forwarder; bit 9 the room forwarder (its entries reconciled by nonce); `released` the grant nonce the notice
-        // names, which ends exactly the chair stream holding that nonce.
+        // 0.3.2 (R1235, f995703): one open for everything this member holds. Bit i is route i; bit 8 the member's one
+        // forwarder, whichever of its grants the notice names (the volunteer grant or a room grant: ForwarderReleased
+        // reads both back). No second forwarder is passed, so bit 9 never sets. `released` is the grant nonce the
+        // notice names, which ends exactly the chair stream holding that nonce.
         std::array<std::uint8_t, 16> released{};
         if (eden_room_m3b_relay_release_notice_open_v2(control, frame.data(), paths.empty() ? nullptr : paths.data(),
-                                                        paths.size(), forwarder, room_forwarder, &matched,
+                                                        paths.size(), forwarder, nullptr, &matched,
                                                         released.data()) != EDEN_DHT_OK) {
             Trace("relay release notice refused");
             return;
@@ -2830,26 +2829,12 @@ private:
                 DropRelayRoute(far, "released by the coordinator");
             }
         }
-        if ((matched & (1u << 9)) != 0) {
-            RevalidateRoomGrants("released");
-        }
         if ((matched & (1u << 8)) != 0) {
-            StopForwarder("released"); // bit 8: the core cleared the volunteer forwarder's grant and its queue
+            ForwarderReleased();
         }
 #else
-        auto* notice_forwarder = forwarder;
-#ifdef EDEN_P2P_ROOM_ROUTING
-        // The open takes the owning forwarder (p2p-dht-libs 23:42:56Z item 3): the room forwarder while it holds room
-        // grants and no volunteer grant is held; the volunteer one otherwise. After bit 8 the room entries are
-        // reconciled by nonce (RevalidateRoomGrants). RESIDUAL (closed by the v2 opener above): a member holding a
-        // volunteer grant AND room grants at once offers the volunteer forwarder here.
-        const bool room_notice = forwarding == nullptr && room_forwarder != nullptr && !room_grants.empty();
-        if (room_notice) {
-            notice_forwarder = room_forwarder;
-        }
-#endif
         if (eden_room_m3b_relay_release_notice_open(control, frame.data(), paths.empty() ? nullptr : paths.data(),
-                                                     paths.size(), notice_forwarder, &matched) != EDEN_DHT_OK) {
+                                                     paths.size(), forwarder, &matched) != EDEN_DHT_OK) {
             Trace("relay release notice refused");
             return;
         }
@@ -2860,15 +2845,23 @@ private:
             }
         }
         if ((matched & (1u << 8)) != 0) {
-#ifdef EDEN_P2P_ROOM_ROUTING
-            if (room_notice) {
-                RevalidateRoomGrants("released");
-                return;
-            }
-#endif
-            StopForwarder("released"); // bit 8: the core cleared the forwarder's grant and its queue
+            ForwarderReleased();
         }
 #endif
+    }
+
+    /// Bit 8 of an opened release notice: the core cleared one grant of this member's forwarder and its queued
+    /// frames. With in-room routing that is the volunteer grant or one room grant; each kind is read back from the
+    /// core, and only what it no longer holds ends here.
+    void ForwarderReleased() {
+#ifdef EDEN_P2P_ROOM_ROUTING
+        RevalidateRoomGrants("released");
+        std::array<std::uint8_t, 16> nonce{};
+        if (!forwarding || eden_room_m3b_relay_forwarder_nonce(forwarder, 0, nonce.data()) == EDEN_DHT_OK) {
+            return; // no volunteer grant was held, or it is still installed
+        }
+#endif
+        StopForwarder("released"); // the core cleared the volunteer grant and its queue
     }
 
     /// A member's pair ends (it left, or a new introduction replaces it): a route through it or to it ends first.
@@ -3442,9 +3435,10 @@ private:
 #ifdef EDEN_P2P_ROOM_ROUTING
     // --- 0.3.2 in-room routing, the intermediary (R1224, R1230) -------------------------------------------------
     //
-    // A room grant naming this member as the intermediary is installed on a forwarder of its own, apart from the
-    // opt-in volunteer forwarder above: in-room routing is automatic and the volunteer setting never touches it.
-    // The core holds at most two room grants per member (its constant); all of them share that forwarder's queues
+    // A room grant naming this member as the intermediary is installed on the member's one forwarder, beside the
+    // opt-in volunteer grant (relay.rs: install, install_room_grant): in-room routing is automatic and the volunteer
+    // setting never touches it, and volunteer and room grants spend one queue and one byte window together.
+    // The core holds at most two grants per member (its constant); all of them share that forwarder's queues
     // and allowances, after this member's own gameplay (the same per-pass share of the raw queue, ForwardPerPass).
     // Each grant's two legs are this member's pairs with the grant's members, passed in grant member order.
 
@@ -3463,15 +3457,16 @@ private:
         if (control == nullptr || eden_room_m3b_relay_control_capable(control) == 0) {
             return false; // an older room: only the volunteer path applies
         }
-        if (room_forwarder == nullptr) {
-            room_forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
-            if (room_forwarder == nullptr) {
+        if (forwarder == nullptr) {
+            // The member's one forwarder. Its permit is the volunteer setting's alone (InstallForwarder, StopForwarder):
+            // the core installs and forwards a room grant without it, and withdrawing it purges the volunteer grant only.
+            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            if (forwarder == nullptr) {
                 return false;
             }
-            eden_room_m3b_relay_forwarder_consent(room_forwarder, 1); // room scope: no player consent applies
         }
         eden_room_m3b_relay_room_grant out{};
-        if (eden_room_m3b_relay_forwarder_install_room(room_forwarder, control, relay_consent, frame.data(), &out) !=
+        if (eden_room_m3b_relay_forwarder_install_room(forwarder, control, relay_consent, frame.data(), &out) !=
             EDEN_DHT_OK) {
             return false; // not a room grant for this member, or over the core's limit
         }
@@ -3497,8 +3492,8 @@ private:
         if (index >= room_grants.size()) {
             return;
         }
-        if (room_forwarder != nullptr) {
-            (void)eden_room_m3b_relay_forwarder_clear_room(room_forwarder, room_grants[index].nonce.data());
+        if (forwarder != nullptr) {
+            (void)eden_room_m3b_relay_forwarder_clear_room(forwarder, room_grants[index].nonce.data());
         }
         room_grants.erase(room_grants.begin() + static_cast<std::ptrdiff_t>(index));
         ++counters.forward_ended;
@@ -3517,7 +3512,7 @@ private:
     /// the one the core no longer holds is dropped here without another clear, the other stays.
     void RevalidateRoomGrants(const char* why) {
         for (std::size_t i = room_grants.size(); i-- > 0;) {
-            if (eden_room_m3b_relay_forwarder_has_room(room_forwarder, room_grants[i].nonce.data()) == EDEN_DHT_OK) {
+            if (eden_room_m3b_relay_forwarder_has_room(forwarder, room_grants[i].nonce.data()) == EDEN_DHT_OK) {
                 continue;
             }
             room_grants.erase(room_grants.begin() + static_cast<std::ptrdiff_t>(i));
@@ -3540,7 +3535,7 @@ private:
     /// An envelope under one of this member's room grant nonces: the core checks roster, legs, sender, hop, replay
     /// and its queue. True when it was a room grant's (handled or refused), false when no room grant matches.
     bool RoomForwarderReceive(const Endpoint& from, std::span<const std::uint8_t> bytes) {
-        if (room_forwarder == nullptr || room_grants.empty() || relay_consent == nullptr || bytes.size() < 24) {
+        if (forwarder == nullptr || room_grants.empty() || relay_consent == nullptr || bytes.size() < 24) {
             return false;
         }
         const auto grant = std::find_if(room_grants.begin(), room_grants.end(), [&](const RoomGrant& g) {
@@ -3558,13 +3553,13 @@ private:
         if (bytes.size() > 6 && bytes[6] == EDEN_ROOM_M3B_RELAY_STREAM) {
             // Gameplay is never queued: one datagram handed to the submit in this call, or dropped and counted.
             room_transit = grant->live;
-            (void)eden_room_m3b_relay_forwarder_stream_room(room_forwarder, legs->first->handle, legs->second->handle,
+            (void)eden_room_m3b_relay_forwarder_stream_room(forwarder, legs->first->handle, legs->second->handle,
                                                             &state, ToAbi(from), bytes.data(), bytes.size(), SteadyMs(),
                                                             relay_outer.data(), &GuestPairs::ForwarderSubmit, this);
             room_transit.reset();
             return true;
         }
-        if (eden_room_m3b_relay_forwarder_receive_room(room_forwarder, legs->first->handle, legs->second->handle,
+        if (eden_room_m3b_relay_forwarder_receive_room(forwarder, legs->first->handle, legs->second->handle,
                                                        &state, ToAbi(from), bytes.data(), bytes.size()) ==
             EDEN_DHT_OK) {
             ++counters.forward_queued;
@@ -3578,7 +3573,7 @@ private:
     /// After the pass's own sends and the volunteer forwarder's: each room grant's queued frames go out while the
     /// shared allowance and this pass's share of the raw queue allow.
     void RoomForwarderTurn(std::uint64_t now) {
-        if (room_forwarder == nullptr || room_grants.empty()) {
+        if (forwarder == nullptr || room_grants.empty()) {
             return;
         }
         if (RelayFenced() || relay_consent == nullptr) {
@@ -3596,7 +3591,7 @@ private:
             }
             room_transit = room_grants[i].live;
             while (!forward_backpressure &&
-                   eden_room_m3b_relay_forwarder_dispatch_room(room_forwarder, legs->first->handle,
+                   eden_room_m3b_relay_forwarder_dispatch_room(forwarder, legs->first->handle,
                                                                legs->second->handle, &state,
                                                                room_grants[i].nonce.data(), now, frame.data(),
                                                                &GuestPairs::ForwarderSubmit, this) == EDEN_DHT_OK) {
@@ -5417,7 +5412,6 @@ private:
     std::size_t forward_in_pass = 0;    ///< Forwarded datagrams put on the raw queue since the last idle pass.
 #endif
 #ifdef EDEN_P2P_ROOM_ROUTING
-    eden_room_m3b_relay_forwarder* room_forwarder = nullptr; ///< 0.3.2: room grants through this member (automatic).
     std::vector<RoomGrant> room_grants;                      ///< At most the core's per-member limit (two).
     std::uint64_t room_pending = 0;                          ///< Room frames queued in the core, not yet dispatched.
     std::shared_ptr<const bool> room_transit; ///< Set only around a room forwarder call: the grant being submitted.

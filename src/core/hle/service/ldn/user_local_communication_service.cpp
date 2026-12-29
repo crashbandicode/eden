@@ -311,7 +311,9 @@ Result IUserLocalCommunicationService::Initialize(ClientProcessId aruid) {
                 [weak, weak_member](const Network::RoomInformation&) {
                     const auto member = weak_member.lock();
                     const auto discovery = weak.lock();
-                    if (!member || !discovery || member->GetState() != Network::RoomMember::State::Joined) {
+                    // In the room: the room's creator is admitted as Moderator (its name is the host name).
+                    const auto state = member && discovery ? member->GetState() : Network::RoomMember::State::Idle;
+                    if (state != Network::RoomMember::State::Joined && state != Network::RoomMember::State::Moderator) {
                         return;
                     }
                     std::vector<Ipv4Address> members;

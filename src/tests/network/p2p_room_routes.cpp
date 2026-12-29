@@ -943,3 +943,65 @@ TEST_CASE("Hub: the route step gives a slow direct pair a room route through a f
     }
     }
 }
+
+// --- 2. Route report v2 -------------------------------------------------------------------------------------------
+//
+// A routing-capable control queues route report v2 (108 bytes, live leg timing) in place of v1, at the core's
+// interval, and the coordinator takes it. An older member's control is not capable and still sends v1.
+
+TEST_CASE("Hub: a routing-capable member reports v2 with live legs; an older member still reports v1 (0.3.2)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    enum class Case { Capable, Old };
+    const Case which = GENERATE(Case::Capable, Case::Old);
+    INFO("case " << static_cast<int>(which));
+    if (which == Case::Old && !OldMemberHook()) {
+        SUCCEED(OldMemberNeeds);
+        return;
+    }
+    const std::set<std::size_t> old = which == Case::Old ? std::set<std::size_t>{1} : std::set<std::size_t>{};
+
+    RoutingRoom r{3, old};
+    r.Open();
+    r.TellSnapshot(0);
+    r.StartGame(); // live gameplay ACKs on every leg: the samples the v2 rows carry
+    std::this_thread::sleep_for(7s);
+    INFO(r.Summary());
+
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < 3; ++i) {
+        INFO("guest " << i);
+        const auto reports = r.sent[i].Reports();
+        const auto size = old.contains(i) ? ReportV1Size : ReportV2Size;
+        CHECK(reports.size() >= 2); // each holds the snapshot, so each reports, at least 2 s apart
+        CHECK(reports.size() == r.Count(i).route_reports);
+        for (std::size_t k = 0; k < reports.size(); ++k) {
+            CHECK(reports[k].first == size); // never the other version
+            if (k > 0) {
+                CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(reports[k].second -
+                                                                            reports[k - 1].second)
+                          .count() >= 1990);
+            }
+        }
+        total += reports.size();
+    }
+    // The coordinator takes both versions beside each other; none is refused.
+    REQUIRE(WaitFor([&] { return r.Relay().reports + r.Relay().reports_refused == total; }, 5s));
+    CHECK(r.Relay().reports_refused == 0);
+    // NEEDS: an observable of the leg samples a v2 report carried (for instance a per-engine count of the roster
+    // places sampled in the last report, or the core's admitted row). Live legs are pinned indirectly: a slow leg is
+    // seen by the core only through these samples, and test 1 shows it detoured.
+    if (which == Case::Capable) {
+        r.SetDelay(0, 1, SlowDelay);
+        REQUIRE(r.Granted(1));
+    } else {
+        // The old member's pairs keep today's rules: 0-1 involves it, so a slow 0-1 is not detoured.
+        r.SetDelay(0, 1, SlowDelay);
+        std::this_thread::sleep_for(15s);
+        CHECK(r.Relay().allocations == 0);
+        CHECK(r.Count(1).relay_routes == 0);
+    }
+}

@@ -27,13 +27,12 @@
 
 namespace Network::P2P::Volunteering {
 
-/// The setting's item name (proposed; TEXTS-v032-setting.md names none) and its text, CONTRACT-volunteer.md line 48 as
-/// proposed for operator approval. Both frontends show exactly these; change the words here only.
+/// The setting's item name and its text (Ruling 1289 C5: SSC's wording word for word, the one the operator sees;
+/// it replaces CONTRACT-volunteer.md line 48). Both frontends show exactly these; change the words here only.
 inline constexpr const char* SettingName = "Volunteering";
 inline constexpr const char* SettingText =
     "Volunteering lets you carry another room\u2019s connection. Your device can see both network addresses and the "
-    "timing and sizes of packets. It receives no room code and cannot read gameplay or access the keys that protect "
-    "it.";
+    "timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it.";
 
 /// The core's activity flags (EDEN_ROOM_M3B_VOLUNTEER_*; volunteer.cpp checks they are equal).
 inline constexpr std::uint32_t OptedIn = 1u;

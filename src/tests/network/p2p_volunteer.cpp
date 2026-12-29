@@ -47,11 +47,11 @@ TEST_CASE("Volunteering: the setting is off until the player turns it on (0.3.2)
 
 TEST_CASE("Volunteering: the setting's text is the contract's, kept in one place (0.3.2)",
           "[network][p2p][volunteer]") {
-    // CONTRACT-volunteer.md line 48 (a6c5a2c2), for operator approval.
+    // Ruling 1289 C5: SSC's wording, word for word (replaces CONTRACT-volunteer.md line 48).
     CHECK(std::string{SettingText} ==
           "Volunteering lets you carry another room\u2019s connection. Your device can see both network addresses "
-          "and the timing and sizes of packets. It receives no room code and cannot read gameplay or access the keys "
-          "that protect it.");
+          "and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that "
+          "protect it.");
     CHECK(std::string{SettingName} == "Volunteering");
 }
 

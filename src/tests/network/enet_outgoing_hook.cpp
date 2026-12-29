@@ -164,7 +164,9 @@ TEST_CASE("ENet outgoing hook: one peer through the hook at 1,024 B, another unt
         return std::any_of(events.begin(), events.end(),
                            [&](const ENetEvent& e) { return e.type == ENET_EVENT_TYPE_CONNECT && e.peer == p; });
     };
-    REQUIRE(Pump({tunneled, ordinary, client}, [&] { return connected(through) && connected(plain); }, events));
+    // Three declined CONNECTs are resent after 0.5, 1 and 2 s: 10 s leaves room on a slow machine.
+    REQUIRE(Pump({tunneled, ordinary, client}, [&] { return connected(through) && connected(plain); }, events,
+                 std::chrono::milliseconds(10000)));
     CHECK(hook.declined == 3); // the declined CONNECTs did not end the peer: ENet resent them
     CHECK(through->mtu == 1024);
     CHECK(plain->mtu == ENET_HOST_DEFAULT_MTU);

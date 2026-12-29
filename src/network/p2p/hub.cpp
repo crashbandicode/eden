@@ -4487,6 +4487,12 @@ bool CodeRoomHub::Commit(std::uint64_t seat) {
 
 void CodeRoomHub::Release(std::uint64_t seat) {
     if (impl->EndCarrier(seat)) {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        // Its connection is gone now: until here a carried seat's ENet datagrams still went to its tunnel entry
+        // (sealed or dropped), never to the synthetic address.
+        impl->ForgetCarried(seat);
+        impl->nominated.erase(seat);
+#endif
         return; // the seat was freed at the leave notice; only its vote carrier ended now
     }
 #ifdef EDEN_P2P_ROOM_M2

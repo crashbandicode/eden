@@ -2048,9 +2048,8 @@ TEST_CASE("Hub: with a member consenting, a blocked pair's room grant still recl
 // the slot and does not name 2 again for the pair before 2 reports again: the pair gets guest 3.
 TEST_CASE("Hub: a consent grant its intermediary refuses goes to the next consenting member (0.3.2, Ruling 1342)",
           "[network][p2p][hub][relay]") {
-#ifndef EDEN_P2P_PLANNED_FIXTURES
-    SUCCEED("test builds only (the refusal hook)");
-#else
+    // No guard on EDEN_P2P_PLANNED_FIXTURES here: that definition is private to network_p2p, never this target's, so
+    // a guard compiled the whole case out. The library has the hook in every build that builds the tests (YUZU_TESTS).
     if (!RoutingBuild()) {
         SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
         return;
@@ -2075,7 +2074,6 @@ TEST_CASE("Hub: a consent grant its intermediary refuses goes to the next consen
     CHECK(r.Relay().releases_taken >= 1);
     REQUIRE(WaitFor([&] { return r.Count(0).relay_routes >= 1 && r.Count(1).relay_routes >= 1; }, 10s));
     CHECK_FALSE(r.logs[2].Traced("relay forwarder installed"));
-#endif
 }
 
 // --- 7. The creator as intermediary (chair detour, R1234) ---------------------------------------------------------

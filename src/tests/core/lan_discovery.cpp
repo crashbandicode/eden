@@ -206,3 +206,66 @@ TEST_CASE("LDN over a room: a leaving emulator sends its own native goodbye (R90
         CHECK(lan.GetState() == State::StationOpened);
     }
 }
+TEST_CASE("LDN over a room: a host closes the station of a member that left the room (ghost slot)", "[ldn][lan]") {
+    using Type = ::Network::LDNPacketType;
+    constexpr Ipv4Address Fourth{10, 13, 0, 4};
+    constexpr Ipv4Address Fifth{10, 13, 0, 5};
+    int events = 0;
+    Probe lan;
+    REQUIRE(lan.Initialize([&events] { ++events; }).IsSuccess());
+    lan.network_info.ldn.node_count_max = NodeCountMax;
+    lan.SetState(State::AccessPointCreated);
+    for (const auto& ip : {Station, Third, Fourth}) {
+        lan.ReceivePacket(Ldn(Type::Connect, ip, Bytes(Node(ip))));
+    }
+    REQUIRE(lan.GetStationCount() == 3);
+    REQUIRE(lan.network_info.ldn.node_count == 4);
+    const auto has = [&lan](const Ipv4Address& ip) {
+        return std::find(lan.connected_clients.begin(), lan.connected_clients.end(), ip) !=
+               lan.connected_clients.end();
+    };
+
+    SECTION("a member that left: its station closes as if its Disconnect had arrived, once") {
+        const auto before = events;
+        lan.OnRoomMemberLeft();
+        lan.OnRoomMembers({Host, Station, Fourth});
+        CHECK(lan.GetStationCount() == 2);
+        CHECK(lan.network_info.ldn.node_count == 3);
+        CHECK_FALSE(has(Third));
+        CHECK(has(Station));
+        CHECK(has(Fourth));
+        CHECK(events == before + 1); // the node change the game waits for
+        // Checked once per leave: a later member list without a new leave closes nothing.
+        lan.OnRoomMembers({Host});
+        CHECK(lan.GetStationCount() == 2);
+    }
+
+    SECTION("a member list with no leave (a hand-over's restore) closes nothing") {
+        lan.OnRoomMembers({Host});
+        CHECK(lan.GetStationCount() == 3);
+        CHECK(lan.network_info.ldn.node_count == 4);
+    }
+
+    SECTION("a member that only changed its path keeps its seat, address and station") {
+        lan.OnRoomMemberLeft();
+        lan.OnRoomMembers({Host, Station, Third, Fourth});
+        CHECK(lan.GetStationCount() == 3);
+        CHECK(has(Third));
+    }
+
+    SECTION("a member that left and came back with a new address holds one station, not two") {
+        lan.OnRoomMemberLeft();
+        lan.OnRoomMembers({Host, Station, Fourth});
+        lan.ReceivePacket(Ldn(Type::Connect, Fifth, Bytes(Node(Fifth))));
+        CHECK(lan.GetStationCount() == 3);
+        CHECK(lan.network_info.ldn.node_count == 4);
+        CHECK(has(Fifth));
+    }
+
+    SECTION("a station of another host's network ignores the room's member list") {
+        lan.SetState(State::StationConnected);
+        lan.OnRoomMemberLeft();
+        lan.OnRoomMembers({});
+        CHECK(lan.GetStationCount() == 3); // not this host's call: the guest side stays as it is
+    }
+}

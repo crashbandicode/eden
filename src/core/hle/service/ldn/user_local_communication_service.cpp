@@ -4,7 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <memory>
+#include <vector>
 
 #include "core/core.h"
 #include "core/hle/kernel/k_event.h"
@@ -294,6 +296,32 @@ Result IUserLocalCommunicationService::Initialize(ClientProcessId aruid) {
                 [weak](const Network::LDNPacket& packet) {
                     if (auto discovery = weak.lock()) { discovery->ReceivePacket(packet); }
                 });
+            // A station whose member left the room (crash, force-stop, lost link) never sends its own Disconnect:
+            // the room's leave arms a check of the next member list against this host's stations.
+            room_member_left = room_member->BindOnStatusMessageReceived(
+                [weak](const Network::StatusMessageEntry& entry) {
+                    if (entry.type != Network::IdMemberLeave && entry.type != Network::IdMemberKicked &&
+                        entry.type != Network::IdMemberBanned) {
+                        return;
+                    }
+                    if (auto discovery = weak.lock()) { discovery->OnRoomMemberLeft(); }
+                });
+            std::weak_ptr<Network::RoomMember> weak_member = room_member;
+            room_members_changed = room_member->BindOnRoomInformationChanged(
+                [weak, weak_member](const Network::RoomInformation&) {
+                    const auto member = weak_member.lock();
+                    const auto discovery = weak.lock();
+                    if (!member || !discovery || member->GetState() != Network::RoomMember::State::Joined) {
+                        return;
+                    }
+                    std::vector<Ipv4Address> members;
+                    for (const auto& info : member->GetMemberInformation()) {
+                        Ipv4Address address{};
+                        std::copy(info.fake_ip.begin(), info.fake_ip.end(), address.begin());
+                        members.push_back(address);
+                    }
+                    discovery->OnRoomMembers(members);
+                });
         } else {
             LOG_ERROR(Service_LDN, "Couldn't bind callback!");
             R_RETURN(ResultAirplaneModeEnabled);
@@ -301,26 +329,34 @@ Result IUserLocalCommunicationService::Initialize(ClientProcessId aruid) {
     }
     const auto result = lan_discovery->Initialize([this]() { OnEventFired(); });
     if (result.IsError()) {
-        if (ldn_packet_received) {
-            if (auto room_member = Network::GetRoomMember().lock()) {
-                room_member->Unbind(ldn_packet_received);
-            }
-            ldn_packet_received = {};
-        }
+        UnbindRoomCallbacks();
         R_RETURN(result);
     }
     is_initialized = true;
     R_SUCCEED();
 }
 
-Result IUserLocalCommunicationService::Finalize() {
-    LOG_INFO(Service_LDN, "called");
-    if (ldn_packet_received) {
-        if (auto room_member = Network::GetRoomMember().lock()) {
+void IUserLocalCommunicationService::UnbindRoomCallbacks() {
+    const auto room_member = Network::GetRoomMember().lock();
+    if (room_member) {
+        if (ldn_packet_received) {
             room_member->Unbind(ldn_packet_received);
         }
-        ldn_packet_received = {};
+        if (room_member_left) {
+            room_member->Unbind(room_member_left);
+        }
+        if (room_members_changed) {
+            room_member->Unbind(room_members_changed);
+        }
     }
+    ldn_packet_received = {};
+    room_member_left = {};
+    room_members_changed = {};
+}
+
+Result IUserLocalCommunicationService::Finalize() {
+    LOG_INFO(Service_LDN, "called");
+    UnbindRoomCallbacks();
 
     is_initialized = false;
 

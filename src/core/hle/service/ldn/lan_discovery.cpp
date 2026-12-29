@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <utility>
 
 #include "core/hle/service/ldn/lan_discovery.h"
 #include "core/internal_network/network.h"
@@ -737,6 +738,34 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
         LOG_INFO(Frontend, "ReceivePacket unhandled type {}", static_cast<int>(packet.type));
         break;
     }
+    }
+}
+
+void LANDiscovery::OnRoomMemberLeft() {
+    std::scoped_lock lock{packet_mutex};
+    member_left = true;
+}
+
+void LANDiscovery::OnRoomMembers(const std::vector<Ipv4Address>& members) {
+    std::scoped_lock lock{packet_mutex};
+    if (!std::exchange(member_left, false) || !inited || use_mitm || state != State::AccessPointCreated) {
+        return;
+    }
+    for (LanStation& station : stations) {
+        if (station.status != NodeStatus::Connected) {
+            continue;
+        }
+        // The station's sender address as its Connect arrived (NodeInfo carries it reversed; see ReceivePacket).
+        Ipv4Address sender{};
+        std::reverse_copy(station.node_info->ipv4_address.begin(), station.node_info->ipv4_address.end(),
+                          sender.begin());
+        if (std::find(members.begin(), members.end(), sender) != members.end()) {
+            continue; // still a member: a path change keeps the seat and the address
+        }
+        // As its own Disconnect (ReceivePacket, LDNPacketType::Disconnect): the same removal, node update and event.
+        LOG_INFO(Service_LDN, "a station's member left the room; its station closes");
+        std::erase(connected_clients, sender);
+        station.OnClose();
     }
 }
 

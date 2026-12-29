@@ -19,6 +19,7 @@
 #include <random>
 #include <span>
 #include <thread>
+#include <vector>
 
 #include "common/logging.h"
 #include "common/result.h"
@@ -94,6 +95,15 @@ public:
     /// them. Nothing in any other state or over the LDN mitm transport.
     void SendGoodbye(const std::function<void(const Network::LDNPacket&)>& send);
 
+    /// The room reported that a member left, was kicked or was banned (its status message): the next member list
+    /// is checked against this host's stations (OnRoomMembers). Nothing else arms that check.
+    void OnRoomMemberLeft();
+    /// The room's member list (fake addresses). Armed by OnRoomMemberLeft and only on a host over a room (no mitm):
+    /// each station whose sender address is no longer a member is closed as if its Disconnect had arrived, with the
+    /// same node update and event. A member that only changed its path keeps its seat and address, so its station
+    /// stays; a hand-over's restore sends no leave, so nothing is checked then.
+    void OnRoomMembers(const std::vector<Ipv4Address>& members);
+
 protected:
     friend class LanStation;
 
@@ -145,6 +155,8 @@ protected:
 
     // TODO (flTobi): Should this be an std::set?
     std::vector<Ipv4Address> connected_clients;
+    /// A member left the room since the last member list (OnRoomMemberLeft); under packet_mutex.
+    bool member_left = false;
     std::optional<Ipv4Address> host_ip;
     /// While SendGoodbye runs (under packet_mutex): where SendPacket sends instead of the room member.
     const std::function<void(const Network::LDNPacket&)>* goodbye_send{};

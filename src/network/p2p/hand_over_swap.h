@@ -309,6 +309,13 @@ enum class CreatorHandOver : std::uint8_t {
     Cancelled,
 };
 
+/// The creator's Leave Room (desktop and Android close workers): whether the room by code stays after the creator's
+/// hand-over ended in `result`. A room kept here keeps its guests and its creator hosting; otherwise the creator
+/// leaves and closes it for everyone with the normal room-closed notice.
+inline bool LeaveKeepsRoom(CreatorHandOver result) {
+    return result == CreatorHandOver::Cancelled;
+}
+
 /// Which hand-over HandOverRoom asks for. Production uses the planned flow (R837 2(c)); the M3a leased flow, which
 /// ends a room when nobody qualifies, stays only for the tests that cover it.
 enum class HandOverFlow : std::uint8_t {

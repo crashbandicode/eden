@@ -3834,6 +3834,12 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             const auto result = HandOverRoom(hub, creator_ref, logger(n), shower(n));
             INFO("creator:\n" << lines(n) << dump());
             CHECK(result == CreatorHandOver::Cancelled);
+            // R48: a creator that clicked Leave leaves; a cancelled hand-over does not keep the room, the frontends
+            // then close it for everyone with the normal notice (as an SSC host does). What follows is the hub's own
+            // state before that close.
+            CHECK_FALSE(LeaveKeepsRoom(result));
+            CHECK_FALSE(LeaveKeepsRoom(CreatorHandOver::NotReady));
+            CHECK_FALSE(LeaveKeepsRoom(CreatorHandOver::Done));
             // The creator stays in the room and in its game's native session: no goodbye ran or reached anyone.
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             stop_goodbye();

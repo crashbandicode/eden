@@ -463,13 +463,13 @@ bool HandOverOnLeave(std::function<void()> close) {
         std::thread([hub, member, startable, joining, finish = std::move(close)] {
             bool kept = false;
             if (startable && !g_handing_over.exchange(true)) {
-                kept = P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText) ==
-                       P2P::CreatorHandOver::Cancelled;
+                kept = P2P::LeaveKeepsRoom(P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText));
                 g_hand_over_kept.store(kept);
                 g_handing_over.store(false);
             } else if (joining || startable || g_handing_over.load()) {
                 // The control's hand-over is under way: the leave waits for it, at most the window.
-                kept = P2P::KeepAfterConcurrentHandOver(hub, g_handing_over, g_hand_over_kept);
+                kept = P2P::KeepAfterConcurrentHandOver(hub, g_handing_over, g_hand_over_kept) &&
+                       P2P::LeaveKeepsRoom(P2P::CreatorHandOver::Cancelled);
             }
             // A planned hand-over cancelled before Retire keeps the room: its guests stay and the creator keeps
             // hosting (R837 2(c)); only a hand-over that did not cancel ends in the leave and close.

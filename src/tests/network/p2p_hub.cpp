@@ -5694,6 +5694,81 @@ TEST_CASE("Volunteering: opt-out while carrying stops at once and carries nothin
     volunteer.reset();
 }
 
+// Ruling 1311 B (rig self test V4: the volunteer forwarded 37 datagrams up to the attach, then nothing while it took in
+// 74 more; refused, failed and busy 0): the outside route keeps carrying the room's traffic both ways after the join,
+// past the creator's visit (5 s confirm) and the guest's 12 s Join window, as gameplay does. Room messages go every
+// second for 20 s; each must arrive whole and in order both ways. Like the rig, the room has a third member that joined
+// directly (and is not nominated, so the newcomer still has only the volunteer): with three routing-capable members
+// the hub runs its route step every pass, which asks the handle for the live carried seats (row A has two members, so
+// its route step returns before that question).
+TEST_CASE("Volunteering: the outside route keeps carrying room traffic after the join (0.3.2, R1311 B)",
+          "[network][p2p][hub][admission][volunteer]") {
+    if (!HubAvailable() || !PairsAvailable() || !VolunteeringAvailable()) {
+        SUCCEED("built without the volunteer calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.outside = true;
+    VolunteerRun volunteer{r.dht};
+    const auto opening = std::chrono::steady_clock::now();
+    r.Open();
+    const auto code_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - opening).count();
+    Failure failure = Failure::None;
+    {
+        auto direct = r.Admitting();
+        direct.member_admission = false; // never nominated: the newcomer still reaches the room only by the volunteer
+        direct.outside_admission = false;
+        INFO(r.Dump());
+        REQUIRE(r.Join(direct, failure));
+        REQUIRE(r.tunnels[0] == nullptr);
+    }
+    AwaitTicket();
+    std::vector<AdmissionRoom::Attempt> attempts;
+    const bool joined = r.JoinNewcomerRetrying(failure, opening, NewcomerLastStart, attempts);
+    const auto timing = TicketTiming(r, opening, code_ms, attempts);
+    INFO(timing);
+    REQUIRE(joined);
+    constexpr std::size_t N = 1; // the newcomer, after the direct member
+    REQUIRE(r.tunnels[N] != nullptr);
+    REQUIRE(r.hub->MemberAdmission().outside_committed == 1);
+    const auto joined_at = std::chrono::steady_clock::now();
+    // Every second: one exchange, and every count on the path (creator seal/open, guest seal/open, volunteer).
+    std::string rounds;
+    int first_failed = -1;
+    for (int second = 0; second <= 20; ++second) {
+        const bool ok = r.Exchange(N, 4);
+        const auto hub = r.hub->MemberAdmission();
+        const auto guest = r.tunnels[N]->Count();
+        const auto v = VolunteerCount();
+        rounds += "+" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - joined_at)
+                                            .count()) +
+                  " ms " + (ok ? "ok" : "LOST") + " | creator sealed=" + std::to_string(hub.outside_sealed) +
+                  " seal_refused=" + std::to_string(hub.outside_seal_refused) +
+                  " opened=" + std::to_string(hub.outside_opened) +
+                  " open_refused=" + std::to_string(hub.outside_open_refused) +
+                  " renewals=" + std::to_string(hub.outside_renewals_sent) + "/" +
+                  std::to_string(hub.outside_renewal_acks) + " | guest sealed=" + std::to_string(guest.sealed) +
+                  " seal_refused=" + std::to_string(guest.seal_refused) + " sent=" + std::to_string(guest.sent) +
+                  " opened=" + std::to_string(guest.opened) + " open_dropped=" + std::to_string(guest.open_dropped) +
+                  " | volunteer received=" + std::to_string(v.received) + " ingested=" + std::to_string(v.ingested) +
+                  " forwarded=" + std::to_string(v.forwarded) + " consumed=" + std::to_string(v.forward_consumed) +
+                  " refused=" + std::to_string(v.forward_refused) + " send_failed=" + std::to_string(v.send_failed) +
+                  "\n";
+        if (!ok && first_failed < 0) {
+            first_failed = second;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    WARN("outside route after the join:\n" << rounds);
+    INFO(rounds << r.Dump() << "-- volunteer\n" << volunteer.log->Dump());
+    CHECK(first_failed == -1);
+    CHECK(Admitted(*r.guests[N]));
+    CHECK(r.hub->MemberAdmission().outside_seal_refused == 0);
+    CHECK(r.tunnels[N]->Count().seal_refused == 0);
+}
+
 // Exit: StopVolunteering ends the worker whatever the setting, and turning the setting on afterwards starts nothing
 // until the program counts as open again.
 TEST_CASE("Volunteering: program exit stops the worker and nothing starts after it (0.3.2)",

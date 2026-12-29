@@ -5,6 +5,7 @@
 // code-free worker may run, what the core is told on each pass, the same-pass stop and own gameplay first. The core
 // sits behind a seam here, so these cases need no adapter and send nothing.
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -85,6 +86,51 @@ TEST_CASE("Volunteering: own gameplay first, the outside route takes only what t
     CHECK(OutsideMayForward(63, 0, 64));
     CHECK_FALSE(OutsideMayForward(64, 0, 64));
     CHECK_FALSE(OutsideMayForward(65, 0, 64));
+}
+
+// Ruling 1359 1 (cause A, ssc-carried-seat 19:56Z): the forward call that completes an outside lease renewal
+// acknowledges both ends in one call (core admission_tunnel.rs renew: one submit per end, the creator's first). Here
+// the creator's proof came first and consumed nothing; the guest's proof completes the pair, and the call hands on
+// the creator's ack and then the guest's. Both go out; one the call cannot take is counted.
+TEST_CASE("Volunteering: the call that completes a renewal hands on both ends' acknowledgements (0.3.2)",
+          "[network][p2p][volunteer]") {
+    using Sends = RouteSends<int, 73>;
+    std::array<std::uint8_t, 73> creator_ack{};
+    std::array<std::uint8_t, 73> guest_ack{};
+    creator_ack.fill(0xC1);
+    guest_ack.fill(0x6E);
+    constexpr int Creator = 1;
+    constexpr int Guest = 2;
+
+    Sends first; // the creator's proof: nothing to send yet
+    CHECK(first.count == 0);
+    CHECK(first.declined == 0);
+
+    Sends completing; // the guest's proof completes the pair
+    CHECK(completing.Take(Creator, creator_ack.data(), creator_ack.size()));
+    CHECK(completing.Take(Guest, guest_ack.data(), guest_ack.size()));
+    REQUIRE(completing.count == 2);
+    CHECK(completing.declined == 0);
+    CHECK(completing.taken[0].to == Creator);
+    CHECK(completing.taken[0].size == creator_ack.size());
+    CHECK(completing.taken[0].bytes == creator_ack);
+    CHECK(completing.taken[1].to == Guest);
+    CHECK(completing.taken[1].bytes == guest_ack);
+
+    // A datagram the call cannot send is counted, never dropped silently.
+    CHECK_FALSE(completing.Take(Creator, creator_ack.data(), creator_ack.size())); // more than one per end
+    CHECK(completing.declined == 1);
+    Sends closed;
+    closed.allow = false; // the pass's share is used up
+    CHECK_FALSE(closed.Take(Creator, creator_ack.data(), creator_ack.size()));
+    CHECK_FALSE(closed.Take(Guest, guest_ack.data(), guest_ack.size()));
+    CHECK(closed.count == 0);
+    CHECK(closed.declined == 2);
+    Sends sized;
+    CHECK_FALSE(sized.Take(Creator, creator_ack.data(), 0));
+    std::array<std::uint8_t, 74> oversized{};
+    CHECK_FALSE(sized.Take(Creator, oversized.data(), oversized.size()));
+    CHECK(sized.declined == 2);
 }
 
 // Ruling 1295 C. One pass of the member's raw-queue share as the pair engine keeps it: `forwarded` counts every

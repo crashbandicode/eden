@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -101,6 +103,37 @@ constexpr bool Reclaims(LocalGrant grant) {
 constexpr bool OutsideMayForward(std::size_t forwarded_in_pass, std::size_t outside_in_pass, std::size_t per_pass) {
     return forwarded_in_pass < per_pass && per_pass - forwarded_in_pass > outside_in_pass;
 }
+
+/// What one outside-route forward call hands on, copied out: the core's send callback only queues here (it may run
+/// under the pair engine's lock), and the datagrams go out on the volunteer's socket after the call. `allow` false: the
+/// pass's share is used up (own gameplay first). A datagram not taken is counted in `declined`, never dropped silently.
+template <class To, std::size_t WireMax>
+struct RouteSends {
+    static constexpr std::size_t Max = 1;
+    struct Datagram {
+        To to{};
+        std::array<std::uint8_t, WireMax> bytes{};
+        std::size_t size = 0;
+    };
+    bool allow = true;
+    std::array<Datagram, Max> taken{};
+    std::size_t count = 0;
+    std::uint64_t declined = 0;
+
+    /// True when taken; false (and counted) when the share is closed, the datagram is empty or too large, or this call
+    /// already handed on Max.
+    bool Take(const To& to, const std::uint8_t* data, std::size_t size) {
+        if (!allow || count == Max || size == 0 || size > WireMax) {
+            ++declined;
+            return false;
+        }
+        auto& datagram = taken[count++];
+        std::copy_n(data, size, datagram.bytes.begin());
+        datagram.size = size;
+        datagram.to = to;
+        return true;
+    }
+};
 
 /// Counts only.
 struct RunnerCounts {

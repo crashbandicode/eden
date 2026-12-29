@@ -487,27 +487,13 @@ private:
         }
     }
 
-    /// What the core hands on for one route frame: at most one datagram, copied out (the send callback queues only;
-    /// it may run under the pair engine's lock). `allow` false: the pass's share is used up (own gameplay first).
-    struct Collect {
-        bool allow = true;
-        bool refused = false;
-        Endpoint to{};
-        std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_WIRE_MAX> bytes{};
-        std::size_t size = 0;
-    };
+    /// What the core hands on for one route frame (Volunteering::RouteSends).
+    using Collect = Volunteering::RouteSends<Endpoint, EDEN_ROOM_M3B_ADMISSION_WIRE_MAX>;
 
     static std::uint32_t CollectSend(void* context, eden_dht_endpoint to, const std::uint8_t* data,
                                      std::size_t size) {
-        auto* collect = static_cast<Collect*>(context);
-        if (!collect->allow || collect->size != 0 || size == 0 || size > collect->bytes.size()) {
-            collect->refused = true;
-            return 1; // not taken: the core keeps its window and counts nothing as carried
-        }
-        std::memcpy(collect->bytes.data(), data, size);
-        collect->size = size;
-        collect->to = FromAbi(to);
-        return 0;
+        // Not taken: the core keeps its window and counts nothing as carried.
+        return static_cast<Collect*>(context)->Take(FromAbi(to), data, size) ? 0 : 1;
     }
 
     /// An EDRA frame that may be the live outside route's (data or a lease renewal). True when the route took it
@@ -524,7 +510,7 @@ private:
             const std::uint64_t at = (std::max)(now, SteadyMs()); // never earlier than the pass's own reads
             rc = eden_room_m3b_volunteer_forward(state->handle, forwarder, at, ToAbi(source), data, size,
                                                   &Core::CollectSend, &collect);
-            return rc == EDEN_DHT_OK && collect.size != 0;
+            return rc == EDEN_DHT_OK && collect.count != 0;
         };
         int shared = -1;
         if (const auto pairs = Share()) {
@@ -536,19 +522,20 @@ private:
             (void)call(state->own_forwarder, true); // outside a room: the worker's own forwarder and window
         }
         if (rc == EDEN_DHT_OK) {
-            if (collect.size == 0) {
+            if (collect.count == 0) {
                 ++counts.forward_consumed; // a renewal answered nothing more, or consumed as typed control
                 return true;
             }
-            if (SendTo(state->native, ToWire(state->loopback, collect.to), collect.bytes.data(), collect.size)) {
+            const auto& datagram = collect.taken[0];
+            if (SendTo(state->native, ToWire(state->loopback, datagram.to), datagram.bytes.data(), datagram.size)) {
                 ++counts.forwarded;
-                counts.forwarded_bytes += collect.size;
+                counts.forwarded_bytes += datagram.size;
             } else {
                 ++counts.send_failed;
             }
             return true;
         }
-        if (collect.refused) {
+        if (collect.declined != 0) {
             ++counts.forward_refused; // an authenticated route frame the share had no room for: dropped, not sent
             return true;
         }

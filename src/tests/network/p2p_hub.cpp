@@ -5317,6 +5317,19 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
     r.JoinCarrier();
     Failure failure = Failure::None;
     REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    // Ruling 1303: while the pair waits for its member route, the creator and the carried guest play through the
+    // tunnel: room messages both ways arrive whole and in order, and the tunnel and the hub seal and open more.
+    {
+        const auto tunnel_before = r.tunnels[1]->Count();
+        const auto hub_before = r.hub->MemberAdmission();
+        CHECK(r.hub->Relay().allocations == 0); // no member route yet
+        CHECK(r.Exchange(1, 10));
+        CHECK(r.tunnels[1]->Count().sealed > tunnel_before.sealed);
+        CHECK(r.tunnels[1]->Count().opened > tunnel_before.opened);
+        CHECK(r.hub->MemberAdmission().sealed > hub_before.sealed);
+        CHECK(r.hub->MemberAdmission().opened > hub_before.opened);
+    }
     // Gameplay both ways so the members report their legs.
     std::atomic<bool> stop{false};
     std::thread game([&] {

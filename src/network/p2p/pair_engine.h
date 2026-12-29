@@ -186,8 +186,12 @@ public:
         std::uint64_t forward_stream_send_dropped = 0;
         // 0.3.2, this member as an admission carrier (R1265 D; counts only).
         std::uint32_t carrier_begun = 0;              ///< 1 once the core took this member as a possible carrier.
-        std::uint64_t carrier_controls = 0;           ///< Nominations and route grants/closes applied (EDMI 22/24).
+        std::uint64_t carrier_controls = 0;           ///< Nominations, creator replies, route grants/closes applied
+                                                      ///< (EDMI 22/23/24).
         std::uint64_t carrier_controls_refused = 0;   ///< ... refused.
+        std::uint64_t carrier_replies = 0;            ///< Of carrier_controls: creator replies (EDMI 23) sent down.
+        std::uint64_t control_unknown = 0;            ///< Control frames of a kind with no case here: dropped, counted.
+        std::uint32_t control_unknown_kind = 0;       ///< ... the last such kind (EDMI byte 5).
         std::uint64_t carrier_datagrams = 0;          ///< EDRA datagrams the carrier took (handshake or tunnel).
         std::uint64_t carrier_datagrams_refused = 0;  ///< ... it did not take (forged, foreign, over budget).
         std::uint64_t carrier_udp_sent = 0;           ///< Datagrams it sent on (guest or creator leg).

@@ -1724,8 +1724,16 @@ struct CodeRoomHub::Impl {
             rows[i] = static_cast<std::uint8_t>(rows[i] | (1u << j));
             rows[j] = static_cast<std::uint8_t>(rows[j] | (1u << i));
         };
+        bool creator_capable = CreatorRoutes();
+#ifdef EDEN_P2P_CREATOR_LINKS
+        // R1250 A: with pairs of its own the creator is an endpoint for the route step whether or not it may carry
+        // for others. The test option that keeps it out as an intermediary only withholds its carrier row
+        // (ObserveChairLegs); without the bit here the step never looked at a creator pair in such a room.
+        creator_capable = creator_capable ||
+                          (creator_pairs != nullptr && !(options.allow_loopback && options.test_without_room_routing));
+#endif
         for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
-            if (members[i] && *members[i] == creator_id && CreatorRoutes()) {
+            if (members[i] && *members[i] == creator_id && creator_capable) {
                 // R1234: the creator is a candidate when it negotiated routing too (its legs: ObserveChairLegs).
                 evidence.capable = static_cast<std::uint8_t>(evidence.capable | (1u << i));
                 continue;

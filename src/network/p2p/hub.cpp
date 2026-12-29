@@ -2558,11 +2558,16 @@ struct CodeRoomHub::Impl {
             // 0.3.2: the admission-aware step: a carried seat's creator pair has no direct leg and may take a member
             // route on connectivity (the handle supplies the live carried seats); every other pair as before. A room
             // that does not offer member admission keeps the 0.3.1 step and allocation, which ask the handle nothing.
-            const std::uint64_t worker_now = now; // the hub ticks its worker and its pool on the one clock
+            // R1311 B: the worker time is read at the call, never the pass's stored `now`. The handle answers this
+            // step with its live carried seats, and an outside seat's tunnel endpoint treats a time earlier than the
+            // last one it saw (this pass's tick, a seal or renewal at clock()) as a clock restart and revokes itself
+            // for good (core admission_tunnel.rs Lifetime::live): the creator then closes that route and the
+            // volunteer carries nothing more. The pool keeps the pass's time.
             const std::uint64_t pool_now = now;
+            const auto worker_now = [this] { return clock(); };
             const auto stepped =
                 options.member_admission
-                    ? eden_room_m3b_admission_route_step(handle, relay_pool, &evidence, worker_now, pool_now, &decision)
+                    ? eden_room_m3b_admission_route_step(handle, relay_pool, &evidence, worker_now(), pool_now, &decision)
                     : eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision);
 #else
             const auto stepped = eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision);
@@ -2582,7 +2587,7 @@ struct CodeRoomHub::Impl {
 #ifdef EDEN_P2P_MEMBER_ADMISSION
                 const auto allocated =
                     options.member_admission
-                        ? eden_room_m3b_admission_allocate_route(handle, relay_pool, &evidence, &decision, worker_now,
+                        ? eden_room_m3b_admission_allocate_route(handle, relay_pool, &evidence, &decision, worker_now(),
                                                                  pool_now, &RoomAbi::OsEntropy, nullptr, &choice)
                         : eden_room_m3b_relay_allocate_room_route(relay_pool, &evidence, &decision, now,
                                                                   &RoomAbi::OsEntropy, nullptr, &choice);

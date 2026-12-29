@@ -5733,6 +5733,7 @@ TEST_CASE("Volunteering: the outside route keeps carrying room traffic after the
     REQUIRE(r.tunnels[N] != nullptr);
     REQUIRE(r.hub->MemberAdmission().outside_committed == 1);
     const auto joined_at = std::chrono::steady_clock::now();
+    const auto unrouted_at_join = VolunteerCount().tunnel_unrouted; // R1311 B: no frame of the live route is unrouted
     // Every second: one exchange, and every count on the path (creator seal/open, guest seal/open, volunteer).
     std::string rounds;
     int first_failed = -1;
@@ -5753,6 +5754,8 @@ TEST_CASE("Volunteering: the outside route keeps carrying room traffic after the
                   " seal_refused=" + std::to_string(guest.seal_refused) + " sent=" + std::to_string(guest.sent) +
                   " opened=" + std::to_string(guest.opened) + " open_dropped=" + std::to_string(guest.open_dropped) +
                   " | volunteer received=" + std::to_string(v.received) + " ingested=" + std::to_string(v.ingested) +
+                  " ingest_dropped=" + std::to_string(v.ingest_dropped) +
+                  " unrouted=" + std::to_string(v.tunnel_unrouted) +
                   " forwarded=" + std::to_string(v.forwarded) + " consumed=" + std::to_string(v.forward_consumed) +
                   " refused=" + std::to_string(v.forward_refused) + " send_failed=" + std::to_string(v.send_failed) +
                   "\n";
@@ -5767,6 +5770,7 @@ TEST_CASE("Volunteering: the outside route keeps carrying room traffic after the
     CHECK(Admitted(*r.guests[N]));
     CHECK(r.hub->MemberAdmission().outside_seal_refused == 0);
     CHECK(r.tunnels[N]->Count().seal_refused == 0);
+    CHECK(VolunteerCount().tunnel_unrouted == unrouted_at_join);
 }
 
 // Exit: StopVolunteering ends the worker whatever the setting, and turning the setting on afterwards starts nothing

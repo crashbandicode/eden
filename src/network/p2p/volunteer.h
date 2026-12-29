@@ -57,7 +57,9 @@ struct VolunteerCounts {
     std::uint64_t opened = 0, open_failed = 0, stopped = 0, service_refused = 0, optout_refused = 0;
     std::uint64_t passes = 0;                ///< Worker passes.
     std::uint64_t received = 0;              ///< Datagrams read from the volunteer socket.
-    std::uint64_t ingested = 0;              ///< ... the core's ingress took (queued or consumed).
+    std::uint64_t ingested = 0;              ///< ... the core's ingress queued for its tick.
+    std::uint64_t ingest_dropped = 0;        ///< ... it consumed at once without queuing (its own drop counts).
+    std::uint64_t tunnel_unrouted = 0;       ///< EDRA frames no live outside route took (handed to the ingress).
     std::uint64_t ingest_not_mine = 0;       ///< ... it called not its own (dropped: nothing else reads this socket).
     std::uint64_t ingest_refused = 0;        ///< ... it refused (result not OK).
     std::uint64_t forwarded = 0;             ///< Outside-route datagrams carried on (sent whole).

@@ -398,8 +398,13 @@ public:
             const Endpoint source =
                 ToCoreView(state->loopback, Endpoint{ntohl(from.sin_addr.s_addr), ntohs(from.sin_port)});
             const auto size = static_cast<std::size_t>(got);
-            if (IsTunnelFrame(buffer.data(), size) && Forward(now, source, buffer.data(), size)) {
-                continue;
+            if (IsTunnelFrame(buffer.data(), size)) {
+                if (Forward(now, source, buffer.data(), size)) {
+                    continue;
+                }
+                // R1311 B: no live outside route took it (a join's handshake before the route exists, or a frame
+                // for a route that has ended): counted, so a route that stops carrying shows here.
+                ++counts.tunnel_unrouted;
             }
             std::uint32_t disposition = EDEN_ROOM_M1_NOT_MINE;
             const auto rc = eden_room_m1_ingest(state->handle, ToAbi(source), buffer.data(), size, &disposition);
@@ -407,8 +412,10 @@ public:
                 ++counts.ingest_refused;
             } else if (disposition == EDEN_ROOM_M1_NOT_MINE) {
                 ++counts.ingest_not_mine; // nothing else reads this socket: dropped
-            } else {
+            } else if (disposition == EDEN_ROOM_M1_QUEUED) {
                 ++counts.ingested;
+            } else {
+                ++counts.ingest_dropped; // consumed at once: malformed, a full queue or no memory (never queued)
             }
         }
         eden_room_v3_poll poll{};

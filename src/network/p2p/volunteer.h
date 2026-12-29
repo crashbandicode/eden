@@ -73,6 +73,10 @@ bool VolunteeringOn();
 void SetVolunteerOptions(VolunteerOptions options);
 /// Program exit: the worker stops in the same pass and no later one starts, whatever the setting.
 void StopVolunteering();
+/// The program is open again after StopVolunteering. Android keeps the process when its main screen finishes and
+/// opens the next one in it: without this the stored setting would start nothing until the process ends. Starts no
+/// worker itself; apply the setting after it.
+void ReopenVolunteering();
 /// After StopVolunteering (tests only): the program counts as open again.
 void ResetVolunteeringForTests();
 VolunteerCounts VolunteerCount();

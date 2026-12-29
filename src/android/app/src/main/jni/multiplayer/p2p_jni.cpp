@@ -649,6 +649,9 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
 // 0.3.2 volunteering (network/p2p/volunteer.h): the setting applies at once; leaving Eden stops it in the same pass.
 JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PSetVolunteering(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jboolean on) {
+    // Both callers (the main screen's start and the setting's item) run with Eden's screen open. The process outlives
+    // a finished main screen, whose end stopped volunteering: the next screen counts as the program open again.
+    P2P::ReopenVolunteering();
     P2P::SetVolunteering(on == JNI_TRUE);
     LOG_INFO(Network, "P2P: volunteering {}", on == JNI_TRUE ? "on" : "off");
 }

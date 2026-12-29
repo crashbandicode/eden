@@ -124,8 +124,12 @@ void StopVolunteering() {
     G().program_open.store(false);
 }
 
-void ResetVolunteeringForTests() {
+void ReopenVolunteering() {
     G().program_open.store(true);
+}
+
+void ResetVolunteeringForTests() {
+    ReopenVolunteering();
 }
 
 #else
@@ -625,10 +629,14 @@ void StopVolunteering() {
     ending.reset();
 }
 
-void ResetVolunteeringForTests() {
+void ReopenVolunteering() {
     auto& g = G();
     std::lock_guard lock{g.mutex};
     g.program_open.store(true);
+}
+
+void ResetVolunteeringForTests() {
+    ReopenVolunteering();
 }
 
 #endif // EDEN_P2P_VOLUNTEER

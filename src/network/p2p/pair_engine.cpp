@@ -367,14 +367,17 @@ public:
                 return -1;
             }
         }
-        const bool allow = Volunteering::OutsideMayForward(forward_in_pass, ForwardPerPass);
+        const bool allow = Volunteering::OutsideMayForward(forward_in_pass, volunteer_in_pass, ForwardPerPass);
         if (!allow) {
-            ++counters.volunteer_share_closed; // this pass's share is used up: an outside frame gets no send
+            // This pass's share is used up, or the rest of it is kept for the room's own frames (Ruling 1295 C): an
+            // outside frame gets no send.
+            ++counters.volunteer_share_closed;
         }
         if (!forward(forwarder, allow)) {
             return 0;
         }
         ++forward_in_pass;
+        ++volunteer_in_pass;
         ++counters.volunteer_forwarded;
         return 1;
     }
@@ -6046,6 +6049,7 @@ private:
         std::lock_guard lock{self->mutex};
 #ifdef EDEN_P2P_ROOM_RELAY
         self->forward_in_pass = 0; // the member's loop drained its raw queue since the last pass
+        self->volunteer_in_pass = 0;
 #endif
         if (self->departing) {
             self->Flush(); // retry only the same sealed departure reply
@@ -6373,6 +6377,7 @@ private:
     std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).
     bool forward_backpressure = false;  ///< This pass's raw queue refused a forwarded datagram.
     std::size_t forward_in_pass = 0;    ///< Forwarded datagrams put on the raw queue since the last idle pass.
+    std::size_t volunteer_in_pass = 0;  ///< ... of them, an outside route's (0.3.2 volunteering; Ruling 1295 C).
     /// 0.3.2 volunteering: a blocked pair of this room needs the forwarding place (Reclaim). Set by nothing yet: the
     /// member cannot tell a connectivity grant from a latency detour (open point in the volunteer SOURCE post).
     std::atomic<bool> volunteer_reclaim{false};

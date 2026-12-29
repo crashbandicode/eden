@@ -93,10 +93,13 @@ constexpr bool Reclaims(LocalGrant grant) {
     return grant == LocalGrant::BlockedPair;
 }
 
-/// Own gameplay first: an outside datagram may use the member's raw-queue share only while this pass's own forwarding
-/// (its room's grants, put there first) left some of it.
-constexpr bool OutsideMayForward(std::size_t forwarded_in_pass, std::size_t per_pass) {
-    return forwarded_in_pass < per_pass;
+/// Own gameplay first: an outside datagram may use the member's raw-queue share only while this pass's forwarding left
+/// some of it, and (Ruling 1295 C) only while more slots are left than outside datagrams already took in this pass.
+/// `forwarded_in_pass` counts every forwarded datagram of the pass, the outside ones (`outside_in_pass`) included. So
+/// an outside burst that comes first takes at most half of a pass's share and the room's own frames of that pass
+/// (which arrive later) still find the other half; no forecast and no number of its own.
+constexpr bool OutsideMayForward(std::size_t forwarded_in_pass, std::size_t outside_in_pass, std::size_t per_pass) {
+    return forwarded_in_pass < per_pass && per_pass - forwarded_in_pass > outside_in_pass;
 }
 
 /// Counts only.

@@ -81,10 +81,56 @@ TEST_CASE("Volunteering: a blocked pair of the own room reclaims the place, a la
 TEST_CASE("Volunteering: own gameplay first, the outside route takes only what the pass left (0.3.2)",
           "[network][p2p][volunteer]") {
     // The member's per-pass share of its raw queue, shared with its own room's forwarding.
-    CHECK(OutsideMayForward(0, 64));
-    CHECK(OutsideMayForward(63, 64));
-    CHECK_FALSE(OutsideMayForward(64, 64));
-    CHECK_FALSE(OutsideMayForward(65, 64));
+    CHECK(OutsideMayForward(0, 0, 64));
+    CHECK(OutsideMayForward(63, 0, 64));
+    CHECK_FALSE(OutsideMayForward(64, 0, 64));
+    CHECK_FALSE(OutsideMayForward(65, 0, 64));
+}
+
+// Ruling 1295 C. One pass of the member's raw-queue share as the pair engine keeps it: `forwarded` counts every
+// forwarded datagram of the pass, `outside` those of the outside route; a room frame (a stream copy for a pair this
+// member carries, a carried joiner's tunnel datagram) goes out while forwarded < per_pass, as in the engine.
+TEST_CASE("Volunteering: an outside burst in one pass leaves the room's own frames of that pass their slots (0.3.2)",
+          "[network][p2p][volunteer]") {
+    constexpr std::size_t per_pass = 64;
+    std::size_t forwarded = 0;
+    std::size_t outside = 0;
+    std::size_t outside_refused = 0;
+    // The burst comes first: 200 outside frames before any frame of the room in this pass.
+    for (int i = 0; i < 200; ++i) {
+        if (OutsideMayForward(forwarded, outside, per_pass)) {
+            ++forwarded;
+            ++outside;
+        } else {
+            ++outside_refused;
+        }
+    }
+    CHECK(outside == per_pass / 2); // at most half of the pass
+    CHECK(outside_refused == 200 - per_pass / 2);
+    // The room's own frames of the same pass, later: stream copies and tunnel datagrams, 32 of them.
+    std::size_t room = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (forwarded < per_pass) {
+            ++forwarded;
+            ++room;
+        }
+    }
+    CHECK(room == 32); // every one went out
+    CHECK(forwarded == per_pass);
+    CHECK_FALSE(OutsideMayForward(forwarded, outside, per_pass)); // and the pass is closed for the outside route
+
+    // Room frames first: the outside route takes only what is left, and never more than is still left after it.
+    forwarded = 60;
+    outside = 0;
+    std::size_t late = 0;
+    while (OutsideMayForward(forwarded, outside, per_pass)) {
+        ++forwarded;
+        ++outside;
+        ++late;
+    }
+    CHECK(late == 2); // 4 left: two for the outside route, two kept
+    // A quiet room costs the outside route nothing it used before in ordinary traffic: a few frames a pass all pass.
+    CHECK(OutsideMayForward(5, 5, per_pass));
 }
 
 TEST_CASE("Volunteering: no worker without the setting, none opened while off (0.3.2)", "[network][p2p][volunteer]") {

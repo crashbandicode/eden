@@ -124,6 +124,14 @@ struct SessionOptions {
     /// volunteering setting (volunteer.h). Off: the exact calls and packets of member admission alone. Off until all
     /// parts are green; tests turn it on.
     bool outside_admission = false;
+
+    /// 0.3.2 product (Ruling 1289 C2): every room by code offers admission through a member and through an outside
+    /// volunteer, on the creator and the guest side. Only the frontends' room-by-code options call this; rooms by
+    /// address never build SessionOptions, and tests set the two flags themselves.
+    void OfferCodeRoomAdmission() {
+        member_admission = true;
+        outside_admission = true;
+    }
     /// Tests only (0.3.2), with allow_loopback, on a host: datagrams from a peer this says yes to are dropped at the
     /// room socket and none is sent to it, so a joiner can reach the room only through a member.
     std::function<bool(const Endpoint& peer)> test_drop_peer;

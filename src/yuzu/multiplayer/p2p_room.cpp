@@ -620,6 +620,8 @@ P2P::SessionOptions P2PRoomWindow::Options() {
     // Defaults: the public BitTorrent bootstrap routers, a local port chosen by the OS.
     P2P::SessionOptions options;
     options.ApplyTestEnvironment();
+    // 0.3.2 (Ruling 1289 C2): a room by code admits through a member and through an outside volunteer, both sides.
+    options.OfferCodeRoomAdmission();
     // Persistent routing state: its own setting, default on. The path is only computed here; the file is
     // read and replaced on the P2P worker. EDEN_P2P_COLD=1 (ApplyTestEnvironment) always wins over the setting.
     if (UISettings::values.multiplayer_p2p_routing_cache.GetValue()) {

@@ -566,6 +566,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     EnableTrace(options);
     EnableMarks(options);
     EnableRoutingCache(options);
+    options.OfferCodeRoomAdmission(); // 0.3.2 (Ruling 1289 C2): member and outside admission, creator side
     LOG_INFO(Network, "P2P: creating a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
@@ -628,6 +629,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     EnableTrace(options);
     EnableMarks(options);
     EnableRoutingCache(options);
+    options.OfferCodeRoomAdmission(); // 0.3.2 (Ruling 1289 C2): member and outside admission, guest side
     LOG_INFO(Network, "P2P: joining a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);

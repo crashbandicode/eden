@@ -659,9 +659,16 @@ struct CodeRoomHub::Impl {
     }
 
     /// Nominations at open and renewal, the carriers' service, then the carried seats on their way in.
-    /// `nominate` false once a transfer started: no new nomination and no re-offered frame (a kept frame waits; a
-    /// refused or cancelled attempt offers it again). Live carriers keep their service.
+    /// `nominate` false once a transfer started: no new nomination and no re-offered frame. The marks and any waiting
+    /// frame go then: the core revokes a carrier's nomination when its service runs while the room does not admit,
+    /// so after a refused or cancelled attempt every capable seat is nominated afresh (a seat whose nomination the
+    /// core still holds gets no second one), and no frame sealed before the attempt is offered after it. Live
+    /// carriers keep their service.
     void ServiceAdmission(std::uint64_t utc, std::uint64_t now, bool nominate) {
+        if (!nominate) {
+            nominated.clear();
+            WipePendingNominations();
+        }
         std::array<std::uint8_t, 8> code{};
         eden_room_v3_display_state shown{};
         if (eden_room_v3_display(handle, &shown) == EDEN_DHT_OK) {

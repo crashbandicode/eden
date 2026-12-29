@@ -1098,12 +1098,23 @@ TEST_CASE("Hub: the route step gives a slow direct pair a room route through a f
                        r.engines[2]->RelayingFor() == 0;
             },
             10s));
-        // A lost room route on a direct pair: the route goes, the stream resumes on the direct lane.
+        // The stream resumes on the direct lane at the notice. Updated on purpose for R1250 B: a healthy return was
+        // counted as a lost route (relay_lost 1, forwarder why=released); with the drain it is a return (relay_lost 0,
+        // relay_returned 1 once the drain ended, forwarder why=returned). Built without the drain, as before.
+#ifdef EDEN_P2P_ROOM_RETURN_DRAIN
+        CHECK(WaitFor([&] { return r.Count(0).relay_returned == 1 && r.Count(1).relay_returned == 1; }, 5s));
+        CHECK(r.Count(0).relay_lost == 0);
+        CHECK(r.Count(1).relay_lost == 0);
+        CHECK(r.logs[0].Traced("relay route returned: stream back on the direct lane"));
+        CHECK(r.Count(2).forward_ended == 1);
+        CHECK(r.logs[2].Traced("room route forwarder ended why=returned"));
+#else
         CHECK(r.Count(0).relay_lost == 1);
         CHECK(r.Count(1).relay_lost == 1);
         CHECK(r.logs[0].Traced("stream back on the direct lane"));
         CHECK(r.Count(2).forward_ended == 1);
         CHECK(r.logs[2].Traced("room route forwarder ended why=released"));
+#endif
         CHECK(r.Relay().allocations == 1);
         // R1248: after the return, one-to-one packets are on the reliable direct lane again, once and in order.
         const auto c0 = r.Count(0);

@@ -1045,6 +1045,11 @@ private:
         case EDEN_ROOM_M3B_RELAY_RELEASE_KIND:
             OnRelayReleaseNotice(frame);
             break;
+#ifdef EDEN_P2P_ROOM_RETURN_DRAIN
+        case EDEN_ROOM_M3B_RELAY_RETURN_KIND:
+            OnRelayReturnNotice(frame);
+            break;
+#endif
 #endif
         default:
             break;
@@ -2594,6 +2599,9 @@ private:
         /// 0.3.2: the core called this room route failed (never proved before its expiry, or its stream stalled). It
         /// carries nothing of ours from then on and stays only until its release is sealed (RelayTurnOne).
         bool dead = false;
+        /// R1250 B: a healthy return (EDMI 21). Nothing of ours goes on the route from the notice on; the handle stays
+        /// for the peer's copies in flight until this time (engine ms), then it ends as returned. 0: not draining.
+        std::uint64_t drain_until = 0;
     };
 
     bool RelayFenced() const {
@@ -2881,6 +2889,70 @@ private:
 #endif
     }
 
+#ifdef EDEN_P2P_ROOM_RETURN_DRAIN
+    /// R1250 B: the coordinator returned a healthy detour to direct (EDMI 21). The core marks the matching handle read
+    /// only until `drain_until`: as an endpoint nothing of ours goes on that route or chair stream from now on (the
+    /// stream is back on the direct lane at once) while the peer's copies in flight still open; as the carrier the
+    /// core forwards only that scope's remaining frames. At the drain's end the handle ends as returned (RelayTurnOne,
+    /// ChairStreamTurn, RoomForwarderTurn). An EDMI 16 or any loss of authorization still ends it at once.
+    void OnRelayReturnNotice(std::span<const std::uint8_t> frame) {
+        if (frame.size() != EDEN_ROOM_M3B_RELAY_RELEASE || control == nullptr) {
+            Trace("relay return notice refused");
+            return;
+        }
+        std::vector<eden_room_m3b_relay_path*> paths;
+        for (auto& [far, route] : relay_routes) {
+            paths.push_back(route.path);
+        }
+        std::vector<eden_room_m3b_chair_stream*> chairs;
+        for (auto& [far, handle] : chair_streams) {
+            chairs.push_back(handle);
+        }
+        std::array<std::uint8_t, 16> nonce{};
+        std::uint64_t drain_until = 0;
+        const auto now = SteadyMs();
+        if (eden_room_m3b_relay_return_notice_open(control, frame.data(), now, paths.empty() ? nullptr : paths.data(),
+                                                   paths.size(), chairs.empty() ? nullptr : chairs.data(),
+                                                   chairs.size(), forwarder, nonce.data(), &drain_until) !=
+                EDEN_DHT_OK ||
+            drain_until == 0) {
+            Trace("relay return notice refused");
+            return;
+        }
+        ++counters.relay_notices;
+        for (auto& [far, route] : relay_routes) {
+            if (route.nonce != nonce || route.drain_until != 0) {
+                continue;
+            }
+            route.drain_until = drain_until;
+            if (route.waiting) {
+                // Reliable frames are never drained: those the route holds unacknowledged go again on the pair's
+                // own path, oldest first, as at a lost route.
+                route.waiting.reset();
+                if (const auto it = pairs.find(far); it != pairs.end()) {
+                    eden_room_m3b_relay_lost(it->second.handle);
+                    DrainRelay(far, it->second);
+                }
+            }
+            Trace("relay route returned: stream back on the direct lane, draining");
+        }
+        for (const auto& [far, handle] : chair_streams) {
+            std::array<std::uint8_t, 16> held{};
+            if (eden_room_m3b_chair_stream_nonce(handle, held.data()) == EDEN_DHT_OK && held == nonce &&
+                !chair_draining.contains(far)) {
+                chair_draining.emplace(far, drain_until);
+                Trace("chair stream released (return): stream back on the direct lane, draining");
+            }
+        }
+        for (auto& entry : room_grants) {
+            if (entry.nonce == nonce && entry.drain_until == 0) {
+                entry.drain_until = drain_until;
+                Trace("room route forwarder draining: returned");
+            }
+        }
+    }
+#endif
+
     /// Bit 8 of an opened release notice: the core cleared one grant of this member's forwarder and its queued
     /// frames. With in-room routing that is the volunteer grant or one room grant; each kind is read back from the
     /// core, and only what it no longer holds ends here.
@@ -2946,7 +3018,8 @@ private:
     /// DATA, its delivery ACKs and control stay on the proved direct lane (p2p-dht-libs 23:42:56Z item 1).
     Pair* RelayCarrying(const MemberId& member, const Pair& pair, bool stream = false) {
         const RelayRoute* route = RouteOf(member);
-        if (route == nullptr || !route->proved || route->dead || relay_consent == nullptr || RelayFenced() ||
+        if (route == nullptr || !route->proved || route->dead || route->drain_until != 0 || relay_consent == nullptr ||
+            RelayFenced() ||
             (!OnHubPath(pair) && !(route->room && stream))) {
             return nullptr; // a dead room route carries nothing more of ours while its release waits to be sealed
         }
@@ -3076,6 +3149,16 @@ private:
 #endif
         if (relay_consent == nullptr || RelayFenced()) {
             DropRelayRoute(far_id, "fenced");
+            return;
+        }
+        if (route.drain_until != 0) {
+            // R1250 B: a draining return sends nothing on the route (no data, feedback, proof or probe); the handle
+            // only opens the peer's copies in flight, and ends as returned at the drain's end.
+            if (now >= route.drain_until) {
+                StopRelayRoute(far_id); // `route` is gone from here on
+                ++counters.relay_returned;
+                Trace("relay route returned: drain ended");
+            }
             return;
         }
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
@@ -3498,6 +3581,9 @@ private:
         std::array<MemberId, 2> members{};
         /// Held by this entry only: a datagram of this grant still on the raw queue is dropped once the grant ended.
         std::shared_ptr<const bool> live = std::make_shared<const bool>(true);
+        /// R1250 B: a healthy return (EDMI 21): the core services only this scope's remaining frames until this time
+        /// (engine ms); then the grant is cleared here. 0: not draining.
+        std::uint64_t drain_until = 0;
     };
 
     void UpdateRelaying() {
@@ -3644,6 +3730,10 @@ private:
         std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> frame{};
         forward_backpressure = false;
         for (std::size_t i = room_grants.size(); i-- > 0;) {
+            if (room_grants[i].drain_until != 0 && now >= room_grants[i].drain_until) {
+                ClearRoomGrant(i, "returned"); // R1250 B: the healthy return's drain ended
+                continue;
+            }
             const auto legs = RoomLegs(room_grants[i]);
             if (!legs) {
                 ClearRoomGrant(i, "pair");
@@ -3704,6 +3794,7 @@ private:
         eden_room_m3b_chair_stream_stop(it->second);
         chair_streams.erase(it);
         chair_ending.erase(far);
+        chair_draining.erase(far);
         if (why != nullptr) {
             ++counters.relay_lost;
             Trace(std::string{"chair stream lost: "} + why + "; stream back on the direct lane");
@@ -3718,7 +3809,7 @@ private:
 
     /// The creator carries `far`'s gameplay stream now: a held chair stream that this member has not ended.
     bool ChairCarries(const MemberId& far) const {
-        return chair_streams.contains(far) && !chair_ending.contains(far);
+        return chair_streams.contains(far) && !chair_ending.contains(far) && !chair_draining.contains(far);
     }
 
     /// A local end that no received release caused (a stall, the pair fell back or ended): the stream is back on the
@@ -3809,6 +3900,16 @@ private:
             const auto pair = pairs.find(far);
             if (pair == pairs.end() || RelayFenced()) {
                 StopChairStream(far, pair == pairs.end() ? nullptr : "fenced");
+                continue;
+            }
+            if (const auto draining = chair_draining.find(far); draining != chair_draining.end()) {
+                // R1250 B: a draining return carries nothing of ours and seals nothing; it only opens the peer's
+                // copies in flight until the drain ends.
+                if (now >= draining->second) {
+                    StopChairStream(far, nullptr);
+                    ++counters.relay_returned;
+                    Trace("chair stream returned: drain ended");
+                }
                 continue;
             }
             if (chair_ending.contains(far)) {
@@ -5614,6 +5715,8 @@ private:
     /// stay on the direct lane. No relay path, no forwarder.
     std::map<MemberId, eden_room_m3b_chair_stream*> chair_streams;
     std::set<MemberId> chair_ending; ///< Of chair_streams: ended here, its release not sealed yet (receive only).
+    /// Of chair_streams: R1250 B, returned healthy (EDMI 21); receive only until the time (engine ms), then it ends.
+    std::map<MemberId, std::uint64_t> chair_draining;
     std::array<std::uint8_t, 1080> chair_frame{}; ///< One carried chair copy or feedback (the header's seal output).
 #endif
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM

@@ -83,8 +83,9 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core b76ecd126907573e55e222077d5d93d55e96711e (2e3a803 + immediate probe replies stay on the bare ACK path;
-# header unchanged. 2e3a803 = 2dd7906 + a healed pair leaves its detour, RULING 1243. 2dd7906 = 3630dc8 + route samples time the oldest unacknowledged stream send. 3630dc8 = dc4a1e0 + review fixes; on 9c1534a: eden_room_m3b_relay_room_route_failed, a room grant's
+# Core e15cc75bb7e07c5ad370b94bb7f850dd87ffd637 (interim, R1250 B: b76ecd1 + a healthy return drains its released
+# scope, eden_room_m3b_relay_return_room_route / _return_notice_open, EDMI 21). b76ecd1 = 2e3a803 + immediate probe
+# replies stay on the bare ACK path; header unchanged. 2e3a803 = 2dd7906 + a healed pair leaves its detour, RULING 1243. 2dd7906 = 3630dc8 + route samples time the oldest unacknowledged stream send. 3630dc8 = dc4a1e0 + review fixes; on 9c1534a: eden_room_m3b_relay_room_route_failed, a room grant's
 # unproved expiry or stream stall; 0.3.1 with in-room routing: report v2, route
 # step, room grants, chair stream over the admitted room link; on 8ceb3f5, a lossy detour qualifies only by its own
 # loss reports). Its header equals f995703's but for one removed comment.
@@ -429,6 +430,15 @@ if (_p2p_lib OR _p2p_inc)
                                             target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_CHAIR_STREAM)
                                             set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_CHAIR_STREAM ON)
                                             message(STATUS "P2P: the creator carries a detour's stream (chair stream)")
+                                            # R1250 B: a healthy return drains the released scope (EDMI 21) instead of
+                                            # dropping copies in flight; a lost route still ends at once (EDMI 16).
+                                            string(FIND "${_p2p_v3_header}" "eden_room_m3b_relay_return_room_route" _p2p_rd_a)
+                                            string(FIND "${_p2p_v3_header}" "eden_room_m3b_relay_return_notice_open" _p2p_rd_b)
+                                            if (NOT _p2p_rd_a EQUAL -1 AND NOT _p2p_rd_b EQUAL -1)
+                                                target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RETURN_DRAIN)
+                                                set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_RETURN_DRAIN ON)
+                                                message(STATUS "P2P: a healthy return drains its route (EDMI 21)")
+                                            endif()
                                         endif()
                                     endif()
                                 endif()

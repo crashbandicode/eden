@@ -70,6 +70,10 @@ get_property(_p2p_tests_chair_stream GLOBAL PROPERTY EDEN_P2P_ROOM_CHAIR_STREAM)
 if (_p2p_tests_chair_stream)
     target_compile_definitions(network-hub-tests PRIVATE EDEN_P2P_ROOM_CHAIR_STREAM)
 endif()
+get_property(_p2p_tests_return_drain GLOBAL PROPERTY EDEN_P2P_ROOM_RETURN_DRAIN)
+if (_p2p_tests_return_drain)
+    target_compile_definitions(network-hub-tests PRIVATE EDEN_P2P_ROOM_RETURN_DRAIN)
+endif()
 if (WIN32)
     target_link_libraries(network-hub-tests PRIVATE winmm) # ENet's timer calls
     # windows.h (through ENet and the adapter's headers) defines min/max macros, which break std::min/std::max in

@@ -1051,6 +1051,25 @@ struct CodeRoomHub::Impl {
         Trace(std::string{"relay grant released: "} + why);
     }
 
+#ifdef EDEN_P2P_ROOM_RETURN_DRAIN
+    /// R1250 B: the route step returned a room route to direct (`now`: the same clock sample as the step). The core
+    /// drains a qualified healthy return (its receipt seals EDMI 21: endpoints stop sending on it at once, the carrier
+    /// forwards only that scope's remaining frames for a bounded drain, and the slot stays held until then), or
+    /// releases it at once when its carrier leg failed (EDMI 16). The notices go out as for any release.
+    void ReturnGrant(CodeRoomHub& hub, const RelayGrant& grant, std::uint64_t now) {
+        eden_room_m3b_relay_release_receipt* receipt = nullptr;
+        if (eden_room_m3b_relay_return_room_route(relay_pool, grant.room.data(), grant.term, grant.roster_generation,
+                                                  grant.serial, now, &receipt) != EDEN_DHT_OK ||
+            receipt == nullptr) {
+            Trace("relay grant already free: room route: direct again");
+            return;
+        }
+        (void)NotifyRelease(hub, receipt);
+        ++hub.relay_counts.released;
+        Trace("relay grant released: room route: direct again");
+    }
+#endif
+
     /// A member's EDMI 16 freed its exact grant: the other participants are told once, and the hub's record of that
     /// grant goes. Endpoint pairs never share a grant here (allocation skips any pair either of whose members a grant
     /// names), so the grant both of whose endpoints the release reached is the one; failing that, the only grant
@@ -1527,7 +1546,11 @@ struct CodeRoomHub::Impl {
                     return g.room_route && g.endpoints == ends;
                 });
                 if (it != relay_grants.end()) {
+#ifdef EDEN_P2P_ROOM_RETURN_DRAIN
+                    ReturnGrant(hub, *it, now); // R1250 B: a healthy return drains (EDMI 21)
+#else
                     ReleaseGrant(hub, *it, "room route: direct again");
+#endif
                     relay_grants.erase(it);
                 }
             } else {

@@ -1453,14 +1453,11 @@ bool Room::RoomImpl::SendCarried(u64 seat, const std::array<u8, 16>& from_word, 
 
 std::optional<CodeRoomLink::SeatLinkReading> Room::RoomImpl::SeatLink(u64 seat) {
     const auto* connection = SeatConnection(seat);
-    // Unknown only without a live connection: ENet starts a peer at its default round trip, so a 0 is a measured
-    // sub-millisecond link (SeatRoundTripMs), not a missing reading.
-    if (connection == nullptr || connection->peer == nullptr || connection->peer->state != ENET_PEER_STATE_CONNECTED) {
+    if (connection == nullptr || connection->peer == nullptr || connection->peer->roundTripTime == 0) {
         return std::nullopt;
     }
     SeatLinkReading reading;
-    reading.enet_rtt_ms = connection->peer->roundTripTime;
-    reading.rtt_ms = SeatRoundTripMs(connection->peer->roundTripTime);
+    reading.rtt_ms = connection->peer->roundTripTime;
     reading.rtt_variance_ms = connection->peer->roundTripTimeVariance;
     reading.loss_basis_points = SeatLossBasisPoints(connection->peer->packetLoss, ENET_PEER_PACKET_LOSS_SCALE);
     return reading;

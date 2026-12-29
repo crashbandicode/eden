@@ -395,13 +395,11 @@ struct GuestLog {
             return t.first.find(part) != std::string::npos;
         }));
     }
-    std::string Dump(const std::string& part = {}) {
+    std::string Dump() {
         std::lock_guard lock{mutex};
         std::string all;
         for (const auto& [text, at] : traces) {
-            if (part.empty() || text.find(part) != std::string::npos) {
-                all += text + "\n";
-            }
+            all += text + "\n";
         }
         return all;
     }
@@ -1797,8 +1795,8 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
 
     r.StartGame();
     r.SetDelay(0, 1, SlowDelay);
-    // The creator's legs are the room's ENet reading of each seat (SeatLink); a loopback round trip ENet reports as 0
-    // is a live, very fast leg (SeatRoundTripMs: 1 ms), so the chair detour can be chosen.
+    // NOTE: the creator's legs are the room's ENet reading of each seat (SeatLink); a loopback round trip ENet
+    // reports as 0 gives no reading, and then no chair detour can be chosen.
     const bool granted = WaitFor(
         [&] {
             const auto c = r.Relay();
@@ -1809,7 +1807,6 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
     if (!granted) {
         UNSCOPED_INFO(r.hub_log.Dump());
     }
-    WARN("the creator's legs as read:\n" << r.hub_log.Dump("chair legs")); // pass or fail: what the core was given
     REQUIRE(granted);
     CHECK(r.hub_log.Traced("room route: detour allocated (chair)"));
     REQUIRE(WaitFor([&] { return r.logs[0].Traced("chair stream installed") && r.logs[1].Traced("chair stream installed"); },
@@ -1884,14 +1881,6 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
 //
 // RelayLegSample::valid accepts loss only in multiples of 10 basis points (or unknown); one off-grid value rejected
 // the creator's whole local row. ENet's reliable loss (65536 = all lost) is rounded up onto that grid.
-
-TEST_CASE("Room: a live seat's ENet round trip of 0 reads as a very fast leg, 1 ms (0.3.2)", "[network][p2p][routing]") {
-    // A creator under 1 ms from a member (same machine or same house): ENet's whole-ms figure decays to 0, which the
-    // core would take as "no sample", and the creator could never carry anybody.
-    STATIC_REQUIRE(CodeRoomLink::SeatRoundTripMs(0) == 1);
-    STATIC_REQUIRE(CodeRoomLink::SeatRoundTripMs(1) == 1);
-    STATIC_REQUIRE(CodeRoomLink::SeatRoundTripMs(80) == 80); // any measured figure stays as it is
-}
 
 TEST_CASE("Room: a seat's ENet loss reads as basis points on the core's grid of 10 (0.3.2)", "[network][p2p][routing]") {
     using Network::CodeRoomLink;

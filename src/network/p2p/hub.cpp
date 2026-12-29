@@ -879,7 +879,6 @@ struct CodeRoomHub::Impl {
     std::uint64_t relay_term = 0;
     bool consent_changed = false;          ///< An intent changed this pool's consent: its snapshot is told.
     bool routing_only_snapshot = false;    ///< 0.3.2: told for routing only (no intent yet): capable seats only.
-    std::uint64_t chair_legs_passes = 0;   ///< 0.3.2: ObserveChairLegs passes, to log its legs now and then only.
     std::set<std::uint64_t> consent_told;  ///< Seats sealed the current snapshot (sent, or retired trying).
     std::set<MemberId> consenting;         ///< The pool's consent rows: a changed intent flips its member's row.
     std::set<MemberPair> fallen;           ///< The hub carried the pair's fallback and not yet its accept.
@@ -1398,7 +1397,6 @@ struct CodeRoomHub::Impl {
         const auto members = RelayMembers();
         bool any = false;
         const auto clamp = [](std::uint32_t v) { return static_cast<std::uint16_t>(std::min<std::uint32_t>(v, 0xFFFE)); };
-        std::string seen; // log only: the places read, so a missing chair detour names its legs
         for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
             if (!members[i] || *members[i] == creator_id) {
                 continue;
@@ -1406,19 +1404,12 @@ struct CodeRoomHub::Impl {
             const auto seat = SeatOf(*members[i]);
             const auto reading = seat ? link->SeatLink(*seat) : std::nullopt;
             if (!reading) {
-                seen += " " + std::to_string(i) + "=none";
-                continue; // no live connection: the place stays zero ("no sample")
+                continue; // no reading: the place stays zero ("no sample")
             }
             legs[i].srtt_ms = clamp(reading->rtt_ms);
             legs[i].rttvar_ms = clamp(reading->rtt_variance_ms);
             legs[i].loss_basis_points = clamp(std::min<std::uint32_t>(reading->loss_basis_points, 10000));
-            seen += " " + std::to_string(i) + "=enet" + std::to_string(reading->enet_rtt_ms) + "/srtt" +
-                    std::to_string(legs[i].srtt_ms) + "/var" + std::to_string(legs[i].rttvar_ms) + "/loss" +
-                    std::to_string(legs[i].loss_basis_points);
             any = true;
-        }
-        if (++chair_legs_passes % 500 == 1) {
-            Trace("chair legs" + seen); // the first pass and then every 500th, never per pass
         }
         if (any) {
             (void)eden_room_m3b_relay_observe_local(relay_pool, legs, 0xFFFF, 0, now, now);

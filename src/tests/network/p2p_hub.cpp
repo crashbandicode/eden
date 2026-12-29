@@ -3441,6 +3441,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
                 }
                 wire.Send(i, to, std::move(bytes), std::move(failed));
             };
+            sink.datagram_sent = {}; // every datagram of this end on the wire above (no timing note here)
             sink.standby = standby.Factory(i);
             joined->pairs->Bind(std::move(sink));
         }

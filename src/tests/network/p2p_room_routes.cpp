@@ -1117,3 +1117,196 @@ TEST_CASE("Hub: a member named the intermediary of two room grants forwards both
     CHECK(r.Relayed(2, 1, 4) == kept[1]);      // 0-1 no longer
     CHECK(r.Streamed(0, 1) - direct_01 >= 10); // its copies on the direct lane again
 }
+// --- 4. The endpoint under a room route ---------------------------------------------------------------------------
+//
+// Three guests, 0-1 detoured through guest 2 (test 1's room). On the still-direct pair only the gameplay stream
+// moves to the detour; reliable data and its acknowledgements stay on the direct lane, and the direct lane's stream
+// stall check does not fire for the stream it no longer carries. A lost detour drops the route and the stream
+// resumes direct, never through the hub. A copy the route's allowance refuses goes on the direct lane; on a
+// stranded pair (no direct lane) it still goes to the hub.
+
+TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream only (0.3.2)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    enum class Case { Carry, LostLeave, LostLeg, Budget, StrandedBudget };
+    const Case which = GENERATE(Case::Carry, Case::LostLeave, Case::LostLeg, Case::Budget, Case::StrandedBudget);
+    INFO("case " << static_cast<int>(which));
+
+    RoutingRoom r{3};
+    r.Open();
+    r.StartGame();
+
+    if (which == Case::StrandedBudget) {
+        // A stranded pair: guest 2 relays (On), 0-1 loses its direct path with data waiting, falls back and its data
+        // is on the hub. Whichever grant carries it then, it has no direct lane.
+        const auto intents = r.Relay().intents;
+        r.consent[2]->store(true);
+        REQUIRE(WaitFor(
+            [&] {
+                return r.Relay().intents > intents &&
+                       std::all_of(r.engines.begin(), r.engines.end(),
+                                   [](const auto& e) { return e->Count().relay_consents > 0; });
+            },
+            10s));
+        const auto warm = [&] {
+            for (std::size_t a = 0; a < 3; ++a) {
+                for (std::size_t b = 0; b < 3; ++b) {
+                    bool open = a != b;
+                    if (open) {
+                        std::lock_guard lock{r.links->mutex};
+                        open = !r.links->blocked.contains({std::min(a, b), std::max(a, b)});
+                    }
+                    if (open) {
+                        r.Send(a, b, 1);
+                    }
+                }
+            }
+            std::this_thread::sleep_for(200ms);
+        };
+        warm();
+        r.Block(0, 1, true);
+        r.Send(0, 1, 4);
+        REQUIRE(WaitFor([&] { return r.Count(0).fallbacks > 0; }, 10s));
+        REQUIRE(WaitFor(
+            [&] {
+                r.Send(0, 1, 1); // fallen-pair data on the hub: the hub's stranded observation
+                return r.Relay().stranded >= 1;
+            },
+            10s));
+        warm();
+        INFO(r.Summary());
+        REQUIRE(r.Granted(1, 20s));
+        REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
+        r.Pause(0, true);
+        const auto a0 = r.Count(0);
+        const auto range = r.Broadcast(0, 60, 3ms, 900); // about 60 x 1 KB in 180 ms: over the sender's allowance
+        std::this_thread::sleep_for(300ms);
+        const auto c0 = r.Count(0);
+        CHECK(c0.stream_budget_hub > a0.stream_budget_hub);
+        CHECK(c0.stream_sent_relay > a0.stream_sent_relay);
+        // The creator's copy of each, and every copy to guest 1 the allowance refused: to the hub.
+        CHECK(c0.hub_copies - a0.hub_copies >= 60 + (c0.stream_budget_hub - a0.stream_budget_hub));
+        r.Once(0, 1, range, false);
+        return;
+    }
+
+    r.TellSnapshot(0); // nobody consents
+    r.SetDelay(0, 1, SlowDelay);
+    INFO(r.Summary());
+    REQUIRE(r.Granted(1));
+    REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
+
+    switch (which) {
+    case Case::Carry: {
+        // Guest 0's broadcasts: the copy to guest 1 through guest 2 (stream class), the copy to guest 2 on its own
+        // direct lane. One-to-one messages both ways: direct, never through the relay, delivered once and in order.
+        r.Pause(0, true);
+        const auto b0 = r.Count(0);
+        const auto b1 = r.Count(1);
+        const std::array data_before{r.Relayed(0, 2, 3), r.Relayed(1, 2, 3), r.Relayed(2, 0, 3), r.Relayed(2, 1, 3)};
+        const auto to_2 = r.Streamed(0, 2);
+        const auto range = r.Broadcast(0, 20, 16ms);
+        r.Send(0, 1, 5);
+        r.Send(1, 0, 5);
+        r.Once(0, 1, range);
+        r.Once(0, 2, range);
+        r.InOrder(0, 1);
+        r.InOrder(1, 0);
+        const auto c0 = r.Count(0);
+        const auto c1 = r.Count(1);
+        CHECK(c0.stream_sent_relay - b0.stream_sent_relay == 20);
+        CHECK(c0.stream_sent - b0.stream_sent == 40); // 20 through the detour, 20 direct to guest 2
+        CHECK(r.Streamed(0, 2) - to_2 >= 20);
+        CHECK(c1.stream_received_relay - b1.stream_received_relay >= 20);
+        // Reliable data stays on the proved direct lane: no relay data frame, no relay delivery, nothing on the hub.
+        CHECK(c0.sent_relay == b0.sent_relay);
+        CHECK(c1.sent_relay == b1.sent_relay);
+        CHECK(c0.sent_direct - b0.sent_direct == 5);
+        CHECK(c1.sent_direct - b1.sent_direct == 5);
+        CHECK(c0.delivered_relay == b0.delivered_relay);
+        CHECK(c1.delivered_relay == b1.delivered_relay);
+        CHECK(c0.sent_hub == b0.sent_hub);
+        CHECK(c1.sent_hub == b1.sent_hub);
+        CHECK(r.Relayed(0, 2, 3) == data_before[0]);
+        CHECK(r.Relayed(1, 2, 3) == data_before[1]);
+        CHECK(r.Relayed(2, 0, 3) == data_before[2]);
+        CHECK(r.Relayed(2, 1, 3) == data_before[3]);
+        // NEEDS: a counter of delivery ACKs (and other pair control) sent through a relay route, per engine, so that
+        // "the ACKs stay direct" is asserted directly; today only the absence of relay data frames and relay
+        // deliveries shows it (a route's own control envelopes share the wire class with ACKs).
+
+        // Sustained: four more seconds of match traffic on the detour. The direct lane carries no stream for the
+        // pair, and its stall check does not take the pair off it.
+        r.Pause(0, false);
+        std::this_thread::sleep_for(4s);
+        for (const std::size_t i : {std::size_t{0}, std::size_t{1}}) {
+            INFO("guest " << i);
+            CHECK(r.Count(i).fallbacks == 0);
+            CHECK(r.Count(i).stream_stalls == 0);
+            CHECK(r.Count(i).relay_lost == 0);
+            CHECK(r.Count(i).relay_rewound == 0);
+        }
+        CHECK(r.Count(0).stream_sent_relay > c0.stream_sent_relay);
+        break;
+    }
+    case Case::LostLeave:
+    case Case::LostLeg: {
+        // The detour is lost: guest 2 leaves, or the leg 0-2 dies (it falls back). Guest 0 drops the route once;
+        // nothing is rewound (nothing reliable went that way); its next copies to guest 1 go on the direct lane.
+        const auto b0 = r.Count(0);
+        if (which == Case::LostLeave) {
+            r.Leave(2);
+        } else {
+            r.Block(0, 2, true); // match traffic on 0-2 continues: the pair falls back
+        }
+        const bool lost = WaitFor([&] { return r.Count(0).relay_lost == b0.relay_lost + 1; }, 15s);
+        if (!lost) {
+            UNSCOPED_INFO(r.Summary() << "\n-- guest 0\n" << r.logs[0].Dump());
+        }
+        REQUIRE(lost);
+        CHECK(r.logs[0].Traced("stream back on the direct lane"));
+        std::this_thread::sleep_for(1s); // a leave's new roster settles
+        r.Pause(0, true);
+        const auto a0 = r.Count(0);
+        const auto range = r.Broadcast(0, 10, 16ms);
+        r.Once(0, 1, range);
+        const auto c0 = r.Count(0);
+        CHECK(c0.relay_lost == b0.relay_lost + 1);
+        CHECK(c0.relay_rewound == b0.relay_rewound);
+        CHECK(c0.stream_sent_relay == a0.stream_sent_relay);
+        CHECK(c0.stream_sent - a0.stream_sent == 10); // to guest 1, direct
+        if (which == Case::LostLeave) {
+            CHECK(c0.hub_copies - a0.hub_copies == 10); // the creator's copy of each only
+            CHECK(c0.fallbacks == b0.fallbacks);
+        } else {
+            r.Once(0, 2, range);
+            CHECK(c0.hub_copies - a0.hub_copies == 20); // the creator's and guest 2's (its pair is on the hub)
+            CHECK(c0.fallbacks == b0.fallbacks + 1);    // 0-2 only: 0-1 stays direct
+        }
+        CHECK(r.Count(1).fallbacks == 0);
+        break;
+    }
+    case Case::Budget: {
+        // A burst over the sender's relay allowance on the detour: the copies the route gives nothing go on the
+        // still-proved direct lane (counted in stream_budget_hub, a name kept from the stranded case), never to the
+        // hub. Each arrives at most once.
+        r.Pause(0, true);
+        const auto a0 = r.Count(0);
+        const auto range = r.Broadcast(0, 60, 3ms, 900); // about 60 x 1 KB in 180 ms
+        std::this_thread::sleep_for(300ms);
+        const auto c0 = r.Count(0);
+        CHECK(c0.stream_budget_hub > a0.stream_budget_hub);
+        CHECK(c0.stream_sent_relay > a0.stream_sent_relay);
+        CHECK(c0.stream_sent - a0.stream_sent == 120); // to guest 1 (detour or direct) and to guest 2
+        CHECK(c0.hub_copies - a0.hub_copies == 60);    // the creator's copy of each only
+        r.Once(0, 1, range, false);
+        CHECK(c0.fallbacks == a0.fallbacks);
+        break;
+    }
+    case Case::StrandedBudget:
+        break;
+    }
+}

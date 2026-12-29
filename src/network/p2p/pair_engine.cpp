@@ -833,11 +833,24 @@ public:
         if (!carrier_begun || !worker) {
             return false;
         }
+        const bool was_live = nomination_live;
+        std::uint32_t synced = EDEN_DHT_OK;
         worker([&](eden_room_v3_handle* handle) {
-            (void)eden_room_m3b_admission_sync_publications(handle, forwarder, control, now);
+            synced = eden_room_m3b_admission_sync_publications(handle, forwarder, control, now);
             // R1270 A / R1272 3: the core says after the sync whether a nomination is published on this worker.
             nomination_live = eden_room_m3b_admission_publishing(handle) != 0;
         });
+        if (!carrier_sync_traced) {
+            carrier_sync_traced = true;
+            Trace("admission: first publication sync=" + std::to_string(synced) +
+                  " published=" + (nomination_live ? std::string{"1"} : std::string{"0"}));
+        }
+        if (nomination_live != was_live) {
+            // R1311 A: the step a joiner's member lookup depends on, on the trace (once per change).
+            Trace(std::string("admission: this member's nomination ") +
+                  (nomination_live ? "is published on its worker" : "is no longer published") +
+                  " sync=" + std::to_string(synced));
+        }
         return nomination_live;
     }
 
@@ -6287,6 +6300,7 @@ private:
     WithGuestWorker worker;        ///< The guest's own room handle (its DHT worker), or empty.
     bool carrier_begun = false;    ///< The core took this member's forwarder as a possible carrier.
     bool nomination_live = false;  ///< The worker publishes a nomination now (eden_room_m3b_admission_publishing).
+    bool carrier_sync_traced = false; ///< R1311 A: the first sync's answer is on the trace (once).
 #endif
     /// The creator's own routes it gave up (far member, dead), for the hub to free (TakeOwnReleases).
     std::vector<std::pair<MemberId, bool>> own_releases;

@@ -4875,8 +4875,8 @@ struct AdmissionRoom {
     std::shared_ptr<std::atomic<bool>> isolate_newcomer = std::make_shared<std::atomic<bool>>(false);
     /// Every guest's in-room forwarding answers yes, as the product's callers always do (R1241). Set before joins.
     bool consenting = false;
-    /// Ruling 1342 2: the creator's hub also gives pairs of the room the consent path (test_consent_room_pairs).
-    bool consent_room_pairs = false;
+    /// Ruling 1342 2: the creator's hub is an older host without in-room routing, so pairs take the consent path.
+    bool older_host = false;
 
     SessionOptions Admitting() const {
         auto options = Offline(dht);
@@ -4884,7 +4884,6 @@ struct AdmissionRoom {
         options.outside_admission = outside;
         options.test_without_creator_links = false; // a carrier needs a proved creator leg
         options.test_route_trace = true;            // the hub traces each route step whose inputs or result changed
-        options.test_consent_room_pairs = consent_room_pairs;
         return options;
     }
 
@@ -4951,6 +4950,7 @@ struct AdmissionRoom {
         newcomer_port = FreeLoopbackPort(static_cast<std::uint16_t>(20000 + std::random_device{}() % 40000));
         REQUIRE(newcomer_port != 0);
         auto options = Admitting();
+        options.test_without_room_routing = older_host; // the hub only (Ruling 1342 2 case)
         options.trace = [log = hub_log](const std::string& line) { TraceInto(log, line); };
         options.test_drop_peer = [drop = drop, dropped = dropped, port = newcomer_port,
                                   log = hub_log](const Endpoint& peer) {
@@ -5705,8 +5705,8 @@ TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest
 // Ruling 1342, rig st-m4-green on bf6ebd4165: every member's in-room forwarding answers yes, as in the product. The
 // carried newcomer's pair with the third guest then went the consent path, its carrier could not install that grant
 // beside the tunnel, and the pair's slot stayed taken. Point 1: pairs of the room get room routes, so the carrier
-// installs both. Point 2 (with the hub's consent path kept for room pairs, test_consent_room_pairs): the carrier's
-// refusal goes back as the existing release and the hub frees that grant at once.
+// installs both. Point 2 (an older host, so the consent path is the only one): the carrier's refusal goes back as the
+// existing release, the hub frees that grant at once and does not ask the carrier again until it reports again.
 TEST_CASE("Admission: with every member forwarding, the carried guest's pairs take room routes (0.3.2, Ruling 1342)",
           "[network][p2p][hub][admission]") {
     if (!HubAvailable() || !PairsAvailable()) {
@@ -5714,10 +5714,10 @@ TEST_CASE("Admission: with every member forwarding, the carried guest's pairs ta
         return;
     }
     const bool consent_path = GENERATE(false, true);
-    INFO((consent_path ? "consent path kept for room pairs (point 2)" : "as built (point 1)"));
+    INFO((consent_path ? "older host: consent path only (point 2)" : "as built (point 1)"));
     AdmissionRoom r;
     r.consenting = true;
-    r.consent_room_pairs = consent_path;
+    r.older_host = consent_path;
     r.Open();
     r.JoinCarrier();
     Failure failure = Failure::None;
@@ -5766,8 +5766,13 @@ TEST_CASE("Admission: with every member forwarding, the carried guest's pairs ta
     });
     bool done = false;
     if (consent_path) {
-        // Point 2: the carrier sends the refusal once, and the hub takes it (the grant's slot is free again).
+        // Point 2: the carrier sends the refusal, and the hub takes it (the grant's slot is free again).
         done = WaitFor([&] { return r.hub->Relay().releases_taken >= 1; }, std::chrono::seconds(60));
+        // Not asked again for that pair while the carrier has not reported again: at most one more refusal per
+        // report (about one per steady report), never one per pass.
+        const auto allocations = r.hub->Relay().allocations;
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        CHECK(r.hub->Relay().allocations <= allocations + 1);
     } else {
         // Point 1: both of the newcomer's pathless pairs on room routes through the carrier, proved at the newcomer.
         done = WaitFor([&] { return r.engines[0]->Count().forward_grants >= 2 &&

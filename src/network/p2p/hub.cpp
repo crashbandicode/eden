@@ -1745,6 +1745,10 @@ struct CodeRoomHub::Impl {
     /// kind and sequence without a key, so each pair asks once: a member repeating accepts cannot restart the open
     /// collection pass after pass. Later evidence comes with the steady window, as for every pair.
     std::set<MemberPair> accept_asked;
+    /// Ruling 1342 2 (as SSC bf6f470): route reports taken per member, and per pair the consent relay that released
+    /// its grant with that relay's report count then. It is not asked again for that pair until it reports again.
+    std::map<MemberId, std::uint64_t> reports_from;
+    std::map<MemberPair, std::pair<MemberId, std::uint64_t>> released_by;
     std::vector<RelayGrant> relay_grants;
     std::optional<RelayAsking> relay_asking;
     bool collection_wanted = false; ///< A new stranded observation asks for a collection.
@@ -1916,6 +1920,10 @@ struct CodeRoomHub::Impl {
         std::erase_if(proved, involves);
         std::erase_if(kept_on_hub, involves);
         std::erase_if(accept_asked, involves);
+        reports_from.erase(gone);
+        std::erase_if(released_by, [&](const auto& entry) {
+            return involves(entry.first) || entry.second.first == gone;
+        });
     }
 
     /// One EDMI 16 notice per admitted participant of a released grant, sealed and sent in control order; the receipt
@@ -2143,6 +2151,9 @@ struct CodeRoomHub::Impl {
                               [&](const RelayGrant& grant) { return names(grant, requester); });
         }
         if (it != relay_grants.end()) {
+            if (!it->room_route && it->relay && *it->relay == requester) {
+                released_by[it->endpoints] = {requester, reports_from[requester]};
+            }
 #ifdef EDEN_P2P_CREATOR_LINKS
             DropCreatorEnd(*it, "released by a member");
 #endif
@@ -2198,6 +2209,7 @@ struct CodeRoomHub::Impl {
                 if (eden_room_m3b_relay_report_v2_accept(relay_pool, member.control, frame.data(), frame.size(),
                                                          clock()) == EDEN_DHT_OK) {
                     ++counts.reports;
+                    ++reports_from[IdOf(member.info)];
 #if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
                     ++route_trace_reports[IdOf(member.info)]; // test builds: per member, for the route trace
 #endif
@@ -2213,6 +2225,7 @@ struct CodeRoomHub::Impl {
             if (relay_pool != nullptr && frame.size() == EDEN_ROOM_M3B_ROUTE_REPORT &&
                 eden_room_m3b_relay_report_accept(relay_pool, member.control, frame.data(), clock()) == EDEN_DHT_OK) {
                 ++counts.reports;
+                ++reports_from[IdOf(member.info)];
             } else {
                 ++counts.reports_refused; // wrong length, early (the core keeps the latest for its slot), or stale
             }
@@ -2339,11 +2352,6 @@ struct CodeRoomHub::Impl {
     /// routing, as the step reads them) gets its route from that step only, whatever a member's volunteering switch
     /// says. The consent path stays for a pair with an older member and for outside volunteers.
     bool RouteStepPair(const eden_room_m3b_route_evidence& evidence, const MemberPair& ends) const {
-#ifdef EDEN_P2P_PLANNED_FIXTURES
-        if (options.allow_loopback && options.test_consent_room_pairs) {
-            return false;
-        }
-#endif
         if (std::popcount(static_cast<unsigned>(evidence.capable)) < 3) {
             return false;
         }
@@ -2859,6 +2867,11 @@ struct CodeRoomHub::Impl {
                 const auto id = IdOf(member.info);
                 if (id == ends.first || id == ends.second || ranked.size() == 8 || !qualified(ends, id)) {
                     continue;
+                }
+                if (const auto released = released_by.find(ends);
+                    released != released_by.end() && released->second.first == id &&
+                    released->second.second == reports_from[id]) {
+                    continue; // it released this pair's grant and has not reported since
                 }
                 // Only the relay's ID counts: the core ranks by its admitted reports, not by these fields.
                 eden_room_m3b_relay_option option{};

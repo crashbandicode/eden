@@ -3,6 +3,7 @@
 
 #include "network/p2p/volunteer.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -517,7 +518,11 @@ private:
         std::uint32_t rc = EDEN_ROOM_V3_NO_RESULT;
         const auto call = [&](eden_room_m3b_relay_forwarder* forwarder, bool allow) {
             collect.allow = allow;
-            rc = eden_room_m3b_volunteer_forward(state->handle, forwarder, now, ToAbi(source), data, size,
+            // Ruling 1318 3: the time is read here, under the lock that orders the calls on this forwarder (the
+            // member engine's, when shared). The member's own grants spend the same byte window at their own reads, and
+            // the window refuses a time that goes back (core relay.rs Bytes::spend) without any count.
+            const std::uint64_t at = (std::max)(now, SteadyMs()); // never earlier than the pass's own reads
+            rc = eden_room_m3b_volunteer_forward(state->handle, forwarder, at, ToAbi(source), data, size,
                                                   &Core::CollectSend, &collect);
             return rc == EDEN_DHT_OK && collect.size != 0;
         };

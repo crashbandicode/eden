@@ -5331,7 +5331,10 @@ private:
 #ifdef EDEN_P2P_ROOM_RELAY
             // Relay envelopes (`EDMR\x01`) never reach the room transport, whoever sent them.
             if (eden_room_m3b_relay_frame(data, size) != 0) {
-                if (from != self->room) {
+                // R1250 A: the creator's own pair shares the room's tuple, so its envelopes come from there: a route
+                // with the creator as an endpoint through this member, or one this member holds through the creator's
+                // pair. Without such a pair the room never sends one, as before.
+                if (from != self->room || self->HasOwnPairAt(from)) {
                     self->OnRelayDatagram(from, bytes, deliveries);
                 }
             } else

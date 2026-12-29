@@ -1685,22 +1685,21 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     }
     case Case::NoConsentRouting: {
         // 0.3.2, nobody volunteers in a routing-capable room: no intent and no volunteer forwarder, but every member
-        // holds the routing snapshot and reports, and the stranded pair is routed through the capable third member
-        // automatically (a room grant). Without the routing build, as NoConsent.
+        // holds the routing snapshot. This rig runs no match (no gameplay stream, so no live leg samples), so the
+        // route step has no evidence for a room route here: the pair's data goes on the hub, once and in order. A
+        // stranded pair's room route during a match is the routing test's ("a pair without a direct path gets a
+        // room route through a capable member"). Without the routing build, as NoConsent.
         fall(0, 1, 1);
         if (!RoutingBuildHere()) {
             SUCCEED("built without in-room routing");
             break;
         }
-        REQUIRE(WaitFor([&] { return engines[0]->Count().relay_routes == 1; }, std::chrono::seconds(20)));
         const auto c = relay();
         CHECK(c.intents == 0);       // nobody volunteered
         CHECK(c.consents_sent >= 3); // the routing snapshot, told without an intent
-        CHECK(c.allocations >= 1);
         for (std::size_t i = 0; i < 3; ++i) {
             CHECK(engines[i]->Count().relay_consents >= 1);
         }
-        CHECK(logs[2].Traced("room route forwarder installed").has_value());
         CHECK_FALSE(logs[2].Traced("relay forwarder installed").has_value()); // never the volunteer forwarder
         CHECK(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
         in_order(0, 1);

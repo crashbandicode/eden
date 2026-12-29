@@ -2365,6 +2365,9 @@ bool RoomMember::CommitNext(const std::function<void()>& rebind) {
         std::scoped_lock hooks(impl.code_room_hooks_mutex, n.code_room_hooks_mutex);
         impl.code_room_handler = std::move(n.code_room_handler);
         impl.code_room_router = std::move(n.code_room_router);
+        // R25: the game gate follows the connection, as the router does: a shadow that joined the successor on the
+        // raw socket has none, so the old room's tunnel is no longer asked.
+        impl.game_tunnel = std::move(n.game_tunnel);
     }
     impl.departure = std::move(n.departure); // both loops are stopped here (see above)
     {

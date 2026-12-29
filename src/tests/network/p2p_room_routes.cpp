@@ -1411,12 +1411,22 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         } else {
             r.Block(0, 2, true); // match traffic on 0-2 continues: the pair falls back
         }
-        const bool lost = WaitFor([&] { return r.Count(0).relay_lost == b0.relay_lost + 1; }, 15s);
+        // A leave loses the route, exactly once. On a dead leg it ends either way first: lost, when the leg falls back,
+        // or released by guest 0 as a dead route (its stream through guest 2 stalls, core dc4a1e0) a moment before.
+        const bool leg = which == Case::LostLeg;
+        const auto ends = [&](const CodeRoomPairs::Counters& c) {
+            return leg ? c.relay_lost + c.relay_released : c.relay_lost;
+        };
+        const bool lost = WaitFor([&] { return ends(r.Count(0)) == ends(b0) + 1; }, 15s);
         if (!lost) {
             UNSCOPED_INFO(r.Summary() << "\n-- guest 0\n" << r.logs[0].Dump());
         }
         REQUIRE(lost);
-        CHECK(r.logs[0].Traced("stream back on the direct lane"));
+        if (leg) {
+            CHECK((r.logs[0].Traced("stream back on the direct lane") || r.logs[0].Traced("relay route released")));
+        } else {
+            CHECK(r.logs[0].Traced("stream back on the direct lane"));
+        }
         std::this_thread::sleep_for(1s); // a leave's new roster settles
         r.Pause(0, true);
         const auto a0 = r.Count(0);
@@ -1424,7 +1434,7 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         const auto range = r.Broadcast(0, 10, 16ms);
         r.Once(0, 1, range);
         const auto c0 = r.Count(0);
-        CHECK(c0.relay_lost == b0.relay_lost + 1);
+        CHECK(ends(c0) == ends(b0) + 1);
         CHECK(c0.relay_rewound == b0.relay_rewound);
         CHECK(r.Streamed(0, 1) - direct_01 >= 10); // to guest 1, on the direct lane
         if (which == Case::LostLeave) {

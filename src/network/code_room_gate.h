@@ -83,10 +83,17 @@ public:
         const std::uint64_t per_mille = (enet_loss * 1000 + scale - 1) / scale; // ceil(raw * 1000 / scale)
         return static_cast<std::uint32_t>(per_mille >= 1000 ? 10000 : per_mille * 10);
     }
+    /// ENet's smoothed round trip, in whole ms, decays to 0 on a link under 1 ms (a creator on the same machine or in
+    /// the same house as the member). On a live connection that is a very fast leg, not a missing one: it reads as
+    /// 1 ms, because the core takes a round trip of 0 as "no sample" and a creator would then never carry anybody.
+    static constexpr std::uint32_t SeatRoundTripMs(std::uint32_t enet_rtt_ms) {
+        return enet_rtt_ms == 0 ? 1 : enet_rtt_ms;
+    }
     struct SeatLinkReading {
         std::uint32_t rtt_ms = 0;
         std::uint32_t rtt_variance_ms = 0;
         std::uint32_t loss_basis_points = 0;
+        std::uint32_t enet_rtt_ms = 0; ///< ENet's own figure before SeatRoundTripMs (log only).
     };
     virtual std::optional<SeatLinkReading> SeatLink(std::uint64_t seat) {
         (void)seat;

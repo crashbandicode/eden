@@ -1093,16 +1093,18 @@ struct CodeRoomHub::Impl {
             }
             ++counts.intents;
             if (changed != 0) {
-                // The pool flipped this member's row. It dropped every allocation of the old consent (its snapshot
-                // fences their scopes), and no evidence or collection outlives the consent it was taken under.
+                // The pool flipped this member's row. It dropped every consent-scoped allocation of the old consent
+                // (its snapshot fences their scopes), and no evidence or collection outlives the consent it was taken
+                // under. It keeps its room grants (0.3.2: they are not consent-scoped), so their records stay here
+                // too: forgotten, their slots would be held with no record to release them by until the next roster.
                 const auto id = IdOf(member.info);
                 if (!consenting.erase(id)) {
                     consenting.insert(id);
                 }
-                if (!relay_grants.empty()) {
-                    Trace("relay consent changed; grants dropped=" + std::to_string(relay_grants.size()));
+                const auto dropped = std::erase_if(relay_grants, [](const RelayGrant& g) { return !g.room_route; });
+                if (dropped != 0) {
+                    Trace("relay consent changed; grants dropped=" + std::to_string(dropped));
                 }
-                relay_grants.clear();
                 consent_changed = true;
                 routing_only_snapshot = false; // an intent changed: every seat is told, as before 0.3.2
                 consent_told.clear();

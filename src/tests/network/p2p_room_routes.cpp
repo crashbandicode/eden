@@ -1707,9 +1707,11 @@ TEST_CASE("Hub: in a mixed room only capable pairs detour; an older member's pai
     CHECK(r.logs[3].Traced("relay route installed"));
     CHECK_FALSE(r.logs[3].Traced("(room route)"));
     CHECK(r.logs[1].Traced("relay forwarder installed")); // the volunteer forwarder, by consent
-    // The capable pair's detour is untouched by it.
+    // The capable pair's detour is untouched by it: the consent change (guest 1 turned relaying On) ends no room
+    // grant, at the hub or at a member, and guest 2 still routes for guests 0 and 1.
     CHECK(r.Count(0).relay_lost == 0);
     CHECK(r.Count(2).forward_ended == 0);
+    CHECK(r.engines[2]->RelayingFor() == 2);
 }
 // --- 6b. Connectivity fallback without a volunteer ----------------------------------------------------------------
 //

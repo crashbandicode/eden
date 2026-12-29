@@ -2486,12 +2486,19 @@ private:
     // never shown, never latency in a row. Grant material (EDMI 14) is installed by the endpoint path and the
     // forwarder (E-R4, E-R5); here it is only counted.
 
-    void ClearRelayConsent() {
-        StopForwarder("consent"); // its grant belongs to this snapshot's pool
+    /// `pool_gone`: the snapshot's pool went with it (a new roster, a hand-over, the engine's end), and with it every
+    /// room grant. False for a later snapshot of the same pool (a consent change): the pool keeps its room grants
+    /// through that (only consent-scoped grants go), so this member keeps its room routes, room grants and chair
+    /// streams, and a failed one keeps the release it still owes.
+    void ClearRelayConsent(bool pool_gone = true) {
+        StopForwarder("consent"); // its grant belongs to this snapshot
         eden_room_m3b_relay_consent_stop(relay_consent);
         relay_consent = nullptr;
+        if (!pool_gone) {
+            return;
+        }
 #ifdef EDEN_P2P_ROOM_ROUTING
-        ClearRoomGrants("snapshot"); // room grants belong to this snapshot's pool too (roster change included)
+        ClearRoomGrants("snapshot"); // room grants belong to this pool (roster change included)
 #endif
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
         StopChairStreams("snapshot"); // a chair grant is of that pool too
@@ -2505,11 +2512,14 @@ private:
             Trace("relay consent refused");
             return;
         }
-        ClearRelayConsent(); // a later snapshot supersedes an earlier one
+        // A later snapshot supersedes an earlier one. A new roster cleared everything of its old pool before this
+        // (OnRoster), so what is held here is of this snapshot's own pool.
+        ClearRelayConsent(false);
         DiscardRelayQueued();
-        // The coordinator tells a snapshot only for a new pool or a changed consent: the core dropped every grant of
-        // the old one with it (S7). A relayed pair is on the hub from here.
-        DropRelayRoutes("consent");
+        // The coordinator tells a snapshot only for a new pool or a changed consent: the core dropped every
+        // consent-scoped grant of the old one with it (S7), and a pair relayed by one is on the hub from here. Room
+        // grants are not consent-scoped and stay (0.3.2).
+        DropRelayRoutes("consent", true);
         relay_consent = opened;
         ++counters.relay_consents;
     }
@@ -2702,10 +2712,15 @@ private:
         }
     }
 
-    /// Every route is lost at once (its snapshot or pool went): each pair as at DropRelayRoute.
-    void DropRelayRoutes(const char* why) {
+    /// Every route is lost at once (its snapshot or pool went): each pair as at DropRelayRoute. With `keep_room` (a
+    /// consent change inside one pool) a room route stays: the pool keeps room grants through a consent change, so
+    /// it still carries, and one that failed still owes its release.
+    void DropRelayRoutes(const char* why, bool keep_room = false) {
         std::vector<MemberId> fars;
         for (const auto& [far, route] : relay_routes) {
+            if (keep_room && route.room) {
+                continue;
+            }
             fars.push_back(far);
         }
         for (const auto& far : fars) {

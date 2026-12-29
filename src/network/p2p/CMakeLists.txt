@@ -84,7 +84,9 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core ff3c86f7caff778bac705999df2b8d256a855d2f (0.3.1, Ruling 1266 A, a0d9 YES: 387e93e + the creator's carried legs
+# Core eeb75d6d6ab53c731ed62a9b23bb2382734d3561 (0.3.1, Ruling 1277 D: ff3c86f + the direct path and a detour judged on one
+# basis, and a loss figure only from enough frames and for loss that goes on; adapter tree f7cac1bd; header equal to
+# ff3c86f's). ff3c86f7caff778bac705999df2b8d256a855d2f (0.3.1, Ruling 1266 A, a0d9 YES: 387e93e + the creator's carried legs
 # costed from its own pair rows, the room transport's loss no longer a routing reason; adapter tree a5422eec; header
 # equal to 387e93e's). 387e93e = ac9a60b + the lobby repair, timing of quiet direct legs and a0d9's fix. ac9a60b = R1250 A: the creator's own
 # links, capability bit 3, eden_room_m2_seal_own_intro / m3b_relay_path_own / _release_own / _return_own /

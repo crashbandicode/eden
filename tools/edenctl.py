@@ -14,17 +14,38 @@ import uuid
 
 
 MAX_RESPONSE = 16 * 1024 * 1024
+PIPE_PREFIX = "\\\\.\\pipe\\"
 
 
 class ControlError(Exception):
     pass
 
 
+def endpoint(path):
+    """Where Eden's QLocalServer listens for --control-socket PATH: a Unix socket file, or on Windows the named pipe
+    \\\\.\\pipe\\PATH (Qt prefixes any name that is not already a pipe path). The pipe keeps Qt's owner-only rights."""
+    path = os.fspath(path)
+    if os.name == "nt" and not path.startswith(PIPE_PREFIX):
+        return PIPE_PREFIX + path
+    return path
+
+
+def open_pipe(path, deadline):
+    """Opens a Windows named pipe; the server may be between connections, so the open is retried until the deadline."""
+    while True:
+        try:
+            return open(path, "r+b", buffering=0)
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 class Client:
     def __init__(self, path, timeout=5.0):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
-        self.path = os.fspath(path)
+        self.path = endpoint(path)
         self.timeout = timeout
 
     def request(self, method, params=None):
@@ -34,6 +55,32 @@ class Client:
         if len(payload) > 1024 * 1024:
             raise ControlError("request exceeds 1 MiB")
         deadline = time.monotonic() + self.timeout
+        if self.path.startswith(PIPE_PREFIX):
+            data = self._pipe_exchange(payload, deadline)
+        else:
+            data = self._socket_exchange(payload, deadline)
+        response = json.loads(data.split(b"\n", 1)[0])
+        if not isinstance(response, dict) or response.get("id") != request_id:
+            raise ControlError("invalid response or mismatched request ID")
+        return response
+
+    def _pipe_exchange(self, payload, deadline):
+        # Same JSON-lines exchange over the pipe; a read blocks until Eden answers (deadline checked per chunk).
+        with open_pipe(self.path, deadline) as pipe:
+            pipe.write(payload)
+            data = bytearray()
+            while b"\n" not in data:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("control request deadline exceeded")
+                chunk = pipe.read(65536)
+                if not chunk:
+                    raise ControlError("Eden disconnected before replying")
+                data.extend(chunk)
+                if len(data) > MAX_RESPONSE:
+                    raise ControlError("response exceeds 16 MiB")
+        return data
+
+    def _socket_exchange(self, payload, deadline):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(self.timeout)
             sock.connect(self.path)
@@ -50,10 +97,7 @@ class Client:
                 data.extend(chunk)
                 if len(data) > MAX_RESPONSE:
                     raise ControlError("response exceeds 16 MiB")
-        response = json.loads(data.split(b"\n", 1)[0])
-        if not isinstance(response, dict) or response.get("id") != request_id:
-            raise ControlError("invalid response or mismatched request ID")
-        return response
+        return data
 
 
 def print_json(value):
@@ -63,7 +107,7 @@ def print_json(value):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", default=os.environ.get("EDEN_CONTROL_SOCKET"),
-                        help="absolute socket path passed to Eden --control-socket")
+                        help="the path passed to Eden --control-socket; on Windows the named pipe \\\\.\\pipe\\NAME")
     parser.add_argument("--timeout", type=float, default=5.0,
                         help="total deadline for each request in seconds (default: 5)")
     parser.add_argument("--wait", type=float, default=0,

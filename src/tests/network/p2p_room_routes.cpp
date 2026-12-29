@@ -2042,6 +2042,42 @@ TEST_CASE("Hub: with a member consenting, a blocked pair's room grant still recl
     CHECK_FALSE(r.engines[2]->TakeVolunteerReclaim());
 #endif
 }
+// Ruling 1342 2 (as SSC bf6f470): a consent grant its intermediary does not install. A room of older members (the
+// consent path is the only way); guests 2 and 3 consent, 3's legs are a little slower, so the hub names 2 first. Guest
+// 2 installs nothing (test hook: as a member whose places are taken), sends the existing release once, the hub frees
+// the slot and does not name 2 again for the pair before 2 reports again: the pair gets guest 3.
+TEST_CASE("Hub: a consent grant its intermediary refuses goes to the next consenting member (0.3.2, Ruling 1342)",
+          "[network][p2p][hub][relay]") {
+#ifndef EDEN_P2P_PLANNED_FIXTURES
+    SUCCEED("test builds only (the refusal hook)");
+#else
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    if (!OldMemberHook()) {
+        SUCCEED(OldMemberNeeds);
+        return;
+    }
+    RoutingRoom r{4, {0, 1, 2, 3}};
+    r.Open();
+    r.StartGame();
+    r.SetDelay(0, 3, std::chrono::milliseconds{15});
+    r.SetDelay(1, 3, std::chrono::milliseconds{15});
+    r.engines[2]->SetRelayRefusalForTest([] { return true; });
+    r.consent[3]->store(true);
+    StrandWithConsent(r, 2, 0, 1);
+    INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    REQUIRE(WaitFor([&] { return r.logs[3].Traced("relay forwarder installed"); }, 40s));
+    CHECK(r.logs[2].Traced("relay grant refused: release sent"));
+    CHECK(r.logs[2].Count("relay grant refused: release sent") == 1); // named once, not again before it reports
+    CHECK(r.hub_log.Traced("relay release taken"));
+    CHECK(r.Relay().releases_taken >= 1);
+    REQUIRE(WaitFor([&] { return r.Count(0).relay_routes >= 1 && r.Count(1).relay_routes >= 1; }, 10s));
+    CHECK_FALSE(r.logs[2].Traced("relay forwarder installed"));
+#endif
+}
+
 // --- 7. The creator as intermediary (chair detour, R1234) ---------------------------------------------------------
 //
 // The creator and two guests, A (0) and B (1), no third guest: A-B direct is slow (80 ms each way) and each guest's

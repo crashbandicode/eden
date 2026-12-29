@@ -272,6 +272,12 @@ public:
     virtual void SetRelayConsentSource(std::function<bool()> source) {
         (void)source;
     }
+    /// Test builds only (EDEN_P2P_PLANNED_FIXTURES): while it answers true, this member installs no grant that names
+    /// it as relay, as a member whose places are taken would; the refusal (Ruling 1342 2) then goes out as in the
+    /// product. Ignored by every other build.
+    virtual void SetRelayRefusalForTest(std::function<bool()> refuse) {
+        (void)refuse;
+    }
     /// Players this member currently relays for (its forwarder's grant, E-R5). Any thread.
     virtual std::uint32_t RelayingFor() const {
         return 0;

@@ -286,6 +286,12 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     connect(cancel_button, &QPushButton::clicked, this, &P2PRoomWindow::CancelSession);
     connect(copy_button, &QPushButton::clicked, this, &P2PRoomWindow::CopyCode);
 
+    // The code label, the status line (the host's line carries the code) and the code field never reach the control
+    // socket's ui.tree (Ruling 1328); room.code hands the code to the room's creator instead.
+    code_label->setProperty("edenControlSecret", true);
+    status->setProperty("edenControlSecret", true);
+    code_input->setProperty("edenControlSecret", true);
+
     if (P2P::ActiveHub()) {
         ShowHosting(); // opened again while this process hosts a room
     }
@@ -443,6 +449,7 @@ bool P2PRoomWindow::StillClosing() {
     if (g_closing.load() == 0) {
         return false;
     }
+    hold = QStringLiteral("closing");
     status->setText(tr("Closing the previous attempt. Try again in a moment."));
     return true;
 }
@@ -580,6 +587,7 @@ bool P2PRoomWindow::PrepareMember(const char* action) {
     if (!nickname->hasAcceptableInput()) {
         // The status line with the field focused, not a modal box: a box behind a game window was never seen.
         LOG_INFO(Network, "P2P: {} held: nickname", action);
+        hold = QStringLiteral("nickname");
         status->setText(tr("Enter a nickname (4–20 characters)"));
         nickname->setFocus();
         return false;
@@ -588,11 +596,13 @@ bool P2PRoomWindow::PrepareMember(const char* action) {
     if (Service::LDN::LanOnlineBypassesRoom(Settings::values.ldn_mitm.GetValue(),
                                             Network::NsoLan::GetAutomaticTransport() != nullptr)) {
         LOG_INFO(Network, "P2P: {} held: LAN Online", action);
+        hold = QStringLiteral("lan_online");
         status->setText(tr("LAN Online is on. Turn it off in Eden's settings and restart Eden to use a room code."));
         return false;
     }
     if (!Network::GetSelectedNetworkInterface()) {
         LOG_INFO(Network, "P2P: {} held: interface", action);
+        hold = QStringLiteral("interface");
         NetworkMessage::ErrorManager::ShowError(
             NetworkMessage::ErrorManager::NO_INTERFACE_SELECTED);
         return false;
@@ -600,6 +610,7 @@ bool P2PRoomWindow::PrepareMember(const char* action) {
     if (const auto member = Network::GetRoomMember().lock()) {
         if (member->GetState() == Network::RoomMember::State::Joining) {
             LOG_INFO(Network, "P2P: {} held: still joining", action);
+            hold = QStringLiteral("joining");
             return false;
         }
         if (member->IsConnected()) {
@@ -607,6 +618,7 @@ bool P2PRoomWindow::PrepareMember(const char* action) {
             auto* state = qobject_cast<MultiplayerState*>(parentWidget());
             if (state == nullptr || !state->OnCloseRoom()) {
                 LOG_INFO(Network, "P2P: {} held: in a room (kept)", action);
+                hold = QStringLiteral("in_room");
                 return false;
             }
         }
@@ -646,6 +658,7 @@ P2P::SessionOptions P2PRoomWindow::Options() {
 }
 
 void P2PRoomWindow::StartHost() {
+    hold.clear();
     if (const auto hub = P2P::ActiveHub()) {
         if (!hub->AdmitsNewPlayers()) {
             return; // a handed-over room takes no new players (Ruling 710)
@@ -659,6 +672,9 @@ void P2PRoomWindow::StartHost() {
     if (session || StillClosing() || !PrepareMember("create")) {
         return;
     }
+    session_host = true;
+    last_progress.clear();
+    last_failure.clear();
     QPointer<P2PRoomWindow> self{this};
     const auto gen = ++generation;
     const auto options = Options();
@@ -690,18 +706,24 @@ void P2PRoomWindow::StartJoin() {
     if (session) {
         return;
     }
+    hold.clear();
     // SSC's texts; an empty field asks for the code, anything else invalid asks for the 8-character code.
     if (code_input->text().trimmed().isEmpty()) {
+        hold = QStringLiteral("invalid_code");
         status->setText(tr("Enter the room code"));
         return;
     }
     if (!P2P::NormalizeRoomCode(code_input->text().toStdString())) {
+        hold = QStringLiteral("invalid_code");
         status->setText(QString::fromUtf8(P2P::Describe(P2P::Failure::InvalidCode)));
         return;
     }
     if (StillClosing() || !PrepareMember("join")) {
         return;
     }
+    session_host = false;
+    last_progress.clear();
+    last_failure.clear();
     QPointer<P2PRoomWindow> self{this};
     const auto gen = ++generation;
     const auto options = Options();
@@ -729,6 +751,7 @@ void P2PRoomWindow::OnProgress(const P2P::Progress& p) {
         return;
     }
     QString text = QString::fromUtf8(P2P::Describe(p.phase));
+    last_progress = text;
     if (p.phase == P2P::Phase::JoiningDht) {
         text += tr(" (%n node(s))", nullptr, p.dht_nodes);
     }
@@ -745,6 +768,7 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
     ShowCode(false);
     SetBusy(false);
     if (!connection) {
+        last_failure = QString::fromUtf8(P2P::Describe(failure));
         status->setText(QString::fromUtf8(P2P::Describe(failure)));
         LOG_WARNING(Network, "P2P: failed: {}", P2P::Describe(failure));
         return;
@@ -881,4 +905,110 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
         return;
     }
     QDialog::accept();
+}
+
+// --- room.* on the control socket (Ruling 1328) ---------------------------------------------------------------------
+// The buttons' own functions on the GUI thread. They return at once: the attempt runs on the session's worker and
+// room.status follows it. The code is only read from the snapshot and handed to the caller; nothing here logs it.
+
+QJsonObject P2PRoomWindow::ControlCreate() {
+    // Once the hosted room's code expired the button reads New Code; it asks the room for a fresh code.
+    const bool new_code = P2P::ActiveHub() != nullptr;
+    if (!new_code) {
+        // The button's two modal dialogs are refused here instead: no interface selected; leave the current room?
+        if (!Network::GetSelectedNetworkInterface()) {
+            hold = QStringLiteral("interface");
+            return ControlServer::RoomRefusal(hold);
+        }
+        if (ControlInRoom()) {
+            hold = QStringLiteral("in_room");
+            return ControlServer::RoomRefusal(hold);
+        }
+    }
+    StartHost();
+    if (!hold.isEmpty() || (!new_code && !session)) {
+        return ControlServer::RoomRefusal(hold);
+    }
+    return ControlServer::Success(ControlServer::RoomStatus(ControlSnapshot(this)));
+}
+
+QJsonObject P2PRoomWindow::ControlJoin(const QString& code) {
+    if (!Network::GetSelectedNetworkInterface()) {
+        hold = QStringLiteral("interface");
+        return ControlServer::RoomRefusal(hold);
+    }
+    if (ControlInRoom()) {
+        hold = QStringLiteral("in_room");
+        return ControlServer::RoomRefusal(hold);
+    }
+    code_input->setText(code); // as a paste: the field shows the code's display form
+    StartJoin();
+    if (!session) {
+        return ControlServer::RoomRefusal(hold);
+    }
+    return ControlServer::Success(ControlServer::RoomStatus(ControlSnapshot(this)));
+}
+
+bool P2PRoomWindow::ControlCancel() {
+    if (!session) {
+        return false;
+    }
+    CancelSession();
+    return true;
+}
+
+RoomSnapshot P2PRoomWindow::ControlSnapshot(const P2PRoomWindow* owner) {
+    using Role = RoomSnapshot::Role;
+    RoomSnapshot room;
+    if (owner) {
+        room.hold = owner->hold;
+        room.progress = owner->last_progress;
+        room.failure = owner->last_failure;
+    }
+    const auto take_code = [&room](const P2P::CodeDisplay& shown) {
+        if (shown.HasCode()) {
+            room.code = QString::fromStdString(shown.shown);
+            if (shown.remaining_seconds) {
+                room.seconds_left = static_cast<int>(*shown.remaining_seconds);
+            }
+        }
+    };
+    const auto member = Network::GetRoomMember().lock();
+    if (const auto hub = P2P::ActiveHub()) {
+        room.role = Role::Creator;
+        const auto seats = hub->Seats();
+        room.members = static_cast<int>(seats.members);
+        room.capacity = static_cast<int>(seats.capacity);
+        room.attaching = static_cast<int>(seats.attaching);
+        if (!hub->AdmitsNewPlayers()) {
+            room.admission = QStringLiteral("closed"); // handed over (Ruling 710): no code, no New Code
+        } else if (hub->Admission() == P2P::HubAdmission::Open) {
+            room.admission = QStringLiteral("open");
+            take_code(hub->Display());
+        } else {
+            room.admission = hub->Admission() == P2P::HubAdmission::Ended ? QStringLiteral("ended")
+                                                                          : QStringLiteral("stopped");
+        }
+    } else if (owner && owner->session) {
+        room.role = owner->session_host ? Role::Creating : Role::Joining;
+        if (owner->session_host) {
+            take_code(owner->session->CodeDisplaySnapshot());
+        }
+    } else if (member && member->IsConnected()) {
+        room.role = member->IsCodeRoomMember() ? Role::Guest : Role::OtherRoom;
+        room.members = static_cast<int>(member->GetMemberCount());
+        room.capacity = static_cast<int>(member->GetRoomInformation().member_slots);
+    } else if (member && member->GetState() == Network::RoomMember::State::Joining) {
+        room.role = Role::Joining;
+    }
+    return room;
+}
+
+bool P2PRoomWindow::ControlCodeValid(const QString& code) {
+    return !code.trimmed().isEmpty() && P2P::NormalizeRoomCode(code.toStdString()).has_value();
+}
+
+bool P2PRoomWindow::ControlInRoom() {
+    const auto member = Network::GetRoomMember().lock();
+    return member && (member->IsConnected() || member->GetState() == Network::RoomMember::State::Joining);
 }

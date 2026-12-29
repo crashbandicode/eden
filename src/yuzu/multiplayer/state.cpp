@@ -277,7 +277,11 @@ void MultiplayerState::OnCreateRoom() {
 }
 
 bool MultiplayerState::OnCloseRoom() {
-    if (!NetworkMessage::WarnCloseRoom())
+    return CloseRoom(true);
+}
+
+bool MultiplayerState::CloseRoom(bool confirm) {
+    if (confirm && !NetworkMessage::WarnCloseRoom())
         return false;
     // The creator of a room by code with guests hands it over first, then leaves and closes it (Ruling 704).
     if (P2PRoomWindow::HandOverOnClose(this)) {

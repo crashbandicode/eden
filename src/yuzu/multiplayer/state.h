@@ -70,6 +70,15 @@ public:
      */
     void UpdateGameList(GameListModel* game_list);
 
+    /// Leave Room: leaves (and closes a hosted room) as OnCloseRoom does. `confirm` asks first; the control socket's
+    /// room.leave is its own confirmation and passes false.
+    bool CloseRoom(bool confirm);
+
+    /// The room-by-code window once Direct Connection (P2P) was opened; null before.
+    P2PRoomWindow* P2PRoom() const {
+        return p2p_room;
+    }
+
 public slots:
     void OnNetworkStateChanged(const Network::RoomMember::State& state);
     void OnNetworkError(const Network::RoomMember::Error& error);

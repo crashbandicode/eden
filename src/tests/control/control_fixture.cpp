@@ -59,6 +59,135 @@ QTreeWidget* ContextTree(QWidget* parent, const QString& name, const QString& pr
     });
     return tree;
 }
+
+// Stands in for Eden's room-by-code window: its code label, status line and code field hold the code as Eden's do,
+// marked the same way, so the server's redaction, policy and job model are tested for real.
+class FixtureRoom final : public RoomControl {
+public:
+    static constexpr const char* Code = "K7QM-4XRP";
+
+    explicit FixtureRoom(QWidget* parent) : window{parent} {
+        window.setObjectName(QStringLiteral("fixture_room"));
+        auto* room_layout = new QVBoxLayout{&window};
+        label = new QLabel{&window};
+        label->setObjectName(QStringLiteral("room_code_label"));
+        line = new QLabel{&window};
+        line->setObjectName(QStringLiteral("room_status"));
+        input = new QLineEdit{&window};
+        input->setObjectName(QStringLiteral("room_code_input"));
+        for (QWidget* widget : {static_cast<QWidget*>(label), static_cast<QWidget*>(line), static_cast<QWidget*>(input)}) {
+            widget->setProperty("edenControlSecret", true);
+            room_layout->addWidget(widget);
+        }
+    }
+
+    // The field's rule as the adapter applies it: Crockford Base32, any case, hyphen or space, O/I/L read as 0/1.
+    static QString Canonical(QString text) {
+        text = text.toUpper();
+        text.remove(QLatin1Char('-'));
+        text.remove(QLatin1Char(' '));
+        text.replace(QLatin1Char('O'), QLatin1Char('0'));
+        text.replace(QLatin1Char('I'), QLatin1Char('1'));
+        text.replace(QLatin1Char('L'), QLatin1Char('1'));
+        const QString alphabet = QStringLiteral("0123456789ABCDEFGHJKMNPQRSTVWXYZ");
+        if (text.size() != 8) {
+            return {};
+        }
+        for (const QChar symbol : text) {
+            if (!alphabet.contains(symbol)) {
+                return {};
+            }
+        }
+        return text;
+    }
+
+    RoomSnapshot Snapshot() const override {
+        RoomSnapshot room;
+        room.role = role;
+        room.hold = hold;
+        if (role == RoomSnapshot::Role::Creator) {
+            room.members = 1;
+            room.capacity = 8;
+            room.attaching = 0;
+            room.admission = admission;
+            if (admission == QStringLiteral("open")) {
+                room.code = QString::fromLatin1(Code);
+                room.seconds_left = 299;
+            }
+        } else if (role == RoomSnapshot::Role::Guest) {
+            room.members = 2;
+            room.capacity = 8;
+        }
+        return room;
+    }
+
+    bool ValidCode(const QString& entry) const override {
+        return !Canonical(entry).isEmpty();
+    }
+
+    QJsonObject Create() override {
+        if (!hold.isEmpty()) {
+            return ControlServer::RoomRefusal(hold);
+        }
+        role = RoomSnapshot::Role::Creator;
+        admission = QStringLiteral("open");
+        label->setText(QString::fromLatin1(Code));
+        line->setText(QStringLiteral("Room code: %1 · 4:59 · waiting for players").arg(QString::fromLatin1(Code)));
+        return ControlServer::Success(ControlServer::RoomStatus(Snapshot()));
+    }
+
+    QJsonObject Join(const QString& entry) override {
+        const auto canonical = Canonical(entry);
+        input->setText(canonical.left(4) + QLatin1Char('-') + canonical.mid(4)); // the field's display form
+        if (!hold.isEmpty()) {
+            return ControlServer::RoomRefusal(hold);
+        }
+        role = RoomSnapshot::Role::Joining;
+        return ControlServer::Success(ControlServer::RoomStatus(Snapshot()));
+    }
+
+    QJsonObject Leave() override {
+        role = RoomSnapshot::Role::None;
+        admission.clear();
+        label->clear();
+        line->clear();
+        return ControlServer::Success(ControlServer::RoomStatus(Snapshot()));
+    }
+
+    QJsonObject Fixture(ControlServer& server, const QJsonObject& params) {
+        const auto action = params.value(QStringLiteral("action")).toString();
+        if (action == QStringLiteral("detach")) {
+            server.SetRoomControl(nullptr);
+        } else if (action == QStringLiteral("expire")) {
+            admission = QStringLiteral("ended");
+            label->clear();
+            line->setText(QStringLiteral("The code expired. Players in the room stay; create a new code to admit more."));
+        } else if (action == QStringLiteral("hand_over")) {
+            admission = QStringLiteral("closed");
+            label->clear();
+        } else if (action == QStringLiteral("admit")) {
+            role = RoomSnapshot::Role::Guest;
+        } else if (action == QStringLiteral("hold")) {
+            hold = params.value(QStringLiteral("reason")).toString();
+        } else if (action == QStringLiteral("peek")) {
+            return ControlServer::Success(QJsonObject{{QStringLiteral("label"), label->text()},
+                                                      {QStringLiteral("status"), line->text()},
+                                                      {QStringLiteral("input"), input->text()}});
+        } else {
+            return ControlServer::Error(QStringLiteral("invalid_params"), QStringLiteral("Unknown fixture room action"));
+        }
+        return ControlServer::Success();
+    }
+
+private:
+    QDialog window;
+    QLabel* label = nullptr;
+    QLabel* line = nullptr;
+    QLineEdit* input = nullptr;
+    RoomSnapshot::Role role = RoomSnapshot::Role::None;
+    QString admission;
+    QString hold;
+};
 } // namespace
 
 int main(int argc, char** argv) {
@@ -187,7 +316,12 @@ int main(int argc, char** argv) {
         applets.Clear(&applet_window);
         Note(result == QDialog::Accepted ? applet_input->text() : QStringLiteral("cancelled"));
     });
+    FixtureRoom room{&main};
+    server.SetRoomControl(&room);
     server.SetHandler([&](const QString& method, const QJsonObject& params) {
+        if (method == QStringLiteral("fixture.room")) {
+            return room.Fixture(server, params);
+        }
         if (method == QStringLiteral("fixture.renderer")) {
             renderer_mode = params.value(QStringLiteral("mode")).toString();
             return ControlServer::Success();

@@ -81,6 +81,11 @@ bool Scalar(const QMetaProperty& property) {
            type == QMetaType::fromType<QString>();
 }
 
+// The room-by-code window marks the widgets that show or take a room code (Ruling 1328).
+bool Secret(const QObject* object) {
+    return object && object->property("edenControlSecret").toBool();
+}
+
 QWidget* WidgetFor(QObject* object) {
     for (QObject* current = object; current; current = current->parent()) {
         if (auto* widget = qobject_cast<QWidget*>(current)) {
@@ -655,18 +660,29 @@ void ControlServer::Read(QLocalSocket* socket) {
             Reply(socket, response);
             continue;
         }
-        Log({{QStringLiteral("event"), QStringLiteral("request")}, {QStringLiteral("id"), id},
-             {QStringLiteral("method"), method}, {QStringLiteral("target"), params.toObject().value(QStringLiteral("target"))}});
+        // A room code may ride in room.* parameters and replies: their lines carry the method and the error code only.
+        const bool room = method.toString().startsWith(QStringLiteral("room."));
+        QJsonObject request_line{{QStringLiteral("event"), QStringLiteral("request")}, {QStringLiteral("id"), id},
+                                 {QStringLiteral("method"), method}};
+        if (!room) {
+            request_line.insert(QStringLiteral("target"), params.toObject().value(QStringLiteral("target")));
+        }
+        Log(request_line);
         QJsonObject response;
         try {
             response = Dispatch(method.toString(), params.toObject());
         } catch (const std::exception& exception) {
-            response = Error(QStringLiteral("exception"), QString::fromUtf8(exception.what()));
+            response = Error(QStringLiteral("exception"), room ? QStringLiteral("Room operation failed")
+                                                               : QString::fromUtf8(exception.what()));
         }
         response.insert(QStringLiteral("id"), id);
+        auto error = response.value(QStringLiteral("error"));
+        if (room && error.isObject()) {
+            error = QJsonObject{{QStringLiteral("code"), error.toObject().value(QStringLiteral("code"))}};
+        }
         Log({{QStringLiteral("event"), QStringLiteral("reply")}, {QStringLiteral("id"), id},
              {QStringLiteral("ok"), response.value(QStringLiteral("ok"))},
-             {QStringLiteral("error"), response.value(QStringLiteral("error"))}});
+             {QStringLiteral("error"), error}});
         if (buffers.contains(socket)) {
             Reply(socket, response);
         }
@@ -817,6 +833,14 @@ QJsonObject ControlServer::Describe(QObject* object, bool brief) {
         result.insert(QStringLiteral("autorepeat"), shortcut->autoRepeat());
         result.insert(QStringLiteral("window"), Id(owner ? owner->window() : nullptr));
     }
+    // Widgets that show or take a room code: no text of theirs leaves the process through the tree.
+    const bool secret = Secret(object);
+    if (secret) {
+        for (const auto& key : {QStringLiteral("text"), QStringLiteral("title"), QStringLiteral("tooltip")}) {
+            result.remove(key);
+        }
+        result.insert(QStringLiteral("redacted"), true);
+    }
     if (brief) {
         return result;
     }
@@ -829,6 +853,9 @@ QJsonObject ControlServer::Describe(QObject* object, bool brief) {
         }
         const auto name = QString::fromUtf8(property.name());
         if (password && (name == QStringLiteral("text") || name == QStringLiteral("displayText"))) {
+            continue;
+        }
+        if (secret && property.metaType() == QMetaType::fromType<QString>()) {
             continue;
         }
         QJsonObject item{{QStringLiteral("value"), QJsonValue::fromVariant(property.read(object))},
@@ -845,7 +872,7 @@ QJsonObject ControlServer::Describe(QObject* object, bool brief) {
         properties.insert(name, item);
     }
     result.insert(QStringLiteral("properties"), properties);
-    if (auto* combo = qobject_cast<QComboBox*>(object)) {
+    if (auto* combo = qobject_cast<QComboBox*>(object); combo && !secret) {
         QJsonArray items;
         for (int i = 0; i < std::min(combo->count(), 512); ++i) {
             items.append(QJsonObject{{QStringLiteral("index"), i}, {QStringLiteral("text"), combo->itemText(i)}});
@@ -1105,7 +1132,9 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 QStringLiteral("macro.list"), QStringLiteral("macro.inspect"), QStringLiteral("macro.record"),
                 QStringLiteral("macro.play"), QStringLiteral("macro.record_from"), QStringLiteral("macro.stop"),
                 QStringLiteral("macro.marker"), QStringLiteral("macro.bind"), QStringLiteral("macro.shortcuts"),
-                QStringLiteral("macro.status")})},
+                QStringLiteral("macro.status"),
+                QStringLiteral("room.create"), QStringLiteral("room.code"), QStringLiteral("room.join"),
+                QStringLiteral("room.status"), QStringLiteral("room.leave")})},
             {QStringLiteral("params"), QJsonObject{
                 {QStringLiteral("applet.respond"), QStringLiteral("{action:ok|cancel,text?:string}; see status.applet for available actions and accepts_text")},
                 {QStringLiteral("ldn.configure"), QStringLiteral("{backend:room|ldn_mitm,interface?:string}; stopped emulation only, validates all parameters before applying, stops old listeners when configuration changes; settings.save persists; does not change airplane_mode or lan_online")},
@@ -1150,7 +1179,13 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 {QStringLiteral("ui.close"), QStringLiteral("{target} closes a window, dialog or popup menu")},
                 {QStringLiteral("renderer.screenshot"), QStringLiteral("{path:absolute}; returns job, PNG from the next presented guest frame; result path,width,height,backend,applet")},
                 {QStringLiteral("ui.screenshot"), QStringLiteral("{path, target?} target active (modal, popup, focused, else visible main window), all (every visible window composited), screen, id or objectName; children are cropped from their window. Result: applet (same as status), backend x11-window|screen-window|widget-render|screen, uniform (single colour, i.e. no real pixels), warning")},
-                {QStringLiteral("jobs.get"), QStringLiteral("{job} -> state queued|running|done|error and the final response")}}},
+                {QStringLiteral("jobs.get"), QStringLiteral("{job} -> state queued|running|done|error and the final response")},
+                {QStringLiteral("room.create"), QStringLiteral("{} -> job; presses Create Room of the room-by-code window (New Code once the code expired); the job's result is room.status; follow room.status for progress")},
+                {QStringLiteral("room.code"), QStringLiteral("{} -> code (XXXX-XXXX as shown), seconds_left (null when the code does not rotate); the creator only, while the code is valid, else no_code")},
+                {QStringLiteral("room.join"), QStringLiteral("{code:string, any form the code field takes} -> job; presses Join; invalid codes are refused at once (invalid_code); follow room.status")},
+                {QStringLiteral("room.status"), QStringLiteral("{} -> role none|creating|joining|creator|guest|room, members, capacity, attaching, admission open|ended|closed (creator), code_shown, seconds_left, progress, failure, hold; never the code")},
+                {QStringLiteral("room.leave"), QStringLiteral("{} -> job; cancels an attempt under way, else Leave Room without its prompt (a creator with guests hands the room over first); idempotent; result is room.status")}}},
+            {QStringLiteral("rooms"), QStringLiteral("room.* never write the code to the control log, an error text or ui.tree; widgets showing or taking it report redacted:true")},
             {QStringLiteral("selectors"), QStringLiteral("Use a session id from ui.tree/actions, a unique objectName, or active. Ids are never reused; rediscover destroyed dialogs.")},
             {QStringLiteral("mutations"), QStringLiteral("UI/game operations return accepted/job. Inspect jobs.get with {job:id}; running jobs can be waiting in an interactive modal dialog, and later jobs run while it is open so they can close it.")},
             {QStringLiteral("errors"), QJsonArray::fromStringList({
@@ -1161,7 +1196,10 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 QStringLiteral("invalid_key"), QStringLiteral("read_only"), QStringLiteral("disabled"), QStringLiteral("unavailable_action"),
                 QStringLiteral("unavailable_shortcut"), QStringLiteral("modal_active"), QStringLiteral("destroyed"), QStringLiteral("capture_failed"),
                 QStringLiteral("not_runtime_modifiable"), QStringLiteral("ldn_not_selected"), QStringLiteral("invalid_configuration"), QStringLiteral("ldn_start_failed"),
-                QStringLiteral("busy"), QStringLiteral("unknown_job"), QStringLiteral("not_ready"), QStringLiteral("exception")})},
+                QStringLiteral("busy"), QStringLiteral("unknown_job"), QStringLiteral("not_ready"), QStringLiteral("exception"),
+                QStringLiteral("invalid_code"), QStringLiteral("in_room"), QStringLiteral("no_code"), QStringLiteral("no_interface"),
+                QStringLiteral("nickname_required"), QStringLiteral("lan_online"), QStringLiteral("closing"),
+                QStringLiteral("already_hosting"), QStringLiteral("handed_over"), QStringLiteral("refused")})},
             {QStringLiteral("limits"), QJsonObject{{QStringLiteral("request_bytes"), static_cast<qint64>(MaxRequest)}, {QStringLiteral("response_bytes"), static_cast<qint64>(MaxResponse)},
                                                    {QStringLiteral("connections"), MaxConnections}, {QStringLiteral("idle_timeout_ms"), idle_timeout_ms},
                                                    {QStringLiteral("active_jobs"), MaxActiveJobs}, {QStringLiteral("job_history"), MaxJobHistory},
@@ -1318,6 +1356,9 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                     emit line->textEdited(line->text());
                     emit line->editingFinished();
                 }
+                if (Secret(target)) {
+                    return Success(QJsonObject{{QStringLiteral("redacted"), true}}); // a code field: no echo
+                }
                 return Success(QJsonObject{{QStringLiteral("value"), QJsonValue::fromVariant(property.read(target))}});
             } else if (method == QStringLiteral("ui.click")) {
                 if (auto* button = qobject_cast<QAbstractButton*>(target)) {
@@ -1406,6 +1447,9 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
             return Success();
         });
     }
+    if (method.startsWith(QStringLiteral("room."))) {
+        return Room(method, params);
+    }
     if (handler) {
         auto reply = handler(method, params);
         if (method == QStringLiteral("status") && reply.value(QStringLiteral("ok")).toBool()) {
@@ -1416,4 +1460,124 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
         return reply;
     }
     return Error(QStringLiteral("not_ready"), QStringLiteral("Frontend is initializing; inspect ui.tree for startup dialogs"));
+}
+
+QJsonObject ControlServer::RoomStatus(const RoomSnapshot& room) {
+    using Role = RoomSnapshot::Role;
+    QString role;
+    switch (room.role) {
+    case Role::None: role = QStringLiteral("none"); break;
+    case Role::Creating: role = QStringLiteral("creating"); break;
+    case Role::Joining: role = QStringLiteral("joining"); break;
+    case Role::Creator: role = QStringLiteral("creator"); break;
+    case Role::Guest: role = QStringLiteral("guest"); break;
+    case Role::OtherRoom: role = QStringLiteral("room"); break;
+    }
+    const auto number = [](const std::optional<int>& value) {
+        return value ? QJsonValue{*value} : QJsonValue{QJsonValue::Null};
+    };
+    const auto text = [](const QString& value) {
+        return value.isEmpty() ? QJsonValue{QJsonValue::Null} : QJsonValue{value};
+    };
+    const bool shown = !room.code.isEmpty();
+    return {{QStringLiteral("role"), role},
+            {QStringLiteral("members"), number(room.members)},
+            {QStringLiteral("capacity"), number(room.capacity)},
+            {QStringLiteral("attaching"), number(room.attaching)},
+            {QStringLiteral("admission"), text(room.admission)},
+            {QStringLiteral("code_shown"), shown},
+            {QStringLiteral("seconds_left"), shown ? number(room.seconds_left) : QJsonValue{QJsonValue::Null}},
+            {QStringLiteral("progress"), text(room.progress)},
+            {QStringLiteral("failure"), text(room.failure)},
+            {QStringLiteral("hold"), text(room.hold)}};
+}
+
+QJsonObject ControlServer::RoomRefusal(const QString& hold) {
+    // Fixed texts: a refusal never repeats what was sent.
+    if (hold == QStringLiteral("nickname")) {
+        return Error(QStringLiteral("nickname_required"), QStringLiteral("Enter a nickname of 4 to 20 characters in the room window first"));
+    }
+    if (hold == QStringLiteral("lan_online")) {
+        return Error(QStringLiteral("lan_online"), QStringLiteral("LAN Online is on; turn it off and restart Eden to use a room code"));
+    }
+    if (hold == QStringLiteral("interface")) {
+        return Error(QStringLiteral("no_interface"), QStringLiteral("Select a network interface in Eden's settings first"));
+    }
+    if (hold == QStringLiteral("joining") || hold == QStringLiteral("busy")) {
+        return Error(QStringLiteral("busy"), QStringLiteral("A room attempt is under way; follow room.status or use room.leave"));
+    }
+    if (hold == QStringLiteral("in_room")) {
+        return Error(QStringLiteral("in_room"), QStringLiteral("Already in a room; use room.leave first"));
+    }
+    if (hold == QStringLiteral("closing")) {
+        return Error(QStringLiteral("closing"), QStringLiteral("The previous room or attempt is still closing; try again in a moment"));
+    }
+    if (hold == QStringLiteral("invalid_code")) {
+        return Error(QStringLiteral("invalid_code"), QStringLiteral("Expected an 8-character room code"));
+    }
+    if (hold == QStringLiteral("handed_over")) {
+        return Error(QStringLiteral("handed_over"), QStringLiteral("This room was handed over and admits nobody new"));
+    }
+    if (hold == QStringLiteral("already_hosting")) {
+        return Error(QStringLiteral("already_hosting"), QStringLiteral("This room's code is still valid; read it with room.code"));
+    }
+    return Error(QStringLiteral("refused"), QStringLiteral("The room window did not start an attempt; inspect room.status"));
+}
+
+QJsonObject ControlServer::Room(const QString& method, const QJsonObject& params) {
+    const bool join = method == QStringLiteral("room.join");
+    if (!join && method != QStringLiteral("room.create") && method != QStringLiteral("room.code") &&
+        method != QStringLiteral("room.status") && method != QStringLiteral("room.leave")) {
+        return Error(QStringLiteral("unknown_method"), QStringLiteral("Unknown room method"));
+    }
+    const auto code = params.value(QStringLiteral("code"));
+    if (join ? (params.size() != 1 || !code.isString()) : !params.isEmpty()) {
+        return Error(QStringLiteral("invalid_params"), join ? QStringLiteral("room.join takes {code:string} only")
+                                                            : QStringLiteral("This room method takes an empty parameter object"));
+    }
+    if (!rooms) {
+        return Error(QStringLiteral("not_ready"), QStringLiteral("The room window is not available yet"));
+    }
+    using Role = RoomSnapshot::Role;
+    const auto room = rooms->Snapshot();
+    if (method == QStringLiteral("room.status")) {
+        return Success(RoomStatus(room));
+    }
+    if (method == QStringLiteral("room.code")) {
+        // Only the room's creator has a code to hand out, and only while it is valid.
+        if ((room.role == Role::Creator || room.role == Role::Creating) && !room.code.isEmpty()) {
+            return Success(QJsonObject{{QStringLiteral("code"), room.code},
+                                       {QStringLiteral("seconds_left"), room.seconds_left ? QJsonValue{*room.seconds_left}
+                                                                                          : QJsonValue{QJsonValue::Null}}});
+        }
+        return Error(QStringLiteral("no_code"), QStringLiteral("No room code to hand out: only the creator has one, while it is valid"));
+    }
+    const auto unavailable = [] {
+        return Error(QStringLiteral("not_ready"), QStringLiteral("The room window is not available"));
+    };
+    if (method == QStringLiteral("room.leave")) {
+        return Enqueue(method, [this, unavailable] { return rooms ? rooms->Leave() : unavailable(); });
+    }
+    // Create and Join are refused where the window does not offer them.
+    if (room.role == Role::Creating || room.role == Role::Joining) {
+        return RoomRefusal(QStringLiteral("busy"));
+    }
+    if (room.role == Role::Guest || room.role == Role::OtherRoom || (join && room.role == Role::Creator)) {
+        return RoomRefusal(QStringLiteral("in_room"));
+    }
+    if (join) {
+        if (!rooms->ValidCode(code.toString())) {
+            return RoomRefusal(QStringLiteral("invalid_code"));
+        }
+        return Enqueue(method, [this, unavailable, entry = code.toString()] {
+            return rooms ? rooms->Join(entry) : unavailable();
+        });
+    }
+    if (room.role == Role::Creator && room.admission == QStringLiteral("closed")) {
+        return RoomRefusal(QStringLiteral("handed_over"));
+    }
+    if (room.role == Role::Creator && room.admission != QStringLiteral("ended")) {
+        return RoomRefusal(QStringLiteral("already_hosting")); // New Code is offered once the code expired
+    }
+    return Enqueue(method, [this, unavailable] { return rooms ? rooms->Create() : unavailable(); });
 }

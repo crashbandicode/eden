@@ -12,6 +12,7 @@
 #include <QString>
 
 #include "network/p2p/session.h"
+#include "yuzu/control_server.h"
 #include "yuzu/multiplayer/validation.h"
 
 class QCheckBox;
@@ -40,6 +41,21 @@ public:
     /// Fills an empty nickname field from the current Eden user profile's name (NicknameFromProfileName: allowed
     /// characters, cut to 20); leaves a typed nickname alone and the field empty when no valid suggestion remains.
     void SuggestNickname(std::string_view profile_name);
+
+    // room.* on the control socket (Ruling 1328): this window's own buttons, GUI thread. Each returns room.status's
+    // result or a ControlServer::RoomRefusal; none opens a modal dialog and none writes the code anywhere.
+    /// Create Room (New Code once the hosted room's code expired).
+    QJsonObject ControlCreate();
+    /// Types `code` into the code field as a paste does, then Join.
+    QJsonObject ControlJoin(const QString& code);
+    /// Cancel while an attempt is under way; false when none is.
+    bool ControlCancel();
+    /// What this window (may be null) and the room show; the code only to its creator while it is valid.
+    static RoomSnapshot ControlSnapshot(const P2PRoomWindow* window);
+    /// The Join button's code rule.
+    static bool ControlCodeValid(const QString& code);
+    /// In a room or joining one (Leave Room applies).
+    static bool ControlInRoom();
 
 signals:
     void SaveConfig();
@@ -90,4 +106,10 @@ private:
     std::unique_ptr<Network::P2P::Session> session;
     /// Bumped on every start and cancel; queued callbacks of an older attempt are ignored.
     std::uint64_t generation = 0;
+    /// For room.status: the session is the creator's; why the last press was held (the log line's word); the last
+    /// progress phase and failure (the library's fixed texts).
+    bool session_host = false;
+    QString hold;
+    QString last_progress;
+    QString last_failure;
 };

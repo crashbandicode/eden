@@ -84,6 +84,23 @@ runner `/usr/bin/python3 /home/intpa/eden-build-deps/run.py COMMAND ARGS...` set
 Full Eden build succeeded with one compiler job and a 4 GiB cgroup cap.
 Standalone Qt tests may use root/usr CMAKE_PREFIX_PATH and runner for relocated Qt.
 
+## Room by code
+
+`room.create`, `room.code`, `room.join{code}`, `room.status` and `room.leave` drive
+the Direct Connection (P2P) window through its own functions on the GUI thread
+(Ruling 1328). The server keeps the policy and secrecy in `control_server.cpp` against
+a `RoomControl` interface. Eden implements it in `control_adapter.cpp` with
+`P2PRoomWindow::Control*`; the test fixture provides its own room. This is UI-layer
+code only.
+
+- Create and join return a job; status and code answer at once.
+- `room.code` answers only the creator, and only while the code is valid.
+- The control log keeps only the method name and error code for `room.*`.
+- Refusals use fixed texts.
+- Widgets with the `edenControlSecret` property are redacted in `ui.tree` and `ui.set`.
+
+See [CLI control](docs/user/CLIControl.md#room-by-code).
+
 ## GIF recording
 
 `recording.start`, `recording.stop`, and `recording.status` capture game GIFs or H.264 MP4s.

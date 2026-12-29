@@ -148,6 +148,14 @@ def main(argv=None):
     shortcuts = macro_commands.add_parser("shortcuts")
     shortcuts.add_argument("--marker-keyboard")
     shortcuts.add_argument("--marker-gamepad")
+    room = commands.add_parser("room", help="room by code: create, code, join (code from stdin), status, leave")
+    room_commands = room.add_subparsers(dest="room_command", required=True)
+    for name, text in (("create", "press Create Room (New Code once the code expired); returns a job"),
+                       ("code", "print the code to hand out (the room's creator only, while it is valid)"),
+                       ("join", "join with the code read from the first line of stdin, never from the command line"),
+                       ("status", "role, members, capacity, admission; never the code"),
+                       ("leave", "cancel an attempt or leave the room; returns a job")):
+        room_commands.add_parser(name, help=text)
     applet = commands.add_parser("applet", help="respond to the foreground frontend applet")
     respond = applet.add_subparsers(dest="applet_command", required=True).add_parser("respond")
     respond.add_argument("action", choices=["ok", "cancel"])
@@ -194,6 +202,13 @@ def main(argv=None):
     ring.add_argument("--player", type=int, default=0)
     for input_parser in (button, stick, motion, touch, analog_trigger, ring):
         input_parser.add_argument("--lease-ms", type=int, default=1000)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    for index in range(len(argv) - 1):
+        if argv[index:index + 2] == ["room", "join"] and len(argv) > index + 2:
+            # Refused before argparse, which would echo the stray argument (possibly the code) to stderr.
+            print_json({"ok": False, "error": {"code": "client_error",
+                                               "message": "room join takes no arguments; pass the room code on stdin"}})
+            return 2
     args = parser.parse_args(argv)
     if not args.socket:
         parser.error("--socket or EDEN_CONTROL_SOCKET is required")
@@ -263,6 +278,14 @@ def main(argv=None):
                 value = getattr(args, key, None)
                 if value is not None:
                     params[key] = value
+        elif args.command == "room":
+            method = "room." + args.room_command
+            if args.room_command == "join":
+                # The code arrives on stdin (e.g. over ssh) so it never sits in an argument list or a shell history.
+                code = sys.stdin.readline().strip()
+                if not code:
+                    raise ValueError("room join reads the room code from the first line of stdin; none was given")
+                params = {"code": code}
         elif args.command == "applet":
             method, params = "applet.respond", {"action": args.action}
             if args.text is not None:

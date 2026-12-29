@@ -17,6 +17,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 from edenctl import Client
 
 FIXTURE_ENV = dict(os.environ, QT_QPA_PLATFORM="offscreen", EDEN_CONTROL_IDLE_TIMEOUT_MS="1000")
+# The fixture room's code (control_fixture.cpp). Crockford Base32, the adapter's alphabet.
+FIXTURE_CODE = "K7QM-4XRP"
+# Anything shaped like a shown room code: "XXXX-XXXX", upper case as the window draws it.
+CODE_SHAPE = re.compile(r"(?<![0-9A-Za-z])[0-9A-Z]{4}-[0-9A-Z]{4}(?![0-9A-Za-z])")
+# The fixture's own code in every accepted entry form, run together too.
+CODE_FORMS = tuple({form for base in (FIXTURE_CODE, FIXTURE_CODE.replace("-", ""), FIXTURE_CODE.replace("-", " "))
+                    for form in (base, base.lower())})
+ROOM_METHODS = ("room.create", "room.code", "room.join", "room.status", "room.leave")
+
+
+def code_shaped(text):
+    """True when text holds the fixture code in any form, or anything shaped like a shown code."""
+    return any(form.lower() in text.lower() for form in CODE_FORMS) or CODE_SHAPE.search(text) is not None
+
+
+def code_shaped_strings(value):
+    """Every string in a JSON value (keys included) that is code_shaped."""
+    if isinstance(value, dict):
+        return [s for key, item in value.items() for s in code_shaped_strings(key) + code_shaped_strings(item)]
+    if isinstance(value, list):
+        return [s for item in value for s in code_shaped_strings(item)]
+    return [value] if isinstance(value, str) and code_shaped(value) else []
 
 
 class LiveControl(unittest.TestCase):
@@ -441,6 +463,155 @@ class LiveControl(unittest.TestCase):
             third.kill()
             third.wait(timeout=5)
 
+    # Room by code (Ruling 1328). The fixture's room stands in for Eden's room-by-code window; the server's policy,
+    # job model and secrecy are the real ones.
+    def error(self, method, **params):
+        response = self.client.request(method, params)
+        self.assertFalse(response["ok"], response)
+        return response["error"]
+
+    def room_status(self):
+        return self.call("room.status")
+
+    def test_room_schema_and_status_shape(self):
+        schema = self.call("schema")
+        for method in ROOM_METHODS:
+            self.assertIn(method, schema["methods"])
+            self.assertIn(method, schema["params"])
+        for code in ("invalid_code", "in_room", "no_code", "no_interface", "nickname_required", "lan_online",
+                     "closing", "already_hosting", "handed_over", "busy", "not_ready"):
+            self.assertIn(code, schema["errors"])
+        status = self.room_status()
+        self.assertEqual(set(status), {"role", "members", "capacity", "attaching", "admission", "code_shown",
+                                       "seconds_left", "progress", "failure", "hold"})
+        self.assertEqual(status["role"], "none")
+        self.assertNotIn("code", status)
+        for method in ("room.create", "room.code", "room.status", "room.leave"):
+            self.assertEqual(self.error(method, extra=1)["code"], "invalid_params")
+
+    def test_room_methods_wait_for_the_frontend(self):
+        self.call("fixture.room", action="detach")
+        for method in ROOM_METHODS:
+            params = {"code": FIXTURE_CODE} if method == "room.join" else {}
+            self.assertEqual(self.error(method, **params)["code"], "not_ready")
+
+    def test_room_create_code_status_new_code_and_leave(self):
+        self.assertEqual(self.error("room.code")["code"], "no_code")
+        accepted = self.call("room.create")
+        self.assertTrue(accepted["accepted"])  # returns at once; the press runs as a job on the Qt thread
+        self.assertEqual(self.finished(accepted["job"])["response"]["result"]["role"], "creator")
+        status = self.room_status()
+        self.assertEqual((status["role"], status["members"], status["capacity"], status["attaching"],
+                          status["admission"], status["code_shown"], status["seconds_left"]),
+                         ("creator", 1, 8, 0, "open", True, 299))
+        self.assertEqual(self.call("room.code"), {"code": FIXTURE_CODE, "seconds_left": 299})
+        self.assertEqual(self.error("room.create")["code"], "already_hosting")
+        # The code expired: no code to hand out; the window's button is now New Code and room.create presses it.
+        self.call("fixture.room", action="expire")
+        status = self.room_status()
+        self.assertEqual((status["admission"], status["code_shown"], status["seconds_left"]), ("ended", False, None))
+        self.assertEqual(self.error("room.code")["code"], "no_code")
+        self.assertEqual(self.job("room.create")["admission"], "open")
+        self.assertEqual(self.call("room.code")["code"], FIXTURE_CODE)
+        # A handed-over room admits nobody new: no code, no New Code.
+        self.call("fixture.room", action="hand_over")
+        self.assertEqual(self.error("room.code")["code"], "no_code")
+        self.assertEqual(self.error("room.create")["code"], "handed_over")
+        self.assertEqual(self.job("room.leave")["role"], "none")
+        self.assertEqual(self.error("room.code")["code"], "no_code")
+        self.assertEqual(self.job("room.leave")["role"], "none")  # idempotent
+
+    def test_room_code_only_for_the_creator(self):
+        self.assertEqual(self.job("room.join", code=FIXTURE_CODE)["role"], "joining")
+        self.assertEqual(self.error("room.code")["code"], "no_code")
+        self.assertEqual(self.error("room.create")["code"], "busy")
+        self.assertEqual(self.error("room.join", code=FIXTURE_CODE)["code"], "busy")
+        self.call("fixture.room", action="admit")
+        status = self.room_status()
+        self.assertEqual((status["role"], status["members"], status["code_shown"]), ("guest", 2, False))
+        self.assertEqual(self.error("room.code")["code"], "no_code")
+        self.assertEqual(self.error("room.create")["code"], "in_room")
+        self.assertEqual(self.error("room.join", code=FIXTURE_CODE)["code"], "in_room")
+        self.assertEqual(self.job("room.leave")["role"], "none")
+
+    def test_room_join_refuses_invalid_codes_at_once(self):
+        before = len(self.call("jobs.list"))
+        for code in ("", "   ", "ABCD", "K7QM-4XRU", "K7QM-4XRP-1", "K7QM4XRPP", "K7QM-4XR?"):
+            error = self.error("room.join", code=code)
+            self.assertEqual(error["code"], "invalid_code", code)
+            self.assertEqual(code_shaped_strings(error), [])
+            if code.strip():
+                self.assertNotIn(code.strip(), error["message"])
+        for params in ({}, {"code": 12345678}, {"code": None}, {"code": FIXTURE_CODE, "nickname": "Player"},
+                       {"code": FIXTURE_CODE, "target": FIXTURE_CODE}):
+            self.assertEqual(self.error("room.join", **params)["code"], "invalid_params")
+        self.assertEqual(len(self.call("jobs.list")), before)  # refused before any job
+        self.assertEqual(self.room_status()["role"], "none")
+
+    def test_room_join_takes_the_entry_forms_the_field_takes(self):
+        self.assertEqual(self.job("room.join", code="k7qm 4xrp")["role"], "joining")
+        self.assertEqual(self.call("fixture.room", action="peek")["input"], FIXTURE_CODE)
+
+    def test_room_refusals_from_the_button_path(self):
+        for hold, code in (("nickname", "nickname_required"), ("lan_online", "lan_online"),
+                           ("interface", "no_interface"), ("closing", "closing")):
+            self.call("fixture.room", action="hold", reason=hold)
+            self.assertEqual(self.failed_job("room.create"), code)
+            self.assertEqual(self.failed_job("room.join", code=FIXTURE_CODE), code)
+            self.assertEqual(self.room_status()["hold"], hold)
+        self.call("fixture.room", action="hold", reason="")
+        self.assertEqual(self.job("room.create")["role"], "creator")
+
+    def test_room_code_never_in_log_tree_jobs_or_errors(self):
+        self.job("room.create")
+        self.assertEqual(self.call("room.code")["code"], FIXTURE_CODE)
+        peek = self.call("fixture.room", action="peek")
+        self.assertIn(FIXTURE_CODE, peek["label"])   # the window does show the code ...
+        self.assertIn(FIXTURE_CODE, peek["status"])
+        tree = self.call("ui.tree")                  # ... and ui.tree, with every property, does not
+        self.assertEqual(code_shaped_strings(tree), [])
+        label = self.named("ui.tree", "room_code_label")
+        self.assertTrue(label["redacted"])
+        self.assertNotIn("text", label.get("properties", {}))
+        self.job("room.leave")
+        self.job("room.join", code=FIXTURE_CODE)
+        self.assertEqual(self.call("fixture.room", action="peek")["input"], FIXTURE_CODE)
+        self.assertEqual(code_shaped_strings(self.call("ui.tree")), [])
+        set_result = self.job("ui.set", target="room_code_input", property="text", value=FIXTURE_CODE)
+        self.assertNotIn("value", set_result)
+        self.error("room.join", code="K7QM-4XRU")
+        self.error("room.join", code=FIXTURE_CODE, target=FIXTURE_CODE)
+        self.assertEqual(code_shaped_strings(self.call("jobs.list")), [])
+        self.assertEqual(code_shaped_strings(self.room_status()), [])
+        self.job("room.leave")
+        log = (self.root / "control.jsonl").read_text(encoding="utf-8")
+        self.assertFalse(code_shaped(log))
+        entries = [json.loads(line) for line in log.splitlines()]
+        rooms = [e for e in entries if str(e.get("method", "")).startswith("room.")]
+        self.assertGreaterEqual(len(rooms), 6)
+        self.assertTrue(all(set(e) == {"event", "id", "method", "time", "elapsed_ms"} for e in rooms), rooms)
+        for entry in entries:
+            self.assertEqual(code_shaped_strings(entry), [], entry)
+
+    def test_edenctl_room_join_reads_the_code_from_stdin(self):
+        cli = [sys.executable, str(Path(__file__).resolve().parents[3] / "tools" / "edenctl.py"), "--socket", str(self.path)]
+        refused = subprocess.run(cli + ["room", "join", FIXTURE_CODE], capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 2)  # no code on the command line
+        self.assertFalse(code_shaped(refused.stdout + refused.stderr))
+        empty = subprocess.run(cli + ["room", "join"], input="", capture_output=True, text=True)
+        self.assertEqual(json.loads(empty.stdout)["error"]["code"], "client_error")
+        joined = subprocess.run(cli + ["--wait", "3", "room", "join"], input=FIXTURE_CODE + "\n",
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(joined.stdout)["result"]["role"], "joining")
+        self.assertFalse(code_shaped(joined.stdout + joined.stderr))
+        self.assertEqual(json.loads(subprocess.run(cli + ["--wait", "3", "room", "leave"], capture_output=True,
+                                                   text=True, check=True).stdout)["result"]["role"], "none")
+        subprocess.run(cli + ["--wait", "3", "room", "create"], capture_output=True, text=True, check=True)
+        code = json.loads(subprocess.run(cli + ["room", "code"], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(code["result"]["code"], FIXTURE_CODE)
+        status = json.loads(subprocess.run(cli + ["room", "status"], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(status["result"]["role"], "creator")
+
 
 @unittest.skipUnless(os.environ.get("EDEN_CONTROL_TEST_XCB") == "1" and os.environ.get("DISPLAY"),
                      "set EDEN_CONTROL_TEST_XCB=1 with an X11 DISPLAY to test real window capture")
@@ -534,6 +705,72 @@ class GameStopDispatchContract(unittest.TestCase):
             re.search(r"void MainWindow::OnStopGame\(\)\s*\{\s*StopGame\(true\);\s*\}", self.main_window),
             "the interactive GUI stop must retain its confirmation",
         )
+
+
+def function_body(source, signature):
+    """The text of a C++ function definition from its signature to the closing brace at column 0."""
+    start = source.index(signature)
+    return source[start:source.index("\n}\n", start)]
+
+
+class RoomControlDispatchContract(unittest.TestCase):
+    """room.* in Eden press the room-by-code window's own buttons (Ruling 1328); UI layer only."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[3]
+        cls.window = (root / "src/yuzu/multiplayer/p2p_room.cpp").read_text(encoding="utf-8")
+        cls.state = (root / "src/yuzu/multiplayer/state.cpp").read_text(encoding="utf-8")
+        adapter = (root / "src/yuzu/control_adapter.cpp").read_text(encoding="utf-8")
+        start = adapter.index("class RoomAdapter")
+        cls.room_adapter = adapter[start:adapter.index("\n};\n", start)]
+        cls.controls = {name: function_body(cls.window, f"P2PRoomWindow::{name}(")
+                        for name in ("ControlCreate", "ControlJoin", "ControlCancel", "ControlSnapshot")}
+
+    def test_create_and_join_press_the_window_buttons(self):
+        self.assertIn("StartHost();", self.controls["ControlCreate"])
+        self.assertIn("code_input->setText(", self.controls["ControlJoin"])
+        self.assertIn("StartJoin();", self.controls["ControlJoin"])
+        self.assertIn("CancelSession();", self.controls["ControlCancel"])
+        room = self.room_adapter
+        self.assertIn("->OnP2PRoom();", room)  # the menu item's own slot opens the window
+        self.assertIn("->ControlCreate()", room)
+        self.assertIn("->ControlJoin(code)", room)
+
+    def test_leave_is_the_leave_room_action_without_its_prompt(self):
+        self.assertRegex(self.state, r"bool MultiplayerState::OnCloseRoom\(\)\s*\{\s*return CloseRoom\(true\);\s*\}")
+        self.assertRegex(self.state, r"bool MultiplayerState::CloseRoom\(bool confirm\)\s*\{\s*"
+                                     r"if \(confirm && !NetworkMessage::WarnCloseRoom\(\)\)")
+        room = self.room_adapter
+        self.assertIn("CloseRoom(false)", room)
+        self.assertNotIn("OnCloseRoom", room)
+
+    def test_no_game_gate_where_the_buttons_have_none(self):
+        for name in ("StartHost", "StartJoin", "PrepareMember"):
+            self.assertNotIn("IsPoweredOn", function_body(self.window, f"P2PRoomWindow::{name}("))
+        for body in self.controls.values():
+            self.assertNotIn("IsPoweredOn", body)
+        self.assertNotIn("IsPoweredOn", self.room_adapter)
+
+    def test_no_modal_from_a_control_press(self):
+        # The two modals of the button path (no interface; leave the current room?) are refused first.
+        create = self.controls["ControlCreate"]
+        join = self.controls["ControlJoin"]
+        for body in (create, join):
+            self.assertIn("GetSelectedNetworkInterface", body)
+            self.assertIn("ControlInRoom()", body)
+            start = body.rindex("Start")
+            self.assertLess(body.index("GetSelectedNetworkInterface"), start)
+            self.assertLess(body.index("ControlInRoom()"), start)
+        in_room = function_body(self.window, "P2PRoomWindow::ControlInRoom(")
+        self.assertIn("IsConnected()", in_room)
+        self.assertIn("State::Joining", in_room)
+
+    def test_code_widgets_are_redacted_and_never_logged(self):
+        for widget in ("code_label", "status", "code_input"):
+            self.assertIn(f'{widget}->setProperty("edenControlSecret", true);', self.window)
+        for body in self.controls.values():
+            self.assertNotIn("LOG_", body)
 
 
 if __name__ == "__main__":

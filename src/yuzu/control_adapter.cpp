@@ -26,6 +26,8 @@
 #include "yuzu/control_tracepoint.h"
 #include "yuzu/control_trace.h"
 #include "yuzu/main_window.h"
+#include "yuzu/multiplayer/p2p_room.h"
+#include "yuzu/multiplayer/state.h"
 #include "yuzu/bootmanager.h"
 #include "video_core/shader_notify.h"
 
@@ -181,6 +183,58 @@ QJsonObject LdnStatus() {
         {QStringLiteral("lan_online"), Settings::values.lan_online.GetValue()},
     };
 }
+
+// room.* (Ruling 1328): Multiplayer > Direct Connection (P2P) and the window's own buttons, on the GUI thread.
+class RoomAdapter final : public RoomControl {
+public:
+    explicit RoomAdapter(MultiplayerState* state_) : state{state_} {}
+
+    RoomSnapshot Snapshot() const override {
+        return P2PRoomWindow::ControlSnapshot(state ? state->P2PRoom() : nullptr);
+    }
+
+    bool ValidCode(const QString& code) const override {
+        return P2PRoomWindow::ControlCodeValid(code);
+    }
+
+    QJsonObject Create() override {
+        auto* room = Open();
+        return room ? room->ControlCreate() : Unavailable();
+    }
+
+    QJsonObject Join(const QString& code) override {
+        auto* room = Open();
+        return room ? room->ControlJoin(code) : Unavailable();
+    }
+
+    QJsonObject Leave() override {
+        if (!state) {
+            return Unavailable();
+        }
+        // Cancel while an attempt is under way; otherwise the Leave Room action, the request being its confirmation.
+        auto* room = state->P2PRoom();
+        if (!(room && room->ControlCancel()) && P2PRoomWindow::ControlInRoom()) {
+            state->CloseRoom(false);
+        }
+        return CS::Success(CS::RoomStatus(Snapshot()));
+    }
+
+private:
+    /// Opens the window as the menu item does (shown; not raised in background mode).
+    P2PRoomWindow* Open() {
+        if (!state) {
+            return nullptr;
+        }
+        state->OnP2PRoom();
+        return state->P2PRoom();
+    }
+
+    static QJsonObject Unavailable() {
+        return CS::Error(QStringLiteral("not_ready"), QStringLiteral("The multiplayer frontend is not available"));
+    }
+
+    QPointer<MultiplayerState> state;
+};
 } // namespace
 
 ControlAdapter::ControlAdapter(MainWindow& window_, ControlServer& server_)
@@ -214,6 +268,8 @@ ControlAdapter::ControlAdapter(MainWindow& window_, ControlServer& server_)
     server.SetHandler([this](const QString& method, const QJsonObject& params) {
         return Handle(method, params);
     });
+    rooms = std::make_unique<RoomAdapter>(window.multiplayer_state);
+    server.SetRoomControl(rooms.get());
     connect(&window, &MainWindow::EmulationStopping, this, [this] {
         input->Reset();
         last_stats_ms = last_frame_ms = -1;
@@ -231,6 +287,7 @@ ControlAdapter::ControlAdapter(MainWindow& window_, ControlServer& server_)
 }
 
 ControlAdapter::~ControlAdapter() {
+    server.SetRoomControl(nullptr);
     server.SetRendererCapture({});
     server.SetAppletTracker(nullptr);
     server.SetHandler({});

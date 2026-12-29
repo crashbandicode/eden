@@ -5655,7 +5655,7 @@ private:
         bool consumed = true;
         {
             std::lock_guard lock{self->mutex};
-            if (self->departing && from != self->room) {
+            if (self->departing && !self->FromRoomConnection(from)) {
                 return true; // no probes, pair data or authority over a departed member
             }
 #ifdef EDEN_P2P_MEMBER_ADMISSION
@@ -5663,7 +5663,7 @@ private:
                 self->OnCarrierDatagram(from, bytes); // a carried join's handshake or a bound route's datagram
                 return true;
             }
-            if (from != self->room && self->IngestForWorker(from, data, size)) {
+            if (!self->FromRoomConnection(from) && self->IngestForWorker(from, data, size)) {
                 return true; // the worker's DHT reply while this member's nomination is live
             }
 #endif
@@ -5671,7 +5671,7 @@ private:
             if (size == EDEN_ROOM_M2_PROBE_BYTES && eden_room_m3b_recovery_frame(data, size) != 0) {
                 // Ruling 1264: the creator recovers its pair from the room's own tuple; taken from there only while
                 // this member's introduced creator pair lives at that address.
-                if (from != self->room || self->HasOwnPairAt(from)) {
+                if (!self->FromRoomConnection(from) || self->HasOwnPairAt(from)) {
                     self->OnRecovery(from, data);
                 }
                 return true;
@@ -5679,7 +5679,7 @@ private:
 #endif
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
             if (size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x03")) {
-                if (from != self->room) {
+                if (!self->FromRoomConnection(from)) {
                     self->OnHandOverCheck(from, data);
                 }
                 return true;
@@ -5691,12 +5691,12 @@ private:
                 // R1250 A: the creator's own pair shares the room's tuple, so its envelopes come from there: a route
                 // with the creator as an endpoint through this member, or one this member holds through the creator's
                 // pair. Without such a pair the room never sends one, as before.
-                if (from != self->room || self->HasOwnPairAt(from)) {
+                if (!self->FromRoomConnection(from) || self->HasOwnPairAt(from)) {
                     self->OnRelayDatagram(from, bytes, deliveries);
                 }
             } else
 #endif
-            if (from == self->room && !(self->HasOwnPairAt(from) &&
+            if (self->FromRoomConnection(from) && !(self->HasOwnPairAt(from) &&
                                          ((size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x01")) ||
                                           StartsWith(bytes, "EDMT\x02")))) {
                 // The guest demux: late rendezvous (EDP3, EDMC) and KRPC never reach ENet. R1250 A: the pair with
@@ -5726,11 +5726,24 @@ private:
         return consumed;
     }
 
+    /// Whether `from` is this guest's room connection on its raw socket. R25: a guest carried through a member has
+    /// its room connection in that member's tunnel (EDRA, taken by on_tunnel before on_datagram); its `room` is the
+    /// carrier's tuple, which is also that member's own pair tuple (one socket), so nothing from it is the room's:
+    /// the carrier's probes, pair frames and relay envelopes belong to its pair with this guest.
+    bool FromRoomConnection(const Endpoint& from) const {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        if (admission) {
+            return false;
+        }
+#endif
+        return from == room;
+    }
+
     /// A guest's room address is its creator pair's address and nobody else's: a probe or recovery datagram from
     /// there is offered to that pair only, never to a pair with another guest (before creator links nothing from
     /// the room's address reached a pair at all). The creator's own engine has no room address: never true there.
     bool RoomTupleNotThisPairs(const Pair& pair, const Endpoint& from) const {
-        return !creator_role && from == room && !pair.creator_link;
+        return !creator_role && FromRoomConnection(from) && !pair.creator_link;
     }
 
     void OnProbe(const Endpoint& from, const std::uint8_t* data,

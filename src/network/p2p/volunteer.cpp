@@ -393,6 +393,8 @@ public:
         eden_room_v3_poll poll{};
         if (eden_room_v3_tick(state->handle, UtcSeconds(), now, &poll) == EDEN_DHT_OK) {
             ++counts.ticks;
+            counts.tick_published = poll.published; // the core's own figures, read only on OK
+            counts.tick_acks = poll.acks;
         } else {
             ++counts.tick_refused;
         }
@@ -422,9 +424,11 @@ private:
             return 2;
         }
         if (SendTo(state->native, FromAbi(to), data, size)) {
+            ++state->counts->sent;
             return 0;
         }
         if (WouldBlock()) {
+            ++state->counts->send_would_block;
             return 1;
         }
         ++state->counts->send_failed;

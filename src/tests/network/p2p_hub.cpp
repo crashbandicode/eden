@@ -5489,7 +5489,9 @@ TEST_CASE("Volunteering: a newcomer no room path reaches joins through a volunte
                     << " open_seeds=" << v.open_seeds << " seed_refused=" << v.seed_refused << " passes=" << v.passes
                     << " ticks=" << v.ticks << " tick_refused=" << v.tick_refused << " received=" << v.received
                     << " ingested=" << v.ingested << " not_mine=" << v.ingest_not_mine
-                    << " ingest_refused=" << v.ingest_refused << " send_failed=" << v.send_failed
+                    << " ingest_refused=" << v.ingest_refused << " sent=" << v.sent
+                    << " would_block=" << v.send_would_block << " published=" << v.tick_published
+                    << " acks=" << v.tick_acks << " send_failed=" << v.send_failed
                     << " service_refused=" << v.service_refused << " forwarded=" << v.forwarded
                     << " busy=" << v.busy << " unused_tickets=" << v.unused_tickets << "\nhub outside attachments="
                     << r.hub->MemberAdmission().outside_attachments << "\n" << r.Dump() << "-- volunteer\n"

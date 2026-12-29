@@ -64,6 +64,10 @@ struct VolunteerCounts {
     std::uint64_t counts_refused = 0;
     std::uint64_t seed_refused = 0;          ///< Bootstrap answers eden_room_v3_seed refused.
     std::uint64_t open_seeds = 0;            ///< Seeds handed to the worker at its open (first bootstrap answers).
+    std::uint64_t sent = 0;                  ///< Datagrams the core sent on the worker socket (whole).
+    std::uint64_t send_would_block = 0;      ///< ... the socket refused for now (the core retries).
+    std::uint32_t tick_published = 0;        ///< The last tick's poll: publications the core counts as made.
+    std::uint32_t tick_acks = 0;             ///< The last tick's poll: DHT acknowledgements.
     std::uint64_t reclaims = 0;              ///< Passes told Reclaim (a blocked pair of the own room).
 };
 

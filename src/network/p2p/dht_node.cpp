@@ -478,6 +478,23 @@ void DhtNode::OnDhtSend(const Endpoint& to, std::span<const std::uint8_t> data, 
                       (kind == 2 ? " toklen=" + std::to_string(detail->token_size) : std::string{}));
             } else if (meta->type == 'q') {
                 ++trace_counts["tx " + (detail->query.empty() ? std::string{"?"} : detail->query)];
+            } else if (meta->type == 'r' || meta->type == 'e') {
+                // The answer to a labelled query traced as "in" (Poll): what this node gave back.
+                const std::uint64_t key = (std::uint64_t{to.ip} << 16) | to.port;
+                const auto it = std::find_if(served.begin(), served.end(), [&](const Query& q) {
+                    return q.to == key && q.tid_size == meta->tid_size && q.tid == meta->tid;
+                });
+                if (it != served.end()) {
+                    std::string tags;
+                    for (std::size_t i = 0; i < detail->values.size(); ++i) {
+                        tags += (i ? "," : "") + Tag(detail->values[i]);
+                    }
+                    Trace(std::string{"out "} + meta->type + " " + (it->kind == 1 ? "get_peers" : "announce_peer") +
+                          " id=" + trace.labels[it->label].second + " to=" + Tag(to) +
+                          " values=" + std::to_string(detail->values.size()) +
+                          (tags.empty() ? "" : " vtags=" + tags) + " token=" + TokenClass(detail->token_size));
+                    served.erase(it);
+                }
             }
         } else {
             meta = ParseKrpcMeta(data); // tracing must never change what is recorded
@@ -789,6 +806,21 @@ void DhtNode::Poll(int timeout_ms, const DatagramHandler& handler) {
                     } else {
                         Trace(std::string{"r "} + name + " id=" + label + who);
                     }
+                } else if (meta->type == 'q' && detail && detail->info_hash &&
+                           (detail->query == "get_peers" || detail->query == "announce_peer") &&
+                           LabelOf(*detail->info_hash) >= 0) {
+                    // Serving side (a node others query, e.g. a test's local DHT): a labelled query received; its
+                    // answer is traced in OnDhtSend.
+                    const int label = LabelOf(*detail->info_hash);
+                    const std::uint8_t kind = detail->query == "get_peers" ? 1 : 2;
+                    Trace("in " + detail->query + " id=" + trace.labels[label].second + " from=" + Tag(src) +
+                          " tid=" + TidHex(*meta) +
+                          (kind == 2 ? " toklen=" + std::to_string(detail->token_size) : std::string{}));
+                    if (served.size() >= MaxOutstanding) {
+                        served.erase(served.begin());
+                    }
+                    served.push_back({(std::uint64_t{src.ip} << 16) | src.port, meta->tid, meta->tid_size, NowMs(),
+                                      kind, static_cast<std::int16_t>(label)});
                 } else {
                     ++trace_counts[std::string{"rx "} + meta->type + (query ? " matched" : " unmatched")];
                 }

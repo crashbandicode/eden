@@ -50,6 +50,12 @@ using namespace Network::P2P;
 namespace {
 
 /// One jech node on loopback, served on its own thread.
+/// Ruling 1318 2 (diagnostics): a trace for the next LocalDht, set before its server thread starts.
+std::optional<DhtNode::TraceConfig>& NextLocalDhtTrace() {
+    static std::optional<DhtNode::TraceConfig> next;
+    return next;
+}
+
 struct LocalDht {
     DhtNode node;
     std::atomic<bool> stop{false};
@@ -60,6 +66,10 @@ struct LocalDht {
         std::string error;
         if (!node.Open(0, true, error)) {
             return;
+        }
+        if (auto& trace = NextLocalDhtTrace()) {
+            node.SetTrace(std::move(*trace));
+            trace.reset();
         }
         address = "127.0.0.1:" + std::to_string(node.LocalPort());
         server = std::thread([this] {
@@ -4830,6 +4840,8 @@ struct AdmissionRoom {
     std::vector<std::shared_ptr<AdmissionGuest>> tunnels;
     /// 0.3.2 volunteering: rooms and joins also offer outside admission (set before Open).
     bool outside = false;
+    /// The room's own port (the creator's socket), for diagnostics.
+    std::uint16_t room_port = 0;
     /// Set by Join when the session gave no answer within its 30 s (it may still hold the newcomer's port).
     bool join_timed_out = false;
     /// The pair wire (as the other hub cases with a proved guest pair): the carrier is end 0, the newcomer end 1, the
@@ -4950,6 +4962,7 @@ struct AdmissionRoom {
         REQUIRE(opened.has_value());
         hub = opened->hub;
         REQUIRE(hub != nullptr);
+        room_port = opened->local_port;
         {
             auto wire = std::make_shared<PairWire>(
                 std::vector<Endpoint>{guest_ends[0], guest_ends[1], Endpoint{0x7F000001u, opened->local_port}});
@@ -5822,6 +5835,60 @@ TEST_CASE("Volunteering: the outside route keeps carrying room traffic after the
     CHECK(r.hub->MemberAdmission().outside_seal_refused == 0);
     CHECK(r.tunnels[N]->Count().seal_refused == 0);
     CHECK(VolunteerCount().tunnel_unrouted == unrouted_at_join);
+}
+
+// Ruling 1318 2, hidden diagnostic (run by name): in row A's fixture the creator never got a ticket. This shows, for the
+// four volunteer directory names (SHA-256 of "multi/v1/DHT volunteer directory" and an ordinal byte, truncated to
+// 20 B), what the fixture's DHT node was told (announce_peer), asked (get_peers) and answered (values), by whom (tags:
+// the creator's room socket is named; the announcer of a directory name can only be the volunteer).
+TEST_CASE("Volunteering diagnostic: the four directory names on the fixture's DHT (R1318)", "[.][volunteer-diag]") {
+    if (!HubAvailable() || !PairsAvailable() || !VolunteeringAvailable()) {
+        SUCCEED("built without the volunteer calls");
+        return;
+    }
+    static constexpr std::array<Id20, 4> Directory{{
+        {0xae, 0x4d, 0x22, 0xb6, 0x32, 0xff, 0x85, 0x32, 0xa0, 0x70, 0x51, 0xf4, 0x2a, 0xb4, 0x3a, 0x91, 0xd0, 0x7e,
+         0x19, 0x75},
+        {0x54, 0x63, 0x21, 0x71, 0x8b, 0x9b, 0x44, 0x3c, 0x53, 0x95, 0xf5, 0x4e, 0x15, 0xc5, 0x09, 0xd1, 0x1e, 0x81,
+         0xe5, 0x1e},
+        {0x49, 0x6f, 0xa2, 0x6c, 0x3b, 0x2c, 0x01, 0xbf, 0x5c, 0x81, 0xfe, 0x23, 0x96, 0xe9, 0x17, 0x6b, 0x1e, 0x09,
+         0x39, 0x80},
+        {0x68, 0x35, 0x6f, 0x10, 0xd2, 0xcf, 0x95, 0xb6, 0xf3, 0x89, 0xf5, 0xe0, 0xac, 0x5a, 0x19, 0x71, 0xf1, 0x57,
+         0x16, 0x49},
+    }};
+    auto dht_log = std::make_shared<GuestLog>();
+    DhtNode::TraceConfig trace;
+    trace.sink = [dht_log](const std::string& line) { TraceInto(dht_log, line); };
+    for (std::size_t i = 0; i < Directory.size(); ++i) {
+        trace.labels.emplace_back(Directory[i], "dir" + std::to_string(i));
+    }
+    NextLocalDhtTrace() = std::move(trace);
+    AdmissionRoom r;
+    r.outside = true;
+    VolunteerRun volunteer{r.dht};
+    const auto opening = std::chrono::steady_clock::now();
+    r.Open();
+    std::this_thread::sleep_for(std::chrono::seconds(40)); // past one 28 s re-sample
+    const auto v = VolunteerCount();
+    std::string text = "legend: creator room=" + r.dht.node.Tag(Endpoint{0x7F000001u, r.room_port}) +
+                       "\nvolunteer received=" + std::to_string(v.received) + " ingested=" + std::to_string(v.ingested) +
+                       " sent=" + std::to_string(v.sent) + " published(last tick)=" + std::to_string(v.tick_published) +
+                       " acks(last tick)=" + std::to_string(v.tick_acks) + " busy=" + std::to_string(v.busy) +
+                       " unused_tickets=" + std::to_string(v.unused_tickets) + "\n";
+    {
+        std::lock_guard lock{dht_log->mutex};
+        for (const auto& [line, at] : dht_log->traces) {
+            if (line.find("dir") != std::string::npos) {
+                text += "+" +
+                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(at - opening).count()) +
+                        " " + line + "\n";
+            }
+        }
+    }
+    WARN("directory names on the fixture's DHT (ms after the Open call):\n"
+         << text << "-- volunteer\n"
+         << volunteer.log->Dump());
+    SUCCEED("diagnostic");
 }
 
 // Exit: StopVolunteering ends the worker whatever the setting, and turning the setting on afterwards starts nothing

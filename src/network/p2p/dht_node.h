@@ -121,6 +121,8 @@ private:
         std::int16_t label; ///< Trace: index into trace.labels, -1 if none.
     };
     std::vector<Query> outstanding; ///< Bounded; oldest dropped first.
+    /// Trace only: labelled get_peers / announce_peer queries this node received, until it answers them (bounded).
+    std::vector<Query> served;
     /// Removes and returns the outstanding query this response answers, if any.
     std::optional<Query> MatchQuery(const Endpoint& from, const KrpcMeta& meta);
     void Trace(const std::string& line) const;

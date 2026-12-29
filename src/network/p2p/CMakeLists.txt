@@ -89,7 +89,9 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core fb8999b6273ac6151df1909b296528703396c28a (0.3.2 admission, R1281/R1284, a11f YES: the joiner registers its lookup
+# Core 7b9d0c8ae4cc9b8813ebdea4cb3ec4c4da6a2c08 (0.3.2 volunteering, Ruling 1288; p23/core-0.3.2-volunteer, adapter tree
+# 27ea7e83: fb8999b + the code-free volunteer worker, outside seats and the outside lease renewals).
+# fb8999b6273ac6151df1909b296528703396c28a (0.3.2 admission, R1281/R1284, a11f YES: the joiner registers its lookup
 # of the member's record at enable; adapter tree 9ef14221; header equal to 0d3dc3e's).
 # 0d3dc3e976340e341fac70fa3d90f78c8defbb51 (0.3.2 admission, Ruling 1276, a11f YES; adapter tree c53f1ea7: 85a7a76 +
 # eden_room_m3b_admission_publishing and separate worker_now / pool_now in the admission route step and allocation).

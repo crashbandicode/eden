@@ -12,7 +12,7 @@ How room codes work, and what their limits are. To just play, see [Multiplayer](
 
 ## Faster routes
 
-Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down. There is no switch for it. You cannot read or change what you carry. On desktop, the room window shows, for example, **Routing for 2 players in this room** while you do it.
+Players in a room automatically help carry each other's gameplay when that gives a better connection. On average this uses under 1 Mbit/s up and down, and it is capped at about 3 Mbit/s. There is no switch for it. You cannot read or change what you carry. On desktop, the room window shows, for example, **Routing for 2 players in this room** while you do it.
 
 | Topic | What to know | Watch |
 | --- | --- | --- |

@@ -957,6 +957,13 @@ struct CodeRoomHub::Impl {
         relay_room = room;
         relay_term = info->coordinator_generation;
         consent_changed = false; // a new pool starts with nobody consenting: nothing new to tell
+#ifdef EDEN_P2P_ROOM_ROUTING
+        // 0.3.2: in-room routing needs every member to hold the pool's snapshot even when nobody ever consents. Report
+        // v2 and room grants are sealed and opened against it. So a new pool tells its (all-Off) snapshot to every
+        // seat at once, and to each seat that joins later (the told loop runs while this is set). An older member
+        // receives the same frame it receives today after any intent change.
+        consent_changed = true;
+#endif
         consent_told.clear();
         consenting.clear();
         relay_grants.clear();

@@ -106,9 +106,9 @@ bool PosixServer::Start(Options options_, Handler handler_, std::string& error) 
     }
     listener = fd;
     if (!options.log_path.empty()) {
-        const int log_fd = ::open(options.log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        const int log_fd = ::open(options.log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, static_cast<mode_t>(options.log_mode));
         if (log_fd >= 0) {
-            ::fchmod(log_fd, 0600);
+            ::fchmod(log_fd, static_cast<mode_t>(options.log_mode));
             log = ::fdopen(log_fd, "a");
             if (!log) {
                 ::close(log_fd);
@@ -156,7 +156,7 @@ void PosixServer::Log(Json event) {
             std::rename((path + "." + std::to_string(i)).c_str(), (path + "." + std::to_string(i + 1)).c_str());
         }
         std::rename(path.c_str(), (path + ".1").c_str());
-        const int log_fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        const int log_fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, static_cast<mode_t>(options.log_mode));
         if (log_fd < 0 || !(log = ::fdopen(log_fd, "a"))) {
             if (log_fd >= 0) {
                 ::close(log_fd);

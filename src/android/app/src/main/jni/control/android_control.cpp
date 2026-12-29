@@ -503,6 +503,9 @@ public:
         options.abstract_name = name;
         options.allowed_uids = {RootUid, ShellUid, app_uid};
         options.log_path = log_path;
+        // Group-readable: the adb shell is in ext_data_rw and reads it for the contract tests; no other app can
+        // reach another app's Android/data, and the log never holds a room code.
+        options.log_mode = 0640;
         return server.Start(std::move(options),
                             [this](const std::string& method, const Json& params) {
                                 return dispatcher->Handle(method, params);

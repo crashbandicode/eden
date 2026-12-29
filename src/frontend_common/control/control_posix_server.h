@@ -27,6 +27,7 @@ public:
         std::string abstract_name;       ///< Without the leading NUL; [A-Za-z0-9._-], 1..100 characters.
         std::vector<uid_t> allowed_uids; ///< E.g. shell (2000), root (0) and the app's own uid.
         std::string log_path;            ///< Control log (JSON lines, owner-only); empty = no log.
+        unsigned log_mode = 0600;        ///< File mode of the log (Android: 0640, so adb reads it).
         int idle_timeout_ms = DefaultIdleTimeoutMs;
     };
     using Handler = std::function<Json(const std::string& method, const Json& params)>;

@@ -113,10 +113,13 @@ object ControlBridge {
             it.path == path || it.programIdHex.equals(path, ignoreCase = true)
         } ?: return@onMain "invalid_path"
         currentGamePath = game.path
-        // As a tap on the game in the list does (EmulationActivity.launch), from the application context.
+        // As a tap on the game in the list does (GameAdapter: HomeNavigationDirections.actionGlobalEmulationActivity(
+        // game, true), a single-top navigation whose arguments EmulationActivity hands to its fragment as "game" and
+        // "custom"), here from the application context.
         val launcher = Intent(context, EmulationActivity::class.java)
-            .putExtra(EmulationActivity.EXTRA_SELECTED_GAME, game)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .putExtra("game", game)
+            .putExtra("custom", true)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         context.startActivity(launcher)
         ""
     }

@@ -19,6 +19,7 @@ import org.yuzu.yuzu_emu.network.NetPlayManager
 import org.yuzu.yuzu_emu.network.P2PRoomActions
 import org.yuzu.yuzu_emu.utils.GameHelper
 import org.yuzu.yuzu_emu.utils.Log
+import org.yuzu.yuzu_emu.utils.NativeConfig
 
 /**
  * Eden's control socket on Android (the desktop's --control-socket, same JSON lines and methods; see
@@ -129,6 +130,13 @@ object ControlBridge {
             1 -> menu.controlResume()
             else -> menu.controlExit()
         }
+        true
+    }
+
+    /** settings.save: what Eden's settings screens call to persist the global configuration. */
+    @JvmStatic
+    fun saveSettings(): Boolean = onMain(false) {
+        NativeConfig.saveGlobalConfig()
         true
     }
 

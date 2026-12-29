@@ -30,6 +30,9 @@
 #include "frontend_common/control/control_recording.h"
 #include "frontend_common/control/control_posix_server.h"
 #include "frontend_common/control/control_room.h"
+#include "frontend_common/control/control_settings.h"
+#include "common/stb.h"
+#include "core/hle/service/ldn/ldn_mitm_runtime.h"
 #include "jni/control/android_control.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_util.h"
@@ -95,6 +98,7 @@ struct Bridge {
     jmethodID room_join = nullptr;
     jmethodID room_leave = nullptr;
     jmethodID room_leave_pending = nullptr;
+    jmethodID save_settings = nullptr;
 };
 
 std::string TakeString(JNIEnv* env, jstring value) {
@@ -414,6 +418,22 @@ public:
                 *jobs, [this]() -> Control::RoomControl* { return room.get(); }, Frontend());
         }
         recorder.SetRoot(files_dir);
+        files_root = files_dir;
+        while (files_root.size() > 1 && files_root.back() == '/') {
+            files_root.pop_back();
+        }
+        if (!settings) {
+            Control::SettingsControl::Frontend frontend;
+            frontend.powered_on = [] { return EmulationSession::GetInstance().System().IsPoweredOn(); };
+            frontend.apply = [] { EmulationSession::GetInstance().System().ApplySettings(); };
+            frontend.save = [this] {
+                // NativeConfig.saveGlobalConfig, what the settings screens call.
+                JNIEnv* save_env = Common::Android::GetEnvForThread();
+                TakeBool(save_env, save_env->CallStaticBooleanMethod(bridge.type, bridge.save_settings));
+            };
+            frontend.stop_ldn_listener = [] { EmulationSession::GetInstance().System().GetLdnMitm().Stop(); };
+            settings = std::make_unique<Control::SettingsControl>(std::move(frontend));
+        }
         Control::PosixServer::Options options;
         options.abstract_name = name;
         options.allowed_uids = {RootUid, ShellUid, app_uid};
@@ -443,8 +463,10 @@ private:
         resolved.room_join = env->GetStaticMethodID(type, "roomJoin", "([B)Ljava/lang/String;");
         resolved.room_leave = env->GetStaticMethodID(type, "roomLeave", "()Z");
         resolved.room_leave_pending = env->GetStaticMethodID(type, "roomLeavePending", "()Z");
+        resolved.save_settings = env->GetStaticMethodID(type, "saveSettings", "()Z");
         if (env->ExceptionCheck() || !resolved.load_game || !resolved.game_path || !resolved.game_menu ||
-            !resolved.room_create || !resolved.room_join || !resolved.room_leave || !resolved.room_leave_pending) {
+            !resolved.room_create || !resolved.room_join || !resolved.room_leave || !resolved.room_leave_pending ||
+            !resolved.save_settings) {
             env->ExceptionClear();
             if (resolved.type) {
                 env->DeleteGlobalRef(resolved.type);
@@ -504,6 +526,11 @@ private:
                 throw;
             }
             game_job_pending = false;
+            // The returned status describes completion (desktop QueueGame).
+            if (result.contains("result") && result["result"].is_object() &&
+                result["result"].contains("game_operation_pending")) {
+                result["result"]["game_operation_pending"] = false;
+            }
             return result;
         });
         if (!accepted.value("ok", false)) {
@@ -577,6 +604,181 @@ private:
         return Control::Error("unknown_method", "Unknown emulator control method");
     }
 
+    /// The desktop's LdnStatus (control_adapter.cpp), same fields.
+    static Json LdnStatus() {
+        auto& system = EmulationSession::GetInstance().System();
+        const auto status = system.GetLdnMitm().GetStatus();
+        const bool selected = Settings::values.ldn_mitm.GetValue();
+        const auto& ip = status.configuration.address;
+        return Json{{"configured_backend", selected ? "ldn_mitm" : "room"},
+                    {"active_backend", status.running ? "ldn_mitm" : (selected ? "none" : "room")},
+                    {"running", status.running},
+                    {"configured_interface", Settings::values.network_interface.GetValue()},
+                    {"interface", status.configuration.interface_name},
+                    {"ip", std::to_string(ip[0]) + "." + std::to_string(ip[1]) + "." + std::to_string(ip[2]) + "." +
+                               std::to_string(ip[3])},
+                    {"port", status.configuration.port},
+                    {"role", status.role},
+                    {"peers", static_cast<long long>(status.peers)},
+                    {"pending_commands", static_cast<long long>(status.pending_commands)},
+                    {"counters", Json{{"received", std::to_string(static_cast<unsigned long long>(status.received))},
+                                      {"sent", std::to_string(static_cast<unsigned long long>(status.sent))},
+                                      {"malformed", std::to_string(static_cast<unsigned long long>(status.malformed))}}},
+                    {"last_error", status.last_error},
+                    {"airplane_mode", Settings::values.airplane_mode.GetValue()},
+                    {"lan_online", Settings::values.lan_online.GetValue()}};
+    }
+
+    /// ldn.* as the desktop adapter answers them (UI-free core calls).
+    Json Ldn(const std::string& method, const Json& params) {
+        auto& system = EmulationSession::GetInstance().System();
+        if (method == "ldn.configure") {
+            const auto backend = params.find("backend");
+            const auto interface_name = params.find("interface");
+            if (backend == params.end() || !backend->is_string() || (*backend != "room" && *backend != "ldn_mitm") ||
+                (interface_name != params.end() && !interface_name->is_string())) {
+                return Control::Error("invalid_params",
+                                      "backend must be room or ldn_mitm; interface must be a string when supplied");
+            }
+            for (const auto& item : params.items()) {
+                if (item.key() != "backend" && item.key() != "interface") {
+                    return Control::Error("invalid_params", "Unknown ldn.configure parameter: " + item.key());
+                }
+            }
+            if (system.IsPoweredOn()) {
+                return Control::Error("not_runtime_modifiable", "Stop emulation before changing this setting");
+            }
+            const bool mitm = *backend == "ldn_mitm";
+            const auto selected_interface = interface_name == params.end() ? Settings::values.network_interface.GetValue()
+                                                                           : interface_name->get<std::string>();
+            if (Settings::values.ldn_mitm.GetValue() != mitm ||
+                Settings::values.network_interface.GetValue() != selected_interface) {
+                system.GetLdnMitm().Stop();
+            }
+            Settings::values.ldn_mitm = mitm;
+            Settings::values.network_interface = selected_interface;
+            system.ApplySettings();
+        } else if (method == "ldn.start" || method == "ldn.stop" || method == "ldn.status") {
+            if (!params.empty()) {
+                return Control::Error("invalid_params", "This LDN method takes an empty parameter object");
+            }
+            if (method == "ldn.start") {
+                if (!Settings::values.ldn_mitm.GetValue()) {
+                    return Control::Error("ldn_not_selected",
+                                          "Select the ldn_mitm backend with ldn.configure before starting it");
+                }
+                std::string error;
+                const auto configuration = Service::LDN::Mitm::SelectedConfiguration(error);
+                if (!configuration) {
+                    return Control::Error("invalid_configuration", error);
+                }
+                if (!system.GetLdnMitm().Start(*configuration, error)) {
+                    return Control::Error("ldn_start_failed", error);
+                }
+            } else if (method == "ldn.stop") {
+                system.GetLdnMitm().Stop();
+            }
+        } else {
+            return Control::Error("unknown_method", "Unknown LDN control method");
+        }
+        return Control::Success(LdnStatus());
+    }
+
+    /// renderer.screenshot: the next presented guest frame as PNG (the desktop's renderer path), as a job.
+    Json Screenshot(const Json& params) {
+        const auto path = params.find("path");
+        if (path == params.end() || !path->is_string() || params.size() != 1) {
+            return Control::Error("invalid_params", "renderer.screenshot takes {path:absolute .png}");
+        }
+        const auto target = path->get<std::string>();
+        if (!target.ends_with(".png") || !files_root.size() || !target.starts_with(files_root + "/") ||
+            target.find("/../") != std::string::npos) {
+            return Control::Error("invalid_path", "path must be a .png under the app's files directory: " + files_root + "/");
+        }
+        auto& session = EmulationSession::GetInstance();
+        auto& system = session.System();
+        if (!system.IsPoweredOn() || system.IsShuttingDown() || !session.IsRunning() || session.IsPaused() ||
+            !EmulationSession::LoadingComplete() ||
+            Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Null) {
+            return Control::Error("not_running", "Start or resume a game with an active renderer");
+        }
+        if (std::FILE* existing = std::fopen(target.c_str(), "rb")) {
+            std::fclose(existing);
+            return Control::Error("invalid_path", "path already exists; screenshots never overwrite");
+        }
+        if (system.Renderer().IsScreenshotPending()) {
+            return Control::Error("busy", "The renderer already has a pending screenshot");
+        }
+        return jobs->EnqueueAsync("renderer.screenshot", [target](Control::Jobs::Complete complete) {
+            constexpr u32 height = 720;
+            u32 width = 720 * 16 / 9;
+            switch (Settings::values.aspect_ratio.GetValue()) {
+            case Settings::AspectRatio::R4_3: width = 720 * 4 / 3; break;
+            case Settings::AspectRatio::R21_9: width = 720 * 21 / 9; break;
+            case Settings::AspectRatio::R16_10: width = 720 * 16 / 10; break;
+            default: break;
+            }
+            auto pixels = std::make_shared<std::vector<u8>>(static_cast<std::size_t>(width) * height * 4);
+            auto done = std::make_shared<std::once_flag>();
+            auto finish = [complete, done](Json response) {
+                std::call_once(*done, [&] { complete(std::move(response)); });
+            };
+            auto& renderer = EmulationSession::GetInstance().System().Renderer();
+            const bool requested = renderer.RequestScreenshot(
+                pixels->data(),
+                [pixels, finish, target, width](bool inverted) {
+                    // Off the render thread: convert BGRA to RGBA, flip if needed, encode, publish atomically.
+                    std::thread([pixels, finish, target, width, inverted] {
+                        auto& data = *pixels;
+                        const std::size_t row = static_cast<std::size_t>(width) * 4;
+                        const std::size_t rows = data.size() / row;
+                        std::vector<u8> rgba(data.size());
+                        for (std::size_t y = 0; y < rows; ++y) {
+                            const u8* source = data.data() + (inverted ? rows - 1 - y : y) * row;
+                            u8* out = rgba.data() + y * row;
+                            for (std::size_t x = 0; x < row; x += 4) {
+                                out[x] = source[x + 2];
+                                out[x + 1] = source[x + 1];
+                                out[x + 2] = source[x];
+                                out[x + 3] = 0xff;
+                            }
+                        }
+                        std::vector<u8> png;
+                        const auto sink = [](void* context, void* bytes, int size) {
+                            auto* buffer = static_cast<std::vector<u8>*>(context);
+                            buffer->insert(buffer->end(), static_cast<u8*>(bytes), static_cast<u8*>(bytes) + size);
+                        };
+                        const bool encoded = stbi_write_png_to_func(sink, &png, static_cast<int>(width),
+                                                                    static_cast<int>(rows), 4, rgba.data(),
+                                                                    static_cast<int>(row)) != 0;
+                        const std::string temporary = target + ".part";
+                        std::FILE* file = encoded ? std::fopen(temporary.c_str(), "wb") : nullptr;
+                        bool written = file && std::fwrite(png.data(), 1, png.size(), file) == png.size();
+                        written = file && std::fclose(file) == 0 && written;
+                        if (!written || std::rename(temporary.c_str(), target.c_str()) != 0) {
+                            std::remove(temporary.c_str());
+                            finish(Control::Error("capture_failed", "The frame could not be encoded or saved"));
+                            return;
+                        }
+                        finish(Control::Success(Json{{"path", target},
+                                                     {"width", width},
+                                                     {"height", rows},
+                                                     {"backend", "renderer"},
+                                                     {"applet", nullptr}}));
+                    }).detach();
+                },
+                Layout::DefaultFrameLayout(width, height));
+            if (!requested) {
+                finish(Control::Error("busy", "The renderer already has a pending screenshot"));
+                return;
+            }
+            std::thread([finish] {
+                std::this_thread::sleep_for(std::chrono::seconds{5});
+                finish(Control::Error("capture_timeout", "No frame was presented within five seconds"));
+            }).detach();
+        });
+    }
+
     /// status and game.*; ping, schema, jobs.* and room.* are the shared Dispatcher's.
     Json Handle(const std::string& method, const Json& params) {
         if (method == "status") {
@@ -591,6 +793,15 @@ private:
         if (method.starts_with("recording.")) {
             return recorder.Handle(method, params);
         }
+        if (method.starts_with("settings.") || method == "log.filter") {
+            return settings->Handle(method, params);
+        }
+        if (method.starts_with("ldn.")) {
+            return Ldn(method, params);
+        }
+        if (method == "renderer.screenshot") {
+            return Screenshot(params);
+        }
         return Control::Error("unknown_method", "Unknown emulator control method");
     }
 
@@ -600,7 +811,10 @@ private:
         frontend.methods = Json::array({"status", "game.load", "game.pause", "game.resume", "game.stop", "input.schema",
                                          "input.state", "input.button", "input.stick", "input.motion", "input.touch",
                                          "input.trigger", "input.ring", "input.reset", "recording.start",
-                                         "recording.stop", "recording.status"});
+                                         "recording.stop", "recording.status", "settings.list",
+                                         "settings.get", "settings.set", "settings.save", "log.filter",
+                                         "ldn.configure", "ldn.start", "ldn.stop", "ldn.status",
+                                         "renderer.screenshot"});
         frontend.params = {
             {"game.load", "{path: a game of Eden's game list, by its listed path or program id (hex)} -> job; "
                           "launches it as a tap in the list does; the job ends once the game is powered on; "
@@ -616,9 +830,20 @@ private:
                                 "requires a running loaded game; GIF is desktop-only"},
             {"recording.stop", "{} -> finalize the recording; idempotent"},
             {"recording.status", "{} -> state, path, format, encoder, frames, dropped_frames, elapsed_ms, duration_ms, "
-                                 "fps, width, height, source_width, source_height, error, take_id"}};
+                                 "fps, width, height, source_width, source_height, error, take_id"},
+            {"settings.get", "{key: core.<name> from settings.list} -> the setting; values are strings, tokens and passwords redacted"},
+            {"settings.set", "{key, value} validated like the desktop; mute with core.volume 0; settings.save persists"},
+            {"log.filter", "{filter: nonempty string <= 4096} -> sets the global log filter"},
+            {"ldn.configure", "{backend:room|ldn_mitm,interface?:string}; stopped emulation only, validates all parameters before applying, stops old listeners when configuration changes; settings.save persists; does not change airplane_mode or lan_online"},
+            {"ldn.start", "{} -> LDN status; starts selected ldn_mitm listeners on the selected real IPv4 interface, UDP/TCP 11452; idempotent; no game or frontend room needed"},
+            {"ldn.stop", "{} -> LDN status; closes owned ldn_mitm listeners/peers; idempotent; does not stop Eden or LAN Online"},
+            {"ldn.status", "{} -> configured_backend,active_backend,running,configured_interface,interface,ip,port,role,peers,counters{received,sent,malformed},last_error,airplane_mode,lan_online; counters are decimal strings; running reports actual listeners"},
+            {"renderer.screenshot", "{path: absolute .png under the app's files directory}; returns job, PNG from the next presented guest frame; result path,width,height,backend,applet; never overwrites"}};
         frontend.errors = Json::array({"invalid_path", "no_game", "game_loaded", "load_failed", "timeout",
-                                        "recording_failed"});
+                                        "recording_failed", "unknown_setting", "modal_active",
+                                        "not_runtime_modifiable", "invalid_value", "ldn_not_selected",
+                                        "invalid_configuration", "ldn_start_failed", "not_running",
+                                        "capture_failed", "capture_timeout"});
         frontend.handler = [this](const std::string& method, const Json& params) { return Handle(method, params); };
         return frontend;
     }
@@ -629,6 +854,8 @@ private:
     std::unique_ptr<Control::Jobs> jobs;
     std::unique_ptr<AndroidRoom> room;
     std::unique_ptr<Control::Input> input;
+    std::unique_ptr<Control::SettingsControl> settings;
+    std::string files_root;
     AndroidRecorder recorder;
     std::unique_ptr<Control::Dispatcher> dispatcher;
     std::atomic<bool> game_job_pending{false};

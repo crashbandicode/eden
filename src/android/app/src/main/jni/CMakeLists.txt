@@ -31,7 +31,7 @@ add_library(yuzu-android SHARED
 
 set_property(TARGET yuzu-android PROPERTY IMPORTED_LOCATION ${FFmpeg_LIBRARY_DIR})
 
-target_link_libraries(yuzu-android PRIVATE audio_core common core input_common frontend_common frontend_control frontend_control_input video_core network network_p2p)
+target_link_libraries(yuzu-android PRIVATE audio_core common core input_common frontend_common frontend_control frontend_control_emu video_core network network_p2p)
 if (ENABLE_WEB_SERVICE)
     target_link_libraries(yuzu-android PRIVATE web_service)
 endif()

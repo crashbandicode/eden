@@ -409,6 +409,13 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         strace(not_offered);
     } else {
         member_admission = options.member_admission;
+#ifdef EDEN_P2P_VOLUNTEER
+        // 0.3.2: the outside attempt (a volunteer, about 6 s into a silent Join; direct and member paths win). Using a
+        // volunteer needs no setting. Refused (counted): this Join runs member admission alone, exactly as before.
+        if (const auto not_outside = RoomAbi::OfferOutsideAdmission(raw, options); !not_outside.empty()) {
+            strace(not_outside);
+        }
+#endif
     }
 #endif
     eden_room_v3_handle* const handle = raw;

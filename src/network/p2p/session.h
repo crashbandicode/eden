@@ -118,6 +118,12 @@ struct SessionOptions {
     /// 0.3.2: offer admission through a room member (capability bit 4). Off until the guest, creator, carrier and
     /// routing parts are all in; tests turn it on.
     bool member_admission = false;
+    /// 0.3.2: with member_admission, also admit through an outside volunteer (CONTRACT-volunteer.md): a creator keeps
+    /// a standby ticket with one volunteer and seats an outside guest; a guest tries a volunteer about 6 s into a
+    /// silent Join (direct wins). Using a volunteer needs no setting; carrying for others is the separate, default-off
+    /// volunteering setting (volunteer.h). Off: the exact calls and packets of member admission alone. Off until all
+    /// parts are green; tests turn it on.
+    bool outside_admission = false;
     /// Tests only (0.3.2), with allow_loopback, on a host: datagrams from a peer this says yes to are dropped at the
     /// room socket and none is sent to it, so a joiner can reach the room only through a member.
     std::function<bool(const Endpoint& peer)> test_drop_peer;

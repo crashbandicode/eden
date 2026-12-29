@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include "network/admission_tunnel.h"
@@ -44,6 +45,11 @@ public:
         std::uint64_t open_dropped = 0;   ///< Tunnel datagrams that gave no result (forged, repeated, foreign).
         std::uint64_t received_bytes = 0; ///< UDP payload bytes of tunnel datagrams received.
         std::uint32_t attached = 0;       ///< 1 once the room accepted the Join.
+        // 0.3.2 volunteering: the lease of a route through an outside volunteer (none for a member's tunnel).
+        std::uint64_t renewals_sent = 0;     ///< Lease renewals (and their same-bytes repeats) sent to the volunteer.
+        std::uint64_t renewal_send_failed = 0; ///< ... the socket refused.
+        std::uint64_t renewal_refused = 0;   ///< Renewal seals the core refused with an error (not "none due").
+        std::uint64_t renewal_acks = 0;      ///< Authenticated renewal acknowledgements consumed.
     };
 
     /// `endpoint` is owned from here. `room` is the room's address as this member's ENet connects to it.
@@ -68,6 +74,12 @@ public:
                std::size_t capacity, std::size_t* written, std::uint32_t* from_ip,
                std::uint16_t* from_port) noexcept;
 
+    /// 0.3.2 volunteering: on each idle pass of the member's servicing thread. For a route through an outside volunteer
+    /// the core starts a lease renewal every 28 s and repeats an unanswered one with the same bytes at most twice
+    /// (Rulings 1273 A, 1275 A); a member's tunnel has no such lease and the core says so (nothing sent). It sends on
+    /// the member's socket as ENet last used it, so it does nothing before the first ENet datagram.
+    void Renew() noexcept;
+
     Counts Count() const;
 
 private:
@@ -84,6 +96,8 @@ private:
     Counts counts;
     bool attached = false;
     bool seal_refused_traced = false;
+    /// The member's socket as ENet's last send used it (the tunnel's own socket for the renewal); unset before.
+    std::optional<std::uintptr_t> native_socket;
 };
 
 } // namespace Network::P2P

@@ -81,6 +81,7 @@ int AdmissionGuest::Send(std::uintptr_t native, const std::uint8_t* data, std::s
     std::size_t written = 0;
     {
         std::lock_guard lock{mutex};
+        native_socket = native;
         // The core refuses anything above its 1,024 B datagram limit before copying it.
         if (endpoint == nullptr ||
             eden_room_m3b_admission_endpoint_seal(endpoint, SteadyMs(), data, size, wire.data(), wire.size(), &target,
@@ -125,6 +126,16 @@ int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint
     }
     std::lock_guard lock{mutex};
     counts.received_bytes += size;
+#ifdef EDEN_P2P_VOLUNTEER
+    // 0.3.2: an outside route's lease acknowledgement is typed control, never ENet's (consumed here either way when
+    // it opens; one that does not open goes on to the ordinary open, which drops it if it is nothing of the tunnel's).
+    if (endpoint != nullptr && size == EDEN_ROOM_M3B_VOLUNTEER_RENEWAL_WIRE &&
+        eden_room_m3b_admission_endpoint_open_volunteer_renewal(endpoint, SteadyMs(), ToAbi(Endpoint{ip, port}), data,
+                                                                size) == EDEN_DHT_OK) {
+        ++counts.renewal_acks;
+        return 0;
+    }
+#endif
     std::size_t opened = 0;
     // R1267 rule 1: no result is also a forged, repeated or foreign datagram: dropped, never the end of the
     // connection. The source is the datagram's actual receive source.
@@ -140,6 +151,40 @@ int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint
     *from_ip = room.ip;
     *from_port = room.port;
     return 1;
+}
+
+void AdmissionGuest::Renew() noexcept {
+#ifdef EDEN_P2P_VOLUNTEER
+    std::array<std::uint8_t, EDEN_ROOM_M3B_VOLUNTEER_RENEWAL_WIRE> wire{};
+    eden_dht_endpoint target{};
+    std::size_t written = 0;
+    std::uintptr_t socket = 0;
+    {
+        std::lock_guard lock{mutex};
+        if (endpoint == nullptr || !attached || !native_socket) {
+            return;
+        }
+        socket = *native_socket;
+        // Opportunity on every pass: the core opens a renewal only once 28 s passed since the last one and otherwise
+        // repeats an unanswered one after its 2 s query timeout, at most twice.
+        const auto rc = eden_room_m3b_admission_endpoint_seal_volunteer_renewal(endpoint, SteadyMs(), 1, wire.data(),
+                                                                                wire.size(), &target, &written);
+        if (rc == EDEN_ROOM_V3_NO_RESULT) {
+            return; // nothing due, or a member's tunnel (no outside lease)
+        }
+        if (rc != EDEN_DHT_OK || written == 0 || written > wire.size()) {
+            ++counts.renewal_refused;
+            return;
+        }
+    }
+    const int sent = SendOn(socket, FromAbi(target), wire.data(), written);
+    std::lock_guard lock{mutex};
+    if (sent == static_cast<int>(written)) {
+        ++counts.renewals_sent;
+    } else {
+        ++counts.renewal_send_failed;
+    }
+#endif
 }
 
 AdmissionGuest::Counts AdmissionGuest::Count() const {

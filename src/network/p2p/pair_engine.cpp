@@ -6035,6 +6035,14 @@ private:
             self->TickWorker(SteadyMs());
         }
 #endif
+#ifdef EDEN_P2P_VOLUNTEER
+        // 0.3.2: a guest whose room connection runs through an outside volunteer keeps that route's lease (the core
+        // spaces the renewal and its two repeats); a member-carried or direct guest sends nothing here. It sends, so
+        // outside the engine lock; `admission` is set before the intercept exists and never changes.
+        if (self->admission) {
+            self->admission->Renew();
+        }
+#endif
         std::lock_guard lock{self->mutex};
 #ifdef EDEN_P2P_ROOM_RELAY
         self->forward_in_pass = 0; // the member's loop drained its raw queue since the last pass

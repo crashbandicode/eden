@@ -565,6 +565,10 @@ struct CodeRoomHub::Impl {
             submitted{0}, submit_refused{0}, carried_attachments{0}, carried_committed{0}, carried_refused{0},
             sealed{0}, seal_refused{0}, sent_bytes{0}, opened{0}, open_unmatched{0}, received_bytes{0},
             synthetic_swallowed{0}, open_consumed{0}, nomination_resent{0};
+        // 0.3.2 volunteering: the room's outside seats (a newcomer carried by an outside volunteer).
+        std::atomic<std::uint64_t> outside_attachments{0}, outside_committed{0}, outside_refused{0}, outside_sealed{0},
+            outside_seal_refused{0}, outside_opened{0}, outside_open_refused{0}, outside_renewals_sent{0},
+            outside_renewal_refused{0}, outside_renewal_acks{0}, outside_service_refused{0};
     };
     AdmissionCounts admission_counts;
     std::set<std::uint64_t> nominated;                  ///< Seats nominated for the current code.
@@ -593,6 +597,9 @@ struct CodeRoomHub::Impl {
     /// address of a carried seat an introduction may name: the synthetic one is never on the wire.
     std::map<std::uint64_t, Endpoint> carried_hint;
     std::uint32_t carried_serial = 0;
+    /// 0.3.2 volunteering: the carried seats whose carrier is an outside volunteer (seal_outside / open_outside and
+    /// the outside lease), not a member of this room. Also in `carried` (their synthetic ENet address, their hint).
+    std::set<std::uint64_t> outside;
 
     /// 198.18.0.0/15: where carried seats' synthetic ENet addresses live. Nothing addressed there leaves the socket.
     static bool SyntheticCarried(const Endpoint& to) {
@@ -626,6 +633,7 @@ struct CodeRoomHub::Impl {
             carried.erase(it);
         }
         carried_hint.erase(seat);
+        outside.erase(seat);
     }
 
     /// The submit callback: one frame onto the carrier's ordered control. A refused frame is dropped and counted;
@@ -721,6 +729,49 @@ struct CodeRoomHub::Impl {
         }
     }
 
+#ifdef EDEN_P2P_VOLUNTEER
+    /// 0.3.2 volunteering, each idle pass on the room thread (after ServiceAdmission): the refresh opportunity for the
+    /// standby ticket, outside seats on their way in, and the outside routes' leases. The core keeps the ticket's
+    /// readiness, renewal (28 s), its end (match start, full or closed room, code or term change) and the guest's
+    /// Join; nothing here starts or ends a ticket.
+    void ServiceOutside(std::uint64_t now) {
+        // The existing 28 s publication refresh opportunity: offered every pass, the core takes one per 28 s
+        // (MappingRefresh) and only while a ticket or route lives. No OPTED_IN: this room never carries for others.
+        if (eden_room_m3b_volunteer_service(handle, now, EDEN_ROOM_M3B_VOLUNTEER_REFRESH) != EDEN_DHT_OK) {
+            ++admission_counts.outside_service_refused;
+        }
+        eden_room_m3b_admission_attachment attachment{};
+        while (eden_room_m3b_next_outside_attachment(handle, now, &attachment) == EDEN_DHT_OK) {
+            ++admission_counts.outside_attachments;
+            seats[attachment.seat] = Seat{CarriedAddress(attachment.seat), false};
+            carried_hint[attachment.seat] = FromAbi(attachment.observed); // the core's filtered hint, or zero
+            outside.insert(attachment.seat);
+            Trace("admission: an outside seat on its way in");
+        }
+        for (const auto seat : outside) {
+            std::array<std::uint8_t, EDEN_ROOM_M3B_VOLUNTEER_RENEWAL_WIRE> wire{};
+            eden_dht_endpoint target{};
+            std::size_t written = 0;
+            // Opportunity every pass: the core opens one renewal per 28 s and repeats an unanswered one with the same
+            // bytes after 2 s, at most twice (Rulings 1273 A, 1275 A).
+            const auto rc =
+                eden_room_m3b_seal_outside_renewal(handle, seat, now, 1, wire.data(), wire.size(), &target, &written);
+            if (rc == EDEN_ROOM_V3_NO_RESULT) {
+                continue; // nothing due (or not attached yet)
+            }
+            if (rc != EDEN_DHT_OK || written == 0 || written > wire.size()) {
+                ++admission_counts.outside_renewal_refused;
+                continue;
+            }
+            if (Send(this, target, wire.data(), written) == 0) {
+                ++admission_counts.outside_renewals_sent;
+            } else {
+                ++admission_counts.outside_renewal_refused;
+            }
+        }
+    }
+#endif
+
     /// The room's ENet datagram to a carried seat, sealed for its tunnel and sent on the room socket.
     int CarriedSend(std::uintptr_t socket_native, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
                     std::size_t size) {
@@ -735,13 +786,28 @@ struct CodeRoomHub::Impl {
         std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_WIRE_MAX> wire;
         eden_dht_endpoint target{};
         std::size_t written = 0;
-        if (eden_room_m3b_seal_carried(handle, *seat, clock(), data, size, wire.data(), wire.size(), &target,
-                                       &written) != EDEN_DHT_OK ||
-            written == 0 || written > wire.size()) {
-            ++admission_counts.seal_refused;
+#ifdef EDEN_P2P_VOLUNTEER
+        const bool outside_seat = outside.contains(*seat);
+#else
+        constexpr bool outside_seat = false;
+#endif
+        std::uint32_t sealed = EDEN_DHT_INVALID;
+#ifdef EDEN_P2P_VOLUNTEER
+        if (outside_seat) {
+            // An outside volunteer's tunnel: the same record and sizes, under the outside hop scope.
+            sealed = eden_room_m3b_seal_outside(handle, *seat, clock(), data, size, wire.data(), wire.size(), &target,
+                                                &written);
+        } else
+#endif
+        {
+            sealed = eden_room_m3b_seal_carried(handle, *seat, clock(), data, size, wire.data(), wire.size(), &target,
+                                                &written);
+        }
+        if (sealed != EDEN_DHT_OK || written == 0 || written > wire.size()) {
+            ++(outside_seat ? admission_counts.outside_seal_refused : admission_counts.seal_refused);
             return 0; // not sent: ENet treats it as lost
         }
-        ++admission_counts.sealed;
+        ++(outside_seat ? admission_counts.outside_sealed : admission_counts.sealed);
         const auto to = FromAbi(target);
         sockaddr_in sin{};
         sin.sin_family = AF_INET;
@@ -771,6 +837,31 @@ struct CodeRoomHub::Impl {
         }
         std::uint64_t seat = 0;
         std::size_t opened = 0;
+#ifdef EDEN_P2P_VOLUNTEER
+        if (!outside.empty()) {
+            // An outside route's lease acknowledgement: typed control, consumed here, never ENet's.
+            if (size == EDEN_ROOM_M3B_VOLUNTEER_RENEWAL_WIRE &&
+                eden_room_m3b_open_outside_renewal(handle, ToAbi(Endpoint{ip, port}), clock(), data, size) ==
+                    EDEN_DHT_OK) {
+                ++admission_counts.outside_renewal_acks;
+                return 0;
+            }
+            if (eden_room_m3b_open_outside(handle, ToAbi(Endpoint{ip, port}), clock(), data, size, out, out_capacity,
+                                           &seat, &opened) == EDEN_DHT_OK &&
+                opened != 0 && opened <= out_capacity && outside.contains(seat)) {
+                ++admission_counts.outside_opened;
+                admission_counts.received_bytes += size;
+                const auto address = carried.at(seat);
+                *written = opened;
+                *from_ip = address.ip;
+                *from_port = address.port;
+                return 1;
+            }
+            ++admission_counts.outside_open_refused; // not an outside seat's: the member tunnels' open decides
+            seat = 0;
+            opened = 0;
+        }
+#endif
         if (eden_room_m3b_open_carried(handle, ToAbi(Endpoint{ip, port}), clock(), data, size, out, out_capacity,
                                        &seat, &opened) != EDEN_DHT_OK ||
             opened == 0 || opened > out_capacity || !carried.contains(seat)) {
@@ -4085,7 +4176,16 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
     if (const auto not_offered = RoomAbi::OfferRoomRouting(impl->handle, options); !not_offered.empty()) {
         impl->Trace(not_offered);
         impl->options.member_admission = false; // a refused offer: this room runs the exact 0.3.1 calls
+        impl->options.outside_admission = false;
     }
+#ifdef EDEN_P2P_VOLUNTEER
+    // 0.3.2: a standby ticket with one volunteer and outside seats (needs member admission; counted when refused, and
+    // then the room runs member admission alone, exactly as without it).
+    if (const auto not_outside = RoomAbi::OfferOutsideAdmission(impl->handle, impl->options); !not_outside.empty()) {
+        impl->Trace(not_outside);
+        impl->options.outside_admission = false;
+    }
+#endif
 #endif
 #ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
     impl->local_reports_enabled = RoomAbi::LocalPairReportsEnabled && options.same_nat_path &&
@@ -4222,6 +4322,17 @@ CodeRoomHub::MemberAdmissionCounts CodeRoomHub::MemberAdmission() const {
     c.synthetic_swallowed = a.synthetic_swallowed.load();
     c.open_consumed = a.open_consumed.load();
     c.nomination_resent = a.nomination_resent.load();
+    c.outside_attachments = a.outside_attachments.load();
+    c.outside_committed = a.outside_committed.load();
+    c.outside_refused = a.outside_refused.load();
+    c.outside_sealed = a.outside_sealed.load();
+    c.outside_seal_refused = a.outside_seal_refused.load();
+    c.outside_opened = a.outside_opened.load();
+    c.outside_open_refused = a.outside_open_refused.load();
+    c.outside_renewals_sent = a.outside_renewals_sent.load();
+    c.outside_renewal_refused = a.outside_renewal_refused.load();
+    c.outside_renewal_acks = a.outside_renewal_acks.load();
+    c.outside_service_refused = a.outside_service_refused.load();
 #endif
     return c;
 }
@@ -4342,6 +4453,11 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     if (impl.options.member_admission && !self->successor_room && impl.link != nullptr) {
         impl.ServiceAdmission(utc, now); // 0.3.2: nominations, carriers' service, carried seats on their way in
+#ifdef EDEN_P2P_VOLUNTEER
+        if (impl.options.outside_admission) {
+            impl.ServiceOutside(now); // 0.3.2: the volunteer ticket's refresh, outside seats and their leases
+        }
+#endif
     }
 #endif
     // A grant whose attach deadline passed is gone; the room then disconnects its connection.
@@ -4492,6 +4608,20 @@ std::optional<std::uint64_t> CodeRoomHub::VerifyJoinWithReport(const Network::Co
         }
 #endif
 #ifdef EDEN_P2P_MEMBER_ADMISSION
+#ifdef EDEN_P2P_VOLUNTEER
+        if (impl->outside.contains(seat)) {
+            // An outside seat: its Join came through a volunteer's tunnel; the same proof, on the outside seat.
+            if (report_size == 0 &&
+                eden_room_m3b_verify_outside_attach(impl->handle, seat, impl->clock(), challenge.data(),
+                                                    join_fields.data(), join_fields.size(), proof.data()) ==
+                    EDEN_DHT_OK) {
+                return seat;
+            }
+            ++impl->admission_counts.outside_refused;
+            impl->Trace("admission: an outside attach refused");
+            return std::nullopt;
+        }
+#endif
         if (impl->carried.contains(seat)) {
             // A carried seat: its Join came through a member's tunnel; the proof is checked on the carried seat.
             if (report_size == 0 &&
@@ -4548,6 +4678,17 @@ bool CodeRoomHub::Commit(std::uint64_t seat) {
 #endif
     const auto it = impl->seats.find(seat);
     bool committed = false;
+#ifdef EDEN_P2P_VOLUNTEER
+    if (impl->outside.contains(seat)) {
+        committed = it != impl->seats.end() &&
+                    eden_room_m3b_commit_outside(impl->handle, seat, impl->clock()) == EDEN_DHT_OK;
+        if (committed) {
+            ++impl->admission_counts.outside_committed;
+        } else {
+            ++impl->admission_counts.outside_refused;
+        }
+    } else
+#endif
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     if (impl->carried.contains(seat)) {
         committed = it != impl->seats.end() &&
@@ -4957,6 +5098,9 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
         impl->Trace(not_offered);
         impl->options.member_admission = false; // a refused offer: this room runs the exact 0.3.1 calls
     }
+    // 0.3.2 (Rulings 1285 4 B, 1288): a host change ends outside admission for the room: a successor offers no
+    // volunteer ticket and seats no outside guest (an outside guest of the predecessor joins again).
+    impl->options.outside_admission = false;
 #endif
     // Returning members only (Ruling 710, as SSC's pause_admission): before the first tick, the adapter drops the
     // installed lease and pauses admission, which disables publication and cancels provisional seats. The restored

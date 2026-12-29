@@ -22,6 +22,7 @@
 #include "network/p2p/os_random.h"
 #include "network/p2p/session.h"
 #include "network/p2p/types.h"
+#include "network/p2p/volunteer.h"
 
 namespace Network::P2P::RoomAbi {
 
@@ -229,12 +230,29 @@ inline std::string OfferRoomRouting(eden_room_v3_handle* handle, const SessionOp
     // 0.3.2: admission through a room member (capability bit 4), only where the caller asks for it.
     if (options.member_admission) {
         if (const auto enabled = eden_room_m3b_member_admission_enable(handle, 1); enabled != EDEN_DHT_OK) {
+            CountRefusedEnable(RefusedEnable::MemberAdmission); // Ruling 1288: counted, never silent
             return "member admission not enabled rc=" + std::to_string(enabled);
         }
     }
 #endif
     return {};
 }
+
+#ifdef EDEN_P2P_VOLUNTEER
+/// 0.3.2: outside admission (a volunteer for another room's newcomer), after OfferRoomRouting enabled member admission
+/// and before the first tick. Empty when enabled or not asked for; else the trace line (the caller then runs member
+/// admission alone, exactly as without this).
+inline std::string OfferOutsideAdmission(eden_room_v3_handle* handle, const SessionOptions& options) {
+    if (!options.member_admission || !options.outside_admission) {
+        return {};
+    }
+    if (const auto enabled = eden_room_m3b_volunteer_admission_enable(handle, 1); enabled != EDEN_DHT_OK) {
+        CountRefusedEnable(RefusedEnable::OutsideAdmission); // Ruling 1288: counted, never silent
+        return "outside admission not enabled rc=" + std::to_string(enabled);
+    }
+    return {};
+}
+#endif
 #endif
 
 } // namespace Network::P2P::RoomAbi

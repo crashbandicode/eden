@@ -77,6 +77,16 @@ void StopVolunteering();
 void ResetVolunteeringForTests();
 VolunteerCounts VolunteerCount();
 
+/// Ruling 1288: an enable the core refuses (no lookup place fits, or called too late) is counted, never dropped
+/// silently. Process-wide, any thread.
+enum class RefusedEnable { MemberAdmission, OutsideAdmission };
+void CountRefusedEnable(RefusedEnable which);
+struct RefusedEnableCounts {
+    std::uint64_t member_admission = 0;  ///< eden_room_m3b_member_admission_enable refusals (creator and guest).
+    std::uint64_t outside_admission = 0; ///< eden_room_m3b_volunteer_admission_enable refusals (creator and guest).
+};
+RefusedEnableCounts RefusedEnables();
+
 /// The joined guest engine of this program's current room (AttachCodeRoomPairs registers it): its forwarder and its
 /// raw-queue share are what an outside route shares while the program is in a room.
 void SetVolunteerShare(const std::shared_ptr<CodeRoomPairs>& pairs);

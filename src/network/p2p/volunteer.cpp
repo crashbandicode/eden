@@ -74,6 +74,19 @@ void Publish(const VolunteerCounts& counts) {
 
 } // namespace
 
+namespace {
+std::atomic<std::uint64_t> g_member_enable_refused{0};
+std::atomic<std::uint64_t> g_outside_enable_refused{0};
+} // namespace
+
+void CountRefusedEnable(RefusedEnable which) {
+    (which == RefusedEnable::MemberAdmission ? g_member_enable_refused : g_outside_enable_refused).fetch_add(1);
+}
+
+RefusedEnableCounts RefusedEnables() {
+    return {g_member_enable_refused.load(), g_outside_enable_refused.load()};
+}
+
 void SetVolunteerShare(const std::shared_ptr<CodeRoomPairs>& pairs) {
     auto& g = G();
     std::lock_guard lock{g.share_mutex};

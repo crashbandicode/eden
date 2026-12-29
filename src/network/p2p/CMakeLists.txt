@@ -84,7 +84,8 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core ff3c86f7caff778bac705999df2b8d256a855d2f (0.3.1, Ruling 1266 A, a0d9 YES: 387e93e + the creator's carried legs
+# Core dde99c0ff6e58d5e499ee38ccd2285836bd62756 (0.3.2 admission, R1267, a0d9 YES; p23/core-0.3.2-admission; adapter tree
+# 4fd1049f; header = ff3c86f's + admission through a room member, bit 4, EDMI 22-24, EDRA). ff3c86f7caff778bac705999df2b8d256a855d2f (0.3.1, Ruling 1266 A, a0d9 YES: 387e93e + the creator's carried legs
 # costed from its own pair rows, the room transport's loss no longer a routing reason; adapter tree a5422eec; header
 # equal to 387e93e's). 387e93e = ac9a60b + the lobby repair, timing of quiet direct legs and a0d9's fix. ac9a60b = R1250 A: the creator's own
 # links, capability bit 3, eden_room_m2_seal_own_intro / m3b_relay_path_own / _release_own / _return_own /
@@ -460,6 +461,30 @@ if (_p2p_lib OR _p2p_inc)
                                                     target_compile_definitions(network_p2p PRIVATE EDEN_P2P_CREATOR_LINKS)
                                                     set_property(GLOBAL PROPERTY EDEN_P2P_CREATOR_LINKS ON)
                                                     message(STATUS "P2P: the creator is a pair member (creator links)")
+                                                    # 0.3.2: admission through a room member (capability bit 4,
+                                                    # CONTRACT-admission-through-member). The build carries it; the
+                                                    # product offers it only once all four parts are green.
+                                                    set(_p2p_admission_ok ON)
+                                                    foreach (_p2p_ad_call eden_room_m3b_member_admission_enable
+                                                             eden_room_m3b_take_guest_with_admission
+                                                             eden_room_m3b_guest_admission_take
+                                                             eden_room_m3b_admission_endpoint_seal
+                                                             eden_room_m3b_admission_nominate
+                                                             eden_room_m3b_admission_control
+                                                             eden_room_m3b_next_carried_attachment
+                                                             eden_room_m3b_open_carried
+                                                             eden_room_m3b_admission_member_receive
+                                                             eden_room_m3b_admission_route_step)
+                                                        string(FIND "${_p2p_v3_header}" "${_p2p_ad_call}" _p2p_ad_at)
+                                                        if (_p2p_ad_at EQUAL -1)
+                                                            set(_p2p_admission_ok OFF)
+                                                        endif()
+                                                    endforeach()
+                                                    if (_p2p_admission_ok)
+                                                        target_compile_definitions(network_p2p PRIVATE EDEN_P2P_MEMBER_ADMISSION)
+                                                        set_property(GLOBAL PROPERTY EDEN_P2P_MEMBER_ADMISSION ON)
+                                                        message(STATUS "P2P: admission through a room member (0.3.2)")
+                                                    endif()
                                                 endif()
                                             endif()
                                         endif()

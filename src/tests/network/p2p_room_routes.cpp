@@ -157,6 +157,16 @@ void MakeOldMember(Options& options) {
         options.test_without_room_routing = true;
     }
 }
+/// The creator still routes but is never an intermediary candidate (SessionOptions::test_creator_not_intermediary on
+/// the host's options, with allow_loopback): the cases that expect a guest as the intermediary set it, so that the
+/// creator's faster loopback legs cannot win the choice. Generic, so that this source builds on a base without it.
+template <typename Options>
+void KeepCreatorOut(Options& options) {
+    if constexpr (requires { options.test_creator_not_intermediary = true; }) {
+        options.test_creator_not_intermediary = true;
+    }
+}
+
 constexpr const char* OldMemberNeeds =
     "built without SessionOptions::test_without_room_routing (an older, non-capable member in a routing build)";
 
@@ -506,6 +516,9 @@ struct RoutingRoom {
             return it == by_port->end() ? Endpoint{} : it->second;
         };
         host_options.trace = [this](const std::string& line) { hub_log.Add(line); };
+        if (!creator_intermediary) {
+            KeepCreatorOut(host_options);
+        }
         Outcome host_done;
         host = Session::Host(host_options, nullptr, host_done.Fn());
         REQUIRE(host_done.future.wait_for(20s) == std::future_status::ready);
@@ -785,6 +798,8 @@ struct RoutingRoom {
 
     const std::size_t count;
     const std::set<std::size_t> old;
+    /// Set before Open() where the creator may be the intermediary (the chair cases); otherwise it is kept out.
+    bool creator_intermediary = false;
     NetworkScope network;
     LocalDht dht;
     const std::vector<Endpoint> ends{{0x0A4D0001u, 41001},
@@ -1578,6 +1593,7 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
         return;
     }
     RoutingRoom r{2};
+    r.creator_intermediary = true; // the only faster way is through the creator
     r.Open();
     // A routing room tells its all-Off snapshot without any intent: nobody consents here, ever.
     REQUIRE(WaitFor(

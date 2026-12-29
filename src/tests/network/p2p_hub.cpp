@@ -5685,6 +5685,47 @@ TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest
     }
 }
 
+// R1334 B2: a carried guest's room connection is its tunnel only (EDRA, taken before on_datagram). No raw datagram
+// from its carrier's tuple reaches ENet, whatever it looks like (ENet header, late rendezvous, KRPC): the guest's
+// intercept consumes it. A direct guest is unchanged: an ENet datagram from its room tuple still goes to ENet. The
+// rule depends only on the engine holding a tunnel for its current connection, so a volunteer's tuple is the same
+// case (the Volunteering fixture cannot run with everyone on one address, Ruling 1334).
+TEST_CASE("Admission: no raw datagram from a carried guest's carrier reaches its ENet (0.3.2, R1334)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    const auto carrier = r.guest_ends[0]; // the carried guest's room peer, as the fixture gives it (one tuple)
+    const std::vector<std::vector<std::uint8_t>> raw{
+        {0x80, 0x00, 0x12, 0x34, 0x06, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}, // ENet-shaped header
+        {'E', 'D', 'P', '3', 0x01, 0x02, 0x03, 0x04},                              // late rendezvous
+        {'d', '1', ':', 'a', 'd', 'e', 'e'},                                        // KRPC
+    };
+    auto carried = r.engines[1]->MakeIntercept(carrier); // the same room peer again: nothing changes
+    for (const auto& bytes : raw) {
+        const std::uint8_t* reply = nullptr;
+        std::size_t reply_size = 0;
+        INFO("first byte " << static_cast<int>(bytes[0]));
+        CHECK(carried.on_datagram(carried.context.get(), carrier.ip, carrier.port, bytes.data(), bytes.size(), &reply,
+                                  &reply_size)); // consumed: never ENet's
+    }
+    // A direct guest (the carrier) from its own room tuple: ENet's datagram is still ENet's.
+    const Endpoint room{0x7F000001u, r.room_port};
+    auto direct = r.engines[0]->MakeIntercept(room);
+    const std::uint8_t* reply = nullptr;
+    std::size_t reply_size = 0;
+    CHECK_FALSE(direct.on_datagram(direct.context.get(), room.ip, room.port, raw[0].data(), raw[0].size(), &reply,
+                                   &reply_size));
+    CHECK(Admitted(*r.guests[1]));
+}
+
 // R25 (Ruling 1333, rig st-v4-trial): a carried guest that reaches nobody but through its tunnel, in a room whose game
 // is far over the tunnel's window (4 players x 60 copies/s x 400 B). Overload costs game copies, never the seat: the
 // two ENet ends drop game copies before ENet takes them and count them, so the room's control keeps getting through;

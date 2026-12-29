@@ -5350,7 +5350,10 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
     });
-    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 1; }, std::chrono::seconds(45));
+    // Ruling 1303: the bound this checks. The first collection opens one pass after the commit, usually before the
+    // guests' pair is proved; the hub asks again once the last is the core's steady window old (60 s), then the
+    // collection and the grant follow: about 80 s. Meanwhile the pair plays through the tunnel (checked above).
+    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 1; }, std::chrono::seconds(80));
     const bool proved = routed && WaitFor([&] { return r.engines[1]->Count().relay_proved >= 1; },
                                           std::chrono::seconds(15));
     stop = true;

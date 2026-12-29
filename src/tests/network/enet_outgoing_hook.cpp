@@ -124,8 +124,10 @@ TEST_CASE("ENet outgoing hook: null keeps the stock send", "[network][enet]") {
     }, events));
     CHECK(peer->mtu == ENET_HOST_DEFAULT_MTU);
     // Every datagram the client sent reached the server's socket: the stock path, nothing in between.
+    // (The client's last datagram may still be on its way: let the server read it.)
     CHECK(client->totalSentPackets > 0);
-    CHECK(server->totalReceivedPackets == client->totalSentPackets);
+    CHECK(Pump({server}, [&] { return server->totalReceivedPackets == client->totalSentPackets; }, events,
+               std::chrono::milliseconds(1000)));
     CHECK(server->totalReceivedData == client->totalSentData);
     enet_host_destroy(client);
     enet_host_destroy(server);

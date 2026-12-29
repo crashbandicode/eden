@@ -740,6 +740,16 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
     }
 }
 
+void LANDiscovery::OnRoomMemberLeft() {
+    std::scoped_lock lock{packet_mutex};
+    member_left = true;
+}
+
+void LANDiscovery::OnRoomMembers(const std::vector<Ipv4Address>& members) {
+    std::scoped_lock lock{packet_mutex};
+    (void)members; // red: not yet
+}
+
 void LANDiscovery::ReceiveMitm(const Mitm::Event& event) {
     std::scoped_lock lock{packet_mutex};
     if (!inited || !use_mitm) { return; }

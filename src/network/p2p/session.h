@@ -109,6 +109,9 @@ struct SessionOptions {
     /// Tests only (0.3.2), with allow_loopback: this member (a guest, or the creator's hub: an older host) does not
     /// offer in-room routing (capability bit 2), as an older peer in a routing build. False: as built.
     bool test_without_room_routing = false;
+    /// Tests only (Ruling 1342 2), with allow_loopback, the creator's hub: pairs of the room also take the consent path,
+    /// as before Ruling 1342 1, so a fixture gets a grant its intermediary refuses. False: as built.
+    bool test_consent_room_pairs = false;
     /// Tests only (R1250 A), with allow_loopback: this member (or the creator's hub) offers in-room routing but not
     /// creator links (capability bit 3), as a 0.3.1 build before them. False: as built.
     bool test_without_creator_links = false;

@@ -4873,6 +4873,10 @@ struct AdmissionRoom {
     /// R25 (Ruling 1333): the newcomer reaches nobody on the wire, so all its game copies stay on the room
     /// connection in the tunnel (as in st-v4-trial).
     std::shared_ptr<std::atomic<bool>> isolate_newcomer = std::make_shared<std::atomic<bool>>(false);
+    /// Every guest's in-room forwarding answers yes, as the product's callers always do (R1241). Set before joins.
+    bool consenting = false;
+    /// Ruling 1342 2: the creator's hub also gives pairs of the room the consent path (test_consent_room_pairs).
+    bool consent_room_pairs = false;
 
     SessionOptions Admitting() const {
         auto options = Offline(dht);
@@ -4880,6 +4884,7 @@ struct AdmissionRoom {
         options.outside_admission = outside;
         options.test_without_creator_links = false; // a carrier needs a proved creator leg
         options.test_route_trace = true;            // the hub traces each route step whose inputs or result changed
+        options.test_consent_room_pairs = consent_room_pairs;
         return options;
     }
 
@@ -5100,6 +5105,9 @@ struct AdmissionRoom {
         AttachSplit(guest, joined->pairs, pair_room, slot->Get(), end);
         if (rebind) {
             rebind(guest, joined->pairs);
+        }
+        if (consenting) {
+            joined->pairs->SetRelayConsentSource([] { return true; }); // as yuzu/multiplayer/p2p_room.cpp
         }
         guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
@@ -5502,10 +5510,14 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
     });
-    // Ruling 1303: the bound this checks. The first collection opens one pass after the commit, usually before the
-    // guests' pair is proved; the hub asks again once the last is the core's steady window old (60 s), then the
-    // collection and the grant follow: about 80 s. Meanwhile the pair plays through the tunnel (checked above).
-    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 1; }, std::chrono::seconds(80));
+    // Ruling 1342 3 (was Ruling 1303's 80 s): the first collection opens one pass after the commit, usually before the
+    // guests' pair is proved. The collection opens again as soon as that pair goes direct (its accept on the hub),
+    // not a steady window (60 s) later, so the grant follows within seconds. Meanwhile the pair plays through the
+    // tunnel (checked above).
+    const auto committed = std::chrono::steady_clock::now();
+    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 1; }, std::chrono::seconds(20));
+    INFO("grant after " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                                committed).count() << " ms");
     const bool proved = routed && WaitFor([&] { return r.engines[1]->Count().relay_proved >= 1; },
                                           std::chrono::seconds(15));
     stop = true;
@@ -5687,6 +5699,96 @@ TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest
         CAPTURE(other);
         CHECK(received[1][other] * 100 >= sent[other] * 99);
         CHECK(received[other][1] * 100 >= sent[1] * 99);
+    }
+}
+
+// Ruling 1342, rig st-m4-green on bf6ebd4165: every member's in-room forwarding answers yes, as in the product. The
+// carried newcomer's pair with the third guest then went the consent path, its carrier could not install that grant
+// beside the tunnel, and the pair's slot stayed taken. Point 1: pairs of the room get room routes, so the carrier
+// installs both. Point 2 (with the hub's consent path kept for room pairs, test_consent_room_pairs): the carrier's
+// refusal goes back as the existing release and the hub frees that grant at once.
+TEST_CASE("Admission: with every member forwarding, the carried guest's pairs take room routes (0.3.2, Ruling 1342)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    const bool consent_path = GENERATE(false, true);
+    INFO((consent_path ? "consent path kept for room pairs (point 2)" : "as built (point 1)"));
+    AdmissionRoom r;
+    r.consenting = true;
+    r.consent_room_pairs = consent_path;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    r.isolate_third->store(true);
+    {
+        Failure third = Failure::None;
+        INFO(r.Dump());
+        REQUIRE(r.Join(r.Admitting(), third));
+    }
+    REQUIRE(WaitFor([&] { return r.creator->GetMemberCount() == 4; }, std::chrono::seconds(5)));
+    // Players: 0 carrier, 1 carried newcomer, 2 third guest, 3 creator; broadcasts and one-to-one messages (R1334 B3).
+    const std::array<Network::RoomMember*, 4> players{r.guests[0].get(), r.guests[1].get(), r.guests[2].get(),
+                                                      r.creator.get()};
+    std::atomic<bool> stop{false};
+    std::thread game([&] {
+        Network::ProxyPacket packet{};
+        packet.protocol = Network::Protocol::UDP;
+        std::uint16_t n = 0;
+        while (!stop) {
+            for (std::size_t from = 0; from < players.size(); ++from) {
+                auto* member = players[from];
+                packet.broadcast = true;
+                packet.local_endpoint = {Network::Domain::INET, member->GetFakeIpAddress(), 7000};
+                auto all = member->GetFakeIpAddress();
+                all[3] = 255;
+                packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+                packet.data = {static_cast<std::uint8_t>(from), static_cast<std::uint8_t>(n >> 8),
+                               static_cast<std::uint8_t>(n)};
+                member->SendProxyPacket(packet);
+                if (n % 15 == 0) {
+                    packet.broadcast = false;
+                    packet.data = {0xEE, static_cast<std::uint8_t>(from)};
+                    for (std::size_t to = 0; to < players.size(); ++to) {
+                        if (to != from) {
+                            packet.remote_endpoint = {Network::Domain::INET, players[to]->GetFakeIpAddress(), 7000};
+                            member->SendProxyPacket(packet);
+                        }
+                    }
+                }
+            }
+            ++n;
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    });
+    bool done = false;
+    if (consent_path) {
+        // Point 2: the carrier sends the refusal once, and the hub takes it (the grant's slot is free again).
+        done = WaitFor([&] { return r.hub->Relay().releases_taken >= 1; }, std::chrono::seconds(60));
+    } else {
+        // Point 1: both of the newcomer's pathless pairs on room routes through the carrier, proved at the newcomer.
+        done = WaitFor([&] { return r.engines[0]->Count().forward_grants >= 2 &&
+                                    r.engines[1]->Count().relay_proved >= 2; },
+                       std::chrono::seconds(60));
+    }
+    stop = true;
+    game.join();
+    const auto relay = r.hub->Relay();
+    INFO("hub allocations=" << relay.allocations << " releases_taken=" << relay.releases_taken
+                            << " releases_refused=" << relay.releases_refused << "\ncarrier forward_grants="
+                            << r.engines[0]->Count().forward_grants << " relay_grants="
+                            << r.engines[0]->Count().relay_grants << "\nnewcomer relay_proved="
+                            << r.engines[1]->Count().relay_proved << "\n" << r.Dump());
+    CHECK(done);
+    if (consent_path) {
+        CHECK(r.logs[0]->Traced("relay grant refused: release sent"));
+        CHECK(r.hub_log->Traced("relay release taken"));
+    } else {
+        CHECK_FALSE(r.hub_log->Traced("relay allocated candidates")); // no consent grant for a pair of the room
+        CHECK_FALSE(r.logs[0]->Traced("relay grant not installed"));
     }
 }
 

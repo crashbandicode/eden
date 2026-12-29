@@ -287,6 +287,9 @@ public:
     std::atomic<bool> swapping{false};
     std::shared_ptr<const CodeRoomMessageHandler> code_room_handler;
     std::shared_ptr<const CodeRoomPairRouter> code_room_router;
+    /// R1250 A: the creator's router as SetCreatorRouter staged it for the next Join (guarded as the two above). Join
+    /// installs it again after it ended a previous visit, whose Leave clears the current router.
+    std::shared_ptr<const CodeRoomPairRouter> next_creator_router;
     struct RawDatagram {
         ENetAddress to;
         std::vector<u8> bytes;
@@ -1496,12 +1499,25 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     auto next_join_gate = std::move(room_member_impl->next_join_gate);
     room_member_impl->next_join_gate = nullptr;
     room_member_impl->join_refusal = -1;
+    std::shared_ptr<const CodeRoomPairRouter> creator_router_next;
+    {
+        std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+        creator_router_next = std::move(room_member_impl->next_creator_router);
+        room_member_impl->next_creator_router = nullptr;
+    }
     // If the member is connected (or still carries a departure vote), kill the connection first: a new visit is
     // a control shutdown for the old one, so nothing lingers.
     if (room_member_impl->loop_thread && room_member_impl->loop_thread->joinable()) {
         room_member_impl->linger_allowed = false;
         Leave();
         room_member_impl->linger_allowed = true;
+        if (creator_router_next) {
+            // R1250 A: that Leave ended the old visit and cleared its hooks, the creator router staged for this
+            // Join among them (an earlier visit's thread stays joinable until here): it is this visit's.
+            std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+            room_member_impl->code_room_router = std::move(creator_router_next);
+            room_member_impl->creator_router.store(true);
+        }
     }
     // If the thread isn't running but the ptr still exists, reset it
     else if (room_member_impl->loop_thread) {
@@ -1744,6 +1760,7 @@ void RoomMember::SetCreatorRouter(CodeRoomPairRouter router) {
     std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
     room_member_impl->code_room_router =
         router ? std::make_shared<const CodeRoomPairRouter>(std::move(router)) : nullptr;
+    room_member_impl->next_creator_router = room_member_impl->code_room_router; // kept across the next Join's Leave
     room_member_impl->creator_router.store(room_member_impl->code_room_router != nullptr);
 }
 
@@ -2005,6 +2022,7 @@ void RoomMember::Leave() {
         std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
         room_member_impl->code_room_handler.reset();
         room_member_impl->code_room_router.reset();
+        room_member_impl->next_creator_router.reset();
         room_member_impl->creator_router.store(false);
     }
     {
@@ -2051,6 +2069,7 @@ AdoptedSocket RoomMember::DetachSocket() {
         std::lock_guard lock(impl.code_room_hooks_mutex);
         impl.code_room_handler.reset();
         impl.code_room_router.reset();
+        impl.next_creator_router.reset();
         impl.creator_router.store(false);
     }
     {

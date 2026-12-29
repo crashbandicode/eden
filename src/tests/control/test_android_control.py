@@ -27,6 +27,33 @@ SHARED = ("ping", "schema", "jobs.list", "jobs.get", "room.create", "room.code",
 CONTROL_LOG = f"/sdcard/Android/data/{ANDROID_PACKAGE}/files/control/control.jsonl"
 
 
+ANDROID_SOURCE = Path(__file__).resolve().parents[2] / "android" / "app" / "src" / "main"
+
+
+class AndroidOffByDefaultSource(unittest.TestCase):
+    """Source contract (no phone): a release build cannot be switched on by another app."""
+
+    def test_only_the_guarded_activity_turns_control_on(self):
+        callers = [path.relative_to(ANDROID_SOURCE).as_posix() for path in (ANDROID_SOURCE / "java").rglob("*.kt")
+                   if "ControlBridge.startFromIntent(" in path.read_text(encoding="utf-8")]
+        self.assertEqual(callers, ["java/org/yuzu/yuzu_emu/control/ControlLaunchActivity.kt"])
+
+    def test_guarded_activity_needs_dump_and_has_no_filter(self):
+        manifest = (ANDROID_SOURCE / "AndroidManifest.xml").read_text(encoding="utf-8")
+        start = manifest.index('android:name="org.yuzu.yuzu_emu.control.ControlLaunchActivity"')
+        element = manifest[manifest.rindex("<activity", 0, start):]
+        element = element[:element.index(">") + 1]
+        self.assertIn('android:permission="android.permission.DUMP"', element)
+        self.assertTrue(element.rstrip().endswith("/>"), "the launch activity must have no intent filter")
+
+    def test_native_server_starts_only_from_the_bridge(self):
+        native = (ANDROID_SOURCE / "jni").rglob("*.cpp")
+        starters = [p.name for p in native if "PosixServer" in p.read_text(encoding="utf-8")]
+        self.assertEqual(starters, ["android_control.cpp"])
+        bridge = (ANDROID_SOURCE / "java/org/yuzu/yuzu_emu/control/ControlBridge.kt").read_text(encoding="utf-8")
+        self.assertEqual(bridge.count("nativeStart("), 2)  # its declaration and the one call in startFromIntent
+
+
 @unittest.skipUnless(TRANSPORT, "set EDEN_CONTROL_ANDROID_TRANSPORT to an adb transport id")
 class AndroidSeatContract(unittest.TestCase):
     def setUp(self):
@@ -44,15 +71,35 @@ class AndroidSeatContract(unittest.TestCase):
         pid = self.pid()
         return self.seat.adb("logcat", "-d", f"--pid={pid}") if pid else ""
 
-    def test_off_without_the_start_extra(self):
-        self.shell("am", "force-stop", ANDROID_PACKAGE)
-        self.shell("am", "start", "-W", "-n", f"{ANDROID_PACKAGE}/org.yuzu.yuzu_emu.ui.main.MainActivity")
-        time.sleep(3)
+    def control_sockets(self):
         try:
             table = self.shell("cat", "/proc/net/unix")
         except Exception:  # noqa: BLE001  - some builds deny it to the shell
             self.skipTest("/proc/net/unix is not readable by the shell on this device")
-        self.assertNotIn("@" + ANDROID_SOCKET_PREFIX, table)
+        return [line for line in table.splitlines() if "@" + ANDROID_SOCKET_PREFIX in line]
+
+    def test_player_start_has_no_control_socket(self):
+        """Started as a player starts it (launcher entry): no control socket at all."""
+        self.shell("am", "force-stop", ANDROID_PACKAGE)
+        self.shell("am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
+                   "-n", f"{ANDROID_PACKAGE}/org.yuzu.yuzu_emu.ui.main.MainActivity")
+        time.sleep(3)
+        self.assertEqual(self.control_sockets(), [])
+
+    def test_ordinary_entry_ignores_the_extra(self):
+        """The extra on Eden's ordinary (exported) entry points does nothing: only the DUMP-guarded one listens."""
+        self.shell("am", "force-stop", ANDROID_PACKAGE)
+        self.shell("am", "start", "-W", "-n", f"{ANDROID_PACKAGE}/org.yuzu.yuzu_emu.ui.main.MainActivity",
+                   "--es", "dev.eden.control.socket", "ignoredprobe")
+        time.sleep(3)
+        self.assertEqual(self.control_sockets(), [])
+
+    def test_launch_activity_requires_dump(self):
+        """What keeps other apps out, as the installed package declares it."""
+        dump = self.shell("dumpsys", "package", ANDROID_PACKAGE)
+        block = dump[dump.index("ControlLaunchActivity"):][:2000] if "ControlLaunchActivity" in dump else ""
+        self.assertIn("ControlLaunchActivity", dump)
+        self.assertIn("android.permission.DUMP", block)
 
     def test_start_ping_schema_status_stop(self):
         started = self.seat.start()

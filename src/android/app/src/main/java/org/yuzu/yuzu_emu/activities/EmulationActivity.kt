@@ -28,7 +28,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.navigation.NavOptions
-import org.yuzu.yuzu_emu.control.ControlBridge
 import org.yuzu.yuzu_emu.fragments.EmulationFragment
 import org.yuzu.yuzu_emu.utils.CustomSettingsHandler
 import android.util.Rational
@@ -126,8 +125,6 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
         ThemeHelper.setTheme(this)
 
         super.onCreate(savedInstanceState)
-        // Scripted control (CONTROL_PROTOCOL.md): only when the start intent asks for it; off otherwise.
-        ControlBridge.startFromIntent(this, intent)
 
         NativeConfig.reloadGlobalConfig()
 
@@ -283,7 +280,6 @@ class EmulationActivity : AppCompatActivity(), SensorEventListener, InputManager
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        ControlBridge.startFromIntent(this, intent)
         handleSwapIntent(intent)
         nfcReader.onNewIntent(intent)
         InputHandler.updateControllerData()

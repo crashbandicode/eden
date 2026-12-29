@@ -26,7 +26,6 @@ import androidx.preference.PreferenceManager
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
-import org.yuzu.yuzu_emu.control.ControlBridge
 import org.yuzu.yuzu_emu.NativeLibrary
 import org.yuzu.yuzu_emu.R
 import org.yuzu.yuzu_emu.databinding.ActivityMainBinding
@@ -87,8 +86,6 @@ class MainActivity : AppCompatActivity(), ThemeProvider {
         NativeLibrary.initMultiplayer()
         // 0.3.2 volunteering: the player's stored choice (off by default) applies while Eden is open.
         NetPlayManager.netPlayP2PSetVolunteering(NetPlayManager.volunteeringStored(applicationContext))
-        // Scripted control (CONTROL_PROTOCOL.md): only when the start intent asks for it; off otherwise.
-        ControlBridge.startFromIntent(this, intent)
 
         binding = ActivityMainBinding.inflate(layoutInflater)
 

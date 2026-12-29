@@ -24,3 +24,12 @@ if (UNIX AND NOT ANDROID)
     find_package(Threads REQUIRED)
     target_link_libraries(frontend_control PRIVATE Threads::Threads)
 endif()
+
+# input.* (the desktop's ControlInput without Qt, plus the chord): needs the emulator's HID and input stacks.
+if (TARGET hid_core AND TARGET input_common)
+    add_library(frontend_control_input STATIC
+        control_input.cpp
+        control_input.h)
+    create_target_directory_groups(frontend_control_input)
+    target_link_libraries(frontend_control_input PUBLIC frontend_control PRIVATE common hid_core input_common)
+endif()

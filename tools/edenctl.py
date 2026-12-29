@@ -20,7 +20,7 @@ MAX_RESPONSE = 16 * 1024 * 1024
 PIPE_PREFIX = "\\\\.\\pipe\\"
 TCP_PREFIX = "tcp:"
 ANDROID_PACKAGE = "dev.eden.eden_emulator"
-ANDROID_ACTIVITY = "org.yuzu.yuzu_emu.ui.main.MainActivity"
+ANDROID_ACTIVITY = "org.yuzu.yuzu_emu.control.ControlLaunchActivity"  # DUMP-guarded: only adb shell/root start it
 ANDROID_EXTRA = "dev.eden.control.socket"
 ANDROID_SOCKET_PREFIX = "eden-control."
 

@@ -25,14 +25,18 @@
 
 #include "core/core.h"
 #include "frontend_common/control/control_dispatcher.h"
+#include "frontend_common/control/control_input.h"
 #include "frontend_common/control/control_jobs.h"
 #include "frontend_common/control/control_posix_server.h"
 #include "frontend_common/control/control_room.h"
 #include "jni/control/android_control.h"
+#include "hid_core/hid_core.h"
+#include "hid_core/hid_util.h"
 #include "jni/native.h"
 
 import common.android;
 import common.scm;
+import common.settings;
 
 namespace {
 
@@ -218,6 +222,21 @@ public:
             jobs = std::make_unique<Control::Jobs>([this](std::function<void()> task) { worker.Post(std::move(task)); },
                                                    [this](const Json& event) { server.Log(event); });
             room = std::make_unique<AndroidRoom>(bridge);
+            auto& session = EmulationSession::GetInstance();
+            input = std::make_unique<Control::Input>(
+                session.GetInputSubsystem(),
+                [](std::size_t player) -> const Core::HID::EmulatedController* {
+                    return EmulationSession::GetInstance().System().HIDCore().GetEmulatedController(
+                        Service::HID::IndexToNpadIdType(player));
+                },
+                [] { return Settings::values.motion_enabled.GetValue(); });
+            // Lease expiry, as the desktop's 20 ms GUI timer; process lifetime like the controller.
+            std::thread([this] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{Control::Input::ExpiryIntervalMs});
+                    input->Expire();
+                }
+            }).detach();
             dispatcher = std::make_unique<Control::Dispatcher>(
                 *jobs, [this]() -> Control::RoomControl* { return room.get(); }, Frontend());
         }
@@ -364,6 +383,9 @@ private:
                 if (!current.IsRunning()) {
                     return Control::Error("no_game", "Game stopped before operation began");
                 }
+                if (action == 2) {
+                    input->Reset(); // as the desktop's game.stop: injected inputs go neutral first
+                }
                 JNIEnv* env = Common::Android::GetEnvForThread();
                 // The in-game menu's own items (EmulationFragment); the control asks no confirmation.
                 if (!TakeBool(env, env->CallStaticBooleanMethod(bridge.type, bridge.game_menu, action))) {
@@ -389,20 +411,27 @@ private:
         if (method.starts_with("game.")) {
             return Game(method, params);
         }
+        if (method.starts_with("input.")) {
+            return input->Handle(method, params);
+        }
         return Control::Error("unknown_method", "Unknown emulator control method");
     }
 
     Control::Dispatcher::Frontend Frontend() {
         Control::Dispatcher::Frontend frontend;
         frontend.platform = "android";
-        frontend.methods = Json::array({"status", "game.load", "game.pause", "game.resume", "game.stop"});
+        frontend.methods = Json::array({"status", "game.load", "game.pause", "game.resume", "game.stop", "input.schema",
+                                         "input.state", "input.button", "input.stick", "input.motion", "input.touch",
+                                         "input.trigger", "input.ring", "input.reset"});
         frontend.params = {
             {"game.load", "{path: a game of Eden's game list, by its listed path or program id (hex)} -> job; "
                           "launches it as a tap in the list does; the job ends once the game is powered on; "
                           "follow status.loading_complete"},
             {"game.pause", "{} -> job; the in-game menu's Pause"},
             {"game.resume", "{} -> job; the in-game menu's Resume"},
-            {"game.stop", "{} -> job; the in-game menu's Exit, without a prompt; ends once emulation stopped"}};
+            {"game.stop", "{} -> job; the in-game menu's Exit, without a prompt; ends once emulation stopped"},
+            {"input.button", "{player:0,button:a | buttons:[l,r],state:press|release|tap,duration_ms:100,"
+                             "lease_ms:1000}; buttons = one atomic chord; see input.schema"}};
         frontend.errors = Json::array({"invalid_path", "no_game", "game_loaded", "load_failed", "timeout"});
         frontend.handler = [this](const std::string& method, const Json& params) { return Handle(method, params); };
         return frontend;
@@ -413,6 +442,7 @@ private:
     Bridge bridge;
     std::unique_ptr<Control::Jobs> jobs;
     std::unique_ptr<AndroidRoom> room;
+    std::unique_ptr<Control::Input> input;
     std::unique_ptr<Control::Dispatcher> dispatcher;
     std::atomic<bool> game_job_pending{false};
 };

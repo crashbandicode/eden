@@ -1005,3 +1005,115 @@ TEST_CASE("Hub: a routing-capable member reports v2 with live legs; an older mem
         CHECK(r.Count(1).relay_routes == 0);
     }
 }
+// --- 3. The room-grant forwarder (this member as the intermediary) ------------------------------------------------
+//
+// Four guests: 0-1 and 0-3 slow, every other leg fast. Only guest 2 offers a faster way for either pair, so the
+// route step gives both room routes through it: guest 2 holds two room grants on its own forwarder (relaying Off),
+// guest 0 is an endpoint of both.
+
+namespace {
+
+/// Two room routes through guest 2, for 0-1 and 0-3, installed and proved at every party.
+void TwoRoutesThroughTwo(RoutingRoom& r) {
+    r.SetDelay(0, 1, SlowDelay);
+    r.SetDelay(0, 3, SlowDelay);
+    INFO(r.Summary());
+    REQUIRE(r.Granted(2));
+    const bool installed = WaitFor(
+        [&] {
+            return r.Count(0).relay_routes == 2 && r.Count(1).relay_routes == 1 && r.Count(3).relay_routes == 1 &&
+                   r.Count(2).forward_grants == 2;
+        },
+        10s);
+    if (!installed) {
+        UNSCOPED_INFO(r.Summary());
+    }
+    REQUIRE(installed);
+    const bool proved = WaitFor(
+        [&] { return r.Count(0).relay_proved == 2 && r.Count(1).relay_proved == 1 && r.Count(3).relay_proved == 1; },
+        10s);
+    if (!proved) {
+        UNSCOPED_INFO(r.Summary() << "\n-- guest 0\n" << r.logs[0].Dump() << "-- guest 2\n" << r.logs[2].Dump());
+    }
+    REQUIRE(proved);
+    CHECK(r.Relay().allocations == 2);
+    CHECK(r.Count(2).relay_routes == 0);
+    CHECK(r.Count(2).relay_consents >= 2); // it holds the snapshot, but its own setting stayed Off throughout
+}
+
+} // namespace
+
+TEST_CASE("Hub: a member named the intermediary of two room grants forwards both on its own forwarder (0.3.2)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{4};
+    r.Open();
+    r.TellSnapshot(0); // guest 2 never turns relaying On: room grants do not depend on the volunteer setting
+    r.StartGame();
+    TwoRoutesThroughTwo(r);
+    INFO(r.Summary());
+    CHECK(r.engines[2]->RelayingFor() == 4); // two players per room grant
+    CHECK(r.logs[2].Traced("room route forwarder installed grants=2"));
+    CHECK_FALSE(r.logs[2].Traced("relay forwarder installed")); // the volunteer forwarder took no part
+
+    // Both grants carry, each with its own two legs: guest 0's copies reach 1 and 3 through guest 2, and guests 1
+    // and 3's copies reach guest 0 through it (their match traffic keeps running).
+    const std::array before{r.Relayed(2, 1, 4), r.Relayed(2, 3, 4), r.Relayed(2, 0, 4)};
+    const auto forwarded = r.Count(2).forwarded;
+    const auto range = r.Broadcast(0, 20, 16ms);
+    r.Once(0, 1, range);
+    r.Once(0, 3, range);
+    CHECK(r.Relayed(2, 1, 4) - before[0] >= 20);
+    CHECK(r.Relayed(2, 3, 4) - before[1] >= 20);
+    REQUIRE(WaitFor([&] { return r.Relayed(2, 0, 4) - before[2] >= 20; }, 5s));
+    CHECK(r.Count(2).forwarded - forwarded >= 60);
+
+    // Its own gameplay first: guest 2's own broadcasts go direct to each member, once each, and none of its pairs
+    // falls back or stalls while it forwards for two grants.
+    r.Pause(2, true);
+    const auto own_before = r.Count(2);
+    const auto own = r.Broadcast(2, 20, 16ms);
+    for (const std::size_t to : {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
+        r.Once(2, to, own);
+    }
+    const auto own_after = r.Count(2);
+    CHECK(own_after.stream_sent - own_before.stream_sent == 60);
+    CHECK(own_after.stream_sent_relay == own_before.stream_sent_relay);
+    CHECK(own_after.fallbacks == 0);
+    CHECK(own_after.stream_stalls == 0);
+    // NEEDS: an observable of the room forwarder's share of a pass (forwarded datagrams per pass against
+    // ForwardPerPass, or the room grants' forward_backpressure / forward_window_full apart from the volunteer's), so
+    // that "own gameplay first within ForwardPerPass" can be asserted directly rather than through no fallback.
+    r.Pause(0, false);
+    r.Pause(2, false);
+
+    // 0-1 is fast again: its room route is returned and released with notices. The member ends exactly that grant
+    // (read back by nonce) and keeps forwarding the other.
+    const auto held = r.Count(2);
+    const auto released = r.Relay().released;
+    r.SetDelay(0, 1, BaseDelay);
+    const bool returned = WaitFor([&] { return r.Relay().released == released + 1; }, ReturnWithin);
+    if (!returned) {
+        UNSCOPED_INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    }
+    REQUIRE(returned);
+    REQUIRE(WaitFor([&] { return r.Count(2).forward_ended == held.forward_ended + 1; }, 10s));
+    std::this_thread::sleep_for(1s);
+    CHECK(r.Count(2).forward_ended == held.forward_ended + 1); // the noticed grant only
+    CHECK(r.Count(2).forward_grants == held.forward_grants);
+    CHECK(r.engines[2]->RelayingFor() == 2);
+    CHECK(r.logs[2].Count("room route forwarder ended why=released") == 1);
+    CHECK(r.Relay().released == released + 1);
+
+    const std::array kept{r.Relayed(2, 3, 4), r.Relayed(2, 1, 4)};
+    const auto direct_01 = r.Streamed(0, 1);
+    const auto after = r.Broadcast(0, 10, 16ms);
+    r.Once(0, 1, after);
+    r.Once(0, 3, after);
+    CHECK(r.Relayed(2, 3, 4) - kept[0] >= 10); // 0-3 still through guest 2
+    CHECK(r.Relayed(2, 1, 4) == kept[1]);      // 0-1 no longer
+    CHECK(r.Streamed(0, 1) - direct_01 >= 10); // its copies on the direct lane again
+}

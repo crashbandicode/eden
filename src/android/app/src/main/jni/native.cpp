@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <codecvt>
 #include <cstdio>
 #include <cstring>
@@ -208,9 +210,39 @@ bool EmulationSession::IsPaused() const {
     return m_is_running && m_is_paused;
 }
 
+namespace {
+// The control socket's loading_complete (see EmulationSession::LoadingComplete).
+std::atomic<bool> g_loading_complete{false};
+
+s64 SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+} // namespace
+
 const Core::PerfStatsResults& EmulationSession::PerfStats() {
+    std::scoped_lock lock{m_stats_mutex};
     m_perf_stats = m_system.GetAndResetPerfStats();
+    m_stats_time_ms = SteadyMs();
     return m_perf_stats;
+}
+
+EmulationSession::ControlStats EmulationSession::ControlPerfStats() {
+    std::scoped_lock lock{m_stats_mutex};
+    if (!IsRunning()) {
+        return {};
+    }
+    const s64 now = SteadyMs();
+    if (m_stats_time_ms < 0 || now - m_stats_time_ms >= 1000) {
+        m_perf_stats = m_system.GetAndResetPerfStats();
+        m_stats_time_ms = now;
+    }
+    return {m_perf_stats, now - m_stats_time_ms};
+}
+
+bool EmulationSession::LoadingComplete() {
+    return g_loading_complete.load();
 }
 
 int EmulationSession::ShadersBuilding() {
@@ -373,6 +405,7 @@ void EmulationSession::ShutdownEmulation() {
     }
 
     m_is_running = false;
+    g_loading_complete.store(false);
 
     // Unload user input.
     m_system.HIDCore().UnloadInputDevices();
@@ -493,6 +526,11 @@ Common::Android::SoftwareKeyboard::AndroidKeyboard* EmulationSession::SoftwareKe
 
 void EmulationSession::LoadDiskCacheProgress(VideoCore::LoadCallbackStage stage, int progress,
                                              int max) {
+    if (stage == VideoCore::LoadCallbackStage::Prepare) {
+        g_loading_complete.store(false);
+    } else if (stage == VideoCore::LoadCallbackStage::Complete) {
+        g_loading_complete.store(true);
+    }
     JNIEnv* env = Common::Android::GetEnvForThread();
     env->CallStaticVoidMethod(Common::Android::GetDiskCacheProgressClass(),
                               Common::Android::GetDiskCacheLoadProgress(), static_cast<jint>(stage),

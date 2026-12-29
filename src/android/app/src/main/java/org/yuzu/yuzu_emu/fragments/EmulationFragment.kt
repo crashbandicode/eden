@@ -70,6 +70,7 @@ import org.yuzu.yuzu_emu.HomeNavigationDirections
 import org.yuzu.yuzu_emu.NativeLibrary
 import org.yuzu.yuzu_emu.R
 import org.yuzu.yuzu_emu.activities.EmulationActivity
+import org.yuzu.yuzu_emu.control.ControlBridge
 import org.yuzu.yuzu_emu.adapters.RuntimeCheatAdapter
 import org.yuzu.yuzu_emu.databinding.DialogOverlayAdjustBinding
 import org.yuzu.yuzu_emu.databinding.DialogListBinding
@@ -119,7 +120,7 @@ import android.graphics.drawable.AnimatedImageDrawable
 import kotlinx.coroutines.flow.combine
 import org.yuzu.yuzu_emu.utils.GameMetadata
 
-class EmulationFragment : Fragment(), SurfaceHolder.Callback {
+class EmulationFragment : Fragment(), SurfaceHolder.Callback, ControlBridge.GameMenu {
     private lateinit var emulationState: EmulationState
     private var emulationActivity: EmulationActivity? = null
 
@@ -652,6 +653,8 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             setupOverlayGamelessEditMode()
             return
         }
+        // The control socket's game.pause/resume/stop press this screen's menu items.
+        ControlBridge.gameMenu = this
 
         if (game == null) {
             Log.warning(
@@ -850,10 +853,9 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             when (it.itemId) {
                 R.id.menu_pause_emulation -> {
                     if (emulationState.isPaused) {
-                        resumeEmulationFromUi()
+                        menuResume()
                     } else {
-                        pauseEmulationAndCaptureFrame()
-                        binding.inGameMenu.requestFocus()
+                        menuPause()
                     }
                     true
                 }
@@ -954,12 +956,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
                 }
 
                 R.id.menu_exit -> {
-                    clearPausedFrame()
-                    emulationState.stop()
-                    NativeConfig.reloadGlobalConfig()
-                    emulationViewModel.setIsEmulationStopping(true)
-                    binding.drawerLayout.close()
-                    binding.inGameMenu.requestFocus()
+                    menuExit()
                     true
                 }
 
@@ -1639,7 +1636,39 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
         super.onPause()
     }
 
+    // The in-game menu's Pause, Resume and Exit, shared by the menu and the control socket (game.*).
+    private fun menuPause() {
+        pauseEmulationAndCaptureFrame()
+        binding.inGameMenu.requestFocus()
+    }
+
+    private fun menuResume() {
+        resumeEmulationFromUi()
+    }
+
+    private fun menuExit() {
+        clearPausedFrame()
+        emulationState.stop()
+        NativeConfig.reloadGlobalConfig()
+        emulationViewModel.setIsEmulationStopping(true)
+        binding.drawerLayout.close()
+        binding.inGameMenu.requestFocus()
+    }
+
+    override fun controlPause() {
+        if (_binding != null && !emulationState.isPaused) menuPause()
+    }
+
+    override fun controlResume() {
+        if (_binding != null && emulationState.isPaused) menuResume()
+    }
+
+    override fun controlExit() {
+        if (_binding != null) menuExit()
+    }
+
     override fun onDestroyView() {
+        if (ControlBridge.gameMenu === this) ControlBridge.gameMenu = null
         super.onDestroyView()
         startupAnimationDrawable?.stop()
         startupAnimationDrawable = null

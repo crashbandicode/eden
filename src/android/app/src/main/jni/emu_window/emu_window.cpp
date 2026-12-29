@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <thread>
 
+#include "jni/control/android_control.h" // standard headers + nlohmann: before any module import
 #include "common/logging.h"
 #include "input_common/drivers/android.h"
 #include "input_common/drivers/tas_input.h"
@@ -72,6 +73,9 @@ void EmuWindow_Android::OnFrameDisplayed() {
     Network::P2P::MarkFirstGameplayFrame(); // timing: one atomic load unless armed
     UpdateObservedFrameRate();
     UpdateFrameRateHint();
+
+    // Input macros (control socket): one sample per presented frame, before TAS, as the desktop's render window.
+    AndroidControl::OnFrameDisplayed();
 
     // Advance TAS playback by one frame per displayed frame, as the desktop frontend does.
     EmulationSession::GetInstance().GetInputSubsystem().GetTas()->UpdateThread();

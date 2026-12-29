@@ -49,6 +49,16 @@ public:
     void RequestDiskShaderCacheReload(u64 program_id);
 
     const Core::PerfStatsResults& PerfStats();
+    /// The control socket's status read: the last stats (refreshed here when nobody read them for a second) and
+    /// their age; does not starve the overlay, which reads PerfStats on its own cadence.
+    struct ControlStats {
+        Core::PerfStatsResults results{};
+        long long age_ms = -1;
+    };
+    ControlStats ControlPerfStats();
+    /// True once the disk shader cache stage reported Complete for the running game (the desktop's
+    /// loading_complete); false again when emulation stops.
+    static bool LoadingComplete();
     int ShadersBuilding();
     void ConfigureFilesystemProvider(const std::string& filepath);
     void ConfigureFilesystemProviderFromGameFolder(const std::string& filepath);
@@ -79,6 +89,8 @@ private:
     Core::System m_system;
     InputCommon::InputSubsystem m_input_subsystem;
     Core::PerfStatsResults m_perf_stats{};
+    std::mutex m_stats_mutex;
+    s64 m_stats_time_ms{-1}; ///< steady clock, ms; -1 before the first read
     int m_shaders_building{0};
     std::shared_ptr<FileSys::VfsFilesystem> m_vfs;
     Core::SystemResultStatus m_load_result{Core::SystemResultStatus::ErrorNotInitialized};

@@ -9,6 +9,9 @@
 #ifdef _WIN32
 #include "video_core/recording/h264_encoder_mf.h"
 #endif
+#ifdef __ANDROID__
+#include "video_core/recording/h264_encoder_mediacodec.h"
+#endif
 
 namespace VideoCore::Recording {
 std::vector<std::unique_ptr<H264Encoder>> CreateEncoderCandidates() {
@@ -16,6 +19,9 @@ std::vector<std::unique_ptr<H264Encoder>> CreateEncoderCandidates() {
         std::vector<std::unique_ptr<H264Encoder>> candidates;
 #ifdef _WIN32
         candidates = CreateMediaFoundationCandidates();
+#endif
+#ifdef __ANDROID__
+        candidates = CreateMediaCodecCandidates();
 #endif
         auto avcodec = CreateAvcodecCandidates();
         candidates.insert(candidates.end(), std::make_move_iterator(avcodec.begin()),

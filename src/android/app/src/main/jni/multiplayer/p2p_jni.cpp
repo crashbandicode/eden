@@ -23,6 +23,7 @@
 #include <system_error>
 #include <thread>
 
+#include "jni/control/android_control.h" // standard headers + nlohmann: before any module import
 #include "common/logging.h"
 #include "network/p2p/dht_backend.h"
 #include "network/p2p/hand_over_swap.h"
@@ -49,6 +50,8 @@ struct P2PContext {
     P2PState state = P2PState::Idle;
     /// Bumped on every start and cancel; callbacks of an older attempt change nothing.
     std::uint64_t generation = 0;
+    /// The running attempt creates a room (true) or joins one (false); room.status's creating/joining.
+    bool host = false;
 };
 
 P2PContext& Context() {
@@ -486,6 +489,73 @@ bool HandOverOnLeave(std::function<void()> close) {
     return true;
 }
 
+Control::RoomSnapshot ControlSnapshot() {
+    // The same reading as the desktop window's (P2PRoomWindow::ControlSnapshot); the code is only copied into the
+    // snapshot, which room.code alone hands out.
+    using Role = Control::RoomSnapshot::Role;
+    Control::RoomSnapshot room;
+    const auto take_code = [&room](const P2P::CodeDisplay& shown) {
+        if (shown.HasCode()) {
+            room.code = shown.shown;
+            if (shown.remaining_seconds) {
+                room.seconds_left = static_cast<int>(*shown.remaining_seconds);
+            }
+        }
+    };
+    auto& c = Context();
+    const auto member = Network::GetRoomMember().lock();
+    if (const auto hub = P2P::ActiveHub()) {
+        room.role = Role::Creator;
+        const auto seats = hub->Seats();
+        room.members = static_cast<int>(seats.members);
+        room.capacity = static_cast<int>(seats.capacity);
+        room.attaching = static_cast<int>(seats.attaching);
+        if (!hub->AdmitsNewPlayers()) {
+            room.admission = "closed";
+        } else if (hub->Admission() == P2P::HubAdmission::Open) {
+            room.admission = "open";
+            take_code(hub->Display());
+        } else {
+            room.admission = hub->Admission() == P2P::HubAdmission::Ended ? "ended" : "stopped";
+        }
+        return room;
+    }
+    {
+        std::scoped_lock lock{c.mutex};
+        if (c.state == P2PState::Failed) {
+            room.failure = c.status;
+        }
+        if (c.session && c.state == P2PState::Running) {
+            room.progress = c.status;
+            room.role = c.host ? Role::Creating : Role::Joining;
+            if (c.host) {
+                take_code(c.session->CodeDisplaySnapshot());
+            }
+            return room;
+        }
+    }
+    if (member && member->IsConnected()) {
+        room.role = member->IsCodeRoomMember() ? Role::Guest : Role::OtherRoom;
+        room.members = static_cast<int>(member->GetMemberCount());
+        room.capacity = static_cast<int>(member->GetRoomInformation().member_slots);
+    } else if (member && member->GetState() == Network::RoomMember::State::Joining) {
+        room.role = Role::Joining;
+    }
+    return room;
+}
+
+bool ControlCodeValid(const std::string& code) {
+    if (code.find_first_not_of(" \t\r\n") == std::string::npos) {
+        return false;
+    }
+    auto canonical = P2P::NormalizeRoomCode(std::string_view{code});
+    if (!canonical) {
+        return false;
+    }
+    Wipe(*canonical);
+    return true;
+}
+
 } // namespace AndroidP2P
 
 extern "C" {
@@ -569,6 +639,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     options.OfferCodeRoomAdmission(); // 0.3.2 (Ruling 1289 C2): member and outside admission, creator side
     LOG_INFO(Network, "P2P: creating a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
+    c.host = true;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
     const auto gen = ++c.generation;
     // The callbacks take the context lock themselves; the session starts its worker here, under our lock,
@@ -632,6 +703,7 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     options.OfferCodeRoomAdmission(); // 0.3.2 (Ruling 1289 C2): member and outside admission, guest side
     LOG_INFO(Network, "P2P: joining a room backend={}", BackendLabel(options));
     c.state = P2PState::Running;
+    c.host = false;
     c.status = P2P::Describe(P2P::Phase::DerivingKey);
     const auto gen = ++c.generation;
     c.session = P2P::Session::Join(

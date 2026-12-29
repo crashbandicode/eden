@@ -570,7 +570,12 @@ struct CodeRoomHub::Impl {
         if (const auto it = carried.find(seat); it != carried.end()) {
             return it->second;
         }
-        const Endpoint address{0xC6120000u + (++carried_serial & 0x1FFFFu), 1};
+        // The serial wraps inside the /15: an address a live carried seat still holds is passed over (a room holds
+        // far fewer seats than the range has addresses).
+        Endpoint address{};
+        do {
+            address = Endpoint{0xC6120000u + (++carried_serial & 0x1FFFFu), 1};
+        } while (carried_at.contains((std::uint64_t{address.ip} << 16) | address.port));
         carried[seat] = address;
         carried_at[(std::uint64_t{address.ip} << 16) | address.port] = seat;
         return address;

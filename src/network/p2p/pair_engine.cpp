@@ -45,6 +45,7 @@ bool RelayStreamAvailable() {
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <utility>
 
 #include "monocypher.h"
@@ -2891,7 +2892,7 @@ private:
         }
 #endif
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
-        StopChairStream(member, nullptr); // the pair itself ends
+        EndChairStream(member, nullptr, false); // the pair itself ends: its release once, then the handle
 #endif
     }
 
@@ -2925,7 +2926,7 @@ private:
     /// 0.3.2: a proved room route carries `member`'s gameplay stream while the pair stays direct.
     bool DetourCarriesStream(const MemberId& member) {
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
-        if (chair_streams.contains(member)) {
+        if (ChairCarries(member)) {
             return true; // the creator carries it
         }
 #endif
@@ -3643,6 +3644,7 @@ private:
         }
         eden_room_m3b_chair_stream_stop(it->second);
         chair_streams.erase(it);
+        chair_ending.erase(far);
         if (why != nullptr) {
             ++counters.relay_lost;
             Trace(std::string{"chair stream lost: "} + why + "; stream back on the direct lane");
@@ -3655,17 +3657,53 @@ private:
         }
     }
 
-    /// One gameplay copy for `to` by the creator; false (and the handle stopped) when the core seals nothing.
+    /// The creator carries `far`'s gameplay stream now: a held chair stream that this member has not ended.
+    bool ChairCarries(const MemberId& far) const {
+        return chair_streams.contains(far) && !chair_ending.contains(far);
+    }
+
+    /// A local end that no received release caused (a stall, the pair fell back or ended): the stream is back on the
+    /// direct lane at once, and the core's exact release (EDMI 16) is sealed once on the control, so that the
+    /// coordinator frees the grant, tells the other endpoint and evaluates the pair again. The core's release window
+    /// can refuse the seal: with `retry` the handle is then kept, carrying nothing of ours and still opening the
+    /// peer's copies in flight, and the next pass seals it (ChairStreamTurn). `why` null: not counted as lost.
+    void EndChairStream(const MemberId& far, const char* why, bool retry) {
+        const auto it = chair_streams.find(far);
+        if (it == chair_streams.end()) {
+            return;
+        }
+        if (why != nullptr && !chair_ending.contains(far)) {
+            ++counters.relay_lost;
+            Trace(std::string{"chair stream lost: "} + why + "; stream back on the direct lane");
+        }
+        std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_RELAY_RELEASE);
+        if (control != nullptr &&
+            eden_room_m3b_chair_stream_release_seal(it->second, control, SteadyMs(), frame.data()) == EDEN_DHT_OK) {
+            outbox.push_back(std::move(frame));
+            ++counters.relay_released;
+            StopChairStream(far, nullptr);
+            Trace("chair stream release sealed");
+            return;
+        }
+        if (!retry || control == nullptr) {
+            StopChairStream(far, nullptr);
+            return;
+        }
+        chair_ending.insert(far);
+    }
+
+    /// One gameplay copy for `to` by the creator; false when the core seals nothing for this copy (its hold, or its
+    /// allowance for this window): that copy goes on the direct lane and the detour stays. A lost carriage ends it
+    /// through the core's stall (ChairStreamTurn), never a single refused copy.
     bool SendChairCopy(const MemberId& to, Pair& pair, std::span<const std::uint8_t> message, std::uint64_t now) {
         const auto it = chair_streams.find(to);
-        if (it == chair_streams.end()) {
+        if (it == chair_streams.end() || chair_ending.contains(to)) {
             return false;
         }
         std::size_t written = 0;
         if (eden_room_m3b_chair_stream_seal(it->second, pair.handle, control, message.data(), message.size(), now,
                                             chair_frame.data(), &written) != EDEN_DHT_OK ||
             written == 0 || written > chair_frame.size()) {
-            StopChairStream(to, "seal");
             return false;
         }
         if (!Relay(to, chair_frame.data(), written)) {
@@ -3714,10 +3752,19 @@ private:
                 StopChairStream(far, pair == pairs.end() ? nullptr : "fenced");
                 continue;
             }
+            if (chair_ending.contains(far)) {
+                EndChairStream(far, nullptr, true); // its release was not sealed yet
+                continue;
+            }
             // A lost carriage (the core's read of no stream progress on the chair route): the stream goes back to the
             // proved direct lane at once; never delayed by the per-pair switching limit.
             if (eden_room_m3b_chair_stream_stalled(chair_streams.at(far), now) != 0) {
-                StopChairStream(far, "stalled");
+                EndChairStream(far, "stalled", true);
+                continue;
+            }
+            if (pair->second.ended) {
+                // The pair fell back: a chair stream runs beside a direct pair only, and the core seals nothing on it.
+                EndChairStream(far, "pair fell back", true);
                 continue;
             }
             std::size_t written = 0;
@@ -4199,7 +4246,7 @@ private:
             to.chair = false;
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
             // R1234: a direct pair whose stream the creator carries (the chair grant chose it).
-            to.chair = to.pair != nullptr && chair_streams.contains(to.id);
+            to.chair = to.pair != nullptr && ChairCarries(to.id);
 #endif
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
             // R1006 A2: otherwise the pair's existing volunteer route, when it is proved, carrying and not fenced.
@@ -5449,6 +5496,7 @@ private:
     /// Only the gameplay STREAM rides it (pair-sealed, in the existing carried pair message); DATA, ACKs and control
     /// stay on the direct lane. No relay path, no forwarder.
     std::map<MemberId, eden_room_m3b_chair_stream*> chair_streams;
+    std::set<MemberId> chair_ending; ///< Of chair_streams: ended here, its release not sealed yet (receive only).
     std::array<std::uint8_t, 1080> chair_frame{}; ///< One carried chair copy or feedback (the header's seal output).
 #endif
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM

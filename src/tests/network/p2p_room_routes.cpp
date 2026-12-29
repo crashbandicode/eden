@@ -1687,15 +1687,23 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
 
     // A-B is fast again: after the core's switch interval the pair returns direct, both handles end, and the
     // creator carries nothing more.
+    // The coordinator's release notice names the grant's nonce and ends exactly that handle at each endpoint: a
+    // release, not a loss (relay_lost stays), and neither endpoint seals a release of its own for it.
     const auto lost = std::array{r.Count(0).relay_lost, r.Count(1).relay_lost};
     r.SetDelay(0, 1, BaseDelay);
     const bool returned = WaitFor(
-        [&] { return r.Count(0).relay_lost == lost[0] + 1 && r.Count(1).relay_lost == lost[1] + 1; }, ReturnWithin);
+        [&] {
+            return r.logs[0].Traced("chair stream released") && r.logs[1].Traced("chair stream released");
+        },
+        ReturnWithin);
     if (!returned) {
         UNSCOPED_INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
     }
     REQUIRE(returned);
-    CHECK(r.logs[0].Traced("chair stream lost"));
+    CHECK(r.Count(0).relay_lost == lost[0]);
+    CHECK(r.Count(1).relay_lost == lost[1]);
+    CHECK_FALSE(r.logs[0].Traced("chair stream release sealed"));
+    CHECK_FALSE(r.logs[1].Traced("chair stream release sealed"));
     CHECK(r.Relay().released >= 1);
     std::this_thread::sleep_for(1s);
     r.Pause(0, true);

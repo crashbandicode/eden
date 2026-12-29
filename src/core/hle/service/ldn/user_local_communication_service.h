@@ -96,6 +96,11 @@ private:
 
     // Callback identifier for the OnLDNPacketReceived event.
     Network::RoomMember::CallbackHandle<Network::LDNPacket> ldn_packet_received;
+    /// A member left, was kicked or was banned (the room's status message): arms the station check.
+    Network::RoomMember::CallbackHandle<Network::StatusMessageEntry> room_member_left;
+    /// The room's member list changed: an armed host closes the stations of members that are gone.
+    Network::RoomMember::CallbackHandle<Network::RoomInformation> room_members_changed;
+    void UnbindRoomCallbacks();
 
     bool is_initialized{};
 };

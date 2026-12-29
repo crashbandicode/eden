@@ -19,6 +19,7 @@
 #include <random>
 #include <span>
 #include <thread>
+#include <vector>
 
 #include "common/logging.h"
 #include "common/result.h"

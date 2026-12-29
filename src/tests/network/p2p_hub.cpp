@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
@@ -4928,7 +4929,11 @@ struct AdmissionRoom {
     void Open() {
         REQUIRE(network.ok);
         REQUIRE(!dht.address.empty());
-        newcomer_port = FreeLoopbackPort(48300);
+        // R15: every case process ran this probe from 48300 and released the port before its newcomer bound it, so two
+        // cases running side by side could pick the same port and the later Join failed with "Could not open a UDP
+        // socket" (Windows hub pass of 7cad200b93: the two cases that failed only beside others). A random start per
+        // process makes that collision unlikely; the case's own logic is unchanged.
+        newcomer_port = FreeLoopbackPort(static_cast<std::uint16_t>(20000 + std::random_device{}() % 40000));
         REQUIRE(newcomer_port != 0);
         auto options = Admitting();
         options.trace = [log = hub_log](const std::string& line) { TraceInto(log, line); };

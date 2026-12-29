@@ -37,6 +37,7 @@
 #include "network/p2p/bootstrap_dns.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/os_random.h"
+#include "network/p2p/relay_peaks.h"
 #include "network/p2p/room_v3_abi.h"
 #endif
 
@@ -346,6 +347,13 @@ public:
             eden_room_v3_stop(&state->handle);
             CloseNative(state->native);
             return std::nullopt;
+        }
+        // FFI-CHANGES-batch1.md row 3a: the application's peaks (relay_peaks.h); a refusal leaves 0 = unknown.
+        if (const auto peaks = GetRelayPeaks();
+            eden_room_m3b_relay_forwarder_set_peaks(state->own_forwarder, peaks.pair_bytes,
+                                                    peaks.tunnel_bytes_per_member) != EDEN_DHT_OK &&
+            state->trace) {
+            state->trace("volunteer: forwarder peaks refused");
         }
         Core core;
         core.state = std::move(state);

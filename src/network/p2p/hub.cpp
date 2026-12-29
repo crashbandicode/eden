@@ -195,6 +195,7 @@ int CodeRoomHub::OnTunnel(void*, std::uint32_t, std::uint16_t, const std::uint8_
 #include "monocypher.h"
 #include "network/p2p/bootstrap_dns.h"
 #include "network/p2p/creator_pairs.h"
+#include "network/p2p/relay_peaks.h"
 #include "network/p2p/volunteer.h"
 #include "network/p2p/room_v3.h"
 #include "network/p2p/room_v3_abi.h"
@@ -1814,6 +1815,11 @@ struct CodeRoomHub::Impl {
         if (pool == nullptr) {
             Trace("relay pool not opened");
             return;
+        }
+        // FFI-CHANGES-batch1.md row 3a: the application's peaks (relay_peaks.h), on every roster's pool.
+        if (const auto peaks = GetRelayPeaks();
+            eden_room_m3b_relay_pool_set_peaks(pool, peaks.pair_bytes, peaks.tunnel_bytes_per_member) != EDEN_DHT_OK) {
+            Trace("relay pool peaks refused");
         }
         if (!relay_grants.empty()) {
             // Their pool, and every slot in it, goes with its roster. No notice can follow: the core seals one only on

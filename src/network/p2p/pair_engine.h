@@ -164,6 +164,7 @@ public:
         std::uint64_t forwarded = 0;            ///< Envelopes dispatched onto the raw queue.
         std::uint64_t forwarded_bytes = 0;      ///< Their bytes, spent on the core's forwarder window, not ours.
         std::uint64_t forward_window_full = 0;  ///< Passes that left queued envelopes for the window to reopen.
+        std::uint32_t forward_peaks_refused = 0; ///< The core refused the application's peaks on a new forwarder.
         /// R1002 C6, the game's broadcast stream (per pair in the counts lines; these are the sums).
         std::uint64_t stream_sent = 0;       ///< Copies sealed on a stream lane (a failed UDP send still counts).
         std::uint64_t stream_received = 0;   ///< Stream copies opened and delivered (bare acknowledgements excluded).

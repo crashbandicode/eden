@@ -30,6 +30,7 @@
 #include "network/p2p/hub.h"
 #include "network/p2p/pair_engine.h"
 #include "network/p2p/session.h"
+#include "network/p2p/relay_peaks.h"
 #include "network/p2p/volunteer.h"
 
 import common.android;
@@ -726,6 +727,10 @@ JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2P
     // Both callers (the main screen's start and the setting's item) run with Eden's screen open. The process outlives
     // a finished main screen, whose end stopped volunteering: the next screen counts as the program open again.
     P2P::ReopenVolunteering();
+    // 0.3.2 relay peaks (network/p2p/relay_peaks.h), as the desktop frontend: Super Smash Bros. Ultimate's figures,
+    // measured in a room of eight at 64 copies/s (one routed pair 87,456 B, a join tunnel 26,238 B per other member,
+    // per 1.071 s window). This call runs at the main screen's start, before any room.
+    P2P::SetRelayPeaks({.pair_bytes = 87'456, .tunnel_bytes_per_member = 26'238});
     P2P::SetVolunteering(on == JNI_TRUE);
     LOG_INFO(Network, "P2P: volunteering {}", on == JNI_TRUE ? "on" : "off");
 }

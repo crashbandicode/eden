@@ -47,6 +47,7 @@ add_library(network_p2p STATIC
     types.h
     volunteer.cpp
     volunteer.h
+    relay_peaks.h
     volunteer_policy.h
     ${P2P_EXTERNALS}/jech-dht/dht.c
     ${P2P_EXTERNALS}/monocypher/monocypher.c)
@@ -417,6 +418,7 @@ if (_p2p_lib OR _p2p_inc)
                                      eden_room_m3b_relay_seal_consent eden_room_m3b_relay_open_consent
                                      eden_room_m3b_relay_allocate_reported eden_room_m3b_relay_grant
                                      eden_room_m3b_relay_report_seal eden_room_m3b_relay_report_accept
+                                     eden_room_m3b_relay_forwarder_set_peaks eden_room_m3b_relay_pool_set_peaks
                                      eden_room_m3b_relay_leg_rtt_ms eden_room_m3b_relay_release_with_notice
                                      eden_room_m3b_collection_start eden_room_m3b_collection_accept
                                      eden_room_m3b_collect_report eden_room_m3b_collection_graph)

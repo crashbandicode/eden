@@ -54,6 +54,7 @@ bool RelayStreamAvailable() {
 #include "network/p2p/admission_guest.h"
 #endif
 #include "network/p2p/os_random.h"
+#include "network/p2p/relay_peaks.h"
 #include "network/p2p/room_v3_abi.h"
 #include "network/p2p/stage_3b.h"
 
@@ -368,7 +369,7 @@ public:
             return -1; // not a live member: the volunteer uses its own forwarder
         }
         if (forwarder == nullptr) {
-            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            (void)EnsureForwarder(); // with the peaks; normally already there since the join
             if (forwarder == nullptr) {
                 ++counters.volunteer_share_refused;
                 return -1;
@@ -785,7 +786,7 @@ public:
             return;
         }
         if (forwarder == nullptr) {
-            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            (void)EnsureForwarder(); // with the peaks; normally already there since the join
             if (forwarder == nullptr) {
                 return;
             }
@@ -983,6 +984,9 @@ public:
             return;
         }
         std::copy(self.begin(), self.end(), self_id.begin());
+#ifdef EDEN_P2P_ROOM_RELAY
+        (void)EnsureForwarder(); // FFI batch 1 row 3c: the creator's own engine, from its room on
+#endif
         ApplyRoster(opened);
         addresses.clear();
         for (std::size_t i = 0; i < roster_count; ++i) {
@@ -1545,6 +1549,9 @@ private:
                 return;
             }
             std::copy(std::begin(grant.member), std::end(grant.member), self_id.begin());
+#ifdef EDEN_P2P_ROOM_RELAY
+            (void)EnsureForwarder(); // FFI batch 1 row 3c: at the join, before the first route report
+#endif
             OpenVoter();
 #ifdef EDEN_P2P_MEMBER_ADMISSION
             BeginCarrier(SteadyMs());
@@ -3124,7 +3131,7 @@ private:
 #ifdef EDEN_P2P_PLANNED_FIXTURES
         refuse = refuse_for_test && refuse_for_test();
         if (refuse && forwarder == nullptr) {
-            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            (void)EnsureForwarder(); // with the peaks; normally already there since the join
         }
 #endif
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
@@ -4020,6 +4027,25 @@ private:
     }
 
     /// Withdraw permission and purge the grant and its queue. The seat keeps its byte window and grant high-water mark.
+    /// The member's one forwarder (FFI-CHANGES-batch1.md rows 3a and 3c). Created at the member's join (OnControl's
+    /// first control frame; the creator's engine at SetRoom), before its first route report, so the report carries
+    /// the measured headroom from the start; every later use finds it. It takes the application's peaks
+    /// (relay_peaks.h) when it is created. False: the core refused one.
+    bool EnsureForwarder() {
+        if (forwarder == nullptr) {
+            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            if (forwarder == nullptr) {
+                return false;
+            }
+            const auto peaks = GetRelayPeaks();
+            if (eden_room_m3b_relay_forwarder_set_peaks(forwarder, peaks.pair_bytes, peaks.tunnel_bytes_per_member) !=
+                EDEN_DHT_OK) {
+                ++counters.forward_peaks_refused;
+            }
+        }
+        return true;
+    }
+
     void StopForwarder(const char* why) {
         if (forwarder == nullptr) {
             return;
@@ -4047,7 +4073,7 @@ private:
             return false;
         }
         if (forwarder == nullptr) {
-            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            (void)EnsureForwarder(); // with the peaks; normally already there since the join
             if (forwarder == nullptr) {
                 return false;
             }
@@ -4246,7 +4272,7 @@ private:
         if (forwarder == nullptr) {
             // The member's one forwarder. Its permit is the volunteer setting's alone (InstallForwarder, StopForwarder):
             // the core installs and forwards a room grant without it, and withdrawing it purges the volunteer grant only.
-            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            (void)EnsureForwarder(); // with the peaks; normally already there since the join
             if (forwarder == nullptr) {
                 return false;
             }

@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <codecvt>
 #include <cstdio>
 #include <cstring>
@@ -211,27 +213,32 @@ bool EmulationSession::IsPaused() const {
 namespace {
 // The control socket's loading_complete (see EmulationSession::LoadingComplete).
 std::atomic<bool> g_loading_complete{false};
+
+s64 SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 } // namespace
 
 const Core::PerfStatsResults& EmulationSession::PerfStats() {
     std::scoped_lock lock{m_stats_mutex};
     m_perf_stats = m_system.GetAndResetPerfStats();
-    m_stats_time = std::chrono::steady_clock::now();
+    m_stats_time_ms = SteadyMs();
     return m_perf_stats;
 }
 
 EmulationSession::ControlStats EmulationSession::ControlPerfStats() {
-    using namespace std::chrono;
     std::scoped_lock lock{m_stats_mutex};
     if (!IsRunning()) {
         return {};
     }
-    const auto now = steady_clock::now();
-    if (m_stats_time == steady_clock::time_point{} || now - m_stats_time >= seconds{1}) {
+    const s64 now = SteadyMs();
+    if (m_stats_time_ms < 0 || now - m_stats_time_ms >= 1000) {
         m_perf_stats = m_system.GetAndResetPerfStats();
-        m_stats_time = now;
+        m_stats_time_ms = now;
     }
-    return {m_perf_stats, duration_cast<milliseconds>(now - m_stats_time).count()};
+    return {m_perf_stats, now - m_stats_time_ms};
 }
 
 bool EmulationSession::LoadingComplete() {

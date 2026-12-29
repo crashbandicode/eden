@@ -10,36 +10,49 @@
 #include <jni.h>
 #include <unistd.h>
 
+// Order matters with C++ modules on the NDK's libc++: every standard header (and nlohmann/json, which pulls many)
+// comes before the first Eden header that imports a module (core/core.h, hid_core, video_core, ...). A standard
+// header included textually after such an import is a redefinition error (zip_view.h). native.cpp does the same.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <variant>
 #include <vector>
 
-#include "core/core.h"
+#include <nlohmann/json.hpp>
+
+#include "common/stb.h"
 #include "frontend_common/control/control_applet.h"
 #include "frontend_common/control/control_dispatcher.h"
-#include "core/debugger/guest_trace.h"
 #include "frontend_common/control/control_input.h"
 #include "frontend_common/control/control_jobs.h"
-#include "frontend_common/control/control_recording.h"
 #include "frontend_common/control/control_posix_server.h"
+#include "frontend_common/control/control_recording.h"
 #include "frontend_common/control/control_room.h"
 #include "frontend_common/control/control_settings.h"
 #include "frontend_common/control/control_trace.h"
 #include "frontend_common/control/macro_engine.h"
-#include "hid_core/frontend/emulated_controller.h"
-#include <fstream>
-#include "common/stb.h"
-#include "core/hle/service/ldn/ldn_mitm_runtime.h"
 #include "jni/control/android_control.h"
+
+// Eden headers with module imports, after every standard header.
+#include "core/core.h"
+#include "core/debugger/guest_trace.h"
+#include "core/hle/service/ldn/ldn_mitm_runtime.h"
+#include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_util.h"
 #include "jni/native.h"
@@ -47,7 +60,6 @@
 #include "video_core/recording/session.h"
 #include "video_core/recording/session_target.h"
 #include "video_core/renderer_base.h"
-
 import common.android;
 import common.scm;
 import common.settings;

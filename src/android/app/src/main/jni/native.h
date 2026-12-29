@@ -4,9 +4,6 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <atomic>
-#include <chrono>
-#include <mutex>
 #include <optional>
 
 #include <android/native_window_jni.h>
@@ -93,7 +90,7 @@ private:
     InputCommon::InputSubsystem m_input_subsystem;
     Core::PerfStatsResults m_perf_stats{};
     std::mutex m_stats_mutex;
-    std::chrono::steady_clock::time_point m_stats_time{};
+    s64 m_stats_time_ms{-1}; ///< steady clock, ms; -1 before the first read
     int m_shaders_building{0};
     std::shared_ptr<FileSys::VfsFilesystem> m_vfs;
     Core::SystemResultStatus m_load_result{Core::SystemResultStatus::ErrorNotInitialized};

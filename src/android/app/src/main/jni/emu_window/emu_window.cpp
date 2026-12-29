@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <thread>
 
+#include "jni/control/android_control.h" // standard headers + nlohmann: before any module import
 #include "common/logging.h"
 #include "input_common/drivers/android.h"
 #include "input_common/drivers/tas_input.h"
@@ -20,7 +21,6 @@
 #include "input_common/drivers/virtual_amiibo.h"
 #include "input_common/drivers/virtual_gamepad.h"
 #include "input_common/main.h"
-#include "jni/control/android_control.h"
 #include "jni/emu_window/emu_window.h"
 #include "jni/native.h"
 #include "network/p2p/session.h"

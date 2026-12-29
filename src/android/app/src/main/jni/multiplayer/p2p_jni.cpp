@@ -23,8 +23,8 @@
 #include <system_error>
 #include <thread>
 
+#include "jni/control/android_control.h" // standard headers + nlohmann: before any module import
 #include "common/logging.h"
-#include "jni/control/android_control.h"
 #include "network/p2p/dht_backend.h"
 #include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"

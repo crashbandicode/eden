@@ -8,8 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "common/logging.h"
 #include "frontend_common/control/control_settings.h"
+// Module-importing Eden headers after every standard header (NDK libc++ with modules).
+#include "common/logging.h"
 
 import common.settings;
 

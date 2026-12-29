@@ -12,7 +12,12 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
+#include "frontend_common/control/control_trace.h"
+// Module-importing Eden headers after every standard header (NDK libc++ with modules).
 #include "common/scope_exit.h"
 #include "core/arm/debug.h"
 #include "core/core.h"
@@ -21,7 +26,6 @@
 #include "core/debugger/trace_fault.h"
 #include "core/debugger/trace_modules.h"
 #include "core/hle/kernel/k_process.h"
-#include "frontend_common/control/control_trace.h"
 
 import common.types;
 

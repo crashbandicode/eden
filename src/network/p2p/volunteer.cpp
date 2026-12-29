@@ -290,6 +290,12 @@ public:
         std::vector<eden_dht_endpoint> seeds;
         const std::uint64_t until = SteadyMs() + options.bootstrap_dns_timeout_ms;
         while (seeds.empty() && SteadyMs() < until) {
+            // Opt-out or exit during this wait: nothing is opened, so the stop returns within one 20 ms step instead
+            // of after the DNS timeout (the caller joins this thread).
+            if (!G().setting.On() || !G().program_open.load()) {
+                CloseNative(state->native);
+                return std::nullopt;
+            }
             for (const auto& answer : state->resolver.Take()) {
                 for (const auto& address : answer.addresses) {
                     if (answer.ok && seeds.size() < EDEN_DHT_MAX_CONTACTS) {

@@ -45,6 +45,7 @@ add_library(network_p2p STATIC
     sha1.cpp
     sha1.h
     types.h
+    volunteer_policy.h
     ${P2P_EXTERNALS}/jech-dht/dht.c
     ${P2P_EXTERNALS}/monocypher/monocypher.c)
 

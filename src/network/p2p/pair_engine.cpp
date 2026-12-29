@@ -4019,6 +4019,16 @@ private:
 #endif
         ++counters.forward_grants;
         Trace(replaced ? "relay forwarder installed (replaced the current grant)" : "relay forwarder installed");
+#ifdef EDEN_P2P_VOLUNTEER
+        // 0.3.2 reclaim (Ruling 1292, a11f's question): a consent grant is allocated only for a pair the hub saw
+        // stranded (hub.cpp ServiceRelay: consent_stranded, then relay_allocate_reported*; older hubs the same), so it
+        // always serves a blocked pair of this room. Its install sets the same reclaim as a marked room grant; it
+        // carries no marker to read. In product every member consents (p2p_room.cpp, p2p_jni.cpp), so this is the
+        // path a blocked pair takes whenever the hub's consent pool is not empty.
+        volunteer_reclaim.store(true);
+        ++counters.volunteer_reclaims;
+        Trace("relay forwarder serves a stranded pair: outside route reclaimed");
+#endif
         return true;
     }
 

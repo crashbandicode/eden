@@ -2013,6 +2013,33 @@ TEST_CASE("Hub: a blocked pair's room grant reclaims the outside place, a latenc
     }
 #endif
 }
+// 0.3.2 reclaim, the older consent grant (a11f's question to Ruling 1292): with a member consenting (as every Eden
+// member does in product), a blocked pair goes the legacy consent path and the intermediary installs its consent
+// forwarder, not a room grant. That install reclaims the outside place too.
+TEST_CASE("Hub: a blocked pair's consent grant reclaims the outside place as well (0.3.2)",
+          "[network][p2p][hub][routing][volunteer]") {
+#ifndef EDEN_P2P_VOLUNTEER
+    SUCCEED("built without the volunteer calls");
+#else
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{3};
+    r.admitting = true;
+    r.Open();
+    r.StartGame();
+    r.Block(0, 1, true);
+    StrandWithConsent(r, 2, 0, 1); // guest 2 consents: the pair 0-1 is stranded and collected
+    INFO(r.Summary());
+    REQUIRE(r.Granted(1, 20s));
+    REQUIRE(WaitFor([&] { return r.logs[2].Traced("relay forwarder installed"); }, 10s));
+    CHECK(r.Count(2).volunteer_reclaims >= 1);
+    CHECK(r.logs[2].Traced("relay forwarder serves a stranded pair: outside route reclaimed"));
+    CHECK(r.engines[2]->TakeVolunteerReclaim());
+    CHECK_FALSE(r.engines[2]->TakeVolunteerReclaim());
+#endif
+}
 // --- 7. The creator as intermediary (chair detour, R1234) ---------------------------------------------------------
 //
 // The creator and two guests, A (0) and B (1), no third guest: A-B direct is slow (80 ms each way) and each guest's

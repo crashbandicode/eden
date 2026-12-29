@@ -10,9 +10,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import org.json.JSONObject
 import org.yuzu.yuzu_emu.YuzuApplication
 import org.yuzu.yuzu_emu.activities.EmulationActivity
 import org.yuzu.yuzu_emu.network.NetPlayManager
@@ -166,7 +169,50 @@ object ControlBridge {
     @JvmStatic
     fun roomLeavePending(): Boolean = NetPlayManager.netPlayLeavePending()
 
+    // --- status.applet / applet.respond ----------------------------------------------------------------------------
+
+    private val responders = ConcurrentHashMap<Long, (Boolean, String?) -> String>()
+    private val nextToken = AtomicLong(1)
+
+    /** True while the control socket listens; applets register only then (nothing changes for players). */
+    val isActive: Boolean get() = socketName != null
+
+    /**
+     * An applet on screen: [fields] as the desktop reports them (kind, mode, header, ...), its [actions] ("ok",
+     * "cancel") and whether OK takes text. [respond] runs the applet's own OK/Cancel on the main thread and
+     * returns "" or a refusal. Returns the token to clear, or 0 when control is off.
+     */
+    fun showApplet(
+        fields: JSONObject,
+        actions: List<String>,
+        acceptsText: Boolean,
+        respond: (cancel: Boolean, text: String?) -> String
+    ): Long {
+        if (!isActive) return 0
+        val token = nextToken.getAndIncrement()
+        responders[token] = respond
+        nativeAppletShow(token, fields.toString(), actions.toTypedArray(), acceptsText)
+        return token
+    }
+
+    fun clearApplet(token: Long) {
+        if (token == 0L) return
+        responders.remove(token)
+        nativeAppletClear(token)
+    }
+
+    @JvmStatic
+    fun appletRespond(token: Long, cancel: Boolean, text: String?): String = onMain("The applet has closed.") {
+        responders[token]?.invoke(cancel, text) ?: "The applet has closed."
+    }
+
     // --- native ---------------------------------------------------------------------------------------------------
+
+    @JvmStatic
+    private external fun nativeAppletShow(token: Long, fields: String, actions: Array<String>, acceptsText: Boolean)
+
+    @JvmStatic
+    private external fun nativeAppletClear(token: Long)
 
     /** Binds and starts the server; "" on success, else a fixed reason. */
     @JvmStatic

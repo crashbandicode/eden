@@ -3,6 +3,8 @@
 
 # Qt-free control protocol shared by the frontends (Android now; the desktop moves onto it later).
 add_library(frontend_control STATIC
+    control_applet.cpp
+    control_applet.h
     control_jobs.cpp
     control_jobs.h
     control_protocol.cpp

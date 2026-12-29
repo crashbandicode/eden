@@ -214,6 +214,33 @@ class PosixControl(desktop.LiveControl):
             self.assertIn(expected, message)
             self.assertIn(fragment, desktop_source, expected)  # the desktop's own wording
 
+    def test_applet_respond_follows_the_desktop_rules(self):
+        """The shared tracker: the desktop's codes and texts (foreground_applet.cpp) for every refusal."""
+        desktop_source = (SOURCE / "yuzu" / "foreground_applet.cpp").read_text(encoding="utf-8")
+        self.assertEqual(self.error("applet.respond", action="ok")["code"], "no_applet")
+        self.call("fixture.applet", action="show")
+        status = self.call("fixture.applet", action="last")["status"]
+        self.assertEqual((status["kind"], status["actions"], status["accepts_text"], status["response_pending"]),
+                         ("software_keyboard", ["ok", "cancel"], True, False))
+        for key in ("since_ms", "since_frame"):
+            self.assertIn(key, status)
+        for params in ({"action": "maybe"}, {"action": "cancel", "text": "x"}, {"action": "ok", "text": 5},
+                       {"action": "ok", "extra": 1}):
+            error = self.error("applet.respond", **params)
+            self.assertEqual(error["code"], "invalid_params")
+            self.assertIn(error["message"], desktop_source)
+        self.assertEqual(self.call("applet.respond", action="ok", text="EDEN"),
+                         {"kind": "software_keyboard", "action": "ok"})
+        self.assertEqual(self.call("fixture.applet", action="last")["last"], {"cancel": False, "text": "EDEN"})
+        self.call("fixture.applet", action="show", cancel=False)
+        rejected = self.error("applet.respond", action="cancel")
+        self.assertEqual(rejected["code"], "applet_response_rejected")
+        self.assertIn(rejected["message"], desktop_source)
+        self.call("fixture.applet", action="show", refuse=True)
+        self.assertEqual(self.error("applet.respond", action="ok")["code"], "applet_response_rejected")
+        self.call("fixture.applet", action="clear")
+        self.assertEqual(self.error("applet.respond", action="ok")["code"], "no_applet")
+
     def raw(self, timeout=2):
         connection = desktop.RawConnection.__new__(desktop.RawConnection)
         connection.buffer = bytearray()

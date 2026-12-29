@@ -20,6 +20,8 @@ import java.io.Serializable
 import org.yuzu.yuzu_emu.NativeLibrary
 import org.yuzu.yuzu_emu.R
 import org.yuzu.yuzu_emu.applets.keyboard.ui.KeyboardDialogFragment
+import org.yuzu.yuzu_emu.control.ControlBridge
+import org.json.JSONObject
 
 @Keep
 object SoftwareKeyboard {
@@ -43,12 +45,37 @@ object SoftwareKeyboard {
         im.restartInput(overlayView)
         im.showSoftInput(overlayView, InputMethodManager.SHOW_FORCED)
 
+        // The control socket (status.applet / applet.respond) sees the inline keyboard; OK is its submit.
+        var submitted = false
+        var appletToken = 0L
+        appletToken = ControlBridge.showApplet(
+            JSONObject()
+                .put("kind", "software_keyboard")
+                .put("mode", "inline")
+                .put("header", config.header_text.orEmpty())
+                .put("guide", config.guide_text.orEmpty())
+                .put("sub", config.sub_text.orEmpty())
+                .put("min_length", config.min_text_length)
+                .put("max_length", config.max_text_length),
+            listOf("ok"),
+            true
+        ) { _, text ->
+            if (submitted) return@showApplet "The keyboard has already submitted."
+            submitted = true
+            if (text != null) NativeLibrary.submitInlineKeyboardText(text)
+            NativeLibrary.submitInlineKeyboardInput(KeyEvent.KEYCODE_ENTER)
+            im.hideSoftInputFromWindow(overlayView.windowToken, 0)
+            ControlBridge.clearApplet(appletToken)
+            ""
+        }
+
         // There isn't a good way to know that the IMM is dismissed, so poll every 500ms to submit inline keyboard result.
         val handler = Handler(Looper.myLooper()!!)
         val delayMs = 500
         handler.postDelayed(
             object : Runnable {
                 override fun run() {
+                    if (submitted) return // applet.respond submitted already
                     val insets = ViewCompat.getRootWindowInsets(overlayView)
                     val isKeyboardVisible = insets!!.isVisible(WindowInsets.Type.ime())
                     if (isKeyboardVisible) {
@@ -57,6 +84,8 @@ object SoftwareKeyboard {
                     }
 
                     // No longer visible, submit the result.
+                    submitted = true
+                    ControlBridge.clearApplet(appletToken)
                     NativeLibrary.submitInlineKeyboardInput(KeyEvent.KEYCODE_ENTER)
                 }
             },

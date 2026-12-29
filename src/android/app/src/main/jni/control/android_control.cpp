@@ -24,7 +24,9 @@
 #include <vector>
 
 #include "core/core.h"
+#include "frontend_common/control/control_applet.h"
 #include "frontend_common/control/control_dispatcher.h"
+#include "core/debugger/guest_trace.h"
 #include "frontend_common/control/control_input.h"
 #include "frontend_common/control/control_jobs.h"
 #include "frontend_common/control/control_recording.h"
@@ -105,6 +107,7 @@ struct Bridge {
     jmethodID room_leave = nullptr;
     jmethodID room_leave_pending = nullptr;
     jmethodID save_settings = nullptr;
+    jmethodID applet_respond = nullptr;
 };
 
 std::string TakeString(JNIEnv* env, jstring value) {
@@ -423,6 +426,10 @@ public:
             dispatcher = std::make_unique<Control::Dispatcher>(
                 *jobs, [this]() -> Control::RoomControl* { return room.get(); }, Frontend());
         }
+        applets.frame = [] {
+            auto& system = EmulationSession::GetInstance().System();
+            return system.IsPoweredOn() ? static_cast<std::int64_t>(system.GetGuestTrace().CurrentFrame()) : 0;
+        };
         recorder.SetRoot(files_dir);
         files_root = files_dir;
         while (files_root.size() > 1 && files_root.back() == '/') {
@@ -481,9 +488,11 @@ private:
         resolved.room_leave = env->GetStaticMethodID(type, "roomLeave", "()Z");
         resolved.room_leave_pending = env->GetStaticMethodID(type, "roomLeavePending", "()Z");
         resolved.save_settings = env->GetStaticMethodID(type, "saveSettings", "()Z");
+        resolved.applet_respond =
+            env->GetStaticMethodID(type, "appletRespond", "(JZLjava/lang/String;)Ljava/lang/String;");
         if (env->ExceptionCheck() || !resolved.load_game || !resolved.game_path || !resolved.game_menu ||
             !resolved.room_create || !resolved.room_join || !resolved.room_leave || !resolved.room_leave_pending ||
-            !resolved.save_settings) {
+            !resolved.save_settings || !resolved.applet_respond) {
             env->ExceptionClear();
             if (resolved.type) {
                 env->DeleteGlobalRef(resolved.type);
@@ -529,7 +538,7 @@ private:
                     {"commit", Common::g_scm_rev},
                     {"modal", false},
                     {"program_id", program_id},
-                    {"applet", nullptr}};
+                    {"applet", applets.Status()}};
     }
 
     Json QueueGame(const std::string& method, std::function<Json()> operation) {
@@ -885,6 +894,9 @@ private:
             }
             return input->Handle(method, params);
         }
+        if (method == "applet.respond") {
+            return applets.Respond(params);
+        }
         if (method == "macro.bind" || method == "macro.shortcuts") {
             return Control::Error("not_on_android", "Macro shortcuts bind desktop keyboard and gamepad keys for a "
                                                     "person; scripts call macro.play");
@@ -918,7 +930,7 @@ private:
                                          "ldn.configure", "ldn.start", "ldn.stop", "ldn.status",
                                          "renderer.screenshot", "macro.list", "macro.inspect", "macro.record",
                                          "macro.record_from", "macro.marker", "macro.play", "macro.stop",
-                                         "macro.status"});
+                                         "macro.status", "applet.respond"});
         frontend.params = {
             {"game.load", "{path: a game of Eden's game list, by its listed path or program id (hex)} -> job; "
                           "launches it as a tap in the list does; the job ends once the game is powered on; "
@@ -950,6 +962,7 @@ private:
             {"macro.stop", "{} -> finalize recording or stop playback and release its inputs"},
             {"macro.marker", "{name?:string}; mark current recording position"},
             {"macro.status", "{} -> state, cue, name, path, player, frame, duration_frames, countdown_remaining, paused, error"},
+            {"applet.respond", "{action:ok|cancel,text?:string}; see status.applet for available actions and accepts_text"},
             {"renderer.screenshot", "{path: absolute .png under the app's files directory}; returns job, PNG from the next presented guest frame; result path,width,height,backend,applet; never overwrites"}};
         frontend.errors = Json::array({"invalid_path", "no_game", "game_loaded", "load_failed", "timeout",
                                         "recording_failed", "unknown_setting", "modal_active",
@@ -957,7 +970,7 @@ private:
                                         "invalid_configuration", "ldn_start_failed", "not_running",
                                         "capture_failed", "capture_timeout", "input_busy", "not_recording",
                                         "not_found", "invalid_file", "already_exists", "io_error",
-                                        "not_on_android"});
+                                        "not_on_android", "no_applet", "applet_response_rejected"});
         frontend.handler = [this](const std::string& method, const Json& params) { return Handle(method, params); };
         return frontend;
     }
@@ -969,6 +982,25 @@ private:
     std::unique_ptr<AndroidRoom> room;
     std::unique_ptr<Control::Input> input;
     std::unique_ptr<Control::Macro::Engine> macros;
+
+public:
+    /// status.applet / applet.respond: the Kotlin applets (software keyboard) register what they show.
+    Control::AppletTracker applets;
+
+    /// The applet's own OK/Cancel, on the main thread (ControlBridge.appletRespond).
+    std::string AppletRespond(std::uint64_t token, bool cancel, const std::optional<std::string>& text) {
+        JNIEnv* env = Common::Android::GetEnvForThread();
+        jstring jtext = text ? Common::Android::ToJString(env, *text) : nullptr;
+        auto refusal = TakeString(env, static_cast<jstring>(env->CallStaticObjectMethod(
+                                           bridge.type, bridge.applet_respond, static_cast<jlong>(token),
+                                           cancel ? JNI_TRUE : JNI_FALSE, jtext)));
+        if (jtext) {
+            env->DeleteLocalRef(jtext);
+        }
+        return refusal == "exception" ? std::string{"The applet did not take the response."} : refusal;
+    }
+
+private:
     std::unique_ptr<Control::SettingsControl> settings;
     std::string files_root;
     AndroidRecorder recorder;
@@ -1008,6 +1040,32 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_control_ControlBridge_nativeSt
         return Common::Android::ToJString(env, error.empty() ? std::string{"invalid uid"} : error);
     }
     return Common::Android::ToJString(env, std::string{});
+}
+
+JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_control_ControlBridge_nativeAppletShow(
+    JNIEnv* env, [[maybe_unused]] jclass type, jlong token, jstring fields_json, jobjectArray actions,
+    jboolean accepts_text) {
+    Json fields = Json::parse(Common::Android::GetJString(env, fields_json), nullptr, false);
+    if (!fields.is_object()) {
+        return;
+    }
+    std::vector<std::string> names;
+    const jsize count = actions ? env->GetArrayLength(actions) : 0;
+    for (jsize i = 0; i < count; ++i) {
+        auto* item = static_cast<jstring>(env->GetObjectArrayElement(actions, i));
+        names.push_back(Common::Android::GetJString(env, item));
+        env->DeleteLocalRef(item);
+    }
+    const auto id = static_cast<std::uint64_t>(token);
+    Instance().applets.Show(id, std::move(fields), names, accepts_text == JNI_TRUE,
+                            [id](bool cancel, const std::optional<std::string>& text) {
+                                return Instance().AppletRespond(id, cancel, text);
+                            });
+}
+
+JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_control_ControlBridge_nativeAppletClear(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jclass type, jlong token) {
+    Instance().applets.Clear(static_cast<std::uint64_t>(token));
 }
 
 JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_control_ControlBridge_nativeStop([[maybe_unused]] JNIEnv* env,

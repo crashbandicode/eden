@@ -25,6 +25,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include "frontend_common/control/control_applet.h"
 #include "frontend_common/control/control_dispatcher.h"
 #include "frontend_common/control/control_posix_server.h"
 #include "frontend_common/control/control_recording.h"
@@ -239,14 +240,46 @@ int main(int argc, char** argv) {
                        [&server](const Json& event) { server.Log(event); }};
     FixtureRoom room;
     Control::RecordingState recording;
+    Control::AppletTracker applets;
+    applets.frame = [] { return std::int64_t{0}; };
+    Json last_response;
     std::atomic<bool> attached{true};
     Control::Dispatcher::Frontend frontend;
     frontend.platform = "fixture";
     frontend.methods = Json::array({"status", "fixture.room", "recording.start", "recording.stop", "recording.status",
-                                       "fixture.macro_roundtrip"});
+                                       "fixture.macro_roundtrip", "fixture.applet", "applet.respond"});
     frontend.handler = [&](const std::string& method, const Json& params) -> Json {
         if (method == "status") {
             return Control::Success(Json{{"ready", true}, {"powered_on", false}, {"running", false}});
+        }
+        if (method == "applet.respond") {
+            return applets.Respond(params);
+        }
+        if (method == "fixture.applet") {
+            // A stand-in keyboard: show (kind, cancel?, refuse?), clear, or read the last response.
+            const auto action = params.value("action", std::string{});
+            if (action == "show") {
+                std::vector<std::string> actions{"ok"};
+                if (params.value("cancel", true)) {
+                    actions.push_back("cancel");
+                }
+                const bool refuse = params.value("refuse", false);
+                applets.Show(7, Json{{"kind", params.value("kind", std::string{"software_keyboard"})}, {"mode", "normal"}},
+                             actions, true, [&last_response, refuse](bool cancel, const std::optional<std::string>& text) {
+                                 if (refuse) {
+                                     return std::string{"The text does not satisfy this keyboard's character or length restrictions."};
+                                 }
+                                 last_response = Json{{"cancel", cancel}, {"text", text ? Json(*text) : Json(nullptr)}};
+                                 return std::string{};
+                             });
+            } else if (action == "clear") {
+                applets.Clear(7);
+            } else if (action == "last") {
+                return Control::Success(Json{{"last", last_response}, {"status", applets.Status()}});
+            } else {
+                return Control::Error("invalid_params", "Unknown fixture applet action");
+            }
+            return Control::Success();
         }
         if (method == "fixture.macro_roundtrip") {
             // The shared macro codec: load a file and save it again (no overwrite).

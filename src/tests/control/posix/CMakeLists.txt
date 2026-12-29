@@ -12,6 +12,7 @@ find_package(Threads REQUIRED)
 set(CONTROL ../../../frontend_common/control)
 add_executable(eden-control-posix-fixture
     control_posix_fixture.cpp
+    ${CONTROL}/control_applet.cpp
     ${CONTROL}/control_dispatcher.cpp
     ${CONTROL}/control_jobs.cpp
     ${CONTROL}/control_posix_server.cpp

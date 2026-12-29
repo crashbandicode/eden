@@ -560,6 +560,9 @@ struct CodeRoomHub::Impl {
     std::array<std::uint8_t, 8> nominated_code{};       ///< The code they were nominated under (renewal: again).
     std::map<std::uint64_t, Endpoint> carried;          ///< Carried seat -> its synthetic ENet address.
     std::map<std::uint64_t, std::uint64_t> carried_at;  ///< Synthetic address key -> carried seat.
+    /// Carried seat -> where its carrier saw it (the core's filtered, untrusted hint; zero when absent). The only
+    /// address of a carried seat an introduction may name: the synthetic one is never on the wire.
+    std::map<std::uint64_t, Endpoint> carried_hint;
     std::uint32_t carried_serial = 0;
 
     /// The synthetic ENet address of a carried seat: 198.18.0.0/15 (benchmarking, never routed), one per seat.
@@ -583,6 +586,7 @@ struct CodeRoomHub::Impl {
             carried_at.erase((std::uint64_t{it->second.ip} << 16) | it->second.port);
             carried.erase(it);
         }
+        carried_hint.erase(seat);
     }
 
     /// The submit callback: one frame onto the carrier's ordered control. A refused frame is dropped and counted;
@@ -645,6 +649,7 @@ struct CodeRoomHub::Impl {
         while (eden_room_m3b_next_carried_attachment(handle, now, &attachment) == EDEN_DHT_OK) {
             ++admission_counts.carried_attachments;
             seats[attachment.seat] = Seat{CarriedAddress(attachment.seat), false};
+            carried_hint[attachment.seat] = FromAbi(attachment.observed);
             Trace("admission: a carried seat on its way in");
         }
     }
@@ -1082,10 +1087,19 @@ struct CodeRoomHub::Impl {
             if (it == seats.end()) {
                 return eden_dht_endpoint{};
             }
-            if (options.allow_loopback && options.test_pair_candidate && it->second.peer.ip == LoopbackIpv4) {
-                return Candidate(options.test_pair_candidate(it->second.peer));
+            Endpoint address = it->second.peer;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            if (carried.contains(s)) {
+                // A carried seat's room connection has a synthetic address: the others get the carrier's observed
+                // hint for it, or no candidate (contract: stored apart from the transport address, never the carrier's).
+                const auto hint = carried_hint.find(s);
+                address = hint == carried_hint.end() ? Endpoint{} : hint->second;
             }
-            return Candidate(it->second.peer);
+#endif
+            if (options.allow_loopback && options.test_pair_candidate && address.ip == LoopbackIpv4) {
+                return Candidate(options.test_pair_candidate(address));
+            }
+            return Candidate(address);
         };
         for (auto& [other, member] : controls) {
             if (other == seat || !member.mapped) {

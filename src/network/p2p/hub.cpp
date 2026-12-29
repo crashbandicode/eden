@@ -1741,6 +1741,10 @@ struct CodeRoomHub::Impl {
     std::set<MemberPair> stranded;         ///< Fallen, and the hub carried its game data since (R812 i).
     std::set<MemberPair> proved;           ///< Mutual direct legs from the core's collection graph (R812 ii).
     std::set<MemberPair> kept_on_hub;      ///< Stranded pairs already counted as left on the hub.
+    /// Ruling 1342 3: pairs of a carried seat whose accept already asked for a collection. The hub reads an accept's
+    /// kind and sequence without a key, so each pair asks once: a member repeating accepts cannot restart the open
+    /// collection pass after pass. Later evidence comes with the steady window, as for every pair.
+    std::set<MemberPair> accept_asked;
     std::vector<RelayGrant> relay_grants;
     std::optional<RelayAsking> relay_asking;
     bool collection_wanted = false; ///< A new stranded observation asks for a collection.
@@ -1911,6 +1915,7 @@ struct CodeRoomHub::Impl {
         std::erase_if(stranded, involves);
         std::erase_if(proved, involves);
         std::erase_if(kept_on_hub, involves);
+        std::erase_if(accept_asked, involves);
     }
 
     /// One EDMI 16 notice per admitted participant of a released grant, sealed and sent in control order; the receipt
@@ -2271,12 +2276,13 @@ struct CodeRoomHub::Impl {
             // Ruling 1342 3: a carried seat's pair went direct (first that with its carrier, the one member it can
             // reach): the legs a member route needs can be proved now, so while the seat's creator pair still waits
             // for its route, the collection opens at once instead of after the steady window. Steady rooms keep
-            // theirs: this asks only for a carried seat without a grant, at most once per accept of its pairs.
+            // theirs: this asks only for a carried seat without a grant, once for each of its pairs (accept_asked).
             for (const auto& end : {key.first, key.second}) {
                 const auto creator_leg = Ordered(creator_id, end);
                 if (CarriedMember(end) && stranded.contains(creator_leg) &&
                     std::none_of(relay_grants.begin(), relay_grants.end(),
-                                 [&](const RelayGrant& g) { return g.endpoints == creator_leg; })) {
+                                 [&](const RelayGrant& g) { return g.endpoints == creator_leg; }) &&
+                    accept_asked.insert(key).second) {
                     collection_wanted = true;
                     wanted_by_resume = false;
                     Trace("relay: a carried seat's pair is direct; collection wanted");

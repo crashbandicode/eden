@@ -367,6 +367,9 @@ public:
         relay_pending.reset();
 #endif
         outbox.clear(); // discard unsubmitted ordinary replies before the leave notice
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        ClearCarrier(); // contract: a departure withdraws the nomination and ends what this member carries, at once
+#endif
         departing = true;
         Trace("departure: leaving with the vote carried");
         return true;
@@ -721,7 +724,7 @@ public:
 
     /// Once the control is taken and agreed bit 4: the core takes this member's forwarder as a possible carrier.
     void BeginCarrier(std::uint64_t now) {
-        if (carrier_begun || creator_role || control == nullptr ||
+        if (carrier_begun || creator_role || departing || control == nullptr ||
             eden_room_m3b_member_admission_capable(control) == 0) {
             return;
         }

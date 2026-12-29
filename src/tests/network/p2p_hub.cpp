@@ -5627,8 +5627,9 @@ std::string TicketTiming(AdmissionRoom& r, std::chrono::steady_clock::time_point
 // Row A (Ruling 1269): every direct and member path silent (the room drops the newcomer's tuple, no member is
 // nominated), one volunteer with the room's ticket: the newcomer joins through it inside the 12 s Join with exactly
 // one committed seat, and room messages cross the volunteer's tunnel both ways.
+// Ruling 1318 2: out of the suite (hidden, run by name). In this one-address loopback fixture the outside DHT work never completes: the creator's directory lookups never reach the DHT node (outside requests yield to the ordinary ones on the one shared IP, vendor rpc/socket.rs:316-325), and the volunteer takes tokens for its directory name every 2 s but never announces ([volunteer-diag] trace, XPS 14:08Z). The rig rows (topology-matrix st-v4-trial) are the proof.
 TEST_CASE("Volunteering: a newcomer no room path reaches joins through a volunteer (0.3.2, row A)",
-          "[network][p2p][hub][admission][volunteer]") {
+          "[.][network][p2p][hub][admission][volunteer]") {
     if (!HubAvailable() || !PairsAvailable() || !VolunteeringAvailable()) {
         SUCCEED("built without the volunteer calls");
         return;
@@ -5725,8 +5726,9 @@ TEST_CASE("Volunteering: with the setting off and no outside admission nothing o
 
 // Opt-out while carrying: the worker stops in the same call (the pass after it), nothing more is carried, and the
 // room's own members are unaffected (the outside guest loses its connection as an ordinary disconnect).
+// Ruling 1318 2: out of the suite (hidden, run by name). In this one-address loopback fixture the outside DHT work never completes: the creator's directory lookups never reach the DHT node (outside requests yield to the ordinary ones on the one shared IP, vendor rpc/socket.rs:316-325), and the volunteer takes tokens for its directory name every 2 s but never announces ([volunteer-diag] trace, XPS 14:08Z). The rig rows (topology-matrix st-v4-trial) are the proof.
 TEST_CASE("Volunteering: opt-out while carrying stops at once and carries nothing more (0.3.2)",
-          "[network][p2p][hub][admission][volunteer]") {
+          "[.][network][p2p][hub][admission][volunteer]") {
     if (!HubAvailable() || !PairsAvailable() || !VolunteeringAvailable()) {
         SUCCEED("built without the volunteer calls");
         return;
@@ -5765,8 +5767,9 @@ TEST_CASE("Volunteering: opt-out while carrying stops at once and carries nothin
 // directly (and is not nominated, so the newcomer still has only the volunteer): with three routing-capable members
 // the hub runs its route step every pass, which asks the handle for the live carried seats (row A has two members, so
 // its route step returns before that question).
+// Ruling 1318 2: out of the suite (hidden, run by name). In this one-address loopback fixture the outside DHT work never completes: the creator's directory lookups never reach the DHT node (outside requests yield to the ordinary ones on the one shared IP, vendor rpc/socket.rs:316-325), and the volunteer takes tokens for its directory name every 2 s but never announces ([volunteer-diag] trace, XPS 14:08Z). The rig rows (topology-matrix st-v4-trial) are the proof.
 TEST_CASE("Volunteering: the outside route keeps carrying room traffic after the join (0.3.2, R1311 B)",
-          "[network][p2p][hub][admission][volunteer]") {
+          "[.][network][p2p][hub][admission][volunteer]") {
     if (!HubAvailable() || !PairsAvailable() || !VolunteeringAvailable()) {
         SUCCEED("built without the volunteer calls");
         return;

@@ -5868,6 +5868,13 @@ private:
                     pair.progress_ms = now;
                     pair.stall_seen = false;
                     pair.recovery.activated = true;
+#ifdef EDEN_P2P_ROOM_RELAY
+                    // As case 3: a fallback can also precede the next RelayTurn. Preserve the prefix immediately.
+                    if (RelayRoute* route = RouteOf(from); route != nullptr && route->waiting) {
+                        route->waiting.reset();
+                        eden_room_m3b_relay_lost(pair.handle);
+                    }
+#endif
                     RecoveryComplete(pair);
                 }
 #endif

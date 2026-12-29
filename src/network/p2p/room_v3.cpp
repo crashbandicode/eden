@@ -402,8 +402,8 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     // and its pairs keep today's rules; a refusal here only leaves this room on today's rules too.
     if (options.allow_loopback && options.test_without_room_routing) {
         strace("room routing not offered (test: an older member)");
-    } else if (const auto routing = eden_room_enable_room_routing(raw); routing != EDEN_DHT_OK) {
-        strace("room routing not enabled rc=" + std::to_string(routing));
+    } else if (const auto enabled = eden_room_enable_room_routing(raw); enabled != EDEN_DHT_OK) {
+        strace("room routing not enabled rc=" + std::to_string(enabled));
     }
 #endif
     eden_room_v3_handle* const handle = raw;

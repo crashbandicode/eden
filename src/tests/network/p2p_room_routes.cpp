@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -48,6 +49,14 @@ using namespace std::chrono_literals;
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+/// Whether this generated case runs: every case, or with EDEN_ROUTES_CASE=<n> only case n (as printed in "case n"),
+/// so that a runner can give each case its own process and one abort cannot hide the others.
+template <typename E>
+bool CaseWanted(E which) {
+    const char* only = std::getenv("EDEN_ROUTES_CASE");
+    return only == nullptr || *only == '\0' || std::atoi(only) == static_cast<int>(which);
+}
 
 /// One jech node on loopback, served on its own thread.
 struct LocalDht {
@@ -894,6 +903,10 @@ TEST_CASE("Hub: the creator's hub and joined guests agree in-room routing; an ol
     enum class Case { Current, OlderHost };
     const Case which = GENERATE(Case::Current, Case::OlderHost);
     INFO("case " << static_cast<int>(which));
+    if (!CaseWanted(which)) {
+        SUCCEED("case not selected (EDEN_ROUTES_CASE)");
+        return;
+    }
     if (which == Case::OlderHost && !OldMemberHook()) {
         SUCCEED(OldMemberNeeds);
         return;
@@ -940,6 +953,10 @@ TEST_CASE("Hub: the route step gives a slow direct pair a room route through a f
     const Case which =
         GENERATE(Case::Detour, Case::ReturnDirect, Case::RelayLeaves, Case::EndpointLeaves, Case::NobodyEverConsents);
     INFO("case " << static_cast<int>(which));
+    if (!CaseWanted(which)) {
+        SUCCEED("case not selected (EDEN_ROUTES_CASE)");
+        return;
+    }
 
     RoutingRoom r{3};
     r.Open();
@@ -1076,6 +1093,10 @@ TEST_CASE("Hub: a routing-capable member reports v2 with live legs; an older mem
     enum class Case { Capable, Old };
     const Case which = GENERATE(Case::Capable, Case::Old);
     INFO("case " << static_cast<int>(which));
+    if (!CaseWanted(which)) {
+        SUCCEED("case not selected (EDEN_ROUTES_CASE)");
+        return;
+    }
     if (which == Case::Old && !OldMemberHook()) {
         SUCCEED(OldMemberNeeds);
         return;
@@ -1252,6 +1273,10 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
     enum class Case { Carry, LostLeave, LostLeg, Budget, StrandedBudget };
     const Case which = GENERATE(Case::Carry, Case::LostLeave, Case::LostLeg, Case::Budget, Case::StrandedBudget);
     INFO("case " << static_cast<int>(which));
+    if (!CaseWanted(which)) {
+        SUCCEED("case not selected (EDEN_ROUTES_CASE)");
+        return;
+    }
 
     RoutingRoom r{3};
     r.Open();
@@ -1496,6 +1521,10 @@ TEST_CASE("Hub: an endpoint holds one route per far member, each carried and rel
     enum class Case { TwoPeers, LegacyOldRoom };
     const Case which = GENERATE(Case::TwoPeers, Case::LegacyOldRoom);
     INFO("case " << static_cast<int>(which));
+    if (!CaseWanted(which)) {
+        SUCCEED("case not selected (EDEN_ROUTES_CASE)");
+        return;
+    }
 
     if (which == Case::LegacyOldRoom) {
         if (!OldMemberHook()) {
@@ -1868,6 +1897,10 @@ TEST_CASE("Hub: an endpoint releases a room route that never proves or whose str
     enum class Case { Unproved, Stalled, Healthy };
     const Case which = GENERATE(Case::Unproved, Case::Stalled, Case::Healthy);
     INFO("case " << static_cast<int>(which));
+    if (!CaseWanted(which)) {
+        SUCCEED("case not selected (EDEN_ROUTES_CASE)");
+        return;
+    }
 
     RoutingRoom r{3};
     r.Open();

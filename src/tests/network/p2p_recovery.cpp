@@ -1497,6 +1497,10 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(WaitFor([&] { return relay().intents >= 1 && relay().consents_sent >= 1 && snapshots_held(); },
                         std::chrono::seconds(10)));
         CHECK(relay().intents_refused == 0);
+    } else if (which == Case::NoConsentRouting && RoutingBuildHere()) {
+        // Nobody volunteers: no intent, but the routing snapshot reaches every capable member all the same.
+        REQUIRE(WaitFor([&] { return relay().consents_sent >= 1 && snapshots_held(); }, std::chrono::seconds(10)));
+        CHECK(relay().intents == 0);
     }
     // Nothing is collected before a pair is stranded.
     CHECK(relay().collections == 0);

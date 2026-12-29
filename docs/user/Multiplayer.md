@@ -15,9 +15,10 @@ Play over the internet: one player creates a room and reads out a short code, th
 
 | Step | What to do | Watch |
 | --- | --- | --- |
+| **Start Smash** | Wait for the main menu before you create or join a room. | |
 | **Create** | Desktop: **Multiplayer → Direct Connection (P2P)...**, enter a nickname, **Create Room**.<br>Android: **Multiplayer → Direct connection (P2P) → Create room**.<br>Read out the code, or press **Copy**. | *Clip follows* |
 | **Join** | Open the same window, type the code, press **Join**. | *Clip follows* |
-| **Play** | Start Smash and open **Local Wireless**. One player opens a room, the others ask to join, and that player **accepts** each one. Then play your match. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/de79b6fbad282d1ad1ca7e957b4d03f2f27734df" autoplay muted loop playsinline controls></video><br>[Eight players](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/src/branch/main/docs/media/eden-030-eight-players.mp4)<br>Watch: eight join by code, then a match starts (Eden 0.3.0). |
+| **Play** | In Smash, open **Local Wireless**. One player opens a room, the others ask to join, and that player **accepts** each one. Then play your match. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/de79b6fbad282d1ad1ca7e957b4d03f2f27734df" autoplay muted loop playsinline controls></video><br>[Eight players](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/src/branch/main/docs/media/eden-030-eight-players.mp4)<br>Watch: eight join by code, then a match starts (Eden 0.3.0). |
 
 | About the code | |
 | --- | --- |

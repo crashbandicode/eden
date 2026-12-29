@@ -4833,6 +4833,10 @@ struct AdmissionRoom {
         auto options = Offline(dht);
         options.member_admission = true;
         options.test_without_creator_links = false; // a carrier needs a proved creator leg
+        // The guests' own pairs (carrier and carried guest) need a candidate to prove on loopback; without one they
+        // never leave fallback, report no leg, and no member route can be found (hub Candidate drops 127/8).
+        options.test_loopback_pair_candidates = true;
+        options.test_route_trace = true; // the hub traces each route step whose inputs or result changed
         return options;
     }
 

@@ -412,6 +412,7 @@ struct CodeRoomHub::Impl {
 #endif
 #ifdef EDEN_P2P_PLANNED_FIXTURES
         if (self->options.allow_loopback && self->options.test_drop_peer && self->options.test_drop_peer(destination)) {
+            self->Trace("test drop: the room's core sent " + std::to_string(size) + " B " + Head(data, size));
             return 0; // test builds: this peer reaches the room only through a member
         }
 #endif
@@ -593,6 +594,25 @@ struct CodeRoomHub::Impl {
     /// address of a carried seat an introduction may name: the synthetic one is never on the wire.
     std::map<std::uint64_t, Endpoint> carried_hint;
     std::uint32_t carried_serial = 0;
+
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    /// Test builds: a datagram's first bytes for a trace line (printable ASCII as is, others as hex).
+    static std::string Head(const std::uint8_t* data, std::size_t size) {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string text;
+        for (std::size_t i = 0; i < size && i < 6; ++i) {
+            const auto c = data[i];
+            if (c >= 0x20 && c < 0x7f) {
+                text += static_cast<char>(c);
+            } else {
+                text += "\\x";
+                text += digits[c >> 4];
+                text += digits[c & 15];
+            }
+        }
+        return text;
+    }
+#endif
 
     /// 198.18.0.0/15: where carried seats' synthetic ENet addresses live. Nothing addressed there leaves the socket.
     static bool SyntheticCarried(const Endpoint& to) {
@@ -4160,6 +4180,7 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
     const Endpoint from{ip, port};
 #ifdef EDEN_P2P_PLANNED_FIXTURES
     if (impl.options.allow_loopback && impl.options.test_drop_peer && impl.options.test_drop_peer(from)) {
+        impl.Trace("test drop: the room's socket received " + std::to_string(size) + " B " + Impl::Head(data, size));
         return true; // test builds: this peer reaches the room only through a member
     }
 #endif

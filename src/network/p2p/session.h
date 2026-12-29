@@ -111,6 +111,9 @@ struct SessionOptions {
     /// Tests only (R1250 A), with allow_loopback: this member (or the creator's hub) offers in-room routing but not
     /// creator links (capability bit 3), as a 0.3.1 build before them. False: as built.
     bool test_without_creator_links = false;
+    /// Tests only (Ruling 1263 B), also without allow_loopback: the creator's hub traces each route step whose inputs or
+    /// result changed ("route step ..."). Builds with EDEN_P2P_PLANNED_FIXTURES only.
+    bool test_route_trace = false;
     /// Tests only (R1250 A), with allow_loopback, on the creator: where the creator's own pair datagrams go instead of
     /// the room socket (a test wire); the test feeds what arrives back through CodeRoomHub::CreatorDatagram.
     std::function<void(const Endpoint& to, std::vector<std::uint8_t> bytes)> test_creator_datagram;

@@ -1113,6 +1113,126 @@ struct CodeRoomHub::Impl {
     bool creator_consent_told = false; ///< R1250 A: the creator's engine holds the pool's current snapshot.
     std::uint64_t creator_row_offered_ms = 0; ///< R1250 A: when its own pairs' samples were last offered (0: never).
     bool creator_row_taken = false; ///< R1250 A: the core took the last ones (traced on a change, the first included).
+#endif
+#if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
+    // --- Ruling 1263 B: the route-decision trace (test builds only, SessionOptions::test_route_trace) ------------
+    std::map<MemberId, std::uint32_t> route_trace_reports; ///< Reports v2 the pool took, per member.
+    std::map<MemberId, std::uint32_t> route_trace_refused; ///< Reports v2 the pool refused, per member.
+    std::string route_trace_last; ///< The last step's inputs and result, without ages: a line only on a change.
+    std::uint64_t route_trace_creator_row_ms = 0; ///< When the creator's pair row was last taken (0: never).
+    std::uint64_t route_trace_chair_row_ms = 0;   ///< When the chair's transport row was last taken (0: never).
+    std::string route_trace_creator_row;          ///< The creator pair row last offered, as text.
+    std::string route_trace_chair_row;            ///< The chair transport row last offered, as text.
+
+    /// Test builds only (the whole block is EDEN_P2P_PLANNED_FIXTURES); a real-network rig needs no loopback for it.
+    bool RouteTraceOn() const {
+        return options.test_route_trace;
+    }
+
+    /// One row as text, in the pool's roster order: per place srtt/rttvar/loss (bp); "c" marks the creator.
+    std::string RowText(const eden_room_m3b_relay_leg_sample (&legs)[8]) const {
+        const auto members = RelayMembers();
+        std::string text;
+        for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
+            text += " " + std::to_string(i) + (members[i] && *members[i] == creator_id ? "c" : "") + "=" +
+                    std::to_string(legs[i].srtt_ms) + "/" + std::to_string(legs[i].rttvar_ms) + "/" +
+                    std::to_string(legs[i].loss_basis_points);
+        }
+        return text;
+    }
+
+    static std::string MaskText(const std::uint8_t (&rows)[8], std::size_t n) {
+        std::string text;
+        for (std::size_t i = 0; i < n && i < 8; ++i) {
+            text += (i == 0 ? "" : ",") + std::to_string(rows[i]);
+        }
+        return text;
+    }
+
+    /// One line per route step whose inputs or result changed: the evidence, each member's standing (seated, creator
+    /// links agreed on its control, reports v2 the pool took/refused), the creator's pair row and the chair's
+    /// transport row with their ages, and the result. With no decision, the reason as far as the hub can tell it;
+    /// the guests' own rows are in their traces ("route row report v2"), the rest is the core's (unknown, not
+    /// better, waiting for the interval, barred).
+    void TraceRouteStep(const eden_room_m3b_route_evidence& evidence, const std::set<MemberId>& seated,
+                        const eden_room_m3b_route_decision* decision, std::uint64_t now, const char* why) {
+        if (!RouteTraceOn()) {
+            return;
+        }
+#ifdef EDEN_P2P_CREATOR_LINKS
+        const bool creator_on = creator_pairs != nullptr;
+#else
+        const bool creator_on = false;
+#endif
+        const auto members = RelayMembers();
+        const auto n = std::min<std::size_t>(members.size(), 8);
+        std::string key = "gen=" + std::to_string(evidence.roster_generation) +
+                          " capable=" + std::to_string(evidence.capable) + " proved=" + MaskText(evidence.proved, n) +
+                          " stranded=" + MaskText(evidence.stranded, n) +
+                          " forwarding=" + MaskText(evidence.forwarding, n);
+        std::string counts;
+        std::string reason;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!members[i]) {
+                continue;
+            }
+            const auto& id = *members[i];
+            if (id == creator_id) {
+                key += " | " + std::to_string(i) + "c creator_pairs=" + (creator_on ? "1" : "0");
+                continue;
+            }
+            const auto seat = SeatOf(id);
+            const auto* control = seat ? controls.at(*seat).control : nullptr;
+#ifdef EDEN_P2P_CREATOR_LINKS
+            const bool bit3 = control != nullptr && eden_room_m3b_creator_links_capable(control) != 0;
+#else
+            const bool bit3 = false;
+#endif
+            const bool agreed_routing = control != nullptr && eden_room_m3b_relay_control_capable(control) != 0;
+            const auto taken = route_trace_reports.contains(id) ? route_trace_reports.at(id) : 0u;
+            const auto refused = route_trace_refused.contains(id) ? route_trace_refused.at(id) : 0u;
+            key += " | " + std::to_string(i) + " seated=" + (seated.contains(id) ? "1" : "0") +
+                   " routing=" + (agreed_routing ? "1" : "0") + " creator_links=" + (bit3 ? "1" : "0") +
+                   " reported=" + (taken != 0 ? "1" : "0");
+            counts += " " + std::to_string(i) + ":" + std::to_string(taken) + "/" + std::to_string(refused);
+            // The core marks a guest creator-pair capable from the control of a report v2 it took (feedback.rs).
+            if (creator_on && reason.empty() && (!bit3 || taken == 0)) {
+                reason = "creator pair not capable for member " + std::to_string(i) +
+                         (!bit3 ? " (its control did not agree creator links)" : " (no report v2 taken yet)");
+            }
+        }
+        // Per seat in roster order: the creator's own pair row (srtt/rttvar/loss bp, sample age) and its ENet reading of
+        // the room connection (round trip/variance/loss bp, the chair row handed to observe_local).
+        key += " | creator_pair_row " + route_trace_creator_row + " | creator_enet_row " + route_trace_chair_row;
+        std::string result;
+        if (decision == nullptr) {
+            result = "none";
+            if (why != nullptr) {
+                reason = why;
+            } else if (reason.empty() && creator_on && route_trace_creator_row_ms == 0) {
+                reason = "the creator's pair row was never taken";
+            } else if (reason.empty() && creator_on && now - route_trace_creator_row_ms > 2 * ChairRowIntervalMs) {
+                reason = "the creator's pair row is stale";
+            } else if (reason.empty()) {
+                reason = "the core's (unknown, not better, waiting for the interval or barred)";
+            }
+        } else {
+            result = decision->action == EDEN_ROOM_M3B_ROUTE_REQUEST_DETOUR  ? "detour"
+                     : decision->action == EDEN_ROOM_M3B_ROUTE_RETURN_DIRECT ? "return"
+                                                                              : "none";
+            reason.clear();
+        }
+        key += " | result=" + result + (reason.empty() ? "" : " why=" + reason);
+        if (key == route_trace_last) {
+            return;
+        }
+        route_trace_last = key;
+        const auto age = [now](std::uint64_t at) { return at == 0 ? std::string{"never"} : std::to_string(now - at); };
+        Trace("route step " + key + " | reports" + counts + " | creator_pair_row_age_ms=" +
+              age(route_trace_creator_row_ms) + " creator_enet_row_age_ms=" + age(route_trace_chair_row_ms));
+    }
+#endif
+#ifdef EDEN_P2P_CREATOR_LINKS
     std::set<MemberId> creator_direct; ///< R1250 A: this pass, the guests whose creator pair is direct both ways.
 #endif
     std::set<std::uint64_t> consent_told;  ///< Seats sealed the current snapshot (sent, or retired trying).
@@ -1410,11 +1530,21 @@ struct CodeRoomHub::Impl {
         std::uint16_t ack_delay = EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN;
         std::uint64_t sampled_at = 0;
         if (!creator_pairs->SampleOwnLegs(now, legs, ack_delay, sampled_at)) {
+#if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
+            route_trace_creator_row = "not offered: no live sample";
+#endif
             return;
         }
         creator_row_offered_ms = now;
         const bool taken =
             eden_room_m3b_relay_observe_creator_pairs(relay_pool, legs, ack_delay, sampled_at, now) == EDEN_DHT_OK;
+#if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
+        route_trace_creator_row = std::string{taken ? "taken" : "refused"} + " sample_age_ms=" +
+                                  std::to_string(now - sampled_at) + " ack_delay=" + std::to_string(ack_delay) + RowText(legs);
+        if (taken) {
+            route_trace_creator_row_ms = now;
+        }
+#endif
         if (taken != creator_row_taken) {
             creator_row_taken = taken;
             Trace(taken ? "creator pair samples taken" : "creator pair samples refused by the core");
@@ -1515,8 +1645,14 @@ struct CodeRoomHub::Impl {
                 if (eden_room_m3b_relay_report_v2_accept(relay_pool, member.control, frame.data(), frame.size(),
                                                          clock()) == EDEN_DHT_OK) {
                     ++counts.reports;
+#if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
+                    ++route_trace_reports[IdOf(member.info)]; // test builds: per member, for the route trace
+#endif
                 } else {
                     ++counts.reports_refused;
+#if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
+                    ++route_trace_refused[IdOf(member.info)];
+#endif
                 }
                 return;
             }
@@ -1823,6 +1959,12 @@ struct CodeRoomHub::Impl {
             chair_row_offered_ms = now;
             const bool taken =
                 eden_room_m3b_relay_observe_local(relay_pool, legs, ChairSpare, 0, now, now) == EDEN_DHT_OK;
+#if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
+            route_trace_chair_row = std::string{taken ? "taken" : "refused"} + RowText(legs);
+            if (taken) {
+                route_trace_chair_row_ms = now;
+            }
+#endif
             if (taken != chair_row_taken) {
                 chair_row_taken = taken;
                 Trace(taken ? "chair row taken" : "chair row refused by the core: the creator is no candidate");
@@ -1887,12 +2029,21 @@ struct CodeRoomHub::Impl {
         for (int step = 0; step < 28; ++step) {
             const auto evidence = RouteEvidence(seated);
             if (std::popcount(static_cast<unsigned>(evidence.capable)) < 3) {
+#if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
+                TraceRouteStep(evidence, seated, nullptr, now, "fewer than three capable members");
+#endif
                 return; // a route needs two capable endpoints and a capable intermediary: today's rules only
             }
             eden_room_m3b_route_decision decision{};
             if (eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision) != EDEN_DHT_OK) {
+#if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
+                TraceRouteStep(evidence, seated, nullptr, now, nullptr);
+#endif
                 return;
             }
+#if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
+            TraceRouteStep(evidence, seated, &decision, now, nullptr);
+#endif
             const auto ends = Ordered(id_of(decision.endpoints[0]), id_of(decision.endpoints[1]));
             if (decision.action == EDEN_ROOM_M3B_ROUTE_REQUEST_DETOUR) {
                 eden_room_m3b_relay_choice choice{};

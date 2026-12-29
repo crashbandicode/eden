@@ -4323,6 +4323,22 @@ private:
         relay_report_queued = frame;
         outbox.push_back(std::move(frame));
         ++counters.route_reports;
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        // Test builds only (Ruling 1263 B): the row this member handed the coordinator, in roster order
+        // (srtt/rttvar/loss bp; "s" marks itself, "c" the creator), for the hub's route-step trace.
+        std::string row = "route row report v2 sealed sample_age_ms=" +
+                          (sampled_at == 0 ? std::string{"none"} : std::to_string(now - sampled_at)) +
+                          " ack_delay=" + std::to_string(ack_delay);
+        for (std::size_t i = 0; i < roster_count && i < 8; ++i) {
+            const bool self = std::equal(self_id.begin(), self_id.end(), std::begin(roster.members[i]));
+            const bool creator = std::equal(std::begin(roster.coordinator), std::end(roster.coordinator),
+                                            std::begin(roster.members[i]));
+            row += " " + std::to_string(i) + (self ? "s" : "") + (creator ? "c" : "") + "=" +
+                   std::to_string(legs[i].srtt_ms) + "/" + std::to_string(legs[i].rttvar_ms) + "/" +
+                   std::to_string(legs[i].loss_basis_points);
+        }
+        Trace(row);
+#endif
     }
 #endif
 

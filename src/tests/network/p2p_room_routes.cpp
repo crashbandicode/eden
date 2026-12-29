@@ -602,6 +602,7 @@ struct RoutingRoom {
         } else {
             host_options.test_without_creator_links = true; // every case before creator links
         }
+        host_options.test_route_trace = route_trace; // Ruling 1263 B
         Outcome host_done;
         host = Session::Host(host_options, nullptr, host_done.Fn());
         REQUIRE(host_done.future.wait_for(20s) == std::future_status::ready);
@@ -1002,6 +1003,7 @@ struct RoutingRoom {
     /// R1250 A: set before Open(): the creator plays as a pair member (creator links) over the wire as end CreatorEnd,
     /// at the room's own address. False: the creator's hub offers no creator links (every case before them).
     bool creator_links = false;
+    bool route_trace = false; ///< Set before Open(): the hub traces its route steps (Ruling 1263 B).
     std::atomic<bool> creator_paused{false}; ///< R1250 A: the creator's own match traffic stops (StartGame).
     std::uint16_t next_creator_broadcast = 0x7400;
     std::set<std::size_t> without_creator_links; ///< Set before Open(): guests that do not offer creator links.
@@ -2631,6 +2633,7 @@ TEST_CASE("Hub: a slow creator pair takes a detour through a guest and returns l
     }
     RoutingRoom r{2};
     r.creator_links = true;
+    r.route_trace = true;
     r.Open();
     REQUIRE(WaitFor(
         [&] {
@@ -2667,4 +2670,15 @@ TEST_CASE("Hub: a slow creator pair takes a detour through a guest and returns l
     REQUIRE(WaitFor([&] { return engine->Count().relay_returned >= 1 && r.Count(0).relay_returned >= 1; },
                     ReturnWithin));
     CHECK(engine->Count().relay_lost == lost); // a return, not a loss
+    // Ruling 1263 B: the hub's route steps are printed on a pass too (their inputs and why there was no decision).
+    std::string steps;
+    {
+        std::lock_guard lock{r.hub_log.mutex};
+        for (const auto& [line, at] : r.hub_log.traces) {
+            if (line.find("route step") != std::string::npos) {
+                steps += line + "\n";
+            }
+        }
+    }
+    WARN("route steps\n" << steps);
 }

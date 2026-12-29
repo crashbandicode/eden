@@ -197,6 +197,27 @@ public:
         std::uint64_t carrier_udp_sent = 0;           ///< Datagrams it sent on (guest or creator leg).
         std::uint64_t carrier_udp_refused = 0;        ///< ... the socket queue refused.
         std::uint64_t carrier_udp_bytes = 0;          ///< UDP payload bytes of carrier_udp_sent.
+        // R25 (Ruling 1332): the tunnel's forwarding by direction. "Down" is from the creator's room tuple toward the
+        // carried guest, "up" everything else. Bytes are the received EDRA datagrams' UDP payload. A tunnel datagram
+        // never waits in a queue (admission_tunnel.rs forward): one not forwarded was over the direction's byte
+        // window or did not open (no reason split exists in the core's result).
+        std::uint64_t carrier_down_forwarded = 0;
+        std::uint64_t carrier_down_bytes = 0;
+        std::uint64_t carrier_down_refused = 0;
+        std::uint64_t carrier_down_refused_bytes = 0;
+        std::uint64_t carrier_up_forwarded = 0;
+        std::uint64_t carrier_up_bytes = 0;
+        std::uint64_t carrier_up_refused = 0;
+        std::uint64_t carrier_up_refused_bytes = 0;
+        // R1334: this member as the relay of a room route's game stream, per direction ([0] from the grant's first
+        // leg, [1] from its second) and per step. in = envelopes of a live room grant offered to the core.
+        std::uint64_t room_stream_in[2] = {0, 0};
+        std::uint64_t room_stream_forwarded[2] = {0, 0};     ///< Put on the raw queue toward the far leg.
+        std::uint64_t room_stream_share_refused[2] = {0, 0}; ///< Past this pass's forwarding share (ForwardPerPass).
+        std::uint64_t room_stream_queue_refused[2] = {0, 0}; ///< The member's raw queue refused it.
+        std::uint64_t room_stream_core_none[2] = {0, 0};     ///< The core answered OK and submitted nothing.
+        std::uint64_t room_stream_core_refused[2] = {0, 0};  ///< The core refused it (check, replay or allowance).
+        std::uint64_t room_stream_no_consent = 0;            ///< A room grant's envelope with no consent snapshot.
         std::uint64_t carrier_flights = 0;            ///< Handshake flights put on the control (EDMI 23).
         std::uint64_t carrier_flights_refused = 0;    ///< ... the control queue refused: dropped, the seat stays.
         std::uint32_t carrier_ticks = 0;              ///< Worker ticks while a nomination was live (R1270).

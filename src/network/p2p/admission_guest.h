@@ -26,6 +26,7 @@
 
 #include "network/admission_tunnel.h"
 #include "network/p2p/session.h"
+#include "network/tunnel_budget.h"
 
 #ifdef EDEN_P2P_MEMBER_ADMISSION
 struct eden_room_m3b_admission_endpoint; // eden_room_v3.h (the adapter's, network_p2p only)
@@ -50,6 +51,11 @@ public:
         std::uint64_t renewal_send_failed = 0; ///< ... the socket refused.
         std::uint64_t renewal_refused = 0;   ///< Renewal seals the core refused with an error (not "none due").
         std::uint64_t renewal_acks = 0;      ///< Authenticated renewal acknowledgements consumed.
+        // R25 (Ruling 1333): this direction of the carrier's window, mirrored here (tunnel_budget.h).
+        std::uint64_t game_admitted = 0;      ///< Room game copies handed on to ENet.
+        std::uint64_t game_dropped = 0;       ///< ... dropped before ENet (the window's game share was used).
+        std::uint64_t game_dropped_bytes = 0; ///< ... their message bytes.
+        std::uint64_t window_peak = 0;        ///< Highest window sum of this direction's sends (bytes, with IPv4/UDP).
     };
 
     /// `endpoint` is owned from here. `room` is the room's address as this member's ENet connects to it.
@@ -67,6 +73,9 @@ public:
     }
     int Send(std::uintptr_t native, const std::uint8_t* data, std::size_t size) noexcept override;
     void Attached() noexcept override;
+    bool AdmitGameCopy(std::size_t bytes) noexcept override {
+        return budget.AdmitGame(bytes);
+    }
 
     /// The receive intercept's tunnel step (RawIntercept::on_tunnel): -1 not the tunnel's (no EDRA framing), 0
     /// dropped, 1 opened into `out` as the room's datagram (from the room's address).
@@ -98,6 +107,8 @@ private:
     bool seal_refused_traced = false;
     /// The member's socket as ENet's last send used it (the tunnel's own socket for the renewal); unset before.
     std::optional<std::uintptr_t> native_socket;
+    /// R25: the up direction of the carrier's window (its own lock; never taken under `mutex`'s callers' locks).
+    Network::TunnelBudget budget;
 };
 
 } // namespace Network::P2P

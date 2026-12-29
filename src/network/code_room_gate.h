@@ -145,6 +145,14 @@ public:
         (void)seat;
         return false;
     }
+    /// R25 (Ruling 1333): whether the room may hand a game copy (a proxy packet of `bytes`) for the member at `to` to
+    /// ENet now. False: the room drops that copy for that member (a seat whose room connection runs in a carrier's
+    /// tunnel and whose window has no game room left). Room service thread; true for every other connection.
+    virtual bool AdmitGameCopy(const CodeRoomTuple& to, std::size_t bytes) {
+        (void)to;
+        (void)bytes;
+        return true;
+    }
     /// The local creator joined by password from this exact loopback tuple; no other creator connection is
     /// admitted for the room's life.
     virtual void CreatorBound(const CodeRoomTuple& tuple) {

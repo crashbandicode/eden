@@ -320,6 +320,9 @@ public:
     std::shared_ptr<Network::AdmissionTunnel> next_tunnel;
     std::shared_ptr<Network::AdmissionTunnel> tunnel;
     bool tunnel_attached = false;
+    /// R25: the current visit's tunnel as the game's send path sees it (under code_room_hooks_mutex, set at the
+    /// Join, cleared at the Leave): its game copies go to ENet only while the tunnel's window has room for them.
+    std::shared_ptr<Network::AdmissionTunnel> game_tunnel;
     struct RawDatagram {
         ENetAddress to;
         std::vector<u8> bytes;
@@ -1636,6 +1639,15 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     address.port = server_port;
     room_member_impl->tunnel = std::move(tunnel_next);
     room_member_impl->tunnel_attached = false;
+    {
+        // Only a room connection that really runs in the tunnel (the tunnel's peer is the address joined): a carried
+        // guest's return to a successor joins on the raw socket and its game copies are never asked.
+        const auto& staged = room_member_impl->tunnel;
+        const bool in_tunnel = staged && staged->PeerIp() == ENET_NET_TO_HOST_32(address.host) &&
+                               staged->PeerPort() == address.port;
+        std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+        room_member_impl->game_tunnel = in_tunnel ? staged : nullptr; // null for every connection without a tunnel
+    }
     if (room_member_impl->tunnel) {
         // 0.3.2: this room connection runs in a member's tunnel: its ENet datagrams to the room are sealed for it
         // (the outgoing hook decides per destination), at the tunnel's MTU for this peer only. This thread services
@@ -1754,16 +1766,26 @@ void RoomMember::SendProxyPacket(const ProxyPacket& proxy_packet) {
 
     // R1002: a guest's broadcast becomes one addressed copy per member, except during a hand-over's swap, when the
     // room carries it as one broadcast (the roster and the creator change under it).
+    std::shared_ptr<Network::AdmissionTunnel> game_tunnel;
     if (!proxy_packet.broadcast || !room_member_impl->swapping.load()) {
         std::shared_ptr<const CodeRoomPairRouter> router;
         {
             std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
             router = room_member_impl->code_room_router;
+            game_tunnel = room_member_impl->game_tunnel;
         }
         if (router && *router &&
             (*router)(std::span<const u8>{static_cast<const u8*>(packet.GetData()), packet.GetDataSize()})) {
             return; // a pair path carries it
         }
+    } else {
+        std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+        game_tunnel = room_member_impl->game_tunnel;
+    }
+    // R25: over a tunnel, a game copy that the window's game share cannot take is dropped here, before ENet makes it
+    // reliable data; the room's control keeps its room. Without a tunnel nothing is asked.
+    if (game_tunnel && !game_tunnel->AdmitGameCopy(packet.GetDataSize())) {
+        return;
     }
     room_member_impl->Send(std::move(packet));
 }
@@ -1881,6 +1903,11 @@ bool RoomMember::SendCodeRoomProxies(std::span<const std::vector<u8>> copies, st
     if (!impl.code_room_member.load() && !impl.creator_router.load()) {
         return false; // a guest of a room by code, or (R1250 A) the room creator splitting its own broadcast
     }
+    std::shared_ptr<Network::AdmissionTunnel> game_tunnel;
+    {
+        std::lock_guard hooks(impl.code_room_hooks_mutex);
+        game_tunnel = impl.game_tunnel;
+    }
     std::lock_guard lock(impl.send_list_mutex);
     if (impl.lingering.load() || impl.outbound_failed.load()) {
         return false;
@@ -1894,6 +1921,9 @@ bool RoomMember::SendCodeRoomProxies(std::span<const std::vector<u8>> copies, st
         if (impl.send_list.size() >= RoomMemberImpl::CodeQueueLimit) {
             impl.outbound_failed.store(true); // mandatory, as the broadcast they replace
             return false;
+        }
+        if (game_tunnel && !game_tunnel->AdmitGameCopy(copy.size())) {
+            continue; // R25: over a tunnel, a copy the window's game share cannot take is dropped, never queued
         }
         Packet packet;
         packet.Append(copy.data(), copy.size());
@@ -2079,6 +2109,7 @@ void RoomMember::Leave() {
         room_member_impl->code_room_router.reset();
         room_member_impl->next_creator_router.reset();
         room_member_impl->next_tunnel.reset();
+        room_member_impl->game_tunnel.reset();
         room_member_impl->creator_router.store(false);
     }
     {
@@ -2127,6 +2158,7 @@ AdoptedSocket RoomMember::DetachSocket() {
         impl.code_room_router.reset();
         impl.next_creator_router.reset();
         impl.next_tunnel.reset();
+        impl.game_tunnel.reset();
         impl.creator_router.store(false);
     }
     {
@@ -2333,6 +2365,9 @@ bool RoomMember::CommitNext(const std::function<void()>& rebind) {
         std::scoped_lock hooks(impl.code_room_hooks_mutex, n.code_room_hooks_mutex);
         impl.code_room_handler = std::move(n.code_room_handler);
         impl.code_room_router = std::move(n.code_room_router);
+        // R25: the game gate follows the connection, as the router does: a shadow that joined the successor on the
+        // raw socket has none, so the old room's tunnel is no longer asked.
+        impl.game_tunnel = std::move(n.game_tunnel);
     }
     impl.departure = std::move(n.departure); // both loops are stopped here (see above)
     {

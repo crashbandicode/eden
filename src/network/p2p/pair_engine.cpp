@@ -816,14 +816,20 @@ public:
             return;
         }
         const auto now = SteadyMs();
+        const bool down = from == room; // from the creator's room tuple toward the carried guest
         if (eden_room_m3b_admission_member_forward(forwarder, control, now, ToAbi(from), bytes.data(), bytes.size(),
-                                                   &GuestPairs::CarrierUdp, this) == EDEN_DHT_OK ||
-            eden_room_m3b_admission_member_receive(forwarder, control, now, ToAbi(from), bytes.data(), bytes.size(),
-                                                   &GuestPairs::CarrierUdp, &GuestPairs::CarrierSubmit,
-                                                   this) == EDEN_DHT_OK) {
+                                                   &GuestPairs::CarrierUdp, this) == EDEN_DHT_OK) {
+            ++counters.carrier_datagrams;
+            ++(down ? counters.carrier_down_forwarded : counters.carrier_up_forwarded);
+            (down ? counters.carrier_down_bytes : counters.carrier_up_bytes) += bytes.size();
+        } else if (eden_room_m3b_admission_member_receive(forwarder, control, now, ToAbi(from), bytes.data(),
+                                                          bytes.size(), &GuestPairs::CarrierUdp,
+                                                          &GuestPairs::CarrierSubmit, this) == EDEN_DHT_OK) {
             ++counters.carrier_datagrams;
         } else {
             ++counters.carrier_datagrams_refused;
+            ++(down ? counters.carrier_down_refused : counters.carrier_up_refused);
+            (down ? counters.carrier_down_refused_bytes : counters.carrier_up_refused_bytes) += bytes.size();
         }
     }
 
@@ -925,6 +931,17 @@ public:
         {
             std::lock_guard lock{mutex};
             room = room_;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            // The tunnel carries the room connection this guest joined with, and only that one. The attach of a
+            // return to a successor (hand_over_swap.h, after PrepareReturn) is a new connection on the raw socket at
+            // the successor's proved tuple: its ENet datagrams come from `room` again, as for any guest.
+            room_in_tunnel = admission != nullptr;
+#ifdef EDEN_P2P_ROOM_M3
+            if (returning) {
+                room_in_tunnel = false;
+            }
+#endif
+#endif
         }
         Network::RawIntercept hook;
         hook.on_datagram = &GuestPairs::OnDatagram;
@@ -4114,10 +4131,17 @@ private:
         auto* self = static_cast<GuestPairs*>(context);
         // Carried traffic never displaces this member's own: past the pass's share it is refused here, as a full
         // queue would refuse it (a queued frame stays in the core, a gameplay frame is dropped and counted there).
-        if (self->forward_in_pass >= ForwardPerPass || !self->RelayDatagram(to, bytes, size, true)) {
+        if (self->forward_in_pass >= ForwardPerPass) {
+            self->submit_outcome = SubmitOutcome::ShareFull;
             self->forward_backpressure = true;
             return 0;
         }
+        if (!self->RelayDatagram(to, bytes, size, true)) {
+            self->submit_outcome = SubmitOutcome::QueueRefused;
+            self->forward_backpressure = true;
+            return 0;
+        }
+        self->submit_outcome = SubmitOutcome::Queued;
         ++self->forward_in_pass;
         ++self->counters.forwarded;
         self->counters.forwarded_bytes += size;
@@ -4292,13 +4316,17 @@ private:
     /// An envelope under one of this member's room grant nonces: the core checks roster, legs, sender, hop, replay
     /// and its queue. True when it was a room grant's (handled or refused), false when no room grant matches.
     bool RoomForwarderReceive(const Endpoint& from, std::span<const std::uint8_t> bytes) {
-        if (forwarder == nullptr || room_grants.empty() || relay_consent == nullptr || bytes.size() < 24) {
+        if (forwarder == nullptr || room_grants.empty() || bytes.size() < 24) {
             return false;
         }
         const auto match = std::find_if(room_grants.begin(), room_grants.end(), [&](const RoomGrant& g) {
             return std::equal(g.nonce.begin(), g.nonce.end(), bytes.begin() + 8);
         });
         if (match == room_grants.end()) {
+            return false;
+        }
+        if (relay_consent == nullptr) {
+            ++counters.room_stream_no_consent; // R1334: a room grant's envelope while no consent snapshot is held
             return false;
         }
         const auto legs = RoomLegs(*match);
@@ -4309,11 +4337,30 @@ private:
         const auto state = RelayState();
         if (bytes.size() > 6 && bytes[6] == EDEN_ROOM_M3B_RELAY_STREAM) {
             // Gameplay is never queued: one datagram handed to the submit in this call, or dropped and counted.
+            // R1334: per direction (0 from the grant's first leg, 1 from its second) and per step, counts only.
+            const std::size_t dir = legs->first->route && *legs->first->route == from ? 0 : 1;
+            ++counters.room_stream_in[dir];
+            submit_outcome = SubmitOutcome::None;
             room_transit = match->live;
-            (void)eden_room_m3b_relay_forwarder_stream_room(forwarder, legs->first->handle, legs->second->handle,
-                                                            &state, ToAbi(from), bytes.data(), bytes.size(), SteadyMs(),
-                                                            relay_outer.data(), &GuestPairs::ForwarderSubmit, this);
+            const auto rc = eden_room_m3b_relay_forwarder_stream_room(
+                forwarder, legs->first->handle, legs->second->handle, &state, ToAbi(from), bytes.data(), bytes.size(),
+                SteadyMs(), relay_outer.data(), &GuestPairs::ForwarderSubmit, this);
             room_transit.reset();
+            switch (submit_outcome) {
+            case SubmitOutcome::Queued:
+                ++counters.room_stream_forwarded[dir];
+                break;
+            case SubmitOutcome::ShareFull:
+                ++counters.room_stream_share_refused[dir];
+                break;
+            case SubmitOutcome::QueueRefused:
+                ++counters.room_stream_queue_refused[dir];
+                break;
+            case SubmitOutcome::None:
+                // The core handed nothing to the submit: its own check or allowance dropped it.
+                ++(rc == EDEN_DHT_OK ? counters.room_stream_core_none[dir] : counters.room_stream_core_refused[dir]);
+                break;
+            }
             return true;
         }
         if (eden_room_m3b_relay_forwarder_receive_room(forwarder, legs->first->handle, legs->second->handle,
@@ -5655,7 +5702,7 @@ private:
         bool consumed = true;
         {
             std::lock_guard lock{self->mutex};
-            if (self->departing && from != self->room) {
+            if (self->departing && !self->FromRoomConnection(from)) {
                 return true; // no probes, pair data or authority over a departed member
             }
 #ifdef EDEN_P2P_MEMBER_ADMISSION
@@ -5663,7 +5710,7 @@ private:
                 self->OnCarrierDatagram(from, bytes); // a carried join's handshake or a bound route's datagram
                 return true;
             }
-            if (from != self->room && self->IngestForWorker(from, data, size)) {
+            if (!self->FromRoomConnection(from) && self->IngestForWorker(from, data, size)) {
                 return true; // the worker's DHT reply while this member's nomination is live
             }
 #endif
@@ -5671,7 +5718,7 @@ private:
             if (size == EDEN_ROOM_M2_PROBE_BYTES && eden_room_m3b_recovery_frame(data, size) != 0) {
                 // Ruling 1264: the creator recovers its pair from the room's own tuple; taken from there only while
                 // this member's introduced creator pair lives at that address.
-                if (from != self->room || self->HasOwnPairAt(from)) {
+                if (!self->FromRoomConnection(from) || self->HasOwnPairAt(from)) {
                     self->OnRecovery(from, data);
                 }
                 return true;
@@ -5679,7 +5726,7 @@ private:
 #endif
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
             if (size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x03")) {
-                if (from != self->room) {
+                if (!self->FromRoomConnection(from)) {
                     self->OnHandOverCheck(from, data);
                 }
                 return true;
@@ -5691,12 +5738,12 @@ private:
                 // R1250 A: the creator's own pair shares the room's tuple, so its envelopes come from there: a route
                 // with the creator as an endpoint through this member, or one this member holds through the creator's
                 // pair. Without such a pair the room never sends one, as before.
-                if (from != self->room || self->HasOwnPairAt(from)) {
+                if (!self->FromRoomConnection(from) || self->HasOwnPairAt(from)) {
                     self->OnRelayDatagram(from, bytes, deliveries);
                 }
             } else
 #endif
-            if (from == self->room && !(self->HasOwnPairAt(from) &&
+            if (self->FromRoomConnection(from) && !(self->HasOwnPairAt(from) &&
                                          ((size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x01")) ||
                                           StartsWith(bytes, "EDMT\x02")))) {
                 // The guest demux: late rendezvous (EDP3, EDMC) and KRPC never reach ENet. R1250 A: the pair with
@@ -5726,11 +5773,26 @@ private:
         return consumed;
     }
 
+    /// Whether `from` is this guest's room connection on its raw socket. R25: a guest carried through a member has
+    /// its room connection in that member's tunnel (EDRA, taken by on_tunnel before on_datagram); its `room` is the
+    /// carrier's tuple, which is also that member's own pair tuple (one socket), so nothing from it is the room's:
+    /// the carrier's probes, pair frames and relay envelopes belong to its pair with this guest. Nothing raw from
+    /// that tuple reaches ENet either. Only while the tunnel is the room connection (MakeIntercept): after a return
+    /// to a successor the room is on the raw socket again.
+    bool FromRoomConnection(const Endpoint& from) const {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        if (room_in_tunnel) {
+            return false;
+        }
+#endif
+        return from == room;
+    }
+
     /// A guest's room address is its creator pair's address and nobody else's: a probe or recovery datagram from
     /// there is offered to that pair only, never to a pair with another guest (before creator links nothing from
     /// the room's address reached a pair at all). The creator's own engine has no room address: never true there.
     bool RoomTupleNotThisPairs(const Pair& pair, const Endpoint& from) const {
-        return !creator_role && from == room && !pair.creator_link;
+        return !creator_role && FromRoomConnection(from) && !pair.creator_link;
     }
 
     void OnProbe(const Endpoint& from, const std::uint8_t* data,
@@ -6297,6 +6359,8 @@ private:
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     /// 0.3.2: this guest's room connection in a member's tunnel (set once, before MakeIntercept); null otherwise.
     std::shared_ptr<AdmissionGuest> admission;
+    /// The current room connection runs in that tunnel (set by MakeIntercept, under the lock): no raw room tuple.
+    bool room_in_tunnel = false;
     WithGuestWorker worker;        ///< The guest's own room handle (its DHT worker), or empty.
     bool carrier_begun = false;    ///< The core took this member's forwarder as a possible carrier.
     bool nomination_live = false;  ///< The worker publishes a nomination now (eden_room_m3b_admission_publishing).
@@ -6432,6 +6496,9 @@ private:
     std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).
     bool forward_backpressure = false;  ///< This pass's raw queue refused a forwarded datagram.
     std::size_t forward_in_pass = 0;    ///< Forwarded datagrams put on the raw queue since the last idle pass.
+    /// R1334: what the last ForwarderSubmit call did (counts only; set and read under the engine lock).
+    enum class SubmitOutcome { None, Queued, ShareFull, QueueRefused };
+    SubmitOutcome submit_outcome = SubmitOutcome::None;
     std::size_t volunteer_in_pass = 0;  ///< ... of them, an outside route's (0.3.2 volunteering; Ruling 1295 C).
     /// 0.3.2 volunteering: a blocked pair of this room needs the forwarding place (Reclaim). Set when an installed room
     /// grant carries the core's blocked-pair marker (Ruling 1292); taken once by the volunteer's next pass.

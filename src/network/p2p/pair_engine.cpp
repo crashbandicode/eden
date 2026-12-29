@@ -686,7 +686,7 @@ public:
         auto counted = counters;
         counted.pairs = static_cast<std::uint32_t>(pairs.size());
 #ifdef EDEN_P2P_ROOM_ROUTING
-        counted.room_routing = control != nullptr && eden_room_m3b_relay_control_capable(control) != 0 ? 1 : 0;
+        counted.room_routing = RouteSampling() ? 1 : 0;
 #endif
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
         if (forwarder != nullptr) {
@@ -898,12 +898,18 @@ private:
     /// sample starts at the real send (route_sample.rs: when the socket accepts the datagram): the network thread
     /// stamps the time right after its send, without a lock, and the engine hands it to the core under its own lock
     /// before this pair's next stream seal, stream open or report (NoteStreamSent).
+#ifdef EDEN_P2P_ROOM_ROUTING
+    /// Whether this engine's pairs feed the core's route sampler (their control agreed in-room routing).
+    bool RouteSampling() const {
+        return control != nullptr && eden_room_m3b_relay_control_capable(control) != 0;
+    }
+#endif
+
     void StreamDatagram(const Endpoint& to, const std::uint8_t* bytes, std::size_t size, Pair& pair) {
         std::function<void()> sent;
 #ifdef EDEN_P2P_ROOM_ROUTING
         pair.stream_note.reset(); // the core dropped the older sealed frame's sample with this seal
-        if (sink.datagram_sent && control != nullptr && eden_room_m3b_relay_control_capable(control) != 0 &&
-            size >= EDEN_ROOM_M2_PAIR_OVERHEAD + 8) {
+        if (sink.datagram_sent && RouteSampling() && size >= EDEN_ROOM_M2_PAIR_OVERHEAD + 8) {
             auto& note = pair.stream_note.emplace();
             std::copy_n(bytes, note.head.size(), note.head.begin());
             note.sent_at = std::make_shared<std::atomic<std::uint64_t>>(0);
@@ -2678,12 +2684,22 @@ private:
             if (path == nullptr) {
                 continue;
             }
+            AdoptRelayPath(id, path, now);
+            return true;
+        }
+        return false;
+    }
+
+    /// An endpoint path the core opened for this member's pair with `id`: it becomes the pair's route. Shared by
+    /// every way an engine obtains an endpoint path.
+    void AdoptRelayPath(const MemberId& id, eden_room_m3b_relay_path* path, std::uint64_t now) {
+        {
             std::array<std::uint8_t, 16> nonce{};
             if (eden_room_m3b_relay_path_nonce(path, nonce.data()) != EDEN_DHT_OK ||
                 std::all_of(nonce.begin(), nonce.end(), [](std::uint8_t b) { return b == 0; })) {
                 eden_room_m3b_relay_path_stop(path);
                 Trace("relay route refused: no nonce at install");
-                return true;
+                return;
             }
             bool room_route = false;
 #ifdef EDEN_P2P_ROOM_ROUTING
@@ -2712,9 +2728,7 @@ private:
             route.room = room_route;
             ++counters.relay_routes;
             Trace(room_route ? "relay route installed (room route)" : "relay route installed");
-            return true;
         }
-        return false;
     }
 
     /// Ends one pair's route without touching its pairs (they end too, or the engine does).
@@ -2783,16 +2797,25 @@ private:
     // releases with notices what is otherwise unused (a party left, evidence lapsed, the pair is no longer stranded):
     // a notice for this member's route ends it here as a lost route.
 
-    void ReleaseRelayRoute(RelayRoute& route, std::uint64_t now) {
+    /// The route's exact release (EDMI 16) is on its way to the coordinator; false while the core's release window
+    /// refuses it. Shared by every way an engine ends its own end of a route.
+    bool SealRouteRelease(const RelayRoute& route, std::uint64_t now) {
         std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_RELAY_RELEASE);
         if (eden_room_m3b_relay_path_release_seal(route.path, control, now, frame.data()) != EDEN_DHT_OK) {
+            return false;
+        }
+        outbox.push_back(std::move(frame));
+        return true;
+    }
+
+    void ReleaseRelayRoute(RelayRoute& route, std::uint64_t now) {
+        if (!SealRouteRelease(route, now)) {
             if (!route.release_refused) {
                 route.release_refused = true;
                 Trace("relay release not sealed yet");
             }
             return;
         }
-        outbox.push_back(std::move(frame));
         ++counters.relay_released;
         const MemberId far_id = route.far;
         if (route.waiting) {
@@ -3975,11 +3998,18 @@ private:
     /// Route report v2 (R1224, R1228): one leg sample per roster place (zeroed for ourselves and for a member without
     /// a live direct leg), the mean ACK delay of the sampled legs (so the chair compares like with like, R1224 change
     /// 4), and the local time of the newest gameplay observation. The core decides whether one is due.
-    void OfferRouteReportV2(std::uint64_t now) {
+    /// This member's live leg samples, one place per roster member (zero for itself and for a member without a live
+    /// direct leg), their mean ACK delay and the newest sampled_at (0: none). Shared by every report this engine
+    /// gives the core.
+    struct LegSamples {
         eden_room_m3b_relay_leg_sample legs[8]{};
+        std::uint16_t ack_delay = EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN;
+        std::uint64_t sampled_at = 0;
+    };
+    LegSamples SampleLegs(std::uint64_t now) {
+        LegSamples out;
         std::uint32_t ack_delay_sum = 0;
         std::uint32_t ack_delay_count = 0;
-        std::uint64_t sampled_at = 0;
         for (std::size_t i = 0; i < roster_count && i < 8; ++i) {
             MemberId id{};
             std::copy(std::begin(roster.members[i]), std::end(roster.members[i]), id.begin());
@@ -3992,16 +4022,21 @@ private:
             if (eden_room_m3b_relay_stream_sample(it->second.handle, now, &sample) != EDEN_DHT_OK) {
                 continue; // no live direct leg: the place stays zero ("no sample")
             }
-            legs[i] = sample.leg;
+            out.legs[i] = sample.leg;
             if (sample.mean_ack_delay_ms != EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN) {
                 ack_delay_sum += sample.mean_ack_delay_ms;
                 ++ack_delay_count;
             }
-            sampled_at = std::max(sampled_at, sample.sampled_at_ms);
+            out.sampled_at = std::max(out.sampled_at, sample.sampled_at_ms);
         }
-        const std::uint16_t ack_delay =
-            ack_delay_count == 0 ? EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN
-                                 : static_cast<std::uint16_t>(ack_delay_sum / ack_delay_count);
+        if (ack_delay_count != 0) {
+            out.ack_delay = static_cast<std::uint16_t>(ack_delay_sum / ack_delay_count);
+        }
+        return out;
+    }
+
+    void OfferRouteReportV2(std::uint64_t now) {
+        auto [legs, ack_delay, sampled_at] = SampleLegs(now);
         if (sampled_at == 0) {
             ++counters.route_unsampled;
         } else if (sampled_at > counters.route_sampled_at) {
@@ -4226,6 +4261,12 @@ private:
             Trace("introduction refused rc=" + std::to_string(rc));
             return;
         }
+        AdoptPair(handle, info, opened_ms);
+    }
+
+    /// A pair session the core opened for this member from an introduction (`info`, wiped here): it replaces any
+    /// older pair with the same member. Shared by every way an engine obtains its pair sessions.
+    void AdoptPair(eden_room_m2_pair* handle, eden_room_m2_intro_info& info, std::uint64_t opened_ms) {
         MemberId other{};
         const bool first = std::equal(self_id.begin(), self_id.end(), info.members[0]);
         std::copy(std::begin(info.members[first ? 1 : 0]), std::end(info.members[first ? 1 : 0]), other.begin());

@@ -395,13 +395,11 @@ struct GuestLog {
             return t.first.find(part) != std::string::npos;
         }));
     }
-    std::string Dump(const std::string& part = {}) {
+    std::string Dump() {
         std::lock_guard lock{mutex};
         std::string all;
         for (const auto& [text, at] : traces) {
-            if (part.empty() || text.find(part) != std::string::npos) {
-                all += text + "\n";
-            }
+            all += text + "\n";
         }
         return all;
     }
@@ -1797,7 +1795,8 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
 
     r.StartGame();
     r.SetDelay(0, 1, SlowDelay);
-    // The creator's legs are the room's ENet reading of each seat (SeatLink): round trip, variance and reliable loss.
+    // The creator's legs are the room's ENet reading of each seat (SeatLink), given to the core as its local row with a
+    // spare within the core's forwarding limit; a refused row would leave the creator no candidate.
     const bool granted = WaitFor(
         [&] {
             const auto c = r.Relay();
@@ -1808,7 +1807,7 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
     if (!granted) {
         UNSCOPED_INFO(r.hub_log.Dump());
     }
-    WARN("the creator's legs as given to the core:\n" << r.hub_log.Dump("chair legs")); // pass or fail
+    CHECK_FALSE(r.hub_log.Traced("chair row refused"));
     REQUIRE(granted);
     CHECK(r.hub_log.Traced("room route: detour allocated (chair)"));
     REQUIRE(WaitFor([&] { return r.logs[0].Traced("chair stream installed") && r.logs[1].Traced("chair stream installed"); },

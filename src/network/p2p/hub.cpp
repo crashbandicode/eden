@@ -879,7 +879,11 @@ struct CodeRoomHub::Impl {
     std::uint64_t relay_term = 0;
     bool consent_changed = false;          ///< An intent changed this pool's consent: its snapshot is told.
     bool routing_only_snapshot = false;    ///< 0.3.2: told for routing only (no intent yet): capable seats only.
-    std::uint64_t chair_legs_passes = 0;   ///< 0.3.2: ObserveChairLegs passes, to log its legs now and then only.
+    /// 0.3.2 (R1234): the spare forwarding the creator offers in its local row. The core takes this row as given and
+    /// refuses one above its own forwarding limit (FORWARD_LIMIT = 16 * 1024, relay.rs; RouteReport::valid_legs); it
+    /// clamps only a member's sealed report v2. SSC passes the same figure (allocate.rs).
+    static constexpr std::uint16_t ChairSpare = 16 * 1024;
+    bool chair_row_taken = true; ///< 0.3.2: the core took the creator's last local row (traced on a change only).
     std::set<std::uint64_t> consent_told;  ///< Seats sealed the current snapshot (sent, or retired trying).
     std::set<MemberId> consenting;         ///< The pool's consent rows: a changed intent flips its member's row.
     std::set<MemberPair> fallen;           ///< The hub carried the pair's fallback and not yet its accept.
@@ -1388,8 +1392,9 @@ struct CodeRoomHub::Impl {
     /// like any other; RETURN_DIRECT releases the pair's room route with notices. No number of ours: margin,
     /// hysteresis and limits are the core's named constants (R1224 change 5).
     /// The creator's legs (R1234): its own ENet reading of each member's room connection, given to the core as the
-    /// chair's local report row (receive ACK adjustment 0; spare = the core's clamp of its forwarding allowance). No
-    /// report to itself, no probe; the core still needs both endpoints' own direct reports to choose the chair.
+    /// chair's local report row (receive ACK adjustment 0; spare = ChairSpare). No report to itself, no probe; the core
+    /// still needs both endpoints' own direct reports to choose the chair. A row the core refuses leaves the creator
+    /// without a row and so never a candidate: traced once on the change, never per pass.
     void ObserveChairLegs(std::uint64_t now) {
         if (!CreatorRoutes()) {
             return; // not a candidate: no local row
@@ -1398,7 +1403,6 @@ struct CodeRoomHub::Impl {
         const auto members = RelayMembers();
         bool any = false;
         const auto clamp = [](std::uint32_t v) { return static_cast<std::uint16_t>(std::min<std::uint32_t>(v, 0xFFFE)); };
-        std::string seen; // log only: the places as given to the core, so a missing chair detour names its legs
         for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
             if (!members[i] || *members[i] == creator_id) {
                 continue;
@@ -1406,21 +1410,20 @@ struct CodeRoomHub::Impl {
             const auto seat = SeatOf(*members[i]);
             const auto reading = seat ? link->SeatLink(*seat) : std::nullopt;
             if (!reading) {
-                seen += " " + std::to_string(i) + "=none";
                 continue; // no reading: the place stays zero ("no sample")
             }
             legs[i].srtt_ms = clamp(reading->rtt_ms);
             legs[i].rttvar_ms = clamp(reading->rtt_variance_ms);
             legs[i].loss_basis_points = clamp(std::min<std::uint32_t>(reading->loss_basis_points, 10000));
-            seen += " " + std::to_string(i) + "=srtt" + std::to_string(legs[i].srtt_ms) + "/var" +
-                    std::to_string(legs[i].rttvar_ms) + "/loss" + std::to_string(legs[i].loss_basis_points);
             any = true;
         }
-        if (++chair_legs_passes % 500 == 1) {
-            Trace("chair legs" + seen); // the first pass and then every 500th, never per pass
-        }
         if (any) {
-            (void)eden_room_m3b_relay_observe_local(relay_pool, legs, 0xFFFF, 0, now, now);
+            const bool taken =
+                eden_room_m3b_relay_observe_local(relay_pool, legs, ChairSpare, 0, now, now) == EDEN_DHT_OK;
+            if (taken != chair_row_taken) {
+                chair_row_taken = taken;
+                Trace(taken ? "chair row taken" : "chair row refused by the core: the creator is no candidate");
+            }
         }
     }
 

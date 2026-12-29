@@ -1728,11 +1728,17 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
                                                  ENET_PACKET_FLAG_RELIABLE);
 
     const auto& destination_address = remote_ip;
+    // R25 (Ruling 1333): a copy for a member whose room connection runs in a carrier's tunnel goes to ENet only while
+    // that tunnel's window has game room left; otherwise that member's copy is dropped, so the room's control to it
+    // keeps its room. Every other member's copy is never looked at.
+    const auto admitted = [this, size = event->packet->dataLength](const ENetPeer* peer) {
+        return !code_gate || code_gate->AdmitGameCopy(TupleOf(peer->address), size);
+    };
     if (broadcast) { // Send the data to everyone except the sender
         std::lock_guard lock(member_mutex);
         bool sent_packet = false;
         for (const auto& member : members) {
-            if (member.peer != event->peer) {
+            if (member.peer != event->peer && admitted(member.peer)) {
                 sent_packet = true;
                 enet_peer_send(member.peer, 0, enet_packet);
             }
@@ -1747,7 +1753,9 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
                                    [destination_address](const Member& member_entry) -> bool {
                                        return member_entry.fake_ip == destination_address;
                                    });
-        if (member != members.end()) {
+        if (member != members.end() && !admitted(member->peer)) {
+            enet_packet_destroy(enet_packet);
+        } else if (member != members.end()) {
             enet_peer_send(member->peer, 0, enet_packet);
         } else {
             if (!code_gate) {

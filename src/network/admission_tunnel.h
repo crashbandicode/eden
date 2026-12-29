@@ -38,6 +38,14 @@ public:
     /// The room accepted this member's Join. The one-time transition (until it, the tunnel ends 5 s after the
     /// confirmation): call exactly once, when the room's Join result says accepted.
     virtual void Attached() noexcept = 0;
+
+    /// R25: whether a room game copy (a proxy packet of `bytes`) may be handed to ENet now. False: the room member
+    /// drops it before ENet takes it, so that the tunnel's window keeps room for control (tunnel_budget.h). Any
+    /// thread; never blocks on the network.
+    virtual bool AdmitGameCopy(std::size_t bytes) noexcept {
+        (void)bytes;
+        return true;
+    }
 };
 
 } // namespace Network

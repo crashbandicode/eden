@@ -5741,10 +5741,17 @@ TEST_CASE("Admission: a carried guest stays seated through 30 s of game overload
             }
         }
     }
-    INFO("seat lost at ms=" << lost_at_ms << "\ndelivered (sender>receiver=got/sent) " << matrix << "\n"
+    INFO("seat lost at ms=" << lost_at_ms << "\ndelivered (sender>receiver=got/sent) " << matrix
+                            << "\nup (carried guest): game admitted=" << up.game_admitted << " dropped="
+                            << up.game_dropped << " dropped_bytes=" << up.game_dropped_bytes
+                            << " window_peak=" << up.window_peak << "\ndown (room): game admitted="
+                            << down.game_admitted << " dropped=" << down.game_dropped
+                            << " dropped_bytes=" << down.game_dropped_bytes << "\n"
                             << r.Dump());
     CHECK(seated);
     CHECK(after);
+    CHECK(up.game_dropped > 0); // the overload cost game copies, counted on both ends
+    CHECK(down.game_dropped > 0);
     // Not carried: nothing of theirs is asked or dropped.
     const std::array<std::pair<std::size_t, std::size_t>, 3> others{{{0, 2}, {0, 3}, {2, 3}}};
     for (const auto& [a, b] : others) {

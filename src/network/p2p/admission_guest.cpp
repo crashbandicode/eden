@@ -97,6 +97,9 @@ int AdmissionGuest::Send(std::uintptr_t native, const std::uint8_t* data, std::s
         ++counts.sealed;
     }
     const int sent = SendOn(native, FromAbi(target), wire.data(), written);
+    if (sent == static_cast<int>(written)) {
+        budget.Sent(written); // the carrier charges it to this direction's window
+    }
     std::lock_guard lock{mutex};
     if (sent == static_cast<int>(written)) {
         ++counts.sent;
@@ -178,6 +181,9 @@ void AdmissionGuest::Renew() noexcept {
         }
     }
     const int sent = SendOn(socket, FromAbi(target), wire.data(), written);
+    if (sent == static_cast<int>(written)) {
+        budget.Sent(written); // the volunteer charges a renewal to the same window
+    }
     std::lock_guard lock{mutex};
     if (sent == static_cast<int>(written)) {
         ++counts.renewals_sent;
@@ -188,8 +194,14 @@ void AdmissionGuest::Renew() noexcept {
 }
 
 AdmissionGuest::Counts AdmissionGuest::Count() const {
+    const auto game = budget.Count();
     std::lock_guard lock{mutex};
-    return counts;
+    auto out = counts;
+    out.game_admitted = game.game_admitted;
+    out.game_dropped = game.game_dropped;
+    out.game_dropped_bytes = game.game_dropped_bytes;
+    out.window_peak = game.window_peak;
+    return out;
 }
 
 } // namespace Network::P2P

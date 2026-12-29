@@ -146,6 +146,9 @@ bool CodeRoomHub::CarriedSeats() {
 int CodeRoomHub::CarriedSend(std::uintptr_t, std::uint32_t, std::uint16_t, const std::uint8_t*, std::size_t) {
     return -2;
 }
+bool CodeRoomHub::AdmitGameCopy(const Network::CodeRoomTuple&, std::size_t) {
+    return true;
+}
 CodeRoomHub::MemberAdmissionCounts CodeRoomHub::MemberAdmission() const {
     return {};
 }
@@ -196,6 +199,7 @@ int CodeRoomHub::OnTunnel(void*, std::uint32_t, std::uint16_t, const std::uint8_
 #include "network/p2p/room_v3.h"
 #include "network/p2p/room_v3_abi.h"
 #include "network/p2p/routing_cache.h"
+#include "network/tunnel_budget.h"
 
 static_assert(EDEN_ROOM_M1_NOT_MINE == 0 && EDEN_ROOM_M1_QUEUED == 1 && EDEN_ROOM_M1_CONSUMED == 2);
 #ifdef EDEN_P2P_ROOM_M2
@@ -572,6 +576,8 @@ struct CodeRoomHub::Impl {
         std::atomic<std::uint64_t> outside_attachments{0}, outside_committed{0}, outside_refused{0}, outside_sealed{0},
             outside_seal_refused{0}, outside_opened{0}, outside_open_refused{0}, outside_renewals_sent{0},
             outside_renewal_refused{0}, outside_renewal_acks{0}, outside_service_refused{0};
+        // R25 (Ruling 1333): game copies to carried and outside seats against each seat's mirrored down window.
+        std::atomic<std::uint64_t> game_admitted{0}, game_dropped{0}, game_dropped_bytes{0};
     };
     AdmissionCounts admission_counts;
     std::set<std::uint64_t> nominated;                  ///< Seats nominated for the current code.
@@ -659,6 +665,27 @@ struct CodeRoomHub::Impl {
         }
         carried_hint.erase(seat);
         outside.erase(seat);
+        down_windows.erase(seat);
+    }
+
+    /// R25 (Ruling 1333): each carried or outside seat's down direction of its carrier's window, as this room sends
+    /// into it (tunnel_budget.h). Room service thread, as CarriedSend and the room's proxy forwarding.
+    std::map<std::uint64_t, Network::TunnelBudget> down_windows;
+
+    /// R25: a game copy for the member at this ENet address. Only a carried or outside seat is asked; every other
+    /// member's copy is never looked at.
+    bool AdmitGameCopy(std::uint32_t ip, std::uint16_t port, std::size_t bytes) {
+        const auto seat = CarriedSeatAt(ip, port);
+        if (!seat) {
+            return true;
+        }
+        if (!down_windows[*seat].AdmitGame(bytes)) {
+            ++admission_counts.game_dropped;
+            admission_counts.game_dropped_bytes += bytes;
+            return false;
+        }
+        ++admission_counts.game_admitted;
+        return true;
     }
 
     /// The submit callback: one frame onto the carrier's ordered control. A refused frame is dropped and counted;
@@ -888,6 +915,7 @@ struct CodeRoomHub::Impl {
 #endif
         if (sent >= 0 && static_cast<std::size_t>(sent) == written) {
             admission_counts.sent_bytes += written;
+            down_windows[*seat].Sent(written); // the carrier charges it to this seat's down window
             return static_cast<int>(size);
         }
         return sent < 0 && !WouldBlock() ? -1 : 0;
@@ -4422,10 +4450,23 @@ int CodeRoomHub::CarriedSend(std::uintptr_t socket_native, std::uint32_t ip, std
 #endif
 }
 
+bool CodeRoomHub::AdmitGameCopy(const Network::CodeRoomTuple& to, std::size_t bytes) {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    return impl->AdmitGameCopy(to.ipv4, to.port, bytes);
+#else
+    (void)to;
+    (void)bytes;
+    return true;
+#endif
+}
+
 CodeRoomHub::MemberAdmissionCounts CodeRoomHub::MemberAdmission() const {
     MemberAdmissionCounts c;
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     const auto& a = impl->admission_counts;
+    c.game_admitted = a.game_admitted.load();
+    c.game_dropped = a.game_dropped.load();
+    c.game_dropped_bytes = a.game_dropped_bytes.load();
     c.nominations = a.nominations.load();
     c.nominations_refused = a.nominations_refused.load();
     c.flights = a.flights.load();

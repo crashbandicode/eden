@@ -302,8 +302,13 @@ public:
                       outside_seal_refused = 0, outside_opened = 0, outside_open_refused = 0,
                       outside_renewals_sent = 0, outside_renewal_refused = 0, outside_renewal_acks = 0,
                       outside_service_refused = 0;
+        /// R25 (Ruling 1333): game copies to carried and outside seats, against each seat's down window (mirrored).
+        std::uint64_t game_admitted = 0, game_dropped = 0, game_dropped_bytes = 0;
     };
     MemberAdmissionCounts MemberAdmission() const;
+    /// R25: a game copy (a proxy packet of `bytes`) to the member at `to` (room service thread). False only for a
+    /// carried or outside seat whose tunnel window has no game room left: the room drops that copy.
+    bool AdmitGameCopy(const Network::CodeRoomTuple& to, std::size_t bytes) override;
     /// Any thread: staying guests of the predecessor this successor still waits for (zero in an ordinary room).
     std::size_t Returning() const {
         return returning.load();

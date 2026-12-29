@@ -14,7 +14,50 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from edenctl import Client
+from edenctl import PIPE_PREFIX, Client, open_pipe
+
+WINDOWS = os.name == "nt"
+# Windows has no AF_UNIX for QLocalServer: Eden listens on a named pipe with the same JSON lines.
+UNIX_ONLY = unittest.skipIf(WINDOWS, "Unix socket semantics (stale socket files, idle reaping of raw sockets)")
+
+
+class RawConnection:
+    """One raw control connection, a Unix socket or a Windows named pipe, for transport-level tests."""
+
+    def __init__(self, path, timeout=2):
+        self.buffer = bytearray()
+        if str(path).startswith(PIPE_PREFIX):
+            self.sock, self.pipe = None, open_pipe(str(path), time.monotonic() + timeout)
+        else:
+            self.pipe = None
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(timeout)
+            self.sock.connect(str(path))
+
+    def send(self, data):
+        if self.sock:
+            self.sock.sendall(data)
+        else:
+            self.pipe.write(data)
+
+    def readline(self):
+        while b"\n" not in self.buffer:
+            chunk = self.sock.recv(65536) if self.sock else self.pipe.read(65536)
+            if not chunk:
+                raise ConnectionError("closed before a full line")
+            self.buffer.extend(chunk)
+        line, _, rest = bytes(self.buffer).partition(b"\n")
+        self.buffer = bytearray(rest)
+        return line
+
+    def close(self):
+        (self.sock or self.pipe).close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 FIXTURE_ENV = dict(os.environ, QT_QPA_PLATFORM="offscreen", EDEN_CONTROL_IDLE_TIMEOUT_MS="1000")
 # The fixture room's code (control_fixture.cpp). Crockford Base32, the adapter's alphabet.
@@ -45,7 +88,7 @@ class LiveControl(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="eden-control-test-")
         self.root = Path(self.directory.name)
-        self.path = self.root / "control.sock"
+        self.path = (PIPE_PREFIX + "eden-control-test-" + self.root.name) if WINDOWS else self.root / "control.sock"
         self.stderr = (self.root / "stderr").open("wb")
         env = dict(FIXTURE_ENV)
         if self._testMethodName == "test_composite_at_200_percent_matches_window_pixels":
@@ -218,36 +261,28 @@ class LiveControl(unittest.TestCase):
         self.assertFalse(result["ok"])
 
     def test_fragmented_pipeline_and_invalid_json(self):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(2)
-            sock.connect(str(self.path))
-            sock.sendall(b'{"id":1,"method":"pi')
-            sock.sendall(b'ng"}\nnot json\n{"id":2,"method":"ping"}\n')
-            stream = sock.makefile("rb")
-            responses = [json.loads(stream.readline()) for _ in range(3)]
+        with RawConnection(self.path) as connection:
+            connection.send(b'{"id":1,"method":"pi')
+            connection.send(b'ng"}\nnot json\n{"id":2,"method":"ping"}\n')
+            responses = [json.loads(connection.readline()) for _ in range(3)]
             self.assertEqual(responses[0]["id"], 1)
             self.assertEqual(responses[1]["error"]["code"], "invalid_json")
             self.assertEqual(responses[2]["id"], 2)
-            stream.close()
 
     def test_shutdown_with_attached_client(self):
         # A socket still owned by QLocalServer used to emit disconnected after the
         # ControlServer buffer map had already been destroyed.
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as attached:
-            attached.settimeout(2)
-            attached.connect(str(self.path))
-            attached.sendall(b'{"id":1,"method":"ping"}\n')
-            self.assertIn(b'"ok":true', attached.recv(4096))
+        with RawConnection(self.path) as attached:
+            attached.send(b'{"id":1,"method":"ping"}\n')
+            self.assertIn(b'"ok":true', attached.readline())
             self.job("ui.close", target="secondary")
             self.call("ui.close", target="main")
             self.assertEqual(self.process.wait(timeout=3), 0)
 
     def test_oversized_request_does_not_hang_gui(self):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(2)
-            sock.connect(str(self.path))
-            sock.sendall(b"x" * (1024 * 1024 + 1))
-            response = json.loads(sock.makefile("rb").readline())
+        with RawConnection(self.path) as connection:
+            connection.send(b"x" * (1024 * 1024 + 1))
+            response = json.loads(connection.readline())
             self.assertEqual(response["error"]["code"], "request_too_large")
         self.assertTrue(self.call("ping")["ready"])
 
@@ -418,6 +453,7 @@ class LiveControl(unittest.TestCase):
         self.assertEqual(schema["limits"]["idle_timeout_ms"], 1000)
 
     # Transport bounds: idle connections are reaped and cannot starve the watchdog's ping.
+    @UNIX_ONLY
     def test_idle_connections_are_reaped_and_do_not_starve_pings(self):
         idle = []
         for _ in range(40):
@@ -446,6 +482,7 @@ class LiveControl(unittest.TestCase):
         self.assertTrue(self.call("ping")["ready"])
 
     # Socket ownership: a live endpoint is never replaced; a dead socket file is reclaimed.
+    @UNIX_ONLY
     def test_second_server_refuses_live_socket_and_reclaims_stale(self):
         second = subprocess.run([os.environ["EDEN_CONTROL_FIXTURE"], "--control-socket", str(self.path)],
                                 env=FIXTURE_ENV, capture_output=True, text=True, timeout=15)

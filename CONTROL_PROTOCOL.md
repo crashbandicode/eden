@@ -66,7 +66,9 @@ log.filter, input.* and optional renderer screenshot. Handler returns error unkn
 when unsupported. Core/settings commands are unavailable until MainWindow is constructed;
 generic Qt server starts before construction for startup dialogs.
 
-CLI implemented at tools/edenctl.py with generic call and JSON-line attach. Convenience
+CLI implemented at tools/edenctl.py with generic call and JSON-line attach. On Windows, Qt listens on the named
+pipe `\\.\pipe\NAME` with owner-only rights. edenctl and tests/control then use the pipe and prefix a plain name as
+Qt does. On Unix they use the socket file. Convenience
 input.button params: player 0..9, button name, state press/release/tap, duration_ms;
 input.stick: player, stick left/right, x/y; input.motion (left/right/both);
 input.trigger; input.ring; input.touch; input.reset; input.state.

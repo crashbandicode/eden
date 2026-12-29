@@ -1328,7 +1328,12 @@ TEST_CASE("Hub: a member named the intermediary of two room grants forwards both
     CHECK(r.Count(2).forward_ended == held.forward_ended + 1); // the noticed grant only
     CHECK(r.Count(2).forward_grants == held.forward_grants);
     CHECK(r.engines[2]->RelayingFor() == 2);
+#ifdef EDEN_P2P_ROOM_RETURN_DRAIN
+    // R1250 B, updated on purpose: a healthy return drains, and the grant ends as returned.
+    CHECK(r.logs[2].Count("room route forwarder ended why=returned") == 1);
+#else
     CHECK(r.logs[2].Count("room route forwarder ended why=released") == 1);
+#endif
     CHECK(r.Relay().released == released + 1);
 
     const std::array kept{r.Relayed(2, 3, 4), r.Relayed(2, 1, 4)};
@@ -1700,17 +1705,23 @@ TEST_CASE("Hub: an endpoint holds one route per far member, each carried and rel
     };
     carried(true, true);
 
-    // 0-3 is fast again: only its route is returned and released; 0-1 keeps its detour.
-    const auto lost = r.Count(0).relay_lost;
+    // 0-3 is fast again: only its route is returned and released; 0-1 keeps its detour. R1250 B, updated on purpose:
+    // with the drain a healthy return ends the route as returned (relay_returned), not as lost (relay_lost).
+#ifdef EDEN_P2P_ROOM_RETURN_DRAIN
+    const auto ended = [&](std::size_t i) { return r.Count(i).relay_returned; };
+#else
+    const auto ended = [&](std::size_t i) { return r.Count(i).relay_lost; };
+#endif
+    const auto lost = ended(0);
     r.SetDelay(0, 3, BaseDelay);
-    const bool first = WaitFor([&] { return r.Count(0).relay_lost == lost + 1 && r.Count(3).relay_lost == 1; },
-                               ReturnWithin);
+    const bool first = WaitFor([&] { return ended(0) == lost + 1 && ended(3) == 1; }, ReturnWithin);
     if (!first) {
         UNSCOPED_INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
     }
     REQUIRE(first);
     std::this_thread::sleep_for(1s);
-    CHECK(r.Count(0).relay_lost == lost + 1);
+    CHECK(ended(0) == lost + 1);
+    CHECK(ended(1) == 0);
     CHECK(r.Count(1).relay_lost == 0);
     CHECK(r.Count(2).forward_ended == 1);
     CHECK(r.engines[2]->RelayingFor() == 2);
@@ -1718,7 +1729,7 @@ TEST_CASE("Hub: an endpoint holds one route per far member, each carried and rel
 
     // Then 0-1 as well, on its own.
     r.SetDelay(0, 1, BaseDelay);
-    REQUIRE(WaitFor([&] { return r.Count(0).relay_lost == lost + 2 && r.Count(1).relay_lost == 1; }, ReturnWithin));
+    REQUIRE(WaitFor([&] { return ended(0) == lost + 2 && ended(1) == 1; }, ReturnWithin));
     REQUIRE(WaitFor([&] { return r.engines[2]->RelayingFor() == 0; }, 10s));
     carried(false, false);
     CHECK(r.Relay().allocations == 2);
@@ -2062,7 +2073,10 @@ TEST_CASE("Hub: an endpoint releases a room route that never proves or whose str
         CHECK(elapsed <= 15s);
         CHECK((r.logs[0].Traced("relay route released: direct both ways") ||
                r.logs[1].Traced("relay route released: direct both ways")));
-        CHECK(r.Relay().releases_taken >= 1);
+        // The endpoint's EDMI 16 reaches the hub on the control channel after the endpoint ended its route: wait for
+        // it rather than read the hub's count in the same instant.
+        INFO("hub releases refused " << r.Relay().releases_refused);
+        CHECK(WaitFor([&] { return r.Relay().releases_taken >= 1; }, 2s));
         for (const std::size_t i : {std::size_t{0}, std::size_t{1}}) {
             INFO("guest " << i);
             CHECK(r.Count(i).relay_proved == 0);

@@ -487,6 +487,10 @@ struct Links {
 using ReceiveHandle = decltype(std::declval<Network::RoomMember&>().BindOnProxyPacketReceived({}));
 
 /// A code room of `count` guests over the delay wire, every guest relaying Off unless a case turns one On.
+/// A broadcast burst over the sender's stream allowance at the helper limit (350,000 B/s each way, Ruling 1346; the
+/// core's window is 17 x 63 ms, about 375 KB): 600 frames of about 900 B, sent without pause.
+constexpr std::uint16_t AllowanceBurst = 600;
+
 struct RoutingRoom {
     static constexpr std::size_t Most = 5;
     static constexpr std::size_t CreatorEnd = Most; ///< R1250 A: the creator's end of the wire (after the guests').
@@ -1529,13 +1533,14 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
         r.Pause(0, true);
         const auto a0 = r.Count(0);
-        const auto range = r.Broadcast(0, 60, 3ms, 900); // about 60 x 1 KB in 180 ms: over the sender's allowance
+        // Over the sender's allowance at the helper limit (350,000 B/s, Ruling 1346): a burst well above one window.
+        const auto range = r.Broadcast(0, AllowanceBurst, 0ms, 900);
         std::this_thread::sleep_for(300ms);
         const auto c0 = r.Count(0);
         CHECK(c0.stream_budget_hub > a0.stream_budget_hub);
         CHECK(c0.stream_sent_relay > a0.stream_sent_relay);
         // The creator's copy of each, and every copy to guest 1 the allowance refused: to the hub.
-        CHECK(c0.hub_copies - a0.hub_copies >= 60 + (c0.stream_budget_hub - a0.stream_budget_hub));
+        CHECK(c0.hub_copies - a0.hub_copies >= AllowanceBurst + (c0.stream_budget_hub - a0.stream_budget_hub));
         r.Once(0, 1, range, false);
         return;
     }
@@ -1548,6 +1553,24 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
 
     switch (which) {
     case Case::Carry: {
+        // Ruling 1356: an end takes the far end's route announcement only once its own end has proved, so the route
+        // opens a pass or two after both proved; until then the copies go the pair's old way. Traffic both ways until
+        // each end has received over the route, every warm-up message exactly once; then the route carries all.
+        {
+            const auto w0 = r.Count(0).stream_received_relay;
+            const auto w1 = r.Count(1).stream_received_relay;
+            bool open = false;
+            const auto warm = r.Across(
+                0, 1,
+                [&] { return r.Count(0).stream_received_relay > w0 && r.Count(1).stream_received_relay > w1; }, 5s,
+                100ms, open);
+            REQUIRE(open);
+            r.Once(0, 1, warm[0]);
+            r.Once(1, 0, warm[1]);
+            r.OnceEach(0, 1);
+            r.OnceEach(1, 0);
+            r.Pause(1, false);
+        }
         // Guest 0's broadcasts: the copy to guest 1 through guest 2 (stream class), the copy to guest 2 on its own
         // direct lane. R1248: one-to-one messages both ways follow the detour too, sealed on the pair's stream lane
         // through guest 2, each delivered exactly once (no order promise, as R1004 B); none on the reliable lane.
@@ -1670,13 +1693,13 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         // hub. Each arrives at most once.
         r.Pause(0, true);
         const auto a0 = r.Count(0);
-        const auto range = r.Broadcast(0, 60, 3ms, 900); // about 60 x 1 KB in 180 ms
+        const auto range = r.Broadcast(0, AllowanceBurst, 0ms, 900); // over the 350,000 B/s allowance (Ruling 1346)
         std::this_thread::sleep_for(300ms);
         const auto c0 = r.Count(0);
         CHECK(c0.stream_budget_hub > a0.stream_budget_hub);
         CHECK(c0.stream_sent_relay > a0.stream_sent_relay);
-        CHECK(c0.stream_sent - a0.stream_sent == 120); // to guest 1 (detour or direct) and to guest 2
-        CHECK(c0.hub_copies - a0.hub_copies == 60);    // the creator's copy of each only
+        CHECK(c0.stream_sent - a0.stream_sent == 2u * AllowanceBurst); // to guest 1 (detour or direct) and to guest 2
+        CHECK(c0.hub_copies - a0.hub_copies == AllowanceBurst); // the creator's copy of each only
         r.Once(0, 1, range, false);
         CHECK(c0.fallbacks == a0.fallbacks);
         break;
@@ -1818,6 +1841,29 @@ TEST_CASE("Hub: an endpoint holds one route per far member, each carried and rel
         CHECK(c[0].hub_copies - b[0].hub_copies == 20); // the creator's copy of each only
         r.Pause(0, false);
     };
+    // Ruling 1356: each route opens a pass or two after both its ends proved; until then guest 0's copies go the old
+    // way. Broadcasts until guests 1 and 3 have each received over their route, every one exactly once to all.
+    {
+        const auto w1 = r.Count(1).stream_received_relay;
+        const auto w3 = r.Count(3).stream_received_relay;
+        r.Pause(0, true);
+        const auto first = r.Broadcast(0, 1, 16ms).first;
+        auto last = static_cast<std::uint16_t>(first + 1);
+        const bool open = WaitFor(
+            [&] {
+                if (r.Count(1).stream_received_relay > w1 && r.Count(3).stream_received_relay > w3) {
+                    return true;
+                }
+                last = r.Broadcast(0, 1, 16ms).second;
+                return false;
+            },
+            5s);
+        REQUIRE(open);
+        for (const std::size_t to : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+            r.Once(0, to, {first, last});
+        }
+        r.Pause(0, false);
+    }
     carried(true, true);
 
     // 0-3 is fast again: only its route is returned and released; 0-1 keeps its detour. R1250 B, updated on purpose:

@@ -2129,9 +2129,10 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             CHECK(engines[0]->Count().stream_sent_relay == relayed_before);
             hub->CancelHandOver(); // before Retire: the room carries on
         } else {
-            // (c) The sender's own allowance (32 KiB per 17 x 63 ms, R1007 2): a burst of large frames spends it; the
+            // (c) The sender's own allowance (R1007 2; 350,000 B/s each way since Ruling 1346): a burst of large frames spends it; the
             // copies over it take the hub, counted apart from a hold; one-to-one packets still arrive in order.
-            broadcast(60, 900, std::chrono::milliseconds(3)); // about 60 x 1 KB in 180 ms
+            // Over the allowance at the helper limit (350,000 B/s each way, Ruling 1346; about 375 KB per 17 x 63 ms window):
+            broadcast(600, 900, std::chrono::milliseconds(0)); // 600 x about 1 KB without pause
             CHECK(engines[0]->Count().stream_budget_hub > 0);
             CHECK(engines[0]->Count().stream_sent_relay > 0);
             send(0, 1, 3);

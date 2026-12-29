@@ -60,13 +60,14 @@ Global& G() {
     return global;
 }
 
-std::shared_ptr<CodeRoomPairs> Share() {
+/// Unused in builds without the volunteer calls (no worker there).
+[[maybe_unused]] std::shared_ptr<CodeRoomPairs> Share() {
     auto& g = G();
     std::lock_guard lock{g.share_mutex};
     return g.share.lock();
 }
 
-void Publish(const VolunteerCounts& counts) {
+[[maybe_unused]] void Publish(const VolunteerCounts& counts) {
     auto& g = G();
     std::lock_guard lock{g.counts_mutex};
     g.counts = counts;
@@ -592,7 +593,9 @@ private:
     std::thread thread;
 };
 
-std::mutex g_worker_mutex;
+/// The running worker. Guarded by G().mutex: read and written only in SetVolunteering and StopVolunteering under that
+/// lock; the worker thread itself never touches it (it reads only atomics and the share and counts under their own
+/// mutexes), and a stopping worker is joined after the lock is released.
 std::unique_ptr<Worker> g_worker;
 
 } // namespace

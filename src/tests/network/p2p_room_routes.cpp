@@ -1979,7 +1979,7 @@ TEST_CASE("Hub: a blocked pair's room grant reclaims the outside place, a latenc
         return;
     }
     const bool blocked = GENERATE(true, false);
-    INFO(blocked ? "blocked pair" : "latency detour");
+    INFO((blocked ? "blocked pair" : "latency detour")); // parenthesized: INFO streams its argument with <<
     RoutingRoom r{3};
     r.admitting = true;
     r.Open();

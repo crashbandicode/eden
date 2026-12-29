@@ -1404,7 +1404,7 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         CHECK(c0.unicast_detoured - b0.unicast_detoured == 5);
         CHECK(c1.unicast_detoured - b1.unicast_detoured == 5);
         CHECK(c0.stream_sent_relay - b0.stream_sent_relay == 25); // 20 broadcast copies + 5 one-to-one
-        CHECK(c1.stream_sent_relay - b1.stream_sent_relay == 5);
+        CHECK(c1.stream_sent_relay - b1.stream_sent_relay >= 5); // guest 1's match broadcasts ride it too (not paused)
         CHECK(c0.stream_sent - b0.stream_sent == 45); // 25 through the detour, 20 direct to guest 2
         CHECK(r.Streamed(0, 2) - to_2 >= 20);
         CHECK(c1.stream_received_relay - b1.stream_received_relay >= 25);
@@ -1880,7 +1880,7 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
     CHECK(b1.unicast_detoured - b0.unicast_detoured == 5);
     CHECK(a1.stream_sent_relay - a0.stream_sent_relay == 25); // 20 broadcast copies + 5 one-to-one
     CHECK(a1.stream_sent - a0.stream_sent == 25);
-    CHECK(b1.stream_sent_relay - b0.stream_sent_relay == 5);
+    CHECK(b1.stream_sent_relay - b0.stream_sent_relay >= 5); // B's match broadcasts ride the chair too (not paused)
     CHECK(r.Relay().chair_forwarded - hub_before.chair_forwarded >= 30);
     CHECK(r.Relay().chair_refused == hub_before.chair_refused);
     // The creator's own copy of each is its usual plain hub copy; none for B (its copies are the chair's).

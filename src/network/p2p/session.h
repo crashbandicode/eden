@@ -108,6 +108,9 @@ struct SessionOptions {
     /// Tests only (0.3.2), with allow_loopback: this member does not offer in-room routing (capability bit 2), as an
     /// older peer in a routing build. False: as built.
     bool test_without_room_routing = false;
+    /// Tests only (0.3.2), with allow_loopback, on the creator: the creator routes the room but is never an
+    /// intermediary candidate (its loopback ENet legs would beat any delayed guest leg). False: as built.
+    bool test_creator_not_intermediary = false;
     /// Tests only (R828 item 6), with allow_loopback, built with EDEN_P2P_PLANNED_FIXTURES: while it returns true,
     /// the coordinator's last reachability collection counts as a steady window (60 s) old, so a fixture need not
     /// wait for it in real time. Only that age: a re-collection still needs a collection before, fresh carried data

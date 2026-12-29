@@ -1356,6 +1356,9 @@ struct CodeRoomHub::Impl {
     /// chair's local report row (receive ACK adjustment 0; spare = the core's clamp of its forwarding allowance). No
     /// report to itself, no probe; the core still needs both endpoints' own direct reports to choose the chair.
     void ObserveChairLegs(std::uint64_t now) {
+        if (!CreatorRoutes()) {
+            return; // not a candidate: no local row
+        }
         eden_room_m3b_relay_leg_sample legs[8]{};
         const auto members = RelayMembers();
         bool any = false;
@@ -1403,7 +1406,8 @@ struct CodeRoomHub::Impl {
 
     /// Whether the creator offers in-room routing (its own room handle enabled it, room_v3.cpp).
     bool CreatorRoutes() const {
-        return !(options.allow_loopback && options.test_without_room_routing);
+        return !(options.allow_loopback &&
+                 (options.test_without_room_routing || options.test_creator_not_intermediary));
     }
 
     void ServiceRoomRoutes(CodeRoomHub& hub, const std::set<MemberId>& seated, std::uint64_t now) {

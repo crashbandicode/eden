@@ -59,7 +59,8 @@
         "patches": [
             "0001-bounded-receive-pass.patch",
             "0002-inject-without-receive.patch",
-            "0003-outgoing-hook.patch"
+            "0003-outgoing-hook.patch",
+            "0004-resend-now.patch"
         ],
         "repo": "lsalzman/enet",
         "version": "v1.3.18"

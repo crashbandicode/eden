@@ -1,0 +1,66 @@
+diff --git a/include/enet/enet.h b/include/enet/enet.h
+index 303c71a..908d1bc 100644
+--- a/include/enet/enet.h
++++ b/include/enet/enet.h
+@@ -599,6 +599,7 @@ extern  enet_uint32 enet_host_random (ENetHost *);
+ ENET_API int                 enet_peer_send (ENetPeer *, enet_uint8, ENetPacket *);
+ ENET_API ENetPacket *        enet_peer_receive (ENetPeer *, enet_uint8 * channelID);
+ ENET_API void                enet_peer_ping (ENetPeer *);
++ENET_API void                enet_peer_resend_now (ENetPeer *);
+ ENET_API void                enet_peer_ping_interval (ENetPeer *, enet_uint32);
+ ENET_API void                enet_peer_timeout (ENetPeer *, enet_uint32, enet_uint32, enet_uint32);
+ ENET_API void                enet_peer_reset (ENetPeer *);
+diff --git a/peer.c b/peer.c
+index a7ac012..8747ea6 100644
+--- a/peer.c
++++ b/peer.c
+@@ -456,7 +456,48 @@ enet_peer_ping (ENetPeer * peer)
+     enet_peer_queue_outgoing_command (peer, & command, NULL, 0, 0);
+ }
+ 
+-/** Sets the interval at which pings will be sent to a peer. 
++/** Resends at once every reliable command the peer has not acknowledged yet, e.g. when the application learns that
++    the path to the peer works again. The commands go back to the front of their outgoing queues in order, exactly
++    as a retransmission timeout would put them, but no loss is counted and their backoff is reset: each command's
++    retransmission timeout restarts from the current estimate (round trip time + 4 x variance) and the peer's
++    earliest timeout is cleared, so the next service call sends them and the timeout clock starts afresh.
++    @param peer the peer whose pending reliable commands to resend
++*/
++void
++enet_peer_resend_now (ENetPeer * peer)
++{
++    ENetOutgoingCommand * outgoingCommand;
++    ENetListIterator currentCommand, insertPosition, insertSendReliablePosition;
++
++    if (peer -> state != ENET_PEER_STATE_CONNECTED && peer -> state != ENET_PEER_STATE_DISCONNECT_LATER)
++      return;
++
++    currentCommand = enet_list_begin (& peer -> sentReliableCommands);
++    insertPosition = enet_list_begin (& peer -> outgoingCommands);
++    insertSendReliablePosition = enet_list_begin (& peer -> outgoingSendReliableCommands);
++
++    while (currentCommand != enet_list_end (& peer -> sentReliableCommands))
++    {
++       outgoingCommand = (ENetOutgoingCommand *) currentCommand;
++
++       currentCommand = enet_list_next (currentCommand);
++
++       outgoingCommand -> roundTripTimeout = peer -> roundTripTime + 4 * peer -> roundTripTimeVariance;
++
++       if (outgoingCommand -> packet != NULL)
++       {
++         peer -> reliableDataInTransit -= outgoingCommand -> fragmentLength;
++
++         enet_list_insert (insertSendReliablePosition, enet_list_remove (& outgoingCommand -> outgoingCommandList));
++       }
++       else
++         enet_list_insert (insertPosition, enet_list_remove (& outgoingCommand -> outgoingCommandList));
++    }
++
++    peer -> earliestTimeout = 0;
++}
++
++/** Sets the interval at which pings will be sent to a peer.
+     
+     Pings are used both to monitor the liveness of the connection and also to dynamically
+     adjust the throttle during periods of low traffic so that the throttle has reasonable

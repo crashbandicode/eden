@@ -2043,9 +2043,10 @@ TEST_CASE("Hub: with a member consenting, a blocked pair's room grant still recl
 #endif
 }
 // Ruling 1342 2 (as SSC bf6f470): a consent grant its intermediary does not install. A room of older members (the
-// consent path is the only way); guests 2 and 3 consent, 3's legs are a little slower, so the hub names 2 first. Guest
-// 2 installs nothing (test hook: as a member whose places are taken), sends the existing release once, the hub frees
-// the slot and does not name 2 again for the pair before 2 reports again: the pair gets guest 3.
+// consent path is the only way); guests 2 and 3 both consent. The hub's first choice is not steered: both share one
+// one-shot refusal (test hook: as a member whose places are taken), so whichever is named first installs nothing and
+// sends the existing release once; the hub frees the slot, does not name that member again for the pair before it
+// reports again, and the pair gets the other one.
 TEST_CASE("Hub: a consent grant its intermediary refuses goes to the next consenting member (0.3.2, Ruling 1342)",
           "[network][p2p][hub][relay]") {
     // No guard on EDEN_P2P_PLANNED_FIXTURES here: that definition is private to network_p2p, never this target's, so
@@ -2061,19 +2062,26 @@ TEST_CASE("Hub: a consent grant its intermediary refuses goes to the next consen
     RoutingRoom r{4, {0, 1, 2, 3}};
     r.Open();
     r.StartGame();
-    r.SetDelay(0, 3, std::chrono::milliseconds{15});
-    r.SetDelay(1, 3, std::chrono::milliseconds{15});
-    r.engines[2]->SetRelayRefusalForTest([] { return true; });
+    // One shared one-shot refusal for both consenting guests: the first grant either of them gets is refused.
+    const auto refuse_once = std::make_shared<std::atomic<bool>>(true);
+    for (const std::size_t guest : {std::size_t{2}, std::size_t{3}}) {
+        r.engines[guest]->SetRelayRefusalForTest([refuse_once] { return refuse_once->exchange(false); });
+    }
     r.consent[3]->store(true);
     StrandWithConsent(r, 2, 0, 1);
     INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
-    REQUIRE(WaitFor([&] { return r.logs[3].Traced("relay forwarder installed"); }, 40s));
-    CHECK(r.logs[2].Traced("relay grant refused: release sent"));
-    CHECK(r.logs[2].Count("relay grant refused: release sent") == 1); // named once, not again before it reports
+    constexpr const char* Refused = "relay grant refused: release sent";
+    REQUIRE(WaitFor([&] { return r.logs[2].Traced(Refused) || r.logs[3].Traced(Refused); }, 40s));
+    const std::size_t refuser = r.logs[2].Traced(Refused) ? 2 : 3;
+    const std::size_t other = refuser == 2 ? 3 : 2;
+    INFO("refused by guest " << refuser << ", the other is guest " << other);
+    REQUIRE(WaitFor([&] { return r.logs[other].Traced("relay forwarder installed"); }, 40s));
+    CHECK(r.logs[refuser].Count(Refused) == 1); // named once, not again before it reports
+    CHECK_FALSE(r.logs[other].Traced(Refused));
     CHECK(r.hub_log.Traced("relay release taken"));
     CHECK(r.Relay().releases_taken >= 1);
     REQUIRE(WaitFor([&] { return r.Count(0).relay_routes >= 1 && r.Count(1).relay_routes >= 1; }, 10s));
-    CHECK_FALSE(r.logs[2].Traced("relay forwarder installed"));
+    CHECK_FALSE(r.logs[refuser].Traced("relay forwarder installed"));
 }
 
 // --- 7. The creator as intermediary (chair detour, R1234) ---------------------------------------------------------

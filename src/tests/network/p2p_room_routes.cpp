@@ -487,9 +487,12 @@ struct Links {
 using ReceiveHandle = decltype(std::declval<Network::RoomMember&>().BindOnProxyPacketReceived({}));
 
 /// A code room of `count` guests over the delay wire, every guest relaying Off unless a case turns one On.
-/// A broadcast burst over the sender's stream allowance at the helper limit (350,000 B/s each way, Ruling 1346; the
-/// core's window is 17 x 63 ms, about 375 KB): 600 frames of about 900 B, sent without pause.
-constexpr std::uint16_t AllowanceBurst = 600;
+/// A load over the sender's stream allowance at the helper limit (350,000 B/s each way, Ruling 1346; the core's window
+/// is 17 x 63 ms, about 375 KB): 20 bursts of 40 frames of about 900 B, 50 ms apart (about 720 KB in one second).
+/// One burst stays under the send list's half mark, where RouteBroadcast keeps a frame whole (single_for_reserve).
+constexpr int SpreadBursts = 20;
+constexpr std::uint16_t SpreadEach = 40;
+constexpr std::uint64_t AllowanceBurst = SpreadBursts * SpreadEach;
 
 struct RoutingRoom {
     static constexpr std::size_t Most = 5;
@@ -837,6 +840,37 @@ struct RoutingRoom {
             std::this_thread::sleep_for(spacing);
         }
         return {first, static_cast<std::uint16_t>(first + n)};
+    }
+
+    /// `bursts` bursts of `each` broadcasts of `pad` extra bytes from guest `i`, `gap` apart: a load spread over time.
+    /// One burst stays under the send list's half mark (RouteBroadcast keeps a frame whole above it, single_for_reserve);
+    /// the bursts together can run over the sender's stream allowance within one window.
+    std::pair<std::uint16_t, std::uint16_t> SpreadBroadcast(std::size_t i, int bursts, std::uint16_t each,
+                                                           std::chrono::milliseconds gap, std::size_t pad) {
+        const auto first = Broadcast(i, each, 0ms, pad).first;
+        for (int k = 1; k < bursts; ++k) {
+            std::this_thread::sleep_for(gap);
+            (void)Broadcast(i, each, 0ms, pad);
+        }
+        return {first, next_broadcast[i].load()};
+    }
+
+    /// Ruling 1356: a route opens a pass or two after both its ends proved (an end takes the far end's announcement
+    /// only once its own end proved). Traffic both ways between `a` and `b` until each has received over its route,
+    /// every warm-up message exactly once; `a` stays paused afterwards, `b` runs on.
+    void OpenRoute(std::size_t a, std::size_t b) {
+        const auto wa = Count(a).stream_received_relay;
+        const auto wb = Count(b).stream_received_relay;
+        bool open = false;
+        const auto warm = Across(
+            a, b, [&] { return Count(a).stream_received_relay > wa && Count(b).stream_received_relay > wb; }, 5s, 100ms,
+            open);
+        REQUIRE(open);
+        Once(a, b, warm[0]);
+        Once(b, a, warm[1]);
+        OnceEach(a, b);
+        OnceEach(b, a);
+        Pause(b, false);
     }
 
     /// Guests `a` and `b` (match traffic paused) each send one broadcast and one one-to-one message to the other every
@@ -1531,12 +1565,14 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         INFO(r.Summary());
         REQUIRE(r.Granted(1, 20s));
         REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
+        r.OpenRoute(0, 1); // Ruling 1356: the route opens after both ends proved
         r.Pause(0, true);
         const auto a0 = r.Count(0);
-        // Over the sender's allowance at the helper limit (350,000 B/s, Ruling 1346): a burst well above one window.
-        const auto range = r.Broadcast(0, AllowanceBurst, 0ms, 900);
+        // Over the sender's allowance at the helper limit (350,000 B/s, Ruling 1346), spread over one window.
+        const auto range = r.SpreadBroadcast(0, SpreadBursts, SpreadEach, 50ms, 900);
         std::this_thread::sleep_for(300ms);
         const auto c0 = r.Count(0);
+        CHECK(c0.single_for_reserve == a0.single_for_reserve); // every frame went as copies, none kept whole
         CHECK(c0.stream_budget_hub > a0.stream_budget_hub);
         CHECK(c0.stream_sent_relay > a0.stream_sent_relay);
         // The creator's copy of each, and every copy to guest 1 the allowance refused: to the hub.
@@ -1691,11 +1727,14 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         // A burst over the sender's relay allowance on the detour: the copies the route gives nothing go on the
         // still-proved direct lane (counted in stream_budget_hub, a name kept from the stranded case), never to the
         // hub. Each arrives at most once.
+        r.OpenRoute(0, 1); // Ruling 1356: the route opens after both ends proved
         r.Pause(0, true);
         const auto a0 = r.Count(0);
-        const auto range = r.Broadcast(0, AllowanceBurst, 0ms, 900); // over the 350,000 B/s allowance (Ruling 1346)
+        // Over the 350,000 B/s allowance (Ruling 1346), spread over one window.
+        const auto range = r.SpreadBroadcast(0, SpreadBursts, SpreadEach, 50ms, 900);
         std::this_thread::sleep_for(300ms);
         const auto c0 = r.Count(0);
+        CHECK(c0.single_for_reserve == a0.single_for_reserve); // every frame went as copies, none kept whole
         CHECK(c0.stream_budget_hub > a0.stream_budget_hub);
         CHECK(c0.stream_sent_relay > a0.stream_sent_relay);
         CHECK(c0.stream_sent - a0.stream_sent == 2u * AllowanceBurst); // to guest 1 (detour or direct) and to guest 2

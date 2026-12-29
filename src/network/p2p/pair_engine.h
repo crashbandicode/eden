@@ -113,6 +113,10 @@ public:
         /// direct path (the path stays direct), and those the lane did not seal (dropped, no fallback).
         std::uint64_t window_streamed = 0;
         std::uint64_t window_dropped = 0;
+        /// R1248: one-to-one packets a pair's detour (a room route's carrier or the creator) carried sealed on the
+        /// pair's stream lane, as its broadcast copies (so also counted in stream_sent and stream_sent_relay, never in
+        /// sent_direct).
+        std::uint64_t unicast_detoured = 0;
         std::uint32_t stream_unstrikes = 0; ///< R1003 B3: strikes cleared by stream progress.
         std::uint64_t stream_holds = 0;     ///< R1003 B1: the core's stream holds on the pairs alive now.
         std::uint64_t recovery_sent = 0;     ///< Recovery datagrams this engine put on the socket.

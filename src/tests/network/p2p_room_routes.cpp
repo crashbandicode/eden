@@ -754,15 +754,42 @@ struct RoutingRoom {
         std::copy(address.begin(), address.end(), sender.begin());
         return sender;
     }
-    /// Every one-to-one message `from` sent to `to` arrived once and in order (a late duplicate gets 100 ms).
-    void InOrder(std::size_t from, std::size_t to) {
+    /// How many one-to-one messages `from` has sent to `to` so far (InOrder's `since`).
+    std::size_t SentSoFar(std::size_t from, std::size_t to) {
+        return numbered[{from, to}].size();
+    }
+    /// Every one-to-one message `from` sent to `to` arrived once and in order (a late duplicate gets 100 ms); with
+    /// `since`, only those sent after the first `since` (earlier ones may have ridden a detour without order).
+    void InOrder(std::size_t from, std::size_t to, std::size_t since = 0) {
+        const auto sender = Address(from);
+        const auto& all = numbered[{from, to}];
+        const std::vector<std::uint16_t> want(all.begin() + static_cast<std::ptrdiff_t>(std::min(since, all.size())),
+                                              all.end());
+        const auto unicast = [&] {
+            auto got = inboxes[to].From(sender);
+            std::erase_if(got, [&](std::uint16_t n) {
+                return n >= FirstBroadcast || std::find(want.begin(), want.end(), n) == want.end();
+            });
+            return got;
+        };
+        const bool arrived = WaitFor([&] { return unicast().size() >= want.size(); }, 10s);
+        std::this_thread::sleep_for(100ms);
+        INFO("from " << from << " to " << to << " sent " << want.size() << " received " << unicast().size());
+        REQUIRE(arrived);
+        CHECK(unicast() == want);
+    }
+    /// Every one-to-one message `from` sent to `to` arrived exactly once, in any order: on a detour they ride the
+    /// pair's stream lane, which promises no order (R1248, as R1004 B).
+    void OnceEach(std::size_t from, std::size_t to) {
         const auto sender = Address(from);
         const auto unicast = [&] {
             auto got = inboxes[to].From(sender);
             std::erase_if(got, [](std::uint16_t n) { return n >= FirstBroadcast; });
+            std::sort(got.begin(), got.end());
             return got;
         };
-        const auto& want = numbered[{from, to}];
+        auto want = numbered[{from, to}];
+        std::sort(want.begin(), want.end());
         const bool arrived = WaitFor([&] { return unicast().size() >= want.size(); }, 10s);
         std::this_thread::sleep_for(100ms);
         INFO("from " << from << " to " << to << " sent " << want.size() << " received " << unicast().size());
@@ -1045,6 +1072,13 @@ TEST_CASE("Hub: the route step gives a slow direct pair a room route through a f
         CHECK(r.Count(2).forward_ended == 1);
         CHECK(r.logs[2].Traced("room route forwarder ended why=released"));
         CHECK(r.Relay().allocations == 1);
+        // R1248: after the return, one-to-one packets are on the reliable direct lane again, once and in order.
+        const auto c0 = r.Count(0);
+        const auto since = r.SentSoFar(0, 1);
+        r.Send(0, 1, 5);
+        r.InOrder(0, 1, since);
+        CHECK(r.Count(0).sent_direct - c0.sent_direct == 5);
+        CHECK(r.Count(0).unicast_detoured == c0.unicast_detoured);
         break;
     }
     case Case::RelayLeaves:
@@ -1351,7 +1385,8 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
     switch (which) {
     case Case::Carry: {
         // Guest 0's broadcasts: the copy to guest 1 through guest 2 (stream class), the copy to guest 2 on its own
-        // direct lane. One-to-one messages both ways: direct, never through the relay, delivered once and in order.
+        // direct lane. R1248: one-to-one messages both ways follow the detour too, sealed on the pair's stream lane
+        // through guest 2, each delivered exactly once (no order promise, as R1004 B); none on the reliable lane.
         r.Pause(0, true);
         const auto b0 = r.Count(0);
         const auto b1 = r.Count(1);
@@ -1362,19 +1397,23 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         r.Send(1, 0, 5);
         r.Once(0, 1, range);
         r.Once(0, 2, range);
-        r.InOrder(0, 1);
-        r.InOrder(1, 0);
+        r.OnceEach(0, 1);
+        r.OnceEach(1, 0);
         const auto c0 = r.Count(0);
         const auto c1 = r.Count(1);
-        CHECK(c0.stream_sent_relay - b0.stream_sent_relay == 20);
-        CHECK(c0.stream_sent - b0.stream_sent == 40); // 20 through the detour, 20 direct to guest 2
+        CHECK(c0.unicast_detoured - b0.unicast_detoured == 5);
+        CHECK(c1.unicast_detoured - b1.unicast_detoured == 5);
+        CHECK(c0.stream_sent_relay - b0.stream_sent_relay == 25); // 20 broadcast copies + 5 one-to-one
+        CHECK(c1.stream_sent_relay - b1.stream_sent_relay == 5);
+        CHECK(c0.stream_sent - b0.stream_sent == 45); // 25 through the detour, 20 direct to guest 2
         CHECK(r.Streamed(0, 2) - to_2 >= 20);
-        CHECK(c1.stream_received_relay - b1.stream_received_relay >= 20);
-        // Reliable data stays on the proved direct lane: no relay data frame, no relay delivery, nothing on the hub.
+        CHECK(c1.stream_received_relay - b1.stream_received_relay >= 25);
+        // Reliable data takes no relay and no hub: no relay data frame, no relay delivery, nothing on the hub. Updated
+        // on purpose for R1248: sent_direct was 5 each way here (one-to-one on the reliable direct lane); now 0.
         CHECK(c0.sent_relay == b0.sent_relay);
         CHECK(c1.sent_relay == b1.sent_relay);
-        CHECK(c0.sent_direct - b0.sent_direct == 5);
-        CHECK(c1.sent_direct - b1.sent_direct == 5);
+        CHECK(c0.sent_direct - b0.sent_direct == 0);
+        CHECK(c1.sent_direct - b1.sent_direct == 0);
         CHECK(c0.delivered_relay == b0.delivered_relay);
         CHECK(c1.delivered_relay == b1.delivered_relay);
         CHECK(c0.sent_hub == b0.sent_hub);
@@ -1452,6 +1491,13 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
             CHECK(c0.fallbacks == b0.fallbacks + 1); // 0-2 only: 0-1 stays direct
         }
         CHECK(r.Count(1).fallbacks == 0);
+        // R1248: one-to-one packets to guest 1 are back on the reliable direct lane within the same bound as the
+        // stream (the wait above), once and in order.
+        const auto since = r.SentSoFar(0, 1);
+        r.Send(0, 1, 5);
+        r.InOrder(0, 1, since);
+        CHECK(r.Count(0).sent_direct - c0.sent_direct == 5);
+        CHECK(r.Count(0).unicast_detoured == c0.unicast_detoured);
         break;
     }
     case Case::Budget: {
@@ -1816,8 +1862,8 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
     CHECK(r.Count(0).forward_grants == 0);
     CHECK(r.Count(1).forward_grants == 0);
 
-    // Guest A's broadcasts: each copy to B through the creator, pair-sealed and authorized; one-to-one messages both
-    // ways direct.
+    // Guest A's broadcasts: each copy to B through the creator, pair-sealed and authorized. R1248: one-to-one messages
+    // both ways ride the chair stream too, each delivered exactly once (no order promise); none on the reliable lane.
     r.Pause(0, true);
     const auto hub_before = r.Relay();
     const auto a0 = r.Count(0);
@@ -1826,20 +1872,24 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
     r.Send(0, 1, 5);
     r.Send(1, 0, 5);
     r.Once(0, 1, range);
-    r.InOrder(0, 1);
-    r.InOrder(1, 0);
+    r.OnceEach(0, 1);
+    r.OnceEach(1, 0);
     const auto a1 = r.Count(0);
     const auto b1 = r.Count(1);
-    CHECK(a1.stream_sent_relay - a0.stream_sent_relay == 20);
-    CHECK(a1.stream_sent - a0.stream_sent == 20);
-    CHECK(r.Relay().chair_forwarded - hub_before.chair_forwarded >= 20);
+    CHECK(a1.unicast_detoured - a0.unicast_detoured == 5);
+    CHECK(b1.unicast_detoured - b0.unicast_detoured == 5);
+    CHECK(a1.stream_sent_relay - a0.stream_sent_relay == 25); // 20 broadcast copies + 5 one-to-one
+    CHECK(a1.stream_sent - a0.stream_sent == 25);
+    CHECK(b1.stream_sent_relay - b0.stream_sent_relay == 5);
+    CHECK(r.Relay().chair_forwarded - hub_before.chair_forwarded >= 30);
     CHECK(r.Relay().chair_refused == hub_before.chair_refused);
     // The creator's own copy of each is its usual plain hub copy; none for B (its copies are the chair's).
     CHECK(a1.hub_copies - a0.hub_copies == 20);
     CHECK(a1.sent_relay == a0.sent_relay);
     CHECK(b1.sent_relay == b0.sent_relay);
-    CHECK(a1.sent_direct - a0.sent_direct == 5);
-    CHECK(b1.sent_direct - b0.sent_direct == 5);
+    // Updated on purpose for R1248: sent_direct was 5 each way here (one-to-one on the reliable direct lane); now 0.
+    CHECK(a1.sent_direct - a0.sent_direct == 0);
+    CHECK(b1.sent_direct - b0.sent_direct == 0);
     CHECK(a1.sent_hub == a0.sent_hub);
     CHECK(b1.delivered_relay == b0.delivered_relay);
     CHECK(a1.fallbacks == 0);
@@ -1868,15 +1918,29 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
     CHECK(r.Relay().released >= 1);
     std::this_thread::sleep_for(1s);
     r.Pause(0, true);
+    // Copies already on their way when the creator released are refused there (R1248 B; a loss-free return needs the
+    // core, 0.3.2 list): the refusal count is read once the return has settled, and must not grow after it.
+    const auto refused_settled = r.Relay().chair_refused;
     const auto forwarded = r.Relay().chair_forwarded;
     const auto a2 = r.Count(0);
+    const auto b2 = r.Count(1);
     const auto after = r.Broadcast(0, 20, 16ms);
+    // R1248: after the return, one-to-one messages are on the reliable direct lane again, once and in order.
+    const std::array since{r.SentSoFar(0, 1), r.SentSoFar(1, 0)};
+    r.Send(0, 1, 5);
+    r.Send(1, 0, 5);
     r.Once(0, 1, after);
+    r.InOrder(0, 1, since[0]);
+    r.InOrder(1, 0, since[1]);
     std::this_thread::sleep_for(1s);
     CHECK(r.Relay().chair_forwarded == forwarded);
     CHECK(r.Count(0).stream_sent_relay == a2.stream_sent_relay);
     CHECK(r.Count(0).stream_sent - a2.stream_sent == 20); // direct again
-    CHECK(r.Relay().chair_refused == hub_before.chair_refused);
+    CHECK(r.Count(0).sent_direct - a2.sent_direct == 5);
+    CHECK(r.Count(1).sent_direct - b2.sent_direct == 5);
+    CHECK(r.Count(0).unicast_detoured == a2.unicast_detoured);
+    CHECK(r.Count(1).unicast_detoured == b2.unicast_detoured);
+    CHECK(r.Relay().chair_refused == refused_settled);
 }
 // --- 8. The creator's leg loss on the core's grid (p2p-dht-libs FINDING 00:42Z) -----------------------------------
 //

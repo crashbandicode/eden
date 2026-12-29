@@ -1459,10 +1459,7 @@ std::optional<CodeRoomLink::SeatLinkReading> Room::RoomImpl::SeatLink(u64 seat) 
     SeatLinkReading reading;
     reading.rtt_ms = connection->peer->roundTripTime;
     reading.rtt_variance_ms = connection->peer->roundTripTimeVariance;
-    // ENet keeps reliable packet loss scaled by ENET_PEER_PACKET_LOSS_SCALE (65536 = all lost).
-    reading.loss_basis_points =
-        static_cast<std::uint32_t>((static_cast<std::uint64_t>(connection->peer->packetLoss) * 10000) /
-                                   ENET_PEER_PACKET_LOSS_SCALE);
+    reading.loss_basis_points = SeatLossBasisPoints(connection->peer->packetLoss, ENET_PEER_PACKET_LOSS_SCALE);
     return reading;
 }
 

@@ -1759,3 +1759,24 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
     CHECK(r.Count(0).stream_sent - a2.stream_sent == 20); // direct again
     CHECK(r.Relay().chair_refused == hub_before.chair_refused);
 }
+// --- 8. The creator's leg loss on the core's grid (p2p-dht-libs FINDING 00:42Z) -----------------------------------
+//
+// RelayLegSample::valid accepts loss only in multiples of 10 basis points (or unknown); one off-grid value rejected
+// the creator's whole local row. ENet's reliable loss (65536 = all lost) is rounded up onto that grid.
+
+TEST_CASE("Room: a seat's ENet loss reads as basis points on the core's grid of 10 (0.3.2)", "[network][p2p][routing]") {
+    using Network::CodeRoomLink;
+    constexpr std::uint64_t scale = 65536;
+    STATIC_REQUIRE(CodeRoomLink::SeatLossBasisPoints(0, scale) == 0);           // none stays none
+    STATIC_REQUIRE(CodeRoomLink::SeatLossBasisPoints(1, scale) == 10);          // the smallest loss is never none
+    STATIC_REQUIRE(CodeRoomLink::SeatLossBasisPoints(scale / 100, scale) == 100); // 655/65536 = 0.9995 % -> 1.0 %
+    STATIC_REQUIRE(CodeRoomLink::SeatLossBasisPoints(scale / 2, scale) == 5000);
+    STATIC_REQUIRE(CodeRoomLink::SeatLossBasisPoints(scale, scale) == 10000);   // all lost
+    STATIC_REQUIRE(CodeRoomLink::SeatLossBasisPoints(scale * 2, scale) == 10000); // clamped
+    for (std::uint64_t raw = 0; raw <= scale; raw += 97) {
+        const auto bp = CodeRoomLink::SeatLossBasisPoints(raw, scale);
+        CHECK(bp % 10 == 0);
+        CHECK(bp <= 10000);
+        CHECK(bp * scale >= raw * 10000); // rounded up, never below the measured loss
+    }
+}

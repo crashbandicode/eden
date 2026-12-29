@@ -73,6 +73,16 @@ public:
     }
     /// 0.3.2 (R1234): the room's own ENet reading of this seat's connection, the creator's leg to that member: round
     /// trip and its variance (ms) and reliable packet loss (basis points, 0..10000). nullopt when unknown.
+    /// ENet's reliable packet loss (scaled by ENET_PEER_PACKET_LOSS_SCALE, 65536 = all lost) as the core's leg loss:
+    /// basis points on its grid of 10 (RelayLegSample::valid accepts only multiples of 10), rounded up so a small loss
+    /// never reads as none, at most 10000. Zero stays zero. (p2p-dht-libs FINDING 00:42Z.)
+    static constexpr std::uint32_t SeatLossBasisPoints(std::uint64_t enet_loss, std::uint64_t scale = 65536) {
+        if (enet_loss == 0) {
+            return 0;
+        }
+        const std::uint64_t per_mille = (enet_loss * 1000 + scale - 1) / scale; // ceil(raw * 1000 / scale)
+        return static_cast<std::uint32_t>(per_mille >= 1000 ? 10000 : per_mille * 10);
+    }
     struct SeatLinkReading {
         std::uint32_t rtt_ms = 0;
         std::uint32_t rtt_variance_ms = 0;

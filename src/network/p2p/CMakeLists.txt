@@ -89,7 +89,10 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core a04230cb8d721c96fe67e5de9d82746d4a047515 (0.3.2 volunteering + the blocked-pair marker on room grants,
+# Core 72e5a413e5357a793947f9724547b5d6a7f7c1a5, the final 0.3.2 core (Ruling 1306; bundle
+# release-0.3.2/core-r1303/core-0.3.2-final-72e5a41.bundle; adapter tree 1bd5d83b; a04230c + eab2609 detour
+# qualification + 72e5a41 no speculative Ready after a carried commit; header equal to a04230c's).
+# a04230cb8d721c96fe67e5de9d82746d4a047515 (0.3.2 volunteering + the blocked-pair marker on room grants,
 # Rulings 1292/1296, a0d9 YES; p23/core-0.3.2-volunteer on 7b9d0c8, adapter tree 0f0cb0c4; header adds
 # eden_room_m3b_relay_forwarder_room_reclaims).
 # 7b9d0c8ae4cc9b8813ebdea4cb3ec4c4da6a2c08 (0.3.2 volunteering, Ruling 1288; p23/core-0.3.2-volunteer, adapter tree

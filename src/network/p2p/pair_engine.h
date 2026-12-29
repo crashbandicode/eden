@@ -190,6 +190,7 @@ public:
         std::uint64_t carrier_controls_refused = 0;   ///< ... refused.
         std::uint64_t carrier_replies = 0;            ///< Of carrier_controls: creator replies (EDMI 23) sent down.
         std::uint64_t control_unknown = 0;            ///< Control frames of a kind with no case here: dropped, counted.
+        std::uint32_t control_unknown_kind = 0;       ///< ... the last such kind (EDMI byte 5).
         std::uint64_t carrier_datagrams = 0;          ///< EDRA datagrams the carrier took (handshake or tunnel).
         std::uint64_t carrier_datagrams_refused = 0;  ///< ... it did not take (forged, foreign, over budget).
         std::uint64_t carrier_udp_sent = 0;           ///< Datagrams it sent on (guest or creator leg).

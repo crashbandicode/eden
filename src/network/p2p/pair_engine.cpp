@@ -1541,6 +1541,7 @@ private:
 #endif
         default:
             ++counters.control_unknown; // no case in this build: dropped, but never silently
+            counters.control_unknown_kind = frame[5];
             break;
         }
     }

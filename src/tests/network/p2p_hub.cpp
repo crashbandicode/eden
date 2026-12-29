@@ -5014,7 +5014,8 @@ TEST_CASE("Admission: a joiner that reaches only one member joins through it (0.
                     << " refused=" << hub.flights_refused << " submitted=" << hub.submitted
                     << " submit_refused=" << hub.submit_refused << "\ncarrier controls=" << carrier.carrier_controls
                     << " refused=" << carrier.carrier_controls_refused << " replies=" << carrier.carrier_replies
-                    << " unknown_kind=" << carrier.control_unknown << " udp_sent=" << carrier.carrier_udp_sent
+                    << " unknown=" << carrier.control_unknown << " last_unknown_kind=" << carrier.control_unknown_kind
+                    << " udp_sent=" << carrier.carrier_udp_sent
                     << " udp_refused=" << carrier.carrier_udp_refused << "\n"
                     << r.Dump());
     REQUIRE(joined);
@@ -5145,11 +5146,14 @@ TEST_CASE("Admission: a carried guest's departure is on the roster before its ro
     REQUIRE(r.JoinNewcomer(failure));
     REQUIRE(WaitFor([&] { return r.hub->Seats().members == 3; }, std::chrono::seconds(5)));
     const auto controls = r.engines[0]->Count().carrier_controls;
+    // Counted from here: a creator reply to a repeated joiner flight can arrive after the carrier's visit moved on
+    // during the join; the core refuses that one, and it is no part of the Close.
+    const auto refused = r.engines[0]->Count().carrier_controls_refused;
     r.guests[1]->Leave();
     REQUIRE(WaitFor([&] { return r.hub->Seats().members == 2; }, std::chrono::seconds(10)));
     // The route Close (EDMI 24) comes after the roster that dropped the seat, and the carrier applies it.
     CHECK(WaitFor([&] { return r.engines[0]->Count().carrier_controls > controls; }, std::chrono::seconds(10)));
-    CHECK(r.engines[0]->Count().carrier_controls_refused == 0);
+    CHECK(r.engines[0]->Count().carrier_controls_refused == refused);
     CHECK(Admitted(*r.guests[0]));
 }
 

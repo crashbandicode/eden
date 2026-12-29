@@ -44,6 +44,13 @@ struct VolunteerOptions {
     std::function<bool()> test_own_match;
 };
 
+/// Tests only (VolunteerOptions::allow_loopback, SessionOptions::allow_loopback): the volunteer's public view of the
+/// loopback network. The code-free worker opens with lan=0, so the core keeps only public seeds (room.rs
+/// allowed_seed/public); on loopback the worker therefore sees 127.0.0.1 as this address (same port) and maps it back
+/// on every send. 192.88.99.1: passes the core's public() filter, in the retired 6to4 relay anycast block (RFC 7526),
+/// and never leaves a socket (mapped back before every send). Unused when allow_loopback is false.
+inline constexpr std::uint32_t TestLoopbackPublicIpv4 = 0xC0586301u; // 192.88.99.1
+
 /// Counts only (R1265 D style).
 struct VolunteerCounts {
     std::uint32_t running = 0;               ///< 1 while a worker runs.

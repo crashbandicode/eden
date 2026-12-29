@@ -192,6 +192,7 @@ int CodeRoomHub::OnTunnel(void*, std::uint32_t, std::uint16_t, const std::uint8_
 #include "monocypher.h"
 #include "network/p2p/bootstrap_dns.h"
 #include "network/p2p/creator_pairs.h"
+#include "network/p2p/volunteer.h"
 #include "network/p2p/room_v3.h"
 #include "network/p2p/room_v3_abi.h"
 #include "network/p2p/routing_cache.h"
@@ -800,7 +801,14 @@ struct CodeRoomHub::Impl {
         while (eden_room_m3b_next_outside_attachment(handle, clock(), &attachment) == EDEN_DHT_OK) {
             ++admission_counts.outside_attachments;
             seats[attachment.seat] = Seat{CarriedAddress(attachment.seat), false};
-            carried_hint[attachment.seat] = FromAbi(attachment.observed); // the core's filtered hint, or zero
+            Endpoint hint = FromAbi(attachment.observed); // the core's filtered hint, or zero
+            if (options.allow_loopback && hint.ip == TestLoopbackPublicIpv4) {
+                // Tests only: a loopback volunteer names the guest in its public view of loopback (volunteer.h).
+                // The address the volunteer carries across (volunteer_carrier.rs:313 -> host/volunteer.rs:106) is the
+                // only one an Eden side compares or uses; mapped back here, so no introduction names it.
+                hint.ip = LoopbackIpv4;
+            }
+            carried_hint[attachment.seat] = hint;
             outside.insert(attachment.seat);
             Trace("admission: an outside seat on its way in");
         }

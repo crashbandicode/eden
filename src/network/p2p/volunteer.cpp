@@ -235,6 +235,15 @@ void WaitReadable(Native s, std::uint32_t ms) {
 #endif
 }
 
+/// Tests only (allow_loopback): the core's view of a loopback endpoint (TestLoopbackPublicIpv4, same port), and back.
+/// Every other endpoint, and every endpoint when `loopback` is false, passes unchanged.
+Endpoint ToCoreView(bool loopback, const Endpoint& e) {
+    return loopback && e.ip == LoopbackIpv4 ? Endpoint{TestLoopbackPublicIpv4, e.port} : e;
+}
+Endpoint ToWire(bool loopback, const Endpoint& e) {
+    return loopback && e.ip == TestLoopbackPublicIpv4 ? Endpoint{LoopbackIpv4, e.port} : e;
+}
+
 /// The tunnel's framing (EDRA v1): only such frames can be an outside route's.
 bool IsTunnelFrame(const std::uint8_t* data, std::size_t size) {
     return size >= 5 && std::memcmp(data, "EDRA\x01", 5) == 0;
@@ -269,7 +278,11 @@ public:
         state->loopback = options.allow_loopback;
         state->counts = &counts;
         state->trace = options.trace;
-        const std::uint32_t bind_ip = options.allow_loopback ? LoopbackIpv4 : 0u;
+        // Bound like the product (any address), also in tests: the vendored mainline treats a loopback-bound socket
+        // as offline and lets it send to loopback only (socket.rs eden_destination), while this lan=0 worker keeps
+        // only public seeds (room.rs allowed_seed). On loopback the worker therefore sees 127.0.0.1 as the public view
+        // TestLoopbackPublicIpv4 and maps it back on every send (ToCoreView / ToWire, allow_loopback only).
+        const std::uint32_t bind_ip = 0u;
         std::uint16_t bound = 0;
         state->native = BindUdp(bind_ip, bound);
         if (state->native == InvalidNative) {
@@ -299,7 +312,7 @@ public:
             for (const auto& answer : state->resolver.Take()) {
                 for (const auto& address : answer.addresses) {
                     if (answer.ok && seeds.size() < EDEN_DHT_MAX_CONTACTS) {
-                        seeds.push_back(ToAbi(address));
+                        seeds.push_back(ToAbi(ToCoreView(state->loopback, address)));
                     }
                 }
             }
@@ -381,7 +394,9 @@ public:
                 break; // nothing more now (or a datagram that is not IPv4: not ours)
             }
             ++counts.received;
-            const Endpoint source{ntohl(from.sin_addr.s_addr), ntohs(from.sin_port)};
+            // Tests only: a loopback source is seen as the public view (before the route and the core's ingress).
+            const Endpoint source =
+                ToCoreView(state->loopback, Endpoint{ntohl(from.sin_addr.s_addr), ntohs(from.sin_port)});
             const auto size = static_cast<std::size_t>(got);
             if (IsTunnelFrame(buffer.data(), size) && Forward(now, source, buffer.data(), size)) {
                 continue;
@@ -429,7 +444,7 @@ private:
         if (state == nullptr || state->native == InvalidNative) {
             return 2;
         }
-        if (SendTo(state->native, FromAbi(to), data, size)) {
+        if (SendTo(state->native, ToWire(state->loopback, FromAbi(to)), data, size)) {
             ++state->counts->sent;
             return 0;
         }
@@ -452,7 +467,7 @@ private:
             std::vector<eden_dht_endpoint> seeds;
             for (const auto& address : answer.addresses) {
                 if (seeds.size() < EDEN_DHT_MAX_CONTACTS) {
-                    seeds.push_back(ToAbi(address));
+                    seeds.push_back(ToAbi(ToCoreView(state->loopback, address)));
                 }
             }
             if (eden_room_v3_seed(state->handle, seeds.data(), static_cast<std::uint32_t>(seeds.size())) ==
@@ -513,7 +528,7 @@ private:
                 ++counts.forward_consumed; // a renewal answered nothing more, or consumed as typed control
                 return true;
             }
-            if (SendTo(state->native, collect.to, collect.bytes.data(), collect.size)) {
+            if (SendTo(state->native, ToWire(state->loopback, collect.to), collect.bytes.data(), collect.size)) {
                 ++counts.forwarded;
                 counts.forwarded_bytes += collect.size;
             } else {

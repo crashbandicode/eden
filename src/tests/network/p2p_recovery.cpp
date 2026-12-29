@@ -1491,7 +1491,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         one_nonce();
     };
 
-    if (which != Case::NoConsent && which != Case::LateSnapshot && which != Case::NeverDirectNoConsent) {
+    if (which != Case::NoConsent && which != Case::NoConsentRouting && which != Case::LateSnapshot &&
+        which != Case::NeverDirectNoConsent) {
         // Consent On -> the pool records the intent and every member opens the snapshot.
         REQUIRE(WaitFor([&] { return relay().intents >= 1 && relay().consents_sent >= 1 && snapshots_held(); },
                         std::chrono::seconds(10)));

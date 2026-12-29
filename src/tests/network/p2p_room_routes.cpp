@@ -854,7 +854,6 @@ struct RoutingRoom {
                                      {0x0A4D0004u, 41004},
                                      {0x0A4D0005u, 41005}};
     std::shared_ptr<Links> links = std::make_shared<Links>();
-    DelayWire wire{ends};
     std::array<GuestLog, Most> logs;
     GuestLog hub_log;
     std::array<ControlLog, Most> sent;
@@ -883,6 +882,9 @@ struct RoutingRoom {
     std::mutex carried_mutex;
     /// Per guest, the member its last carried pair frame was addressed to (with two guests: the other one).
     std::array<std::optional<std::array<std::uint8_t, 16>>, Most> carried_to;
+    /// Declared last, so destroyed first: its intercepts may hold the last reference to an engine, whose destructor
+    /// still traces into `logs` and whose callbacks reach `sent` and `carried_to`; all of those must outlive it.
+    DelayWire wire{ends};
 };
 
 } // namespace

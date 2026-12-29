@@ -116,3 +116,21 @@ by name or absolute file path; `macro.status` reports its progress. `macro.list`
 `macro.inspect`, `macro.bind`, and `macro.shortcuts` manage the library and keyboard
 and gamepad bindings. These methods are separate from GIF `recording.*` methods.
 See [Input macros](docs/user/InputMacros.md) for GUI/CLI examples and frame timing.
+
+## Android
+
+The Android app answers the same JSON lines (shared Qt-free code in `src/frontend_common/control`:
+envelope, limits, jobs, `ping`, `schema`, `jobs.*`, `room.*`; the app adds `status` and `game.*`).
+
+- Off unless the start intent carries `--es dev.eden.control.socket NONCE`; then the app listens on the
+  abstract Unix socket `eden-control.NONCE` only. No TCP listener, nothing exported.
+- Every connection is checked with `SO_PEERCRED`: the shell user (adbd, which carries `adb forward`), root
+  and the app itself are served; any other uid is closed before a byte is read (log line `peer_refused`).
+- `room.*` call the room dialog's own button code (`P2PRoomActions`); `game.pause/resume/stop` press the
+  in-game menu's items; `game.load` launches a game of the game list as a tap does.
+- The control log is `Android/data/<package>/files/control/control.jsonl` (owner-only; same lines as the desktop).
+- `tools/edenctl.py --android TRANSPORT app-start [--game G]` force-stops and starts the app with a fresh
+  nonce and forwards a private local endpoint; every other command then works as on the desktop;
+  `app-stop` stops the game, force-stops the app and removes the forward.
+- Tests: `src/tests/control/posix` (fixture of the shared stack) with `test_posix_control.py`, which runs the
+  desktop's room tests unchanged; `test_android_control.py` against a phone.

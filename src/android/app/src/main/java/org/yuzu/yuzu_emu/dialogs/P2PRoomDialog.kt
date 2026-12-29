@@ -25,13 +25,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import org.yuzu.yuzu_emu.NativeLibrary
 import org.yuzu.yuzu_emu.R
-import org.yuzu.yuzu_emu.features.settings.model.StringSetting
-import org.yuzu.yuzu_emu.network.NetDataValidators
 import org.yuzu.yuzu_emu.network.NetPlayManager
-import org.yuzu.yuzu_emu.utils.Log
-import org.yuzu.yuzu_emu.utils.NativeConfig
+import org.yuzu.yuzu_emu.network.P2PRoomActions
 
 /**
  * The nickname suggested for an empty username from the current Eden user profile's name, as on desktop
@@ -263,13 +259,12 @@ class P2PRoomDialog(private val context: Context) {
         createButton.setOnClickListener {
             if (NetPlayManager.netPlayP2PState() == HOSTING) {
                 // "New code": the hosted room asks for a fresh code; its members stay.
-                NetPlayManager.netPlayP2PNewCode()
+                P2PRoomActions.newCode()
                 createButton.isEnabled = false
                 return@setOnClickListener
             }
             val username = readyUsername("create") ?: return@setOnClickListener
-            NetPlayManager.netPlayP2PSetPrivateDir(context.filesDir?.absolutePath.orEmpty())
-            if (!NetPlayManager.netPlayP2PCreate(username)) {
+            if (P2PRoomActions.create(context, username) != P2PRoomActions.STARTED) {
                 showStatus(context.getString(R.string.multiplayer_p2p_busy))
                 return@setOnClickListener
             }
@@ -306,14 +301,16 @@ class P2PRoomDialog(private val context: Context) {
             // error before any network work or key derivation.
             val code = codeInput.text.toString().toByteArray(Charsets.UTF_8)
             try {
-                if (!NetPlayManager.netPlayP2PCodeValid(code)) {
-                    showStatus(context.getString(R.string.multiplayer_p2p_invalid_code))
-                    return@setOnClickListener
-                }
-                NetPlayManager.netPlayP2PSetPrivateDir(context.filesDir?.absolutePath.orEmpty())
-                if (!NetPlayManager.netPlayP2PJoin(code, username)) {
-                    showStatus(context.getString(R.string.multiplayer_p2p_busy))
-                    return@setOnClickListener
+                when (P2PRoomActions.join(context, code, username)) {
+                    P2PRoomActions.STARTED -> Unit
+                    "invalid_code" -> {
+                        showStatus(context.getString(R.string.multiplayer_p2p_invalid_code))
+                        return@setOnClickListener
+                    }
+                    else -> {
+                        showStatus(context.getString(R.string.multiplayer_p2p_busy))
+                        return@setOnClickListener
+                    }
                 }
             } finally {
                 code.fill(0)
@@ -337,22 +334,9 @@ class P2PRoomDialog(private val context: Context) {
      * and saved, as desktop does with its empty nickname field.
      */
     private fun readyUsername(action: String): String? {
-        var username = StringSetting.WEB_USERNAME.getString()
-        if (username.isEmpty()) {
-            val uuid = NativeLibrary.getCurrentUser()
-            val suggested =
-                nicknameFromProfileName(uuid?.let { NativeLibrary.getUserUsername(it) }.orEmpty())
-            if (suggested.isNotEmpty()) {
-                StringSetting.WEB_USERNAME.setString(suggested)
-                NativeConfig.saveGlobalConfig()
-                Log.info("[P2P] nickname filled from the user profile")
-                username = suggested
-            }
-        }
-        if (!NetDataValidators.username(username)) {
-            Log.info("[P2P] $action held: nickname")
+        val username = P2PRoomActions.readyUsername(action)
+        if (username == null) {
             showStatus(context.getString(R.string.multiplayer_p2p_nickname_needed))
-            return null
         }
         return username
     }
@@ -477,6 +461,6 @@ class P2PRoomDialog(private val context: Context) {
 
     private companion object {
         /** netPlayP2PState: this device hosts a room by code and keeps its code panel. */
-        const val HOSTING = 4
+        const val HOSTING = P2PRoomActions.HOSTING
     }
 }

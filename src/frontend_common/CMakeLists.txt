@@ -20,6 +20,11 @@ if (ENABLE_UPDATE_CHECKER)
         update_checker.h)
 endif()
 
+# The shared control protocol (JSON lines); absent from builds without nlohmann (static room).
+if (TARGET nlohmann_json::nlohmann_json)
+    add_subdirectory(control)
+endif()
+
 create_target_directory_groups(frontend_common)
 target_link_libraries(frontend_common
     PUBLIC core SimpleIni::SimpleIni

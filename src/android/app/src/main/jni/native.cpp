@@ -208,9 +208,34 @@ bool EmulationSession::IsPaused() const {
     return m_is_running && m_is_paused;
 }
 
+namespace {
+// The control socket's loading_complete (see EmulationSession::LoadingComplete).
+std::atomic<bool> g_loading_complete{false};
+} // namespace
+
 const Core::PerfStatsResults& EmulationSession::PerfStats() {
+    std::scoped_lock lock{m_stats_mutex};
     m_perf_stats = m_system.GetAndResetPerfStats();
+    m_stats_time = std::chrono::steady_clock::now();
     return m_perf_stats;
+}
+
+EmulationSession::ControlStats EmulationSession::ControlPerfStats() {
+    using namespace std::chrono;
+    std::scoped_lock lock{m_stats_mutex};
+    if (!IsRunning()) {
+        return {};
+    }
+    const auto now = steady_clock::now();
+    if (m_stats_time == steady_clock::time_point{} || now - m_stats_time >= seconds{1}) {
+        m_perf_stats = m_system.GetAndResetPerfStats();
+        m_stats_time = now;
+    }
+    return {m_perf_stats, duration_cast<milliseconds>(now - m_stats_time).count()};
+}
+
+bool EmulationSession::LoadingComplete() {
+    return g_loading_complete.load();
 }
 
 int EmulationSession::ShadersBuilding() {
@@ -373,6 +398,7 @@ void EmulationSession::ShutdownEmulation() {
     }
 
     m_is_running = false;
+    g_loading_complete.store(false);
 
     // Unload user input.
     m_system.HIDCore().UnloadInputDevices();
@@ -493,6 +519,11 @@ Common::Android::SoftwareKeyboard::AndroidKeyboard* EmulationSession::SoftwareKe
 
 void EmulationSession::LoadDiskCacheProgress(VideoCore::LoadCallbackStage stage, int progress,
                                              int max) {
+    if (stage == VideoCore::LoadCallbackStage::Prepare) {
+        g_loading_complete.store(false);
+    } else if (stage == VideoCore::LoadCallbackStage::Complete) {
+        g_loading_complete.store(true);
+    }
     JNIEnv* env = Common::Android::GetEnvForThread();
     env->CallStaticVoidMethod(Common::Android::GetDiskCacheProgressClass(),
                               Common::Android::GetDiskCacheLoadProgress(), static_cast<jint>(stage),

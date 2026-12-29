@@ -17,5 +17,14 @@ target_compile_definitions(eden-control-fixture PRIVATE
     QT_NO_NARROWING_CONVERSIONS_IN_CONNECT
     QT_NO_URL_CAST_FROM_STRING
     QT_NO_PROCESS_COMBINED_ARGUMENT_START)
-target_compile_options(eden-control-fixture PRIVATE -Wall -Wextra -Werror
-    -Werror=missing-declarations -Werror=shadow -Werror=unused -Wno-unused-parameter -fno-rtti)
+if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    # clang-cl/MSVC: -Wall means -Weverything there and -fno-rtti is unknown; /W4 is -Wall -Wextra.
+    target_compile_options(eden-control-fixture PRIVATE /W4 /WX /GR- /wd4100)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(eden-control-fixture PRIVATE
+            -Werror=missing-declarations -Werror=shadow -Werror=unused -Wno-unused-parameter)
+    endif()
+else()
+    target_compile_options(eden-control-fixture PRIVATE -Wall -Wextra -Werror
+        -Werror=missing-declarations -Werror=shadow -Werror=unused -Wno-unused-parameter -fno-rtti)
+endif()

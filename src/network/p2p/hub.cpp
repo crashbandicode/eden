@@ -672,6 +672,8 @@ struct CodeRoomHub::Impl {
             if (!nominated.contains(seat)) {
                 // R1284 4: the one encoded frame is kept until the control queue takes it; the seat counts as
                 // nominated only then. A refused frame is offered again on the next pass (no second nomination).
+                // Written limit (R1284 4, b): if a later frame for this seat was taken in between, the member refuses
+                // the re-offered one as a replay and the seat waits for the next code (SendControl refuses rarely).
                 auto pending = pending_nominations.find(seat);
                 if (pending == pending_nominations.end()) {
                     std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_NOMINATION_BYTES> frame{};
@@ -4082,6 +4084,7 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
     // agreed and no seat's control is routing-capable (reports stay v1, nothing is granted).
     if (const auto not_offered = RoomAbi::OfferRoomRouting(impl->handle, options); !not_offered.empty()) {
         impl->Trace(not_offered);
+        impl->options.member_admission = false; // a refused offer: this room runs the exact 0.3.1 calls
     }
 #endif
 #ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
@@ -4952,6 +4955,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     // its first tick. It applies to whoever the successor admits from here on.
     if (const auto not_offered = RoomAbi::OfferRoomRouting(impl->handle, options); !not_offered.empty()) {
         impl->Trace(not_offered);
+        impl->options.member_admission = false; // a refused offer: this room runs the exact 0.3.1 calls
     }
 #endif
     // Returning members only (Ruling 710, as SSC's pause_admission): before the first tick, the adapter drops the

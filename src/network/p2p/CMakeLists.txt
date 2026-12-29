@@ -568,10 +568,15 @@ if (_p2p_lib OR _p2p_inc)
                                                             message(STATUS "P2P: volunteering for other rooms (0.3.2)")
                                                             # Ruling 1292: the blocked-pair marker on room grants
                                                             # (reclaim of the outside place); core a04230c or later.
+                                                            # FFI-CHANGES-batch1.md row 3: and own room first (a join
+                                                            # of this room takes the outside place back); core 8a91604.
                                                             string(FIND "${_p2p_v3_header}"
                                                                    "eden_room_m3b_relay_forwarder_room_reclaims"
                                                                    _p2p_reclaim_at)
-                                                            if (NOT _p2p_reclaim_at EQUAL -1)
+                                                            string(FIND "${_p2p_v3_header}"
+                                                                   "eden_room_m3b_relay_forwarder_join_reclaims_outside"
+                                                                   _p2p_join_reclaim_at)
+                                                            if (NOT _p2p_reclaim_at EQUAL -1 AND NOT _p2p_join_reclaim_at EQUAL -1)
                                                                 target_compile_definitions(network_p2p PRIVATE
                                                                                            EDEN_P2P_VOLUNTEER_RECLAIM)
                                                                 set_property(GLOBAL PROPERTY EDEN_P2P_VOLUNTEER_RECLAIM ON)

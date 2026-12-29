@@ -6404,8 +6404,40 @@ private:
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
         ChairStreamTurn(now);
 #endif
+#if defined(EDEN_P2P_VOLUNTEER_RECLAIM) && defined(EDEN_P2P_VOLUNTEER)
+        OwnRoomFirst(now);
+#endif
 #endif
     }
+
+#if defined(EDEN_P2P_VOLUNTEER_RECLAIM) && defined(EDEN_P2P_VOLUNTEER) && defined(EDEN_P2P_ROOM_RELAY)
+    /// Own room first (FFI-CHANGES-batch1.md row 3): OK when a join of this member's own room, within the last Join
+    /// window, found no room beside the outside route this forwarder carries. The volunteer's next pass then gives the
+    /// outside route back through the existing close path (the same Reclaim as a blocked pair's grant), once per such
+    /// window. NO_RESULT: no such join. Any other result is counted.
+    void OwnRoomFirst(std::uint64_t now) {
+        if (forwarder == nullptr) {
+            return;
+        }
+        switch (const auto asked = eden_room_m3b_relay_forwarder_join_reclaims_outside(forwarder, now)) {
+        case EDEN_DHT_OK:
+            if (!join_reclaim_latched) {
+                join_reclaim_latched = true;
+                volunteer_reclaim.store(true);
+                ++counters.volunteer_join_reclaims;
+                Trace("a join of this room needs the place: outside route reclaimed");
+            }
+            break;
+        case EDEN_ROOM_V3_NO_RESULT:
+            join_reclaim_latched = false;
+            break;
+        default:
+            (void)asked;
+            ++counters.volunteer_reclaim_refused;
+            break;
+        }
+    }
+#endif
 
     TakeGuestControl take;
     std::function<void(const std::string&)> trace;
@@ -6561,9 +6593,12 @@ private:
     /// 0.3.2 volunteering: a blocked pair of this room needs the forwarding place (Reclaim). Set when an installed room
     /// grant carries the core's blocked-pair marker (Ruling 1292); taken once by the volunteer's next pass.
     std::atomic<bool> volunteer_reclaim{false};
+    /// FFI-CHANGES-batch1.md row 3: the last answer to "does a join of this room need the outside route's place" was
+    /// OK; one reclaim per such window, not one per pass.
+    bool join_reclaim_latched = false;
 #endif
 #ifdef EDEN_P2P_ROOM_ROUTING
-    std::vector<RoomGrant> room_grants;                      ///< At most the core's per-member limit (two).
+    std::vector<RoomGrant> room_grants;                     ///< At most the core's per-member limit (two).
     std::uint64_t room_pending = 0;                          ///< Room frames queued in the core, not yet dispatched.
     std::shared_ptr<const bool> room_transit; ///< Set only around a room forwarder call: the grant being submitted.
 #endif

@@ -702,14 +702,14 @@ class XcbCapture(LiveControl):
 class KeyboardTextCheckDispatchContract(unittest.TestCase):
     def test_silent_guest_reply_reaches_the_qt_keyboard(self):
         root = Path(__file__).resolve().parents[3]
-        core = (root / "src/core/hle/service/am/frontend/applet_software_keyboard.cpp").read_text()
+        core = (root / "src/core/hle/service/am/frontend/applet_software_keyboard.cpp").read_text(encoding="utf-8")
         dispatch = core.split("void SoftwareKeyboard::ProcessTextCheck()", 1)[1].split("void SoftwareKeyboard::", 1)[0]
         silent = dispatch.split("case SwkbdTextCheckResult::Silent:", 1)[1].split("break;", 1)[0]
         self.assertIn("ShowTextCheckDialog(SwkbdTextCheckResult::Silent", silent)
-        qt = (root / "src/yuzu/applets/qt_software_keyboard.cpp").read_text()
+        qt = (root / "src/yuzu/applets/qt_software_keyboard.cpp").read_text(encoding="utf-8")
         frontend = qt.split("void QtSoftwareKeyboard::ShowTextCheckDialog", 1)[1].split("\n}", 1)[0]
         self.assertIn("emit MainWindowShowTextCheckDialog(text_check_result", frontend)
-        main = (root / "src/yuzu/main_window.cpp").read_text()
+        main = (root / "src/yuzu/main_window.cpp").read_text(encoding="utf-8")
         self.assertIn("software_keyboard->ShowTextCheckDialog(text_check_result, text_check_message)", main)
 
 

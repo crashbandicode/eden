@@ -576,7 +576,7 @@ private:
                     {"last_frame_age_ms", -1},
                     {"game_path", GamePath()},
                     {"title", ""},
-                    {"commit", Common::g_scm_rev},
+                    {"commit", std::string(Common::g_scm_rev)}, // array of unknown bound: no Json constructor
                     {"modal", false},
                     {"program_id", program_id},
                     {"applet", applets.Status()}};

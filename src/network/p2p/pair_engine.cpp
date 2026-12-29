@@ -2937,8 +2937,8 @@ private:
             Trace("relay route returned: stream back on the direct lane, draining");
         }
         for (const auto& [far, handle] : chair_streams) {
-            std::array<std::uint8_t, 16> held{};
-            if (eden_room_m3b_chair_stream_nonce(handle, held.data()) == EDEN_DHT_OK && held == nonce &&
+            std::array<std::uint8_t, 16> chair_nonce{};
+            if (eden_room_m3b_chair_stream_nonce(handle, chair_nonce.data()) == EDEN_DHT_OK && chair_nonce == nonce &&
                 !chair_draining.contains(far)) {
                 chair_draining.emplace(far, drain_until);
                 Trace("chair stream released (return): stream back on the direct lane, draining");

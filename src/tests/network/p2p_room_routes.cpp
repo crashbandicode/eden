@@ -2171,12 +2171,19 @@ TEST_CASE("Hub: a healthy return to direct loses no gameplay copy, through a gue
     r.StartGame();
     r.SetDelay(0, 1, SlowDelay);
     INFO(r.Summary());
-    REQUIRE(r.Granted(1));
     if (creator) {
+        // A chair grant goes to the two endpoints only (no forwarder), so Granted's three-recipient count is not it.
+        REQUIRE(WaitFor(
+            [&] {
+                const auto c = r.Relay();
+                return c.allocations >= 1 && c.grants_sent >= 2;
+            },
+            DetourWithin));
         REQUIRE(WaitFor(
             [&] { return r.logs[0].Traced("chair stream installed") && r.logs[1].Traced("chair stream installed"); },
             10s));
     } else {
+        REQUIRE(r.Granted(1));
         REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
     }
     const auto lost = std::array{r.Count(0).relay_lost, r.Count(1).relay_lost};

@@ -1726,6 +1726,12 @@ struct CodeRoomHub::Impl {
                 collection_wanted = true; // as a new stranded observation
                 wanted_by_resume = false;
                 Trace("relay: a carried seat's creator pair is stranded (no direct leg)");
+            } else if (!collection_wanted && RecollectionDue(leg)) {
+                // As RelayObserved's resumed data (R828 item 6): the first collection may come before the carrier's
+                // pair with the newcomer was proved; one more once the last is a steady window old and no grant
+                // names either end. A creator leg never passes through RelayObserved, so it is asked here.
+                collection_wanted = true;
+                wanted_by_resume = true;
             }
         }
     }

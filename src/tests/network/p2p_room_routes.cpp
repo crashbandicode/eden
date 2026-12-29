@@ -735,6 +735,39 @@ struct RoutingRoom {
         return {first, static_cast<std::uint16_t>(first + n)};
     }
 
+    /// Guests `a` and `b` (match traffic paused) each send one broadcast and one one-to-one message to the other every
+    /// 16 ms until `done` holds (at most `within`), then for `after` more: traffic straddling a route change. Returns
+    /// each guest's broadcast range; false in `ok` when `done` never held.
+    std::array<std::pair<std::uint16_t, std::uint16_t>, 2> Across(std::size_t a, std::size_t b,
+                                                                   const std::function<bool()>& done,
+                                                                   std::chrono::milliseconds within,
+                                                                   std::chrono::milliseconds after, bool& ok) {
+        Pause(a, true);
+        Pause(b, true);
+        const std::array first{next_broadcast[a].load(), next_broadcast[b].load()};
+        const auto step = [&] {
+            (void)BroadcastOne(a);
+            (void)BroadcastOne(b);
+            Send(a, b, 1);
+            Send(b, a, 1);
+            std::this_thread::sleep_for(16ms);
+        };
+        const auto deadline = Clock::now() + within;
+        ok = false;
+        while (Clock::now() < deadline) {
+            step();
+            if (done()) {
+                ok = true;
+                break;
+            }
+        }
+        const auto end = Clock::now() + after;
+        while (ok && Clock::now() < end) {
+            step();
+        }
+        return {std::pair{first[0], next_broadcast[a].load()}, std::pair{first[1], next_broadcast[b].load()}};
+    }
+
     /// `n` numbered one-to-one messages (reliable pair data) from `from` to `to`.
     void Send(std::size_t from, std::size_t to, std::uint16_t n) {
         Network::ProxyPacket packet{};
@@ -2084,4 +2117,79 @@ TEST_CASE("Hub: an endpoint releases a room route that never proves or whose str
         break;
     }
     }
+}
+// --- 9. A healthy return loses nothing (R1250 B, make before break) ----------------------------------------------
+//
+// A pair on a detour returns to direct because the direct path is fast again. Gameplay sent across the return, both
+// ways, arrives exactly once: broadcast copies and one-to-one packets (R1248) that were on the route when the
+// coordinator released it are still delivered (the endpoints stop sending on the route at once but keep receiving,
+// and the carrier keeps forwarding that one scope for a bounded drain). Through a guest carrier and through the
+// creator. A route that is lost (a member leaves) still ends at once: the stream-only LostLeave case.
+
+TEST_CASE("Hub: a healthy return to direct loses no gameplay copy, through a guest or the creator (0.3.1 R1250 B)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    enum class Case { GuestCarrier, CreatorCarrier };
+    const Case which = GENERATE(Case::GuestCarrier, Case::CreatorCarrier);
+    INFO("case " << static_cast<int>(which));
+    if (!CaseWanted(which)) {
+        SUCCEED("case not selected (EDEN_ROUTES_CASE)");
+        return;
+    }
+    if (which == Case::CreatorCarrier && !ChairBuild()) {
+        SUCCEED("built without the chair stream (EDEN_P2P_ROOM_CHAIR_STREAM)");
+        return;
+    }
+    const bool creator = which == Case::CreatorCarrier;
+    RoutingRoom r{creator ? std::size_t{2} : std::size_t{3}};
+    r.creator_intermediary = creator; // with two guests the only faster way is through the creator
+    r.Open();
+    if (creator) {
+        REQUIRE(WaitFor(
+            [&] {
+                return std::all_of(r.engines.begin(), r.engines.end(),
+                                   [](const auto& e) { return e->Count().relay_consents >= 1; });
+            },
+            10s));
+    } else {
+        r.TellSnapshot(0); // nobody consents
+    }
+    r.StartGame();
+    r.SetDelay(0, 1, SlowDelay);
+    INFO(r.Summary());
+    REQUIRE(r.Granted(1));
+    if (creator) {
+        REQUIRE(WaitFor(
+            [&] { return r.logs[0].Traced("chair stream installed") && r.logs[1].Traced("chair stream installed"); },
+            10s));
+    } else {
+        REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
+    }
+    const auto lost = std::array{r.Count(0).relay_lost, r.Count(1).relay_lost};
+    const auto released = r.Relay().released;
+
+    // The pair is fast again: traffic both ways straddles the coordinator's release and the return to direct.
+    r.SetDelay(0, 1, BaseDelay);
+    const auto returned = [&] {
+        return creator ? r.logs[0].Traced("chair stream released") && r.logs[1].Traced("chair stream released")
+                       : r.Relay().released > released && r.Count(0).relay_notices >= 1 &&
+                             r.Count(1).relay_notices >= 1;
+    };
+    bool ok = false;
+    const auto ranges = r.Across(0, 1, returned, ReturnWithin, 1500ms, ok);
+    if (!ok) {
+        UNSCOPED_INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    }
+    REQUIRE(ok);
+    r.Once(0, 1, ranges[0]); // every broadcast copy exactly once, none lost at the return
+    r.Once(1, 0, ranges[1]);
+    r.OnceEach(0, 1); // every one-to-one packet exactly once
+    r.OnceEach(1, 0);
+    CHECK(r.Count(0).relay_lost == lost[0]); // a return, not a loss
+    CHECK(r.Count(1).relay_lost == lost[1]);
+    CHECK(r.Count(0).fallbacks == 0);
+    CHECK(r.Count(1).fallbacks == 0);
 }

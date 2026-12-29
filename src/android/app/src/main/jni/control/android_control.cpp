@@ -33,6 +33,7 @@
 #include "frontend_common/control/control_posix_server.h"
 #include "frontend_common/control/control_room.h"
 #include "frontend_common/control/control_settings.h"
+#include "frontend_common/control/control_trace.h"
 #include "frontend_common/control/macro_engine.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include <fstream>
@@ -443,6 +444,34 @@ public:
                 for (;;) {
                     std::this_thread::sleep_for(std::chrono::milliseconds{Control::Macro::Engine::TickMs});
                     macros->Tick();
+                }
+            }).detach();
+        }
+        if (!trace) {
+            const std::string root = files_root;
+            trace = std::make_unique<Control::Trace>(
+                EmulationSession::GetInstance().System(), [root](const std::string& candidate) {
+                    return !root.empty() && candidate.starts_with(root + "/") &&
+                           candidate.find("/../") == std::string::npos;
+                });
+            // The desktop's trace timers: drain every 20 ms, tracepoint poll every 50 ms; boot check once per boot.
+            std::thread([this] {
+                bool checked = false;
+                for (unsigned tick = 1;; ++tick) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                    auto& session = EmulationSession::GetInstance();
+                    const bool powered = session.System().IsPoweredOn();
+                    if (powered && !checked && session.IsRunning()) {
+                        checked = true;
+                        trace->ValidateBoot();
+                    } else if (!powered && checked) {
+                        checked = false;
+                        trace->AfterStop();
+                    }
+                    trace->Drain();
+                    if (tick % 5 == 0) {
+                        trace->PollTracepoint();
+                    }
                 }
             }).detach();
         }
@@ -894,6 +923,18 @@ private:
             }
             return input->Handle(method, params);
         }
+        if (method.starts_with("trace.") || method == "modules.list" || method == "symbols.load") {
+            if (game_job_pending.load()) {
+                return Control::Error("busy", "Wait for the game operation to complete");
+            }
+            return trace->Handle(method, params);
+        }
+        if (method.starts_with("tracepoint.")) {
+            if (method == "tracepoint.arm" && game_job_pending.load()) {
+                return Control::Error("busy", "Wait for the game operation to complete");
+            }
+            return trace->HandleTracepoint(method, params);
+        }
         if (method == "applet.respond") {
             return applets.Respond(params);
         }
@@ -930,7 +971,10 @@ private:
                                          "ldn.configure", "ldn.start", "ldn.stop", "ldn.status",
                                          "renderer.screenshot", "macro.list", "macro.inspect", "macro.record",
                                          "macro.record_from", "macro.marker", "macro.play", "macro.stop",
-                                         "macro.status", "applet.respond"});
+                                         "macro.status", "applet.respond", "trace.configure",
+                                         "trace.arm", "trace.disarm", "trace.list", "trace.counters", "trace.read",
+                                         "trace.clear", "trace.unmapped_access", "modules.list", "symbols.load",
+                                         "tracepoint.arm", "tracepoint.status", "tracepoint.cancel"});
         frontend.params = {
             {"game.load", "{path: a game of Eden's game list, by its listed path or program id (hex)} -> job; "
                           "launches it as a tap in the list does; the job ends once the game is powered on; "
@@ -962,6 +1006,19 @@ private:
             {"macro.stop", "{} -> finalize recording or stop playback and release its inputs"},
             {"macro.marker", "{name?:string}; mark current recording position"},
             {"macro.status", "{} -> state, cue, name, path, player, frame, duration_frames, countdown_remaining, paused, error"},
+            {"trace.configure", "{run_directory:absolute existing directory under the files directory,label:[A-Za-z0-9][A-Za-z0-9_.-]{0,79}}; before boot, creates label.trace.jsonl exclusively"},
+            {"trace.arm", "as on the desktop; arming needs x86-64 Dynarmic, so a phone answers trace_unsupported"},
+            {"trace.disarm", "{id?:u64=0}; zero disarms all; counters retained"},
+            {"trace.list", "{} -> points[id,state,target,address,hits,matched,recorded,dropped,return_overflow],output,output_error,file_lost"},
+            {"trace.counters", "{} -> same snapshot as trace.list; hit counts are not rate-limited"},
+            {"trace.read", "{after?:u64=0,limit?:1..128=128} -> records,next,lost,evicted"},
+            {"trace.clear", "{}; guest stopped only; clears points and retained records, sequence stays monotonic"},
+            {"trace.unmapped_access", "{mode?:log|fault,modules?:[name]}; fault needs x86-64 Dynarmic (fault_unsupported on a phone)"},
+            {"modules.list", "{} -> modules[name,build_id,base,size]"},
+            {"symbols.load", "{module:string,elf:matching ELF64 AArch64 path under the files directory}"},
+            {"tracepoint.arm", "as on the desktop; needs x86-64 Dynarmic, so a phone answers tracepoint_unsupported"},
+            {"tracepoint.status", "{} -> id, state, registers, memory.hex/error; only latest result retained"},
+            {"tracepoint.cancel", "{} -> disarm pending tracepoint; idempotent; never suspends the guest"},
             {"applet.respond", "{action:ok|cancel,text?:string}; see status.applet for available actions and accepts_text"},
             {"renderer.screenshot", "{path: absolute .png under the app's files directory}; returns job, PNG from the next presented guest frame; result path,width,height,backend,applet; never overwrites"}};
         frontend.errors = Json::array({"invalid_path", "no_game", "game_loaded", "load_failed", "timeout",
@@ -970,7 +1027,10 @@ private:
                                         "invalid_configuration", "ldn_start_failed", "not_running",
                                         "capture_failed", "capture_timeout", "input_busy", "not_recording",
                                         "not_found", "invalid_file", "already_exists", "io_error",
-                                        "not_on_android", "no_applet", "applet_response_rejected"});
+                                        "not_on_android", "no_applet", "applet_response_rejected", "invalid_trace",
+                                        "trace_busy", "trace_output", "trace_not_found", "trace_unsupported",
+                                        "trace_unmapped", "fault_unsupported", "symbols_invalid",
+                                        "invalid_tracepoint", "tracepoint_unsupported", "tracepoint_unmapped"});
         frontend.handler = [this](const std::string& method, const Json& params) { return Handle(method, params); };
         return frontend;
     }
@@ -982,6 +1042,7 @@ private:
     std::unique_ptr<AndroidRoom> room;
     std::unique_ptr<Control::Input> input;
     std::unique_ptr<Control::Macro::Engine> macros;
+    std::unique_ptr<Control::Trace> trace;
 
 public:
     /// status.applet / applet.respond: the Kotlin applets (software keyboard) register what they show.

@@ -33,14 +33,16 @@ endif()
 
 # The methods that reach into the emulator (input.* with the chord, settings.*, log.filter): the desktop's
 # adapter code without Qt. Needs the settings, HID and input stacks.
-if (TARGET hid_core AND TARGET input_common)
+if (TARGET core AND TARGET hid_core AND TARGET input_common)
     add_library(frontend_control_emu STATIC
         control_input.cpp
         control_input.h
         control_settings.cpp
         control_settings.h
+        control_trace.cpp
+        control_trace.h
         macro_engine.cpp
         macro_engine.h)
     create_target_directory_groups(frontend_control_emu)
-    target_link_libraries(frontend_control_emu PUBLIC frontend_control PRIVATE common hid_core input_common)
+    target_link_libraries(frontend_control_emu PUBLIC frontend_control PRIVATE common core hid_core input_common)
 endif()

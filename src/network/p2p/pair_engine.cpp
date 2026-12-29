@@ -648,6 +648,11 @@ public:
             return true;
         }
 #endif
+#if defined(EDEN_P2P_ROOM_STREAM) && defined(EDEN_P2P_ROOM_ROUTING)
+        if (SendOnDetour(it->first, it->second, message)) {
+            return true; // R1248: on the pair's detour, as its broadcast copies (no order promise there)
+        }
+#endif
         Send(it->first, it->second, message);
         return true; // once a pair exists, its member's messages stay on it in order
     }
@@ -4250,6 +4255,88 @@ private:
     }
 
 #ifdef EDEN_P2P_ROOM_STREAM
+    /// One addressed copy for `to` (a broadcast's copy, or R1248 a one-to-one packet) by the route that carries the
+    /// pair's stream: the creator's chair stream when `chair` (R1234), else the carrying leg `leg` of the pair's route
+    /// (R1006 A2; a room route's detour, or a stranded pair's volunteer), each sealed end to end for the far member.
+    /// True when it was sent that way (once, counted). False when nothing was sent: no such route, or the route sealed
+    /// nothing for this copy (the creator's hold or allowance, the sender's allowance, a route that just ended); then
+    /// `try_direct` says whether the pair's own direct lane may take it (false only for a pair on the hub path).
+    bool SendRouteCopy(const MemberId& to, Pair& pair, Pair* leg, bool chair, std::span<const std::uint8_t> copy,
+                       std::uint64_t now, bool& try_direct) {
+        try_direct = true;
+#ifdef EDEN_P2P_ROOM_CHAIR_STREAM
+        if (chair && SendChairCopy(to, pair, copy, now)) {
+            return true; // a copy the creator seals nothing for goes the caller's way
+        }
+#else
+        (void)chair;
+#endif
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+        const RelayRoute* via = leg != nullptr ? RouteOf(to) : nullptr;
+        if (via != nullptr) {
+            // R1006 A2: sealed end to end for the far member, wrapped for the one hop; the core's sender allowance and
+            // hold may give nothing, and then the copy takes the hub (a stranded pair) or, on a 0.3.2 detour, the
+            // pair's still-proved direct lane.
+            const auto state = RelayState();
+            const auto budget = eden_room_m3b_relay_stream_budget_dropped(via->path);
+            eden_room_m3b_relay_output out{};
+            if (eden_room_m3b_relay_stream_seal(via->path, pair.handle, leg->handle, &state, copy.data(), copy.size(),
+                                                now, relay_outer.data(), &out) == EDEN_DHT_OK &&
+                out.size != 0 && out.size <= relay_outer.size()) {
+                if (!RelayDatagram(out.endpoint, relay_outer.data(), out.size)) {
+                    ++counters.stream_relay_refused; // sent once: a refused copy is lost, never resent
+                }
+                ++counters.stream_sent;
+                ++counters.stream_sent_relay;
+                ++pair.stream_sent;
+                ++pair.stream_sent_relay;
+                return true;
+            }
+            if (eden_room_m3b_relay_stream_budget_dropped(via->path) != budget) {
+                ++counters.stream_budget_hub; // the allowance, apart from a hold
+            }
+            try_direct = !OnHubPath(pair);
+        }
+#else
+        (void)leg;
+#endif
+        (void)now;
+        return false;
+    }
+
+#if defined(EDEN_P2P_ROOM_ROUTING)
+    /// R1248: a one-to-one packet to a member whose direct pair a detour carries (a room route's carrier, or the
+    /// creator's chair stream) goes the way that member's broadcast copies go, by the same helper: sealed on the
+    /// pair's stream lane, once, with no order promise (as R1004 B). False when no detour carries this pair now, the
+    /// packet is over the stream payload, or the detour seals nothing for it: then nothing was sent and the caller's
+    /// path (Send) runs unchanged, never both. A pair on the hub path (stranded, a volunteer's route) and a draining
+    /// pair keep today's code; frames already on the reliable lane finish there.
+    bool SendOnDetour(const MemberId& to, Pair& pair, std::span<const std::uint8_t> message) {
+        if (message.size() > StreamPayloadMax || !pair.direct || pair.ended || pair.relay_blocked || OnHubPath(pair)) {
+            return false;
+        }
+        bool chair = false;
+#ifdef EDEN_P2P_ROOM_CHAIR_STREAM
+        chair = ChairCarries(to); // as RouteBroadcast's candidate for a direct pair
+#endif
+        Pair* leg = nullptr;
+#ifdef EDEN_P2P_ROOM_RELAY_STREAM
+        if (const RelayRoute* route = RouteOf(to); route != nullptr && route->room) {
+            leg = RelayCarrying(to, pair, true); // as RouteBroadcast's detour candidate
+        }
+#endif
+        if (!chair && leg == nullptr) {
+            return false;
+        }
+        bool try_direct = true;
+        if (!SendRouteCopy(to, pair, leg, chair, message, SteadyMs(), try_direct)) {
+            return false;
+        }
+        ++counters.unicast_detoured;
+        return true;
+    }
+#endif
+
     /// R1002 C1/C2: one game broadcast as one addressed copy per other member, each by exactly one route, or false
     /// for the one room broadcast (nothing was sent then). On the sending thread under the engine lock, as Route:
     /// every call below only queues (the socket and ENet sends run on the member's loop, outside this lock).
@@ -4372,40 +4459,9 @@ private:
             }
             address_copy(to.address);
             bool try_direct = true;
-#ifdef EDEN_P2P_ROOM_CHAIR_STREAM
-            if (to.chair && SendChairCopy(to.id, *to.pair, std::span<const std::uint8_t>{copy.data(), message.size()},
-                                          now)) {
-                continue; // carried by the creator; a copy it seals nothing for goes direct below
+            if (SendRouteCopy(to.id, *to.pair, to.leg, to.chair, addressed(), now, try_direct)) {
+                continue; // carried by the creator or the route's carrier
             }
-#endif
-#ifdef EDEN_P2P_ROOM_RELAY_STREAM
-            const RelayRoute* via = to.leg != nullptr ? RouteOf(to.id) : nullptr;
-            if (via != nullptr) {
-                // R1006 A2: sealed end to end for the far member, wrapped for the one hop; the core's sender allowance
-                // and hold may give nothing, and then the copy takes the hub (a stranded pair) or, on a 0.3.2 detour,
-                // the pair's still-proved direct lane.
-                const auto state = RelayState();
-                const auto budget = eden_room_m3b_relay_stream_budget_dropped(via->path);
-                eden_room_m3b_relay_output out{};
-                if (eden_room_m3b_relay_stream_seal(via->path, to.pair->handle, to.leg->handle, &state,
-                                                    copy.data(), message.size(), now, relay_outer.data(), &out) ==
-                        EDEN_DHT_OK &&
-                    out.size != 0 && out.size <= relay_outer.size()) {
-                    if (!RelayDatagram(out.endpoint, relay_outer.data(), out.size)) {
-                        ++counters.stream_relay_refused; // sent once: a refused copy is lost, never resent
-                    }
-                    ++counters.stream_sent;
-                    ++counters.stream_sent_relay;
-                    ++to.pair->stream_sent;
-                    ++to.pair->stream_sent_relay;
-                    continue;
-                }
-                if (eden_room_m3b_relay_stream_budget_dropped(via->path) != budget) {
-                    ++counters.stream_budget_hub; // the allowance, apart from a hold
-                }
-                try_direct = !OnHubPath(*to.pair);
-            }
-#endif
             if (try_direct) {
                 NoteStreamSent(*to.pair); // the previous frame's send, before this seal
             }

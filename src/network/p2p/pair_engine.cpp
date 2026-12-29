@@ -5402,6 +5402,13 @@ private:
         return consumed;
     }
 
+    /// A guest's room address is its creator pair's address and nobody else's: a probe or recovery datagram from
+    /// there is offered to that pair only, never to a pair with another guest (before creator links nothing from
+    /// the room's address reached a pair at all). The creator's own engine has no room address: never true there.
+    bool RoomTupleNotThisPairs(const Pair& pair, const Endpoint& from) const {
+        return !creator_role && from == room && !pair.creator_link;
+    }
+
     void OnProbe(const Endpoint& from, const std::uint8_t* data,
                  std::vector<std::vector<std::uint8_t>>& deliveries) {
         // Match introduction scope, but permit a different authenticated NAT mapping. R1250 A: a pair with the creator
@@ -5415,7 +5422,7 @@ private:
         std::uint8_t reply[EDEN_ROOM_M2_PROBE_BYTES];
         for (auto& [id, pair] : pairs) {
             eden_room_m2_result result{};
-            if (!AllowPairDestination(pair, from, false) ||
+            if (RoomTupleNotThisPairs(pair, from) || !AllowPairDestination(pair, from, false) ||
                 eden_room_m2_receive_probe(pair.handle, ToAbi(from), data, now, reply, &result) != EDEN_DHT_OK) {
                 continue;
             }
@@ -5480,7 +5487,7 @@ private:
         }
         const auto now = SteadyMs();
         for (auto& [id, pair] : pairs) {
-            if (!pair.ended || !AllowPairDestination(pair, from, true) ||
+            if (!pair.ended || RoomTupleNotThisPairs(pair, from) || !AllowPairDestination(pair, from, true) ||
                 eden_room_m3b_recovery_receive(pair.handle, ToAbi(from), data, now, &RoomAbi::OsEntropy, nullptr) !=
                     EDEN_DHT_OK) {
                 continue;

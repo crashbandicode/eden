@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <tuple>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -4842,10 +4843,13 @@ struct AdmissionRoom {
         REQUIRE(newcomer_port != 0);
         auto options = Admitting();
         options.trace = [log = hub_log](const std::string& line) { TraceInto(log, line); };
-        options.test_drop_peer = [drop = drop, dropped = dropped, port = newcomer_port](const Endpoint& peer) {
+        options.test_drop_peer = [drop = drop, dropped = dropped, port = newcomer_port,
+                                  log = hub_log](const Endpoint& peer) {
             const bool hit = drop->load() && peer.port == port;
             if (hit) {
-                dropped->fetch_add(1);
+                // Traced with its time, so the case's dump shows what was sending to or from the newcomer then.
+                TraceInto(log, "test: dropped at the room's tuple, peer " + DottedIp(peer.ip) + ":" +
+                                   std::to_string(peer.port) + " count=" + std::to_string(dropped->fetch_add(1) + 1));
             }
             return hit;
         };
@@ -4872,10 +4876,26 @@ struct AdmissionRoom {
         code = hub->Display().code;
     }
 
+    /// Every log on one timeline: "+<ms> <who> <line>", ms from the first line traced anywhere.
     std::string Dump() {
-        std::string text = "-- hub\n" + hub_log->Dump();
+        std::vector<std::tuple<std::chrono::steady_clock::time_point, std::string, std::string>> all;
+        const auto take = [&](const std::shared_ptr<GuestLog>& log, const std::string& who) {
+            std::lock_guard lock{log->mutex};
+            for (const auto& [text, at] : log->traces) {
+                all.emplace_back(at, who, text);
+            }
+        };
+        take(hub_log, "hub");
         for (std::size_t i = 0; i < logs.size(); ++i) {
-            text += "-- guest " + std::to_string(i) + "\n" + logs[i]->Dump();
+            take(logs[i], "guest" + std::to_string(i));
+        }
+        std::stable_sort(all.begin(), all.end(),
+                         [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
+        std::string text;
+        const auto start = all.empty() ? std::chrono::steady_clock::time_point{} : std::get<0>(all.front());
+        for (const auto& [at, who, line] : all) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(at - start).count();
+            text += "+" + std::to_string(ms) + " " + who + " " + line + "\n";
         }
         return text;
     }
@@ -5169,7 +5189,6 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
     r.Open();
     r.JoinCarrier();
     Failure failure = Failure::None;
-    INFO(r.Dump());
     REQUIRE(r.JoinNewcomer(failure));
     // Gameplay both ways so the members report their legs.
     std::atomic<bool> stop{false};
@@ -5196,6 +5215,15 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
                                           std::chrono::seconds(15));
     stop = true;
     game.join();
+    // Taken at the end: the whole join and the 45 s of routing, with the hub's route-step trace.
+    const auto relay = r.hub->Relay();
+    const auto carrier = r.engines[0]->Count();
+    const auto carried = r.engines[1]->Count();
+    INFO("hub reports=" << relay.reports << " refused=" << relay.reports_refused << " asked=" << relay.asked
+                        << " consents_sent=" << relay.consents_sent << " allocations=" << relay.allocations
+                        << "\ncarrier route_reports=" << carrier.route_reports << " consents=" << carrier.relay_consents
+                        << "\ncarried route_reports=" << carried.route_reports << " consents=" << carried.relay_consents
+                        << "\n" << r.Dump());
     CHECK(routed);
     CHECK(proved);
     CHECK(r.engines[0]->Count().forward_grants >= 1); // the carrier carries it
@@ -5213,11 +5241,11 @@ TEST_CASE("Admission: the carried guest's creator pair probes nobody on either s
     r.Open();
     r.JoinCarrier();
     Failure failure = Failure::None;
-    INFO(r.Dump());
     REQUIRE(r.JoinNewcomer(failure));
     REQUIRE(WaitFor([&] { return r.hub->CreatorEngine() != nullptr; }, std::chrono::seconds(5)));
     const auto direct = r.dropped->load();
     std::this_thread::sleep_for(std::chrono::seconds(4)); // several probe intervals
+    INFO("dropped before the window=" << direct << "\n" << r.Dump()); // each drop is on the timeline with its peer
     CHECK(r.dropped->load() == direct);                       // no probe to or from the room's own tuple
     CHECK(r.hub->MemberAdmission().synthetic_swallowed == 0); // nobody even tried a synthetic address
     CHECK(Admitted(*r.guests[1]));

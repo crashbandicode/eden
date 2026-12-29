@@ -26,7 +26,7 @@ Play over the internet: one player creates a room and reads out a short code, th
 | How long does it last? | A new one appears every 5 minutes. The old one still works for 60 seconds. |
 | How do I type it? | Capitals and the hyphen are optional. O counts as 0, I and L as 1. |
 
-While you are in a room, you automatically help carry other players' gameplay when that gives them a better connection. On average this uses under 1 Mbit/s up and down, and it is capped at about 3 Mbit/s. [More](MultiplayerDetails.md#faster-routes)
+While you are in a room, you automatically help carry other players' gameplay when that gives them a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. [More](MultiplayerDetails.md#faster-routes)
 
 ## Switch, Pando and OpenSmash
 

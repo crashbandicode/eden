@@ -92,7 +92,7 @@ And everyone who continues or had contributed to the project! <3
 
 ## Topologies covered
 
-This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through another player in the room. Players in a room automatically help carry each other's gameplay when that gives a better connection. On average this uses under 1 Mbit/s up and down, and it is capped at about 3 Mbit/s. See [how players connect](./docs/user/MultiplayerDetails.md#how-players-connect).
+This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through another player in the room. Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. See [how players connect](./docs/user/MultiplayerDetails.md#how-players-connect).
 
 
 These network layouts were tested for the 2026-12-23 release, with two players per room. Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.

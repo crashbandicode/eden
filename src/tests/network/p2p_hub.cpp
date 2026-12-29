@@ -5580,6 +5580,19 @@ TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest
                     std::lock_guard lock{mutex};
                     ++sent[from];
                 }
+                // R1334 B3: as the rig's profile, one-to-one messages too (4/s per pair): only a pair's own data
+                // frames on the hub let the hub see a pair without a path (hub.cpp RelayObserved). Not counted.
+                if (n % 15 == 0) {
+                    Network::ProxyPacket one = packet;
+                    one.broadcast = false;
+                    one.data = {0xEE, static_cast<std::uint8_t>(from)};
+                    for (std::size_t to = 0; to < players.size(); ++to) {
+                        if (to != from) {
+                            one.remote_endpoint = {Network::Domain::INET, players[to]->GetFakeIpAddress(), 7000};
+                            member->SendProxyPacket(one);
+                        }
+                    }
+                }
             }
             ++n;
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -5605,6 +5618,10 @@ TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest
         players[to]->Unbind(handles[to]);
     }
     const auto relay = r.hub->Relay();
+    const auto carrier = r.engines[0]->Count();
+    const auto creator_pairs = r.hub->CreatorEngine();
+    const auto up = r.tunnels[1]->Count();
+    const auto down = r.hub->MemberAdmission();
     std::lock_guard lock{mutex};
     std::string matrix;
     for (std::size_t to = 0; to < 4; ++to) {
@@ -5622,7 +5639,37 @@ TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest
                                                  << " sent_hub(window)=" << (after.sent_hub - before.sent_hub)
                                                  << " fallbacks(window)=" << (after.fallbacks - before.fallbacks)
                                                  << "\nhub reports=" << relay.reports << " asked=" << relay.asked
-                                                 << " allocations=" << relay.allocations << "\n"
+                                                 << " allocations=" << relay.allocations << "\ncarrier forwarded="
+                                                 << carrier.forwarded << " forward_stream=" << carrier.forward_stream
+                                                 << " stream_budget_dropped=" << carrier.forward_stream_budget_dropped
+                                                 << " stream_send_dropped=" << carrier.forward_stream_send_dropped
+                                                 << " forward_refused=" << carrier.forward_refused
+                                                 << " forward_window_full=" << carrier.forward_window_full
+                                                 << "\ncarrier room stream (dir0/dir1): in=" << carrier.room_stream_in[0]
+                                                 << "/" << carrier.room_stream_in[1]
+                                                 << " forwarded=" << carrier.room_stream_forwarded[0] << "/"
+                                                 << carrier.room_stream_forwarded[1]
+                                                 << " share_refused=" << carrier.room_stream_share_refused[0] << "/"
+                                                 << carrier.room_stream_share_refused[1]
+                                                 << " queue_refused=" << carrier.room_stream_queue_refused[0] << "/"
+                                                 << carrier.room_stream_queue_refused[1]
+                                                 << " core_none=" << carrier.room_stream_core_none[0] << "/"
+                                                 << carrier.room_stream_core_none[1]
+                                                 << " core_refused=" << carrier.room_stream_core_refused[0] << "/"
+                                                 << carrier.room_stream_core_refused[1]
+                                                 << " no_consent=" << carrier.room_stream_no_consent
+                                                 << "\nnewcomer stream sent/received relay="
+                                                 << after.stream_sent_relay << "/" << after.stream_received_relay
+                                                 << " creator engine relay sent/received="
+                                                 << (creator_pairs ? creator_pairs->Count().stream_sent_relay : 0) << "/"
+                                                 << (creator_pairs ? creator_pairs->Count().stream_received_relay : 0)
+                                                 << "\ntunnel up: sent=" << up.sent << " sent_bytes=" << up.sent_bytes
+                                                 << " opened=" << up.opened << " received_bytes=" << up.received_bytes
+                                                 << " game admitted/dropped=" << up.game_admitted << "/"
+                                                 << up.game_dropped << " window_peak=" << up.window_peak
+                                                 << "\ntunnel down (room): sealed=" << down.sealed
+                                                 << " sent_bytes=" << down.sent_bytes << " game admitted/dropped="
+                                                 << down.game_admitted << "/" << down.game_dropped << "\n"
                                                  << r.Dump());
     CHECK(direct);
     CHECK(after.route_reports >= 1); // the newcomer reports its live leg (no report without one)

@@ -4131,10 +4131,17 @@ private:
         auto* self = static_cast<GuestPairs*>(context);
         // Carried traffic never displaces this member's own: past the pass's share it is refused here, as a full
         // queue would refuse it (a queued frame stays in the core, a gameplay frame is dropped and counted there).
-        if (self->forward_in_pass >= ForwardPerPass || !self->RelayDatagram(to, bytes, size, true)) {
+        if (self->forward_in_pass >= ForwardPerPass) {
+            self->submit_outcome = SubmitOutcome::ShareFull;
             self->forward_backpressure = true;
             return 0;
         }
+        if (!self->RelayDatagram(to, bytes, size, true)) {
+            self->submit_outcome = SubmitOutcome::QueueRefused;
+            self->forward_backpressure = true;
+            return 0;
+        }
+        self->submit_outcome = SubmitOutcome::Queued;
         ++self->forward_in_pass;
         ++self->counters.forwarded;
         self->counters.forwarded_bytes += size;
@@ -4309,13 +4316,17 @@ private:
     /// An envelope under one of this member's room grant nonces: the core checks roster, legs, sender, hop, replay
     /// and its queue. True when it was a room grant's (handled or refused), false when no room grant matches.
     bool RoomForwarderReceive(const Endpoint& from, std::span<const std::uint8_t> bytes) {
-        if (forwarder == nullptr || room_grants.empty() || relay_consent == nullptr || bytes.size() < 24) {
+        if (forwarder == nullptr || room_grants.empty() || bytes.size() < 24) {
             return false;
         }
         const auto match = std::find_if(room_grants.begin(), room_grants.end(), [&](const RoomGrant& g) {
             return std::equal(g.nonce.begin(), g.nonce.end(), bytes.begin() + 8);
         });
         if (match == room_grants.end()) {
+            return false;
+        }
+        if (relay_consent == nullptr) {
+            ++counters.room_stream_no_consent; // R1334: a room grant's envelope while no consent snapshot is held
             return false;
         }
         const auto legs = RoomLegs(*match);
@@ -4326,11 +4337,30 @@ private:
         const auto state = RelayState();
         if (bytes.size() > 6 && bytes[6] == EDEN_ROOM_M3B_RELAY_STREAM) {
             // Gameplay is never queued: one datagram handed to the submit in this call, or dropped and counted.
+            // R1334: per direction (0 from the grant's first leg, 1 from its second) and per step, counts only.
+            const std::size_t dir = legs->first->route && *legs->first->route == from ? 0 : 1;
+            ++counters.room_stream_in[dir];
+            submit_outcome = SubmitOutcome::None;
             room_transit = match->live;
-            (void)eden_room_m3b_relay_forwarder_stream_room(forwarder, legs->first->handle, legs->second->handle,
-                                                            &state, ToAbi(from), bytes.data(), bytes.size(), SteadyMs(),
-                                                            relay_outer.data(), &GuestPairs::ForwarderSubmit, this);
+            const auto rc = eden_room_m3b_relay_forwarder_stream_room(
+                forwarder, legs->first->handle, legs->second->handle, &state, ToAbi(from), bytes.data(), bytes.size(),
+                SteadyMs(), relay_outer.data(), &GuestPairs::ForwarderSubmit, this);
             room_transit.reset();
+            switch (submit_outcome) {
+            case SubmitOutcome::Queued:
+                ++counters.room_stream_forwarded[dir];
+                break;
+            case SubmitOutcome::ShareFull:
+                ++counters.room_stream_share_refused[dir];
+                break;
+            case SubmitOutcome::QueueRefused:
+                ++counters.room_stream_queue_refused[dir];
+                break;
+            case SubmitOutcome::None:
+                // The core handed nothing to the submit: its own check or allowance dropped it.
+                ++(rc == EDEN_DHT_OK ? counters.room_stream_core_none[dir] : counters.room_stream_core_refused[dir]);
+                break;
+            }
             return true;
         }
         if (eden_room_m3b_relay_forwarder_receive_room(forwarder, legs->first->handle, legs->second->handle,
@@ -6466,6 +6496,9 @@ private:
     std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).
     bool forward_backpressure = false;  ///< This pass's raw queue refused a forwarded datagram.
     std::size_t forward_in_pass = 0;    ///< Forwarded datagrams put on the raw queue since the last idle pass.
+    /// R1334: what the last ForwarderSubmit call did (counts only; set and read under the engine lock).
+    enum class SubmitOutcome { None, Queued, ShareFull, QueueRefused };
+    SubmitOutcome submit_outcome = SubmitOutcome::None;
     std::size_t volunteer_in_pass = 0;  ///< ... of them, an outside route's (0.3.2 volunteering; Ruling 1295 C).
     /// 0.3.2 volunteering: a blocked pair of this room needs the forwarding place (Reclaim). Set when an installed room
     /// grant carries the core's blocked-pair marker (Ruling 1292); taken once by the volunteer's next pass.

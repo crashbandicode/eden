@@ -1125,7 +1125,9 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             held_stream->assign(bytes.begin(), bytes.end());
             return PairWire::Fate::Drop;
         }
-        if (from == 2 && IsKind(bytes, "EDMR\x01")) {
+        // The queued window's datagrams only: a Stream frame (byte 6 = 4, as held_stream above) spends the helper
+        // allowance instead (R34 announcements and ACKs cross the relay too; core-032-slots, 18:53Z).
+        if (from == 2 && IsKind(bytes, "EDMR\x01") && !(bytes.size() > 6 && bytes[6] == 4)) {
             relay_out->emplace_back(std::chrono::steady_clock::now(), bytes.size());
         }
         if (IsKind(bytes, "EDMP\x02") && bytes.size() > 5) {
@@ -2162,7 +2164,9 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             CHECK(c.sent_relay >= before[i].sent_relay + 10);
             CHECK(c.sent_hub == before[i].sent_hub); // all of it through the relay, none on the hub
             CHECK(c.delivered_relay >= 10);
-            CHECK(c.relay_rejected == c.relay_proof_rejected);
+            CHECK(c.relay_rejected == c.relay_proof_rejected + c.relay_stream_rejected);
+            // Ruling 1356: an announcement that arrives before this end proved is dropped by design, never one after.
+            CHECK(c.relay_stream_rejected == before[i].relay_stream_rejected);
             CHECK(c.relay_lost == 0);
             CHECK(c.relay_rewound == 0);
             CHECK(c.refused == 0);
@@ -2429,7 +2433,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         REQUIRE(WaitFor(
             [&] {
                 const auto relay_now = engines[2]->Count();
-                return relay_now.forwarded == relay_now.forward_queued;
+                // Stream frames (R34 announcements and ACKs) count in forwarded but never in forward_queued.
+                return relay_now.forwarded - relay_now.forward_stream == relay_now.forward_queued;
             },
             std::chrono::seconds(5)));
         const auto drained = engines[2]->Count();

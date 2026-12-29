@@ -155,6 +155,7 @@ public:
         /// Failed opens under our route nonce, including proof declines (late flights and bad tags alike).
         std::uint64_t relay_rejected = 0;
         std::uint64_t relay_proof_rejected = 0; ///< Subset declined by the proof opener.
+    std::uint64_t relay_stream_rejected = 0; ///< Subset: a relay Stream frame that did not open (R1356: early announce).
         /// E-R5, the forwarder (this member as the relay of another pair; core bounds, see pair_engine.cpp).
         std::uint32_t forward_grants = 0;       ///< Grants installed on this member's forwarder (replacements too).
         std::uint32_t forward_ended = 0;        ///< Forwarding grants ended (consent, roster, pair, fence, release...).

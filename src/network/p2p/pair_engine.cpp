@@ -3965,6 +3965,7 @@ private:
                                                 plain.size(), &result) != EDEN_DHT_OK ||
                 result.kind != StreamOpened || result.bytes > plain.size()) {
                 ++counters.relay_rejected;
+                ++counters.relay_stream_rejected; // Ruling 1356: an announcement before this end proved is dropped
                 return;
             }
             const auto received = counters.stream_received;

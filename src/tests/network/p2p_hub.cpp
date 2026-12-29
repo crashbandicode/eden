@@ -3280,9 +3280,9 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         std::atomic<bool> on{false};
     };
     auto captured = std::make_shared<Captured>();
-    // OneWay: guest 1's echoes of the hand-over check (EDMP 3, flight byte 5 = 2, Answer) to guest 0 are lost; every
-    // other check datagram is delivered. So guest 0's challenge arrives and its echo is lost, while guest 1's check
-    // completes.
+    // OneWay: every direct pair datagram from guest 1 to guest 0 is lost (since core cc88d8f a quiet proved leg keeps
+    // a probe and an ACK per 1.75 s, which would be fresh evidence); guest 0's datagrams to guest 1 are delivered. So
+    // guest 0's challenge arrives and its echo is lost, while guest 1's check completes.
     auto one_way = std::make_shared<std::atomic<bool>>(false);
     wire.SetPolicy([linked, cut_pair, cut_all, cut_drops, captured, one_way](std::size_t from, std::size_t to,
                                                                              std::span<const std::uint8_t> bytes) {
@@ -3291,8 +3291,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             std::lock_guard lock{captured->mutex};
             captured->check.assign(bytes.begin(), bytes.end());
         }
-        if (one_way->load() && from == 1 && to == 0 && IsKind(bytes, "EDMP\x03") && bytes.size() > 5 &&
-            bytes[5] == 2) {
+        if (one_way->load() && from == 1 && to == 0) {
             return PairWire::Verdict{PairWire::Fate::Drop};
         }
         if (linked(from, to) && cut_all->load()) {
@@ -3583,8 +3582,9 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             SUCCEED("built without the on-demand check");
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(6'000));
+        // One-way from here, so guest 0 has heard nothing from guest 1 for more than 5 s when the Leave begins.
         one_way->store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(6'000));
         const auto began = std::chrono::steady_clock::now();
         REQUIRE(hub->BeginHandOver(true));
         const bool ended = WaitFor(
@@ -3602,6 +3602,9 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         CHECK(logs[0].Count("hand-over check done sent=") == 1);
         CHECK(logs[0].Count(" by_deadline=1") == 1);
         CHECK(logs[1].Count(" by_deadline=1") == 0);
+        // No successor may rely on the edge between guests 0 and 1: guest 0 has no fresh evidence of it.
+        CHECK(hub->HandOver() == HubHandOver::Cancelled);
+        CHECK(hub_log->Count("planned retire sent") == 0);
         if (hub->HandOver() == HubHandOver::Cancelled) {
             // Guest 0 has no fresh edge to guest 1, so nobody reaches every other survivor: a prompt cancel.
             CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(5));

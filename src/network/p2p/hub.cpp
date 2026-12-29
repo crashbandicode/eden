@@ -1334,14 +1334,19 @@ struct CodeRoomHub::Impl {
                     continue;
                 }
                 const auto leg = Ordered(*members[i], *members[j]);
-                if (proved.contains(leg)) {
+                // The core refuses the whole evidence (and with it every route step of the pass) when a pair is both
+                // stranded and proved, or both stranded and forwarding (eden_room_v3.h, RelayRouteEvidence::valid). A
+                // stranded pair stays in `stranded` here while its grant carries it, and a collection can prove it
+                // again before its return: a pair on a grant is forwarding, not on the hub; a pair still on the hub
+                // is not a proved leg.
+                const bool granted = std::any_of(relay_grants.begin(), relay_grants.end(),
+                                                 [&](const RelayGrant& g) { return g.endpoints == leg; });
+                if (stranded.contains(leg) && !granted) {
+                    bit(evidence.stranded, i, j);
+                } else if (proved.contains(leg)) {
                     bit(evidence.proved, i, j);
                 }
-                if (stranded.contains(leg)) {
-                    bit(evidence.stranded, i, j);
-                }
-                if (std::any_of(relay_grants.begin(), relay_grants.end(),
-                                [&](const RelayGrant& g) { return g.endpoints == leg; })) {
+                if (granted) {
                     bit(evidence.forwarding, i, j);
                 }
             }

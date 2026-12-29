@@ -2721,11 +2721,13 @@ private:
             Trace("relay release notice refused");
             return;
         }
-        // Every route of this member in one open: bit i is route i (at most 8: bits 0..7), bit 8 the forwarder.
+        // This member's routes in one open: bit i is route i, bit 8 the forwarder. The opener takes at most six paths
+        // (eden_room_v3.h; more is refused before the notice is read). A member of a room of eight can hold seven: a
+        // route past the sixth is matched by the released nonce below.
         std::vector<const eden_room_m3b_relay_path*> paths;
         std::vector<MemberId> path_owner;
         for (const auto& [far, route] : relay_routes) {
-            if (paths.size() == 8) {
+            if (paths.size() == 6) {
                 break;
             }
             paths.push_back(route.path);
@@ -2760,6 +2762,20 @@ private:
         for (std::size_t i = 0; i < path_owner.size(); ++i) {
             if ((matched & (1u << i)) != 0) {
                 DropRelayRoute(path_owner[i], "released by the coordinator");
+            }
+        }
+        if (relay_routes.size() > path_owner.size() &&
+            std::any_of(released.begin(), released.end(), [](std::uint8_t b) { return b != 0; })) {
+            // A route that was not among the six paths: the authenticated notice names its grant nonce.
+            std::vector<MemberId> beyond;
+            for (const auto& [far, route] : relay_routes) {
+                if (route.nonce == released &&
+                    std::find(path_owner.begin(), path_owner.end(), far) == path_owner.end()) {
+                    beyond.push_back(far);
+                }
+            }
+            for (const auto& far : beyond) {
+                DropRelayRoute(far, "released by the coordinator");
             }
         }
         if ((matched & (1u << 9)) != 0) {

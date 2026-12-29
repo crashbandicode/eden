@@ -836,7 +836,7 @@ QJsonObject ControlServer::Describe(QObject* object, bool brief) {
     // Widgets that show or take a room code: no text of theirs leaves the process through the tree.
     const bool secret = Secret(object);
     if (secret) {
-        for (const auto key : {QStringLiteral("text"), QStringLiteral("title"), QStringLiteral("tooltip")}) {
+        for (const auto& key : {QStringLiteral("text"), QStringLiteral("title"), QStringLiteral("tooltip")}) {
             result.remove(key);
         }
         result.insert(QStringLiteral("redacted"), true);

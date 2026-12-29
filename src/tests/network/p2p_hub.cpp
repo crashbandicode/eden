@@ -4782,8 +4782,8 @@ TEST_CASE("Hub: a guest's game broadcast goes direct to each direct member and t
 namespace {
 
 /// A UDP port free on loopback just now (bound and closed again).
-std::uint16_t FreeLoopbackPort() {
-    for (std::uint16_t port = 48300; port < 48400; ++port) {
+std::uint16_t FreeLoopbackPort(std::uint16_t first) {
+    for (std::uint16_t port = first; port < first + 100; ++port) {
         ENetAddress address{};
         enet_address_set_host_ip(&address, "127.0.0.1");
         address.port = port;
@@ -4800,168 +4800,382 @@ std::uint16_t FreeLoopbackPort() {
     return 0;
 }
 
-} // namespace
+void TraceInto(const std::shared_ptr<GuestLog>& log, const std::string& line) {
+    std::lock_guard lock{log->mutex};
+    log->traces.emplace_back(line, std::chrono::steady_clock::now());
+}
 
-// 0.3.2 (CONTRACT-admission-through-member): a joiner that reaches only one member (the room drops everything from
-// its tuple and sends it nothing) joins through that member. The creator commits one carried seat; the joiner's room
-// connection runs in the member's tunnel (ENet at 1,024 B, sealed both ways); room messages pass both ways; the
-// member keeps its own seat. Red until the guest, creator, carrier and routing parts are all in.
-TEST_CASE("Admission: a joiner that reaches only one member joins through it (0.3.2)", "[network][p2p][hub][admission]") {
-    if (!HubAvailable() || !PairsAvailable()) {
-        SUCCEED("built without the pair calls");
-        return;
-    }
+/// 0.3.2 (CONTRACT-admission-through-member): a room by code whose members agreed member admission (bit 4), with the
+/// creator's own pair engine attached. Guest 0 joins directly and becomes the carrier once nominated; a newcomer
+/// joins with the room dropping everything from its tuple (test_drop_peer), so only the member can carry its join.
+struct AdmissionRoom {
     NetworkScope network;
-    REQUIRE(network.ok);
     LocalDht dht;
-    REQUIRE(!dht.address.empty());
-    const auto admitting = [&] {
+    std::shared_ptr<std::atomic<bool>> drop = std::make_shared<std::atomic<bool>>(false);
+    std::uint16_t newcomer_port = 0;
+    std::shared_ptr<GuestLog> hub_log = std::make_shared<GuestLog>();
+    std::vector<std::shared_ptr<GuestLog>> logs;
+    std::unique_ptr<Session> host;
+    std::shared_ptr<CodeRoomHub> hub;
+    Network::Room room;
+    bool created = false;
+    std::shared_ptr<Network::RoomMember> creator = std::make_shared<Network::RoomMember>();
+    std::string code;
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<AdmissionGuest>> tunnels;
+
+    SessionOptions Admitting() const {
         auto options = Offline(dht);
         options.member_admission = true;
         options.test_without_creator_links = false; // a carrier needs a proved creator leg
         return options;
-    };
+    }
 
-    const std::uint16_t newcomer_port = FreeLoopbackPort();
-    REQUIRE(newcomer_port != 0);
-    auto drop = std::make_shared<std::atomic<bool>>(false);
-    auto hub_log = std::make_shared<GuestLog>();
-    auto member_log = std::make_shared<GuestLog>();
-    auto newcomer_log = std::make_shared<GuestLog>();
-    auto host_options = admitting();
-    host_options.trace = [hub_log](const std::string& line) { std::lock_guard lock{hub_log->mutex}; hub_log->traces.emplace_back(line, std::chrono::steady_clock::now()); };
-    host_options.test_drop_peer = [drop, newcomer_port](const Endpoint& peer) {
-        return drop->load() && peer.port == newcomer_port;
-    };
-    Outcome host_done;
-    auto host = Session::Host(host_options, nullptr, host_done.Fn());
-    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
-    auto [opened, host_failure] = host_done.future.get();
-    REQUIRE(host_failure == Failure::None);
-    REQUIRE(opened.has_value());
-    const auto hub = opened->hub;
-    REQUIRE(hub != nullptr);
+    void Open() {
+        REQUIRE(network.ok);
+        REQUIRE(!dht.address.empty());
+        newcomer_port = FreeLoopbackPort(48300);
+        REQUIRE(newcomer_port != 0);
+        auto options = Admitting();
+        options.trace = [log = hub_log](const std::string& line) { TraceInto(log, line); };
+        options.test_drop_peer = [drop = drop, port = newcomer_port](const Endpoint& peer) {
+            return drop->load() && peer.port == port;
+        };
+        Outcome done;
+        host = Session::Host(options, nullptr, done.Fn());
+        REQUIRE(done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+        auto [opened, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(opened.has_value());
+        hub = opened->hub;
+        REQUIRE(hub != nullptr);
+        REQUIRE(room.SetCodeRoomGate(hub));
+        REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+        room.SetRawIntercept(hub->MakeIntercept());
+        REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                            "Host", {}, {}, std::move(opened->socket)));
+        created = true;
+        AttachCreatorPairs(creator, hub);
+        const auto shared_hub = hub;
+        creator->Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "",
+                      {}, [shared_hub](std::uint16_t port) { return shared_hub->BindCreator(port); });
+        REQUIRE(WaitFor([&] { return Admitted(*creator); }, std::chrono::seconds(5)));
+        REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+        code = hub->Display().code;
+    }
 
-    Network::Room room;
-    REQUIRE(room.SetCodeRoomGate(hub));
-    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
-    room.SetRawIntercept(hub->MakeIntercept());
-    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
-                        "Host", {}, {}, std::move(opened->socket)));
-    auto creator = std::make_shared<Network::RoomMember>();
-    AttachCreatorPairs(creator, hub);
-    creator->Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "", {},
-                  [hub](std::uint16_t port) { return hub->BindCreator(port); });
-    REQUIRE(WaitFor([&] { return Admitted(*creator); }, std::chrono::seconds(5)));
-    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
-    const std::string code = hub->Display().code;
+    std::string Dump() {
+        std::string text = "-- hub\n" + hub_log->Dump();
+        for (std::size_t i = 0; i < logs.size(); ++i) {
+            text += "-- guest " + std::to_string(i) + "\n" + logs[i]->Dump();
+        }
+        return text;
+    }
 
-    // The member: joins directly, then the creator nominates it once its creator leg is proved.
-    std::vector<std::unique_ptr<Session>> sessions;
-    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
-    std::vector<std::shared_ptr<Network::RoomMember>> guests;
-    // Returns the joiner's tunnel (null for a direct join).
-    const auto join = [&](SessionOptions options) -> std::shared_ptr<AdmissionGuest> {
+    /// Joins one guest; `rebind` may replace its engine's sink after AttachCodeRoomPairs (a test's own control).
+    /// Returns false (with the reason in `failure`) when the join itself fails.
+    bool Join(SessionOptions options, Failure& failure,
+              const std::function<void(const std::shared_ptr<Network::RoomMember>&,
+                                       const std::shared_ptr<CodeRoomPairs>&)>& rebind = {}) {
+        auto log = std::make_shared<GuestLog>();
+        logs.push_back(log);
+        options.trace = [log](const std::string& line) { TraceInto(log, line); };
         Outcome done;
         sessions.push_back(Session::Join(code, std::move(options), nullptr, done.Fn()));
-        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
-        auto [joined, failure] = done.future.get();
-        if (failure != Failure::None || !joined.has_value()) {
-            std::string carrier;
-            if (!engines.empty()) {
-                const auto c = engines[0]->Count();
-                carrier = "carrier datagrams=" + std::to_string(c.carrier_datagrams) +
-                          " refused=" + std::to_string(c.carrier_datagrams_refused) +
-                          " flights=" + std::to_string(c.carrier_flights) + " udp_sent=" + std::to_string(c.carrier_udp_sent) +
-                          " ticks=" + std::to_string(c.carrier_ticks);
-            }
-            const auto a = hub->MemberAdmission();
-            FAIL("join failed: " << Describe(failure) << "\n" << carrier << "\nhub flights=" << a.flights
-                                 << " refused=" << a.flights_refused << " submitted=" << a.submitted
-                                 << " attachments=" << a.carried_attachments << "\n-- hub\n" << hub_log->Dump()
-                                 << "\n-- member\n" << member_log->Dump() << "\n-- newcomer\n" << newcomer_log->Dump());
+        if (done.future.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+            failure = Failure::SocketError;
+            return false;
+        }
+        auto [joined, result] = done.future.get();
+        failure = result;
+        if (result != Failure::None || !joined.has_value()) {
+            return false;
         }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
         AttachCodeRoomPairs(guest, joined->pairs, joined->peer);
+        if (rebind) {
+            rebind(guest, joined->pairs);
+        }
         guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
-        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
         engines.push_back(joined->pairs);
         guests.push_back(guest);
-        return joined->admission;
-    };
-    auto member_options = admitting();
-    member_options.trace = [member_log](const std::string& line) { std::lock_guard lock{member_log->mutex}; member_log->traces.emplace_back(line, std::chrono::steady_clock::now()); };
-    const auto member_tunnel = join(member_options);
-    REQUIRE(guests.size() == 1);
-    CHECK(member_tunnel == nullptr); // a direct guest has no tunnel
-    const bool nominated = WaitFor([&] { return hub->MemberAdmission().nominations >= 1; }, std::chrono::seconds(20));
-    INFO("nominations=" << hub->MemberAdmission().nominations
-                        << " refused=" << hub->MemberAdmission().nominations_refused
-                        << " carrier_begun=" << engines[0]->Count().carrier_begun
-                        << " carrier_controls=" << engines[0]->Count().carrier_controls);
-    REQUIRE(nominated);
-    REQUIRE(WaitFor([&] { return engines[0]->Count().carrier_controls >= 1; }, std::chrono::seconds(10)));
-
-    // The newcomer: the room drops everything from its tuple, so only the member can carry its join.
-    drop->store(true);
-    auto newcomer_options = admitting();
-    newcomer_options.local_port = newcomer_port;
-    newcomer_options.trace = [newcomer_log](const std::string& line) { std::lock_guard lock{newcomer_log->mutex}; newcomer_log->traces.emplace_back(line, std::chrono::steady_clock::now()); };
-    const auto newcomer_tunnel = join(newcomer_options);
-    REQUIRE(guests.size() == 2);
-    REQUIRE(newcomer_tunnel != nullptr); // its room connection runs in the member's tunnel
-    CHECK(hub->MemberAdmission().carried_committed == 1);
-    CHECK(engines[0]->Count().carrier_flights >= 1);
-    CHECK(engines[0]->Count().carrier_flights_refused == 0);
-    REQUIRE(WaitFor([&] { return creator->GetMemberCount() == 3; }, std::chrono::seconds(5)));
-
-    // Room messages both ways between the creator and the newcomer, through the tunnel.
-    std::mutex mutex;
-    std::vector<std::vector<std::uint8_t>> at_newcomer;
-    std::vector<std::vector<std::uint8_t>> at_creator;
-    const auto newcomer_handle = guests[1]->BindOnProxyPacketReceived([&](const Network::ProxyPacket& packet) {
-        std::lock_guard lock{mutex};
-        at_newcomer.push_back(packet.data);
-    });
-    const auto creator_handle = creator->BindOnProxyPacketReceived([&](const Network::ProxyPacket& packet) {
-        std::lock_guard lock{mutex};
-        at_creator.push_back(packet.data);
-    });
-    Network::ProxyPacket down{};
-    down.local_endpoint = {Network::Domain::INET, creator->GetFakeIpAddress(), 7000};
-    down.remote_endpoint = {Network::Domain::INET, guests[1]->GetFakeIpAddress(), 7001};
-    down.protocol = Network::Protocol::UDP;
-    Network::ProxyPacket up = down;
-    up.local_endpoint = down.remote_endpoint;
-    up.remote_endpoint = down.local_endpoint;
-    for (std::uint8_t i = 0; i < 10; ++i) {
-        down.data = {i, 0xC0};
-        creator->SendProxyPacket(down);
-        up.data = {i, 0x0C};
-        guests[1]->SendProxyPacket(up);
+        tunnels.push_back(joined->admission);
+        return WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10));
     }
-    REQUIRE(WaitFor(
-        [&] {
+
+    /// Guest 0 joins directly and is nominated (its carrier role applied).
+    void JoinCarrier(const std::function<void(const std::shared_ptr<Network::RoomMember>&,
+                                              const std::shared_ptr<CodeRoomPairs>&)>& rebind = {}) {
+        Failure failure = Failure::None;
+        INFO(Dump());
+        REQUIRE(Join(Admitting(), failure, rebind));
+        CHECK(tunnels[0] == nullptr); // a direct guest has no tunnel
+        REQUIRE(WaitFor([&] { return hub->MemberAdmission().nominations >= 1; }, std::chrono::seconds(20)));
+        REQUIRE(WaitFor([&] { return engines[0]->Count().carrier_controls >= 1; }, std::chrono::seconds(10)));
+    }
+
+    /// The newcomer, which only the carrier can reach. True when its join went through.
+    bool JoinNewcomer(Failure& failure) {
+        drop->store(true);
+        auto options = Admitting();
+        options.local_port = newcomer_port;
+        return Join(options, failure);
+    }
+
+    /// Room messages from the creator to guest `i` and back: true when all arrived, once each and in order.
+    bool Exchange(std::size_t i, std::uint8_t count, std::size_t pad = 0) {
+        std::mutex mutex;
+        std::vector<std::vector<std::uint8_t>> at_guest;
+        std::vector<std::vector<std::uint8_t>> at_creator;
+        const auto guest_handle = guests[i]->BindOnProxyPacketReceived([&](const Network::ProxyPacket& packet) {
             std::lock_guard lock{mutex};
-            return at_newcomer.size() >= 10 && at_creator.size() >= 10;
-        },
-        std::chrono::seconds(10)));
-    const auto tunnel = newcomer_tunnel->Count();
+            at_guest.push_back(packet.data);
+        });
+        const auto creator_handle = creator->BindOnProxyPacketReceived([&](const Network::ProxyPacket& packet) {
+            std::lock_guard lock{mutex};
+            at_creator.push_back(packet.data);
+        });
+        Network::ProxyPacket down{};
+        down.local_endpoint = {Network::Domain::INET, creator->GetFakeIpAddress(), 7000};
+        down.remote_endpoint = {Network::Domain::INET, guests[i]->GetFakeIpAddress(), 7001};
+        down.protocol = Network::Protocol::UDP;
+        Network::ProxyPacket up = down;
+        up.local_endpoint = down.remote_endpoint;
+        up.remote_endpoint = down.local_endpoint;
+        std::vector<std::vector<std::uint8_t>> sent_down;
+        std::vector<std::vector<std::uint8_t>> sent_up;
+        for (std::uint8_t k = 0; k < count; ++k) {
+            down.data.assign(2 + pad, 0x5A);
+            down.data[0] = k;
+            down.data[1] = 0xC0;
+            sent_down.push_back(down.data);
+            creator->SendProxyPacket(down);
+            up.data.assign(2 + pad, 0xA5);
+            up.data[0] = k;
+            up.data[1] = 0x0C;
+            sent_up.push_back(up.data);
+            guests[i]->SendProxyPacket(up);
+        }
+        const bool arrived = WaitFor(
+            [&] {
+                std::lock_guard lock{mutex};
+                return at_guest.size() >= count && at_creator.size() >= count;
+            },
+            std::chrono::seconds(10));
+        guests[i]->Unbind(guest_handle);
+        creator->Unbind(creator_handle);
+        std::lock_guard lock{mutex};
+        return arrived && at_guest == sent_down && at_creator == sent_up;
+    }
+
+    ~AdmissionRoom() {
+        for (auto& guest : guests) {
+            guest->Leave();
+        }
+        creator->Leave();
+        if (created) {
+            room.Destroy();
+        }
+    }
+};
+
+} // namespace
+
+// The carried join itself: one carried seat, the room connection in the member's tunnel, room messages both ways,
+// and the member keeps its own seat. Red until the guest, creator, carrier and routing parts are all in.
+TEST_CASE("Admission: a joiner that reaches only one member joins through it (0.3.2)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    const bool joined = r.JoinNewcomer(failure);
+    INFO("failure " << Describe(failure) << "\ncarrier datagrams=" << r.engines[0]->Count().carrier_datagrams
+                    << " flights=" << r.engines[0]->Count().carrier_flights << "\nhub flights="
+                    << r.hub->MemberAdmission().flights << "\n" << r.Dump());
+    REQUIRE(joined);
+    REQUIRE(r.tunnels[1] != nullptr); // its room connection runs in the member's tunnel
+    CHECK(r.hub->MemberAdmission().carried_committed == 1);
+    CHECK(r.engines[0]->Count().carrier_flights >= 1);
+    CHECK(r.engines[0]->Count().carrier_flights_refused == 0);
+    REQUIRE(WaitFor([&] { return r.creator->GetMemberCount() == 3; }, std::chrono::seconds(5)));
+    CHECK(r.Exchange(1, 10));
+    const auto tunnel = r.tunnels[1]->Count();
     CHECK(tunnel.attached == 1);
     CHECK(tunnel.sealed > 0);
     CHECK(tunnel.opened > 0);
-    CHECK(hub->MemberAdmission().sealed > 0);
-    CHECK(hub->MemberAdmission().opened > 0);
-    CHECK(Admitted(*guests[0])); // the member kept its own seat
+    CHECK(r.hub->MemberAdmission().sealed > 0);
+    CHECK(r.hub->MemberAdmission().opened > 0);
+    CHECK(Admitted(*r.guests[0])); // the member kept its own seat
+}
 
-    guests[1]->Unbind(newcomer_handle);
-    creator->Unbind(creator_handle);
-    for (auto& guest : guests) {
-        guest->Leave();
+// The tunnel's sizes: a room message of 4,000 B crosses it in ENet fragments both ways (every ENet datagram at
+// most 1,024 B); the endpoint seals exactly 1,024 B and refuses 1,025 B before copying anything.
+TEST_CASE("Admission: the tunnel carries 1,024 B datagrams, fragments larger messages and refuses 1,025 B (0.3.2)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
     }
-    creator->Leave();
-    room.Destroy();
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    INFO(r.Dump());
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    CHECK(r.Exchange(1, 4, 4000)); // fragmented by ENet inside the tunnel, reassembled whole
+    const ENetSocket socket = enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
+    REQUIRE(socket != ENET_SOCKET_NULL);
+    std::vector<std::uint8_t> datagram(1024, 0x11);
+    const auto before = r.tunnels[1]->Count();
+    CHECK(r.tunnels[1]->Send(static_cast<std::uintptr_t>(socket), datagram.data(), datagram.size()) ==
+          static_cast<int>(datagram.size()));
+    datagram.push_back(0x11); // 1,025 B
+    CHECK(r.tunnels[1]->Send(static_cast<std::uintptr_t>(socket), datagram.data(), datagram.size()) == 0);
+    const auto after = r.tunnels[1]->Count();
+    CHECK(after.sealed == before.sealed + 1);
+    CHECK(after.seal_refused == before.seal_refused + 1);
+    enet_socket_destroy(socket);
+    // An ordinary member keeps ENet's own 1,392 B: its room connection never went through a tunnel.
+    CHECK(r.tunnels[0] == nullptr);
+}
+
+// A carrier whose control queue refuses the joiner's handshake flight (EDMI 23): that carried join fails with no
+// seat committed, while the carrier stays seated and its control carries fresh ordered frames afterwards.
+TEST_CASE("Admission: a refused flight on the carrier's control fails that join and keeps the carrier seated (0.3.2)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    auto refuse = std::make_shared<std::atomic<bool>>(false);
+    auto refused = std::make_shared<std::atomic<std::uint32_t>>(0);
+    r.JoinCarrier([refuse, refused](const std::shared_ptr<Network::RoomMember>& member,
+                                    const std::shared_ptr<CodeRoomPairs>& pairs) {
+        auto sink = MemberSink(member);
+        sink.control = [weak = std::weak_ptr<Network::RoomMember>{member}, refuse,
+                        refused](std::span<const std::uint8_t> frame) {
+            if (refuse->load() && frame.size() > 5 && frame[5] == 23 /* EDMI kind 23, a carried handshake flight */) {
+                refused->fetch_add(1);
+                return false; // the control queue takes no carried flight
+            }
+            auto m = weak.lock();
+            return m && m->SendCodeRoomControl(frame);
+        };
+        pairs->Bind(std::move(sink));
+    });
+    refuse->store(true);
+    Failure failure = Failure::None;
+    CHECK_FALSE(r.JoinNewcomer(failure));
+    INFO("failure " << Describe(failure) << "\n" << r.Dump());
+    CHECK(refused->load() >= 1);
+    CHECK(r.engines[0]->Count().carrier_flights_refused >= 1);
+    CHECK(r.hub->MemberAdmission().carried_committed == 0);
+    CHECK(Admitted(*r.guests[0]));                                             // still seated
+    CHECK(r.hub->Seats().members == 2);                                        // the creator and the carrier
+    const auto voter_keys = r.hub->VoterKeys();
+    refuse->store(false);
+    CHECK(r.Exchange(0, 5)); // fresh ordered traffic between the carrier and the creator
+    CHECK(r.hub->VoterKeys() == voter_keys);
+}
+
+// R1258 C5: the carrier leaves; the carried guest's route ends at once on both hops, its room connection ends as a
+// lost connection does, and its seat is freed by the existing disconnect rule.
+TEST_CASE("Admission: the carrier leaving ends the carried guest's room connection and frees its seat (0.3.2)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    INFO(r.Dump());
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(WaitFor([&] { return r.hub->Seats().members == 3; }, std::chrono::seconds(5)));
+    r.guests[0]->Leave();
+    CHECK(WaitFor([&] { return !r.guests[1]->IsConnected(); }, std::chrono::seconds(40)));
+    CHECK(WaitFor([&] { return r.hub->Seats().members == 1; }, std::chrono::seconds(40)));
+    CHECK(Admitted(*r.creator));
+}
+
+// R1271 C: when the carried guest leaves, the creator seals the roster without its seat before the next
+// admission_service, so the route Close reaches the carrier (EDMI 24 applied there) and its place is free again.
+TEST_CASE("Admission: a carried guest's departure is on the roster before its route Close reaches the carrier (0.3.2)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    INFO(r.Dump());
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(WaitFor([&] { return r.hub->Seats().members == 3; }, std::chrono::seconds(5)));
+    const auto controls = r.engines[0]->Count().carrier_controls;
+    r.guests[1]->Leave();
+    REQUIRE(WaitFor([&] { return r.hub->Seats().members == 2; }, std::chrono::seconds(10)));
+    // The route Close (EDMI 24) comes after the roster that dropped the seat, and the carrier applies it.
+    CHECK(WaitFor([&] { return r.engines[0]->Count().carrier_controls > controls; }, std::chrono::seconds(10)));
+    CHECK(r.engines[0]->Count().carrier_controls_refused == 0);
+    CHECK(Admitted(*r.guests[0]));
+}
+
+// Ruling 1260 A: the carried guest's creator pair has no direct leg; it starts on the room tunnel and the routing
+// selector gives it a member route on connectivity (here through the carrier, whose legs to both are proved).
+TEST_CASE("Admission: the carried guest's blocked creator pair takes a member route (0.3.2)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    INFO(r.Dump());
+    REQUIRE(r.JoinNewcomer(failure));
+    // Gameplay both ways so the members report their legs.
+    std::atomic<bool> stop{false};
+    std::thread game([&] {
+        Network::ProxyPacket packet{};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = true;
+        std::uint16_t n = 0;
+        while (!stop) {
+            for (auto* member : {r.creator.get(), r.guests[0].get(), r.guests[1].get()}) {
+                packet.local_endpoint = {Network::Domain::INET, member->GetFakeIpAddress(), 7000};
+                auto all = member->GetFakeIpAddress();
+                all[3] = 255;
+                packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+                packet.data = {static_cast<std::uint8_t>(n >> 8), static_cast<std::uint8_t>(n)};
+                member->SendProxyPacket(packet);
+            }
+            ++n;
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    });
+    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 1; }, std::chrono::seconds(45));
+    const bool proved = routed && WaitFor([&] { return r.engines[1]->Count().relay_proved >= 1; },
+                                          std::chrono::seconds(15));
+    stop = true;
+    game.join();
+    CHECK(routed);
+    CHECK(proved);
+    CHECK(r.engines[0]->Count().forward_grants >= 1); // the carrier carries it
 }
 #endif

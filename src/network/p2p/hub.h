@@ -294,7 +294,8 @@ public:
         std::uint64_t nominations = 0, nominations_refused = 0, flights = 0, flights_refused = 0, submitted = 0,
                       submit_refused = 0, carried_attachments = 0, carried_committed = 0, carried_refused = 0,
                       sealed = 0, seal_refused = 0, sent_bytes = 0, opened = 0, open_unmatched = 0,
-                      received_bytes = 0, synthetic_swallowed = 0, open_consumed = 0, nomination_resent = 0;
+                      received_bytes = 0, synthetic_swallowed = 0, open_consumed = 0, nomination_resent = 0,
+                      nomination_held_over = 0; ///< Seats refused once after a transfer: their nomination is held.
         /// 0.3.2 volunteering: outside seats (a newcomer carried by an outside volunteer; counts only).
         std::uint64_t outside_attachments = 0, outside_committed = 0, outside_refused = 0, outside_sealed = 0,
                       outside_seal_refused = 0, outside_opened = 0, outside_open_refused = 0,

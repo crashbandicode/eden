@@ -564,7 +564,7 @@ struct CodeRoomHub::Impl {
         std::atomic<std::uint64_t> nominations{0}, nominations_refused{0}, flights{0}, flights_refused{0},
             submitted{0}, submit_refused{0}, carried_attachments{0}, carried_committed{0}, carried_refused{0},
             sealed{0}, seal_refused{0}, sent_bytes{0}, opened{0}, open_unmatched{0}, received_bytes{0},
-            synthetic_swallowed{0}, open_consumed{0}, nomination_resent{0};
+            synthetic_swallowed{0}, open_consumed{0}, nomination_resent{0}, nomination_held_over{0};
         // 0.3.2 volunteering: the room's outside seats (a newcomer carried by an outside volunteer).
         std::atomic<std::uint64_t> outside_attachments{0}, outside_committed{0}, outside_refused{0}, outside_sealed{0},
             outside_seal_refused{0}, outside_opened{0}, outside_open_refused{0}, outside_renewals_sent{0},
@@ -572,6 +572,8 @@ struct CodeRoomHub::Impl {
     };
     AdmissionCounts admission_counts;
     std::set<std::uint64_t> nominated;                  ///< Seats nominated for the current code.
+    /// Seats nominated before a transfer started (host-change gate): asked once after it, never on every pass.
+    std::set<std::uint64_t> held_over;
     std::array<std::uint8_t, 8> nominated_code{};       ///< The code they were nominated under (renewal: again).
     /// R1284 4: a nomination frame the carrier's control queue has not taken yet, offered again each pass.
     std::map<std::uint64_t, std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_NOMINATION_BYTES>> pending_nominations;
@@ -586,6 +588,7 @@ struct CodeRoomHub::Impl {
     /// A seat that is gone: its nomination mark and a frame still waiting for its control go with it.
     void ForgetNomination(std::uint64_t seat) {
         nominated.erase(seat);
+        held_over.erase(seat);
         if (const auto it = pending_nominations.find(seat); it != pending_nominations.end()) {
             crypto_wipe(it->second.data(), it->second.size());
             pending_nominations.erase(it);
@@ -664,8 +667,13 @@ struct CodeRoomHub::Impl {
     /// so after a refused or cancelled attempt every capable seat is nominated afresh (a seat whose nomination the
     /// core still holds gets no second one), and no frame sealed before the attempt is offered after it. Live
     /// carriers keep their service.
+    ///
+    /// A seat nominated before the attempt is asked once after it (`held_over`): accepted, it is nominated afresh;
+    /// refused, the core still holds its nomination (or cannot nominate it now) and it counts as nominated until the
+    /// next code, so a held seat is not asked again on every pass.
     void ServiceAdmission(std::uint64_t utc, std::uint64_t now, bool nominate) {
         if (!nominate) {
+            held_over.insert(nominated.begin(), nominated.end());
             nominated.clear();
             WipePendingNominations();
         }
@@ -677,6 +685,7 @@ struct CodeRoomHub::Impl {
         }
         if (code != nominated_code) {
             nominated.clear(); // a renewed code: every carrier is nominated again under it
+            held_over.clear();
             WipePendingNominations();
             crypto_wipe(nominated_code.data(), nominated_code.size());
             nominated_code = code;
@@ -697,6 +706,12 @@ struct CodeRoomHub::Impl {
                     if (eden_room_m3b_admission_nominate(handle, seat, member.control, utc, now, frame.data()) ==
                         EDEN_DHT_OK) {
                         pending = pending_nominations.emplace(seat, frame).first;
+                        held_over.erase(seat);
+                    } else if (held_over.erase(seat) != 0) {
+                        // Nominated before the transfer and refused now: the core still holds it (or cannot take
+                        // it now). Not asked again until the next code (no ask on every pass).
+                        nominated.insert(seat);
+                        ++admission_counts.nomination_held_over;
                     } else {
                         ++admission_counts.nominations_refused; // not eligible now (no proved leg, no place)
                     }
@@ -750,7 +765,7 @@ struct CodeRoomHub::Impl {
             ++admission_counts.outside_service_refused;
         }
         eden_room_m3b_admission_attachment attachment{};
-        while (eden_room_m3b_next_outside_attachment(handle, now, &attachment) == EDEN_DHT_OK) {
+        while (eden_room_m3b_next_outside_attachment(handle, clock(), &attachment) == EDEN_DHT_OK) {
             ++admission_counts.outside_attachments;
             seats[attachment.seat] = Seat{CarriedAddress(attachment.seat), false};
             carried_hint[attachment.seat] = FromAbi(attachment.observed); // the core's filtered hint, or zero
@@ -763,8 +778,10 @@ struct CodeRoomHub::Impl {
             std::size_t written = 0;
             // Opportunity every pass: the core opens one renewal per 28 s and repeats an unanswered one with the same
             // bytes after 2 s, at most twice (Rulings 1273 A, 1275 A).
-            const auto rc =
-                eden_room_m3b_seal_outside_renewal(handle, seat, now, 1, wire.data(), wire.size(), &target, &written);
+            // A fresh clock() read, never the pass's stored `now`: every call on an outside seat (seal, open, verify,
+            // commit, renewal) runs on this room thread and reads clock() at the call, so its time never goes back.
+            const auto rc = eden_room_m3b_seal_outside_renewal(handle, seat, clock(), 1, wire.data(), wire.size(),
+                                                               &target, &written);
             if (rc == EDEN_ROOM_V3_NO_RESULT) {
                 continue; // nothing due (or not attached yet)
             }
@@ -4331,6 +4348,7 @@ CodeRoomHub::MemberAdmissionCounts CodeRoomHub::MemberAdmission() const {
     c.synthetic_swallowed = a.synthetic_swallowed.load();
     c.open_consumed = a.open_consumed.load();
     c.nomination_resent = a.nomination_resent.load();
+    c.nomination_held_over = a.nomination_held_over.load();
     c.outside_attachments = a.outside_attachments.load();
     c.outside_committed = a.outside_committed.load();
     c.outside_refused = a.outside_refused.load();

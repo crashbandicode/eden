@@ -1465,3 +1465,80 @@ TEST_CASE("Hub: an endpoint holds one route per far member, each carried and rel
     CHECK(r.Relay().allocations == 2);
     CHECK(r.Relay().released == 2);
 }
+// --- 6. A mixed room ----------------------------------------------------------------------------------------------
+//
+// Four guests, guest 3 an older member (not routing-capable). Its pairs stay on today's rules: no detour however
+// slow, and a relay only by consent once stranded. The capable pairs may still detour.
+
+TEST_CASE("Hub: in a mixed room only capable pairs detour; an older member's pairs keep today's rules (0.3.2)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    if (!OldMemberHook()) {
+        SUCCEED(OldMemberNeeds);
+        return;
+    }
+    RoutingRoom r{4, {3}};
+    r.Open();
+    r.TellSnapshot(0); // nobody consents
+    r.StartGame();
+    // 0-1 (both capable) and 0-3 (with the older member) are slow; every way through guest 2 is fast.
+    r.SetDelay(0, 1, SlowDelay);
+    r.SetDelay(0, 3, SlowDelay);
+    INFO(r.Summary());
+    REQUIRE(r.Granted(1));
+    REQUIRE(WaitFor([&] { return r.Count(0).relay_routes == 1 && r.Count(1).relay_routes == 1; }, 10s));
+    CHECK(r.logs[0].Traced("relay route installed (room route)"));
+    // Long enough for a second detour, were 0-3 eligible: there is none.
+    std::this_thread::sleep_for(15s);
+    CHECK(r.Relay().allocations == 1);
+    CHECK(r.Count(3).relay_routes == 0);
+    CHECK(r.Count(3).relay_grants == 0);
+    CHECK(r.Count(2).forward_grants == 1);
+    CHECK(r.engines[2]->RelayingFor() == 2);
+    // The older member reports v1, the others v2.
+    for (std::size_t i = 0; i < 4; ++i) {
+        INFO("guest " << i);
+        const auto reports = r.sent[i].Reports();
+        CHECK(!reports.empty());
+        for (const auto& report : reports) {
+            CHECK(report.first == (i == 3 ? ReportV1Size : ReportV2Size));
+        }
+    }
+
+    // 2-3 loses its direct path: with nobody consenting it stays on the hub (no collection, no grant, no detour).
+    const auto fallbacks = r.Count(3).fallbacks;
+    const auto stranded = r.Relay().stranded;
+    r.Block(2, 3, true);
+    r.Send(3, 2, 4);
+    REQUIRE(WaitFor([&] { return r.Count(3).fallbacks > fallbacks; }, 10s));
+    REQUIRE(WaitFor(
+        [&] {
+            r.Send(3, 2, 1);
+            std::this_thread::sleep_for(20ms);
+            return r.Relay().stranded > stranded;
+        },
+        10s));
+    std::this_thread::sleep_for(5s);
+    CHECK(r.Relay().collections == 0);
+    CHECK(r.Relay().allocations == 1);
+    CHECK(r.Count(3).relay_routes == 0);
+    r.InOrder(3, 2); // on the hub, once each and in order
+
+    // The path opens and the pair recovers. Then guest 1 turns relaying On and 2-3 loses its path again: today's
+    // consent relay strands, collects and grants it a legacy route through guest 1.
+    r.Block(2, 3, false);
+    REQUIRE(WaitFor([&] { return r.Count(2).recovered >= 1 && r.Count(3).recovered >= 1; }, 20s));
+    StrandWithConsent(r, 1, 3, 2);
+    REQUIRE(r.Granted(2, 20s));
+    REQUIRE(WaitFor([&] { return r.Count(2).relay_routes == 1 && r.Count(3).relay_routes == 1; }, 10s));
+    CHECK(r.Relay().collections >= 1);
+    CHECK(r.logs[3].Traced("relay route installed"));
+    CHECK_FALSE(r.logs[3].Traced("(room route)"));
+    CHECK(r.logs[1].Traced("relay forwarder installed")); // the volunteer forwarder, by consent
+    // The capable pair's detour is untouched by it.
+    CHECK(r.Count(0).relay_lost == 0);
+    CHECK(r.Count(2).forward_ended == 0);
+}

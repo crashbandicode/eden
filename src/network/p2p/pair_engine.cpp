@@ -2562,6 +2562,15 @@ private:
             }
         }
 #endif
+#ifdef EDEN_P2P_ROOM_ROUTING
+        if (transit && room_transit) {
+            // 0.3.2: a room grant's datagram is automatic. At the drain only its exact grant is rechecked; the
+            // volunteer setting and the volunteer grant never gate it.
+            allow = [grant = std::weak_ptr{room_transit}, local = std::move(allow)] {
+                return !grant.expired() && (!local || local());
+            };
+        } else
+#endif
         if (transit) {
             // RoomMember drains its raw queue later. Recheck the player's setting and the exact
             // grant at that boundary without keeping the engine or a retired grant alive.
@@ -3372,6 +3381,8 @@ private:
     struct RoomGrant {
         std::array<std::uint8_t, 16> nonce{};
         std::array<MemberId, 2> members{};
+        /// Held by this entry only: a datagram of this grant still on the raw queue is dropped once the grant ended.
+        std::shared_ptr<const bool> live = std::make_shared<const bool>(true);
     };
 
     void UpdateRelaying() {
@@ -3476,9 +3487,11 @@ private:
         const auto state = RelayState();
         if (bytes.size() > 6 && bytes[6] == EDEN_ROOM_M3B_RELAY_STREAM) {
             // Gameplay is never queued: one datagram handed to the submit in this call, or dropped and counted.
+            room_transit = grant->live;
             (void)eden_room_m3b_relay_forwarder_stream_room(room_forwarder, legs->first->handle, legs->second->handle,
                                                             &state, ToAbi(from), bytes.data(), bytes.size(), SteadyMs(),
                                                             relay_outer.data(), &GuestPairs::ForwarderSubmit, this);
+            room_transit.reset();
             return true;
         }
         if (eden_room_m3b_relay_forwarder_receive_room(room_forwarder, legs->first->handle, legs->second->handle,
@@ -3511,6 +3524,7 @@ private:
                 ClearRoomGrant(i, "pair");
                 continue;
             }
+            room_transit = room_grants[i].live;
             while (!forward_backpressure &&
                    eden_room_m3b_relay_forwarder_dispatch_room(room_forwarder, legs->first->handle,
                                                                legs->second->handle, &state,
@@ -3520,6 +3534,7 @@ private:
                     --room_pending;
                 }
             }
+            room_transit.reset();
         }
         if (room_pending != 0 && !forward_backpressure) {
             ++counters.forward_window_full; // held for a later pass: the shared window is full
@@ -5330,6 +5345,7 @@ private:
     eden_room_m3b_relay_forwarder* room_forwarder = nullptr; ///< 0.3.2: room grants through this member (automatic).
     std::vector<RoomGrant> room_grants;                      ///< At most the core's per-member limit (two).
     std::uint64_t room_pending = 0;                          ///< Room frames queued in the core, not yet dispatched.
+    std::shared_ptr<const bool> room_transit; ///< Set only around a room forwarder call: the grant being submitted.
 #endif
     std::atomic<std::uint32_t> relaying{0}; ///< Players relayed for now (2 while a grant is installed, else 0).
     std::optional<std::array<std::uint8_t, 64>> voter_key; ///< Sealed EDMI kind 5, not yet taken by the queue.

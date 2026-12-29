@@ -411,6 +411,8 @@ struct CodeRoomHub::Impl {
         }
         const Endpoint destination = FromAbi(to);
 #ifdef EDEN_P2P_MEMBER_ADMISSION
+        // FFI-CHANGES-paths.md row 2 (batch 2, not final): seal_seat / open_seat keyed by seat replace this synthetic-
+        // range hook (198.18/15) and the receive intercept's open_carried.
         if (self->options.member_admission && SyntheticCarried(destination)) {
             ++self->admission_counts.synthetic_swallowed; // R1284 2: never on the wire
             return 0;
@@ -1434,6 +1436,7 @@ struct CodeRoomHub::Impl {
         if (const auto s = seats.find(seat); s != seats.end()) {
             Endpoint room_address = s->second.peer; // the exact tuple of its room connection, whatever its scope
 #ifdef EDEN_P2P_MEMBER_ADMISSION
+            // FFI-CHANGES-paths.md row 7 (batch 2, not final): this exclusion goes; carried seats' creator pairs get probes.
             if (carried.contains(seat)) {
                 // R1284 1: a carried seat's creator pair has no direct leg: no candidate (its synthetic address is never
                 // on the wire, the carrier's hint is for the other members only); it may only take a member route.
@@ -2669,6 +2672,7 @@ struct CodeRoomHub::Impl {
                     ? eden_room_m3b_admission_route_step(handle, relay_pool, &evidence, worker_now(), pool_now, &decision)
                     : eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision);
 #else
+            // FFI-CHANGES-paths.md row 6 (batch 2, open): a stranded mark steps the route at once, outside this cadence.
             const auto stepped = eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision);
 #endif
             if (stepped != EDEN_DHT_OK) {

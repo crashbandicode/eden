@@ -801,6 +801,8 @@ public:
 
     /// The creator's nomination (22), its reply to a carried joiner's flight (23: the core sends it to the joiner
     /// through CarrierUdp) or a route grant/close (24) for this member.
+    // FFI-CHANGES-paths.md row 4 (batch 2, not final): the Backup-scope member-control kind is passed on here like
+    // the other kinds (and in hub.cpp's control dispatch).
     void OnCarrierControl(std::uint8_t kind, std::span<const std::uint8_t> frame) {
         const auto now = SteadyMs();
         BeginCarrier(now);

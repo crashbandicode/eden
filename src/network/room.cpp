@@ -533,6 +533,9 @@ void Room::RoomImpl::StartLoop() {
                     }
                     enet_packet_destroy(event.packet);
                     break;
+                // FFI-CHANGES-paths.md (batch 2, not final): row 3, the seat's transport ended -> the core's
+                // seat_transport_ended(seat, now); row 8, on the core's take_path_restored(seat) call
+                // enet_peer_resend_now (.patch/enet 0004) for that seat's peer (room_member.cpp likewise for the server).
                 case ENET_EVENT_TYPE_DISCONNECT:
                     HandleClientDisconnection(event.peer);
                     break;

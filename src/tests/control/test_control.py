@@ -810,5 +810,16 @@ class RoomControlDispatchContract(unittest.TestCase):
             self.assertNotIn("LOG_", body)
 
 
+class FreshProfileDefaults(unittest.TestCase):
+    """R15: volunteering reads OFF on a fresh profile, desktop and Android (the stored default, not a later toggle)."""
+
+    def test_volunteering_defaults_off(self):
+        root = Path(__file__).resolve().parents[3]
+        qt = (root / "src/qt_common/config/uisettings.h").read_text(encoding="utf-8")
+        self.assertIn('Setting<bool> multiplayer_p2p_volunteer{linkage, false, "p2p_volunteer"', qt)
+        android = (root / "src/android/app/src/main/java/org/yuzu/yuzu_emu/network/NetPlayManager.kt").read_text(
+            encoding="utf-8")
+        self.assertIn("getBoolean(PREF_P2P_VOLUNTEER, false)", android)
+
 if __name__ == "__main__":
     unittest.main()

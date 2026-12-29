@@ -480,6 +480,8 @@ struct Links {
     std::map<std::tuple<std::size_t, std::size_t, std::uint8_t>, std::uint64_t> relayed;
     /// Direct stream-lane data frames (EDMT v2 kind 9, longer than a bare acknowledgement) per (from, to).
     std::map<std::pair<std::size_t, std::size_t>, std::uint64_t> streamed;
+    /// The newest recovery datagram (EDMP v2) each end sent each other end, as sealed (seen before any drop).
+    std::map<std::pair<std::size_t, std::size_t>, std::vector<std::uint8_t>> recovery_seen;
 };
 
 using ReceiveHandle = decltype(std::declval<Network::RoomMember&>().BindOnProxyPacketReceived({}));
@@ -506,6 +508,9 @@ struct RoutingRoom {
             }
             if (IsKind(bytes, "EDMT\x02") && bytes.size() > 64 && bytes[5] == 9) {
                 ++links->streamed[{from, to}];
+            }
+            if (IsKind(bytes, "EDMP\x02")) {
+                links->recovery_seen[{from, to}].assign(bytes.begin(), bytes.end());
             }
             const auto key = std::pair{std::min(from, to), std::max(from, to)};
             DelayWire::Verdict verdict;
@@ -2649,6 +2654,62 @@ TEST_CASE("Hub: a creator pair returns to its direct path by recovery after a fa
     CHECK(r.Count(0).recovered > guest_before.recovered);
     CHECK(r.Count(1).recovery_received == 0); // no creator pair: nothing of the creator's recovery reaches it
     CHECK(r.Count(1).fallbacks == 0);
+}
+
+// The drop branch, directly (Ruling 1264): the room's address is a guest's creator pair's address and nobody
+// else's. The guests' own pair 0-1 has fallen back and its recovery cannot cross the blocked link, so neither guest
+// takes a recovery datagram of that pair by itself. Each guest's genuine recovery datagram for the other (as sealed,
+// seen on the wire before the drop) is then injected from the room's own address, the creator's end of the wire:
+// guest 1, which holds no creator pair, drops it; guest 0, whose creator pair does live at that address, offers
+// it to that pair only, never to its pair with guest 1.
+TEST_CASE("Hub: a recovery datagram from the room's address reaches a guest's creator pair only (0.3.1 Ruling 1264)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.without_creator_links = {1};
+    r.Open();
+    REQUIRE(r.hub->CreatorEngine());
+    REQUIRE(WaitFor([&] { return CreatorAllDirect(r); }, 15s));
+    r.StartGame();
+    r.Block(0, 1, true); // match traffic on 0-1 continues: the pair falls back at both ends
+    REQUIRE(WaitFor([&] { return r.Count(0).fallbacks >= 1 && r.Count(1).fallbacks >= 1; }, 20s));
+    // One recovery datagram each way, as each guest sealed it for the other (the wire saw it and dropped it).
+    std::array<std::vector<std::uint8_t>, 2> sealed; // [0]: guest 0's for guest 1; [1]: guest 1's for guest 0
+    const bool polled = WaitFor(
+        [&] {
+            std::lock_guard lock{r.links->mutex};
+            const auto to_1 = r.links->recovery_seen.find({std::size_t{0}, std::size_t{1}});
+            const auto to_0 = r.links->recovery_seen.find({std::size_t{1}, std::size_t{0}});
+            if (to_1 == r.links->recovery_seen.end() || to_0 == r.links->recovery_seen.end()) {
+                return false;
+            }
+            sealed = {to_1->second, to_0->second};
+            return true;
+        },
+        40s);
+    INFO(r.Summary());
+    REQUIRE(polled);
+    const std::array before{r.Count(0), r.Count(1)};
+    CHECK(before[0].recovery_received == 0);
+    CHECK(before[1].recovery_received == 0);
+    for (int i = 0; i < 3; ++i) {
+        r.wire.Send(RoutingRoom::CreatorEnd, r.ends[1], sealed[0]); // to the guest without a creator pair
+        r.wire.Send(RoutingRoom::CreatorEnd, r.ends[0], sealed[1]); // to the guest whose creator pair lives there
+        std::this_thread::sleep_for(100ms);
+    }
+    std::this_thread::sleep_for(500ms);
+    for (const std::size_t i : {std::size_t{0}, std::size_t{1}}) {
+        INFO("guest " << i);
+        const auto after = r.Count(i);
+        CHECK(after.recovery_received == before[i].recovery_received); // dropped: no pair took it
+        CHECK(after.recovered == before[i].recovered);
+        CHECK(after.direct == before[i].direct); // 0-1 still on the hub path, the creator pair untouched
+    }
+    CHECK(CreatorAllDirect(r));
 }
 
 TEST_CASE("Hub: creator pairs stay on the room path during a hand-over and recover after it is cancelled "

@@ -4262,20 +4262,8 @@ TEST_CASE("Hub: turning relay consent on sends one intent that the hub records",
     CHECK(rig.guest_log->Count("not sealed") == 0);
 }
 
-TEST_CASE("Relay consent publishes both front-end and registry writes", "[network][p2p][hub][relay]") {
-    Settings::Linkage registry;
-    Settings::RelayConsentSetting consent{registry};
-    CHECK_FALSE(consent.Published());
-    consent = true;
-    CHECK(consent.Published());
-    auto* entry = registry.by_key.at("p2p_relay_consent");
-    entry->LoadString("false");
-    CHECK_FALSE(consent.Published());
-    entry->LoadString("true");
-    CHECK(consent.Published());
-    entry->LoadString("");
-    CHECK_FALSE(consent.Published());
-}
+// 0.3.1 (R1241): the relay consent setting is gone; product callers always report yes for in-room forwarding and a
+// saved p2p_relay_consent value is never read (frontend_common/config.cpp reads registered keys only).
 
 TEST_CASE("Hub: revoked relay On never escapes a blocked sink", "[network][p2p][hub][relay]") {
     if (!RelayBuild()) {

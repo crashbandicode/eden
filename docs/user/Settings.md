@@ -26,7 +26,7 @@ Before touching the settings, see the game boots with stock options. We try our 
 ## System
 
 - `System/RNG Seed`: Set to 0 (and uncheck) to disable ASLR system-wide (this makes mods like CTGP to stop working); by default it enables ASLR to replicate console behavior.
-- `Network/Enable Airplane Mode`: On by default. Turn it off before you use an online service in a game (with Smash Switch Connect: Pando or OpenSmash Online); while it is on, the game cannot open TCP connections. Turn it on if a game is crashing before loading AND the logs mention anything related to "web" or "internet" services.
+- `Network/Enable Airplane Mode`: Off by default. Leave it off to use an online service in a game (with Smash Switch Connect: Pando or OpenSmash Online); while it is on, the game cannot open TCP connections. Turn it on if a game is crashing before loading AND the logs mention anything related to "web" or "internet" services.
 
 ## CPU
 

@@ -99,6 +99,29 @@ object NetPlayManager {
     /** True while this device is in a room by code (hosting it, or joined with a seat proof). */
     external fun netPlayP2PCodeRoom(): Boolean
 
+    // 0.3.2 volunteering: carry another room's newcomer (off by default; separate from in-room routing).
+    /** Applies the setting at once: on starts the volunteer while Eden is open, off stops it in the same pass. */
+    external fun netPlayP2PSetVolunteering(on: Boolean)
+    /** Leaving Eden: stops volunteering in the same pass, whatever the setting. */
+    external fun netPlayP2PStopVolunteering()
+    /** False in builds whose core has no volunteer calls (the item is then shown disabled). */
+    external fun netPlayP2PVolunteeringAvailable(): Boolean
+    /** The setting's item name and text, from the one place they are kept (network/p2p/volunteer_policy.h). */
+    external fun netPlayP2PVolunteerSettingName(): String
+    external fun netPlayP2PVolunteerSettingText(): String
+
+    private const val PREF_P2P_VOLUNTEER = "p2p_volunteer"
+
+    /** The stored choice; off until the player turns it on. */
+    fun volunteeringStored(context: Context): Boolean =
+        PreferenceManager.getDefaultSharedPreferences(context).getBoolean(PREF_P2P_VOLUNTEER, false)
+
+    /** Stores and applies the player's choice. */
+    fun setVolunteering(context: Context, on: Boolean) {
+        PreferenceManager.getDefaultSharedPreferences(context).edit { putBoolean(PREF_P2P_VOLUNTEER, on) }
+        netPlayP2PSetVolunteering(on)
+    }
+
     data class RoomInfo(
         val name: String,
         val hasPassword: Boolean,

@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -209,6 +210,17 @@ class P2PRoomDialog(private val context: Context) {
             setTextIsSelectable(true)
         }
         layout.addView(status)
+        // 0.3.2: volunteering, its own item, off by default (name and text from the one native place).
+        layout.addView(CheckBox(context).apply {
+            text = NetPlayManager.netPlayP2PVolunteerSettingName()
+            isChecked = NetPlayManager.volunteeringStored(context)
+            isEnabled = NetPlayManager.netPlayP2PVolunteeringAvailable()
+            setOnCheckedChangeListener { _, on -> NetPlayManager.setVolunteering(context, on) }
+        })
+        layout.addView(TextView(context).apply {
+            text = NetPlayManager.netPlayP2PVolunteerSettingText()
+            textSize = 12f
+        })
         layout.addView(TextView(context).apply {
             text = context.resources.getQuantityString(R.plurals.multiplayer_p2p_privacy, others, others)
             textSize = 12f

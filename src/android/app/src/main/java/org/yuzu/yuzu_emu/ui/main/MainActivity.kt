@@ -30,6 +30,7 @@ import org.yuzu.yuzu_emu.NativeLibrary
 import org.yuzu.yuzu_emu.R
 import org.yuzu.yuzu_emu.databinding.ActivityMainBinding
 import org.yuzu.yuzu_emu.dialogs.NetPlayDialog
+import org.yuzu.yuzu_emu.network.NetPlayManager
 import org.yuzu.yuzu_emu.features.settings.model.Settings
 import org.yuzu.yuzu_emu.fragments.AddGameFolderDialogFragment
 import org.yuzu.yuzu_emu.fragments.MessageDialogFragment
@@ -83,6 +84,8 @@ class MainActivity : AppCompatActivity(), ThemeProvider {
         ThemeHelper.setTheme(this)
         super.onCreate(savedInstanceState)
         NativeLibrary.initMultiplayer()
+        // 0.3.2 volunteering: the player's stored choice (off by default) applies while Eden is open.
+        NetPlayManager.netPlayP2PSetVolunteering(NetPlayManager.volunteeringStored(applicationContext))
 
         binding = ActivityMainBinding.inflate(layoutInflater)
 
@@ -394,6 +397,9 @@ class MainActivity : AppCompatActivity(), ThemeProvider {
 
     override fun onDestroy() {
         EmulationActivity.stopForegroundService(this)
+        if (isFinishing) {
+            NetPlayManager.netPlayP2PStopVolunteering() // 0.3.2: leaving Eden stops volunteering in the same pass
+        }
         super.onDestroy()
     }
 

@@ -7,6 +7,7 @@
 #include <system_error>
 #include <thread>
 
+#include <QCheckBox>
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QFont>
@@ -32,6 +33,7 @@
 #include "network/p2p/hub.h"
 #include "network/p2p/pair_engine.h"
 #include "network/p2p/room_code.h"
+#include "network/p2p/volunteer.h"
 #include "qt_common/config/uisettings.h"
 #include "yuzu/multiplayer/message.h"
 #include "yuzu/multiplayer/p2p_room.h"
@@ -224,6 +226,25 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
     relay_timer->setInterval(1000);
     connect(relay_timer, &QTimer::timeout, this, &P2PRoomWindow::UpdateRelayStatus);
     relay_timer->start();
+
+    // 0.3.2: volunteering, its own item, off by default; separate from in-room routing (which needs no setting).
+    // Name and text come from the one place (Volunteering::SettingName / SettingText). The choice applies at once:
+    // on starts the volunteer while Eden is open, off stops it in the same pass.
+    volunteer_box = new QCheckBox(QString::fromUtf8(P2P::Volunteering::SettingName), this);
+    volunteer_box->setChecked(UISettings::values.multiplayer_p2p_volunteer.GetValue());
+    volunteer_box->setEnabled(P2P::VolunteeringAvailable());
+    layout->addWidget(volunteer_box);
+    auto* volunteer_text = new QLabel(
+        QStringLiteral("<small>%1</small>").arg(QString::fromUtf8(P2P::Volunteering::SettingText).toHtmlEscaped()),
+        this);
+    volunteer_text->setWordWrap(true);
+    layout->addWidget(volunteer_text);
+    connect(volunteer_box, &QCheckBox::toggled, this, [this](bool on) {
+        UISettings::values.multiplayer_p2p_volunteer = on;
+        P2P::SetVolunteering(on);
+        LOG_INFO(Network, "P2P: volunteering {}", on ? "on" : "off");
+        emit SaveConfig();
+    });
 
     auto* privacy = new QLabel(
         tr("<small>Privacy: creating or joining a room publishes your public IP address and "

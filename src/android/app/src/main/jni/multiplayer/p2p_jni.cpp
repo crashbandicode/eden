@@ -29,6 +29,7 @@
 #include "network/p2p/hub.h"
 #include "network/p2p/pair_engine.h"
 #include "network/p2p/session.h"
+#include "network/p2p/volunteer.h"
 
 import common.android;
 import common.settings;
@@ -643,6 +644,33 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
 JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PMainlineAvailable(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
     return P2P::MainlineDhtAvailable() ? JNI_TRUE : JNI_FALSE;
+}
+
+// 0.3.2 volunteering (network/p2p/volunteer.h): the setting applies at once; leaving Eden stops it in the same pass.
+JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PSetVolunteering(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jboolean on) {
+    P2P::SetVolunteering(on == JNI_TRUE);
+    LOG_INFO(Network, "P2P: volunteering {}", on == JNI_TRUE ? "on" : "off");
+}
+
+JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PStopVolunteering(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    P2P::StopVolunteering();
+}
+
+JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PVolunteeringAvailable(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return P2P::VolunteeringAvailable() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PVolunteerSettingName(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return Common::Android::ToJString(env, P2P::Volunteering::SettingName);
+}
+
+JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PVolunteerSettingText(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return Common::Android::ToJString(env, P2P::Volunteering::SettingText);
 }
 
 JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PStatus(

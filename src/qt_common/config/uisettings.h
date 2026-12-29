@@ -188,6 +188,8 @@ struct Values {
     // Keep the P2P room's DHT routing contacts in p2p_routing.bin (config directory) between rooms. On by
     // default; p2p_routing_cache=false turns it off, and EDEN_P2P_COLD=1 overrides both.
     Setting<bool> multiplayer_p2p_routing_cache{linkage, true, "p2p_routing_cache", Category::Multiplayer};
+    // 0.3.2: carry another room's newcomer as a volunteer (network/p2p/volunteer_policy.h). Off by default.
+    Setting<bool> multiplayer_p2p_volunteer{linkage, false, "p2p_volunteer", Category::Multiplayer};
     Setting<std::string> multiplayer_ip{linkage, {}, "ip", Category::Multiplayer};
     Setting<u16, true> multiplayer_port{linkage,    24872,  0,
                                         UINT16_MAX, "port", Category::Multiplayer};

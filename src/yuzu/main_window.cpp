@@ -141,6 +141,7 @@
 // Qt Common //
 #include "qt_common/config/shared_translation.h"
 #include "qt_common/config/uisettings.h"
+#include "network/p2p/volunteer.h"
 
 #include "qt_common/abstract/frontend.h"
 
@@ -1437,6 +1438,8 @@ void MainWindow::InitializeWidgets() {
     multiplayer_state = new MultiplayerState(this, game_list->GetModel(), ui->action_Leave_Room,
                                              ui->action_Show_Room, *QtCommon::system);
     multiplayer_state->setVisible(false);
+    // 0.3.2 volunteering: the player's stored choice (off by default) applies while Eden is open.
+    Network::P2P::SetVolunteering(UISettings::values.multiplayer_p2p_volunteer.GetValue());
 
     // Create status bar
     message_label = new QLabel();
@@ -10587,6 +10590,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 
     render_window->close();
     multiplayer_state->Close();
+    Network::P2P::StopVolunteering(); // 0.3.2: program exit stops volunteering in the same pass
     macro_recorder->Stop();
     QtCommon::system->HIDCore().UnloadInputDevices();
     Network::Shutdown();

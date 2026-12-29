@@ -14,6 +14,7 @@
 #include "network/p2p/session.h"
 #include "yuzu/multiplayer/validation.h"
 
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -80,6 +81,7 @@ private:
     QString shown_code;
     QLabel* status = nullptr;
     QLabel* relay_status = nullptr; ///< "Routing for N players in this room" (N >= 1).
+    QCheckBox* volunteer_box = nullptr; ///< 0.3.2: the volunteering setting (its own item, off by default).
     QTimer* relay_timer = nullptr;
     QPushButton* create_button = nullptr;
     QPushButton* join_button = nullptr;

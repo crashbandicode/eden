@@ -132,14 +132,21 @@ bool RoutingBuild() {
 #endif
 }
 
+/// True when the creator also carries a detour's stream (R1234; network_p2p's EDEN_P2P_ROOM_CHAIR_STREAM, mirrored).
+bool ChairBuild() {
+#ifdef EDEN_P2P_ROOM_CHAIR_STREAM
+    return RoutingBuild();
+#else
+    return false;
+#endif
+}
+
 constexpr std::size_t ReportV1Size = 74;  ///< EDMI 15, route report v1 (R801).
 constexpr std::size_t ReportV2Size = 108; ///< EDMI 15, route report v2 (EDEN_ROOM_M3B_ROUTE_REPORT_V2).
 
 /// An older member in a routing build: one whose session does not offer room routing (handshake capability bit 2),
-/// so its control is not routing-capable. The product has no such switch yet.
-/// NEEDS: a test-only SessionOptions field `test_without_room_routing` (bool; with allow_loopback) that skips
-/// eden_room_enable_room_routing in Session::RunSecure. The cases that need it SUCCEED until it exists; generic, so
-/// that this source builds either way.
+/// so its control is not routing-capable (SessionOptions::test_without_room_routing, with allow_loopback). Generic,
+/// so that this source also builds on a base without the field; the cases that need it SUCCEED there.
 template <typename Options = SessionOptions>
 constexpr bool OldMemberHook() {
     return requires(Options options) { options.test_without_room_routing = true; };
@@ -151,7 +158,7 @@ void MakeOldMember(Options& options) {
     }
 }
 constexpr const char* OldMemberNeeds =
-    "NEEDS: SessionOptions::test_without_room_routing (an older, non-capable member in a routing build)";
+    "built without SessionOptions::test_without_room_routing (an older, non-capable member in a routing build)";
 
 /// The guests' pair datagrams between non-loopback test endpoints, carried in memory. A per-datagram policy drops
 /// it or holds it for a delay (one way); delivery runs on the wire's own thread, in due order, as a socket's would.
@@ -264,12 +271,18 @@ void BindRoomRoute(Sink& sink, const std::weak_ptr<Member>& weak) {
     }
 }
 
+/// Sees the member each carried pair frame (`0x1b`) was addressed to (the hub's word for it, never an address).
+using RelayTap = std::function<void(std::span<const std::uint8_t, 16> member)>;
+
 /// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`.
 void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
-                    const Endpoint& room, DelayWire& wire, std::size_t end, ControlTap tap) {
+                    const Endpoint& room, DelayWire& wire, std::size_t end, ControlTap tap, RelayTap relay_tap = {}) {
     std::weak_ptr<Network::RoomMember> weak = member;
     CodeRoomPairs::Sink sink;
-    sink.relay = [weak](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
+    sink.relay = [weak, relay_tap](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
+        if (relay_tap) {
+            relay_tap(id);
+        }
         auto m = weak.lock();
         return m && m->SendCodeRoomRelay(id, frame);
     };
@@ -548,7 +561,12 @@ struct RoutingRoom {
         guest->SetCodeRoomProver(joined->prover);
         guests.push_back(guest); // left by the destructor from here on, whatever follows
         AttachOverWire(guest, joined->pairs, joined->peer, wire, i,
-                       [&control_log = sent[i]](std::span<const std::uint8_t> frame) { control_log.Add(frame); });
+                       [&control_log = sent[i]](std::span<const std::uint8_t> frame) { control_log.Add(frame); },
+                       [this, i](std::span<const std::uint8_t, 16> member) {
+                           std::lock_guard lock{carried_mutex};
+                           carried_to[i].emplace();
+                           std::copy(member.begin(), member.end(), carried_to[i]->begin());
+                       });
         joined->pairs->SetRelayConsentSource([on = consent[i]] { return on->load(); });
         handles.push_back(guest->BindOnProxyPacketReceived(
             [&inbox = inboxes[i]](const Network::ProxyPacket& packet) { inbox.Add(packet); }));
@@ -801,6 +819,9 @@ struct RoutingRoom {
     std::mutex game_mutex;
     std::atomic<bool> game_stop{false};
     std::thread game;
+    std::mutex carried_mutex;
+    /// Per guest, the member its last carried pair frame was addressed to (with two guests: the other one).
+    std::array<std::optional<std::array<std::uint8_t, 16>>, Most> carried_to;
 };
 
 } // namespace
@@ -1541,4 +1562,123 @@ TEST_CASE("Hub: in a mixed room only capable pairs detour; an older member's pai
     // The capable pair's detour is untouched by it.
     CHECK(r.Count(0).relay_lost == 0);
     CHECK(r.Count(2).forward_ended == 0);
+}
+// --- 7. The creator as intermediary (chair detour, R1234) ---------------------------------------------------------
+//
+// The creator and two guests, A (0) and B (1), no third guest: A-B direct is slow (80 ms each way) and each guest's
+// room connection to the creator is fast (loopback ENet, the creator's own reading of each seat). The only faster
+// way is through the creator, so the route step names it: both endpoints get the grant, nobody installs a forwarder,
+// and the pair's gameplay STREAM copies ride the admitted room carrier pair-sealed, each authorized and charged by
+// the core (RelayAdmit). DATA and ACKs stay on the direct lane; no copy to the far guest is a plain hub copy.
+
+TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other member is faster (0.3.2 chair)",
+          "[network][p2p][hub][routing][chair]") {
+    if (!ChairBuild()) {
+        SUCCEED("built without the chair stream (EDEN_P2P_ROOM_CHAIR_STREAM)");
+        return;
+    }
+    RoutingRoom r{2};
+    r.Open();
+    // A routing room tells its all-Off snapshot without any intent: nobody consents here, ever.
+    REQUIRE(WaitFor(
+        [&] {
+            return std::all_of(r.engines.begin(), r.engines.end(),
+                               [](const auto& e) { return e->Count().relay_consents >= 1; });
+        },
+        10s));
+
+    // A pair STREAM frame (EDMT v2 kind 9) on the carrier without a chair grant: the hub refuses it before the room
+    // queues it, and the far guest opens nothing.
+    std::optional<std::array<std::uint8_t, 16>> to_b;
+    {
+        std::lock_guard lock{r.carried_mutex};
+        to_b = r.carried_to[0]; // the pair's switch offers went on the carrier during Open
+    }
+    REQUIRE(to_b.has_value());
+    const auto refused = r.Relay().chair_refused;
+    const auto received_b = r.Count(1).stream_received;
+    std::vector<std::uint8_t> stray(96, 0x5A);
+    std::copy_n("EDMT\x02", 5, stray.begin());
+    stray[5] = 9;
+    REQUIRE(r.guests[0]->SendCodeRoomRelay(std::span<const std::uint8_t, 16>{*to_b}, stray));
+    REQUIRE(WaitFor([&] { return r.Relay().chair_refused == refused + 1; }, 5s));
+    std::this_thread::sleep_for(200ms);
+    CHECK(r.Relay().chair_forwarded == 0);
+    CHECK(r.Count(1).stream_received == received_b);
+
+    r.StartGame();
+    r.SetDelay(0, 1, SlowDelay);
+    // NOTE: the creator's legs are the room's ENet reading of each seat (SeatLink); a loopback round trip ENet
+    // reports as 0 gives no reading, and then no chair detour can be chosen.
+    const bool granted = WaitFor(
+        [&] {
+            const auto c = r.Relay();
+            return c.allocations >= 1 && c.grants_sent >= 2;
+        },
+        DetourWithin);
+    INFO(r.Summary());
+    if (!granted) {
+        UNSCOPED_INFO(r.hub_log.Dump());
+    }
+    REQUIRE(granted);
+    CHECK(r.hub_log.Traced("room route: detour allocated (chair)"));
+    REQUIRE(WaitFor([&] { return r.logs[0].Traced("chair stream installed") && r.logs[1].Traced("chair stream installed"); },
+                    10s));
+    CHECK(r.Relay().grants_sent == 2); // the endpoints only: the creator holds no forwarder
+    CHECK(r.Count(0).forward_grants == 0);
+    CHECK(r.Count(1).forward_grants == 0);
+
+    // Guest A's broadcasts: each copy to B through the creator, pair-sealed and authorized; one-to-one messages both
+    // ways direct.
+    r.Pause(0, true);
+    const auto hub_before = r.Relay();
+    const auto a0 = r.Count(0);
+    const auto b0 = r.Count(1);
+    const auto range = r.Broadcast(0, 20, 16ms);
+    r.Send(0, 1, 5);
+    r.Send(1, 0, 5);
+    r.Once(0, 1, range);
+    r.InOrder(0, 1);
+    r.InOrder(1, 0);
+    const auto a1 = r.Count(0);
+    const auto b1 = r.Count(1);
+    CHECK(a1.stream_sent_relay - a0.stream_sent_relay == 20);
+    CHECK(a1.stream_sent - a0.stream_sent == 20);
+    CHECK(r.Relay().chair_forwarded - hub_before.chair_forwarded >= 20);
+    CHECK(r.Relay().chair_refused == hub_before.chair_refused);
+    // The creator's own copy of each is its usual plain hub copy; none for B (its copies are the chair's).
+    CHECK(a1.hub_copies - a0.hub_copies == 20);
+    CHECK(a1.sent_relay == a0.sent_relay);
+    CHECK(b1.sent_relay == b0.sent_relay);
+    CHECK(a1.sent_direct - a0.sent_direct == 5);
+    CHECK(b1.sent_direct - b0.sent_direct == 5);
+    CHECK(a1.sent_hub == a0.sent_hub);
+    CHECK(b1.delivered_relay == b0.delivered_relay);
+    CHECK(a1.fallbacks == 0);
+    CHECK(b1.fallbacks == 0);
+    r.Pause(0, false);
+
+    // A-B is fast again: after the core's switch interval the pair returns direct, both handles end, and the
+    // creator carries nothing more.
+    const auto lost = std::array{r.Count(0).relay_lost, r.Count(1).relay_lost};
+    r.SetDelay(0, 1, BaseDelay);
+    const bool returned = WaitFor(
+        [&] { return r.Count(0).relay_lost == lost[0] + 1 && r.Count(1).relay_lost == lost[1] + 1; }, ReturnWithin);
+    if (!returned) {
+        UNSCOPED_INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    }
+    REQUIRE(returned);
+    CHECK(r.logs[0].Traced("chair stream lost"));
+    CHECK(r.Relay().released >= 1);
+    std::this_thread::sleep_for(1s);
+    r.Pause(0, true);
+    const auto forwarded = r.Relay().chair_forwarded;
+    const auto a2 = r.Count(0);
+    const auto after = r.Broadcast(0, 20, 16ms);
+    r.Once(0, 1, after);
+    std::this_thread::sleep_for(1s);
+    CHECK(r.Relay().chair_forwarded == forwarded);
+    CHECK(r.Count(0).stream_sent_relay == a2.stream_sent_relay);
+    CHECK(r.Count(0).stream_sent - a2.stream_sent == 20); // direct again
+    CHECK(r.Relay().chair_refused == hub_before.chair_refused);
 }

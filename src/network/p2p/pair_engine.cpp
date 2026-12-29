@@ -347,6 +347,48 @@ public:
         return relaying.load();
     }
 
+#if defined(EDEN_P2P_VOLUNTEER) && defined(EDEN_P2P_ROOM_RELAY)
+    // --- 0.3.2 volunteering: an outside route shares this member's forwarder (CONTRACT-volunteer.md line 45) ----------
+    //
+    // While this program is in a room, the volunteer's committed outside route (another room's newcomer) spends the
+    // same forwarder byte window as this member's room grants (the core's 32 KiB per direction over 17 x 63 ms) and
+    // the same per-pass share of the raw queue (ForwardPerPass), after the member's own traffic and its room's grants.
+    // Called on the volunteer's worker thread under this engine's lock; `forward` only queues (volunteer.cpp sends
+    // after the lock), so nothing is sent, waited for or ticked here.
+    int VolunteerForward(const std::function<bool(eden_room_m3b_relay_forwarder*, bool)>& forward) override {
+        std::lock_guard lock{mutex};
+        if (failed || departing || returning || control == nullptr) {
+            return -1; // not a live member: the volunteer uses its own forwarder
+        }
+        if (forwarder == nullptr) {
+            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+            if (forwarder == nullptr) {
+                ++counters.volunteer_share_refused;
+                return -1;
+            }
+        }
+        const bool allow = Volunteering::OutsideMayForward(forward_in_pass, ForwardPerPass);
+        if (!allow) {
+            ++counters.volunteer_share_closed; // this pass's share is used up: an outside frame gets no send
+        }
+        if (!forward(forwarder, allow)) {
+            return 0;
+        }
+        ++forward_in_pass;
+        ++counters.volunteer_forwarded;
+        return 1;
+    }
+
+    bool InRoom() const override {
+        std::lock_guard lock{mutex};
+        return control != nullptr && !failed && !departing;
+    }
+
+    bool TakeVolunteerReclaim() override {
+        return volunteer_reclaim.exchange(false);
+    }
+#endif
+
     bool BeginDeparture() override {
 #ifdef EDEN_P2P_ROOM_CERTIFY
         std::lock_guard lock{mutex};
@@ -6323,6 +6365,9 @@ private:
     std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).
     bool forward_backpressure = false;  ///< This pass's raw queue refused a forwarded datagram.
     std::size_t forward_in_pass = 0;    ///< Forwarded datagrams put on the raw queue since the last idle pass.
+    /// 0.3.2 volunteering: a blocked pair of this room needs the forwarding place (Reclaim). Set by nothing yet: the
+    /// member cannot tell a connectivity grant from a latency detour (open point in the volunteer SOURCE post).
+    std::atomic<bool> volunteer_reclaim{false};
 #endif
 #ifdef EDEN_P2P_ROOM_ROUTING
     std::vector<RoomGrant> room_grants;                      ///< At most the core's per-member limit (two).

@@ -45,6 +45,8 @@ add_library(network_p2p STATIC
     sha1.cpp
     sha1.h
     types.h
+    volunteer.cpp
+    volunteer.h
     volunteer_policy.h
     ${P2P_EXTERNALS}/jech-dht/dht.c
     ${P2P_EXTERNALS}/monocypher/monocypher.c)
@@ -492,6 +494,35 @@ if (_p2p_lib OR _p2p_inc)
                                                         target_compile_definitions(network_p2p PRIVATE EDEN_P2P_MEMBER_ADMISSION)
                                                         set_property(GLOBAL PROPERTY EDEN_P2P_MEMBER_ADMISSION ON)
                                                         message(STATUS "P2P: admission through a room member (0.3.2)")
+                                                        # 0.3.2 volunteering (CONTRACT-volunteer.md): the code-free
+                                                        # worker, outside seats and the endpoint's lease renewal.
+                                                        # The setting stays off by default; using a volunteer is an
+                                                        # option the product offers once all parts are green.
+                                                        set(_p2p_volunteer_ok ON)
+                                                        foreach (_p2p_vo_call eden_room_m3b_volunteer_open
+                                                                 eden_room_m3b_volunteer_admission_enable
+                                                                 eden_room_m3b_volunteer_service
+                                                                 eden_room_m3b_volunteer_counts
+                                                                 eden_room_m3b_volunteer_forward
+                                                                 eden_room_m3b_next_outside_attachment
+                                                                 eden_room_m3b_verify_outside_attach
+                                                                 eden_room_m3b_commit_outside
+                                                                 eden_room_m3b_seal_outside
+                                                                 eden_room_m3b_open_outside
+                                                                 eden_room_m3b_admission_endpoint_seal_volunteer_renewal
+                                                                 eden_room_m3b_admission_endpoint_open_volunteer_renewal
+                                                                 eden_room_m3b_seal_outside_renewal
+                                                                 eden_room_m3b_open_outside_renewal)
+                                                            string(FIND "${_p2p_v3_header}" "${_p2p_vo_call}" _p2p_vo_at)
+                                                            if (_p2p_vo_at EQUAL -1)
+                                                                set(_p2p_volunteer_ok OFF)
+                                                            endif()
+                                                        endforeach()
+                                                        if (_p2p_volunteer_ok)
+                                                            target_compile_definitions(network_p2p PRIVATE EDEN_P2P_VOLUNTEER)
+                                                            set_property(GLOBAL PROPERTY EDEN_P2P_VOLUNTEER ON)
+                                                            message(STATUS "P2P: volunteering for other rooms (0.3.2)")
+                                                        endif()
                                                     endif()
                                                 endif()
                                             endif()

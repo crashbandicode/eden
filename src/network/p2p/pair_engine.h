@@ -62,6 +62,7 @@
 #include "network/p2p/hub.h"
 #include "network/p2p/lan.h"
 #include "network/p2p/types.h"
+#include "network/p2p/volunteer.h"
 #include "network/admission_tunnel.h"
 #include "network/raw_intercept.h"
 #include "network/standby_leg.h"
@@ -195,6 +196,10 @@ public:
         std::uint64_t carrier_flights = 0;            ///< Handshake flights put on the control (EDMI 23).
         std::uint64_t carrier_flights_refused = 0;    ///< ... the control queue refused: dropped, the seat stays.
         std::uint32_t carrier_ticks = 0;              ///< Worker ticks while a nomination was live (R1270).
+        // 0.3.2 volunteering: an outside route on this member's forwarder (volunteer.h; counts only).
+        std::uint64_t volunteer_forwarded = 0;     ///< Outside-route datagrams queued under this pass's share.
+        std::uint64_t volunteer_share_closed = 0;  ///< Outside frames offered while the share was used up.
+        std::uint64_t volunteer_share_refused = 0; ///< No forwarder could be made for the share.
     };
 
     virtual ~CodeRoomPairs() = default;
@@ -243,6 +248,24 @@ public:
     /// Players this member currently relays for (its forwarder's grant, E-R5). Any thread.
     virtual std::uint32_t RelayingFor() const {
         return 0;
+    }
+    /// 0.3.2 volunteering (volunteer.h), own gameplay first: runs `forward` with this member's one forwarder under the
+    /// engine's lock, after the member's own traffic and its room's grants took their share of this pass. `allow`
+    /// tells `forward` whether the pass's share has room left; `forward` returns whether it queued a datagram (it
+    /// must only queue: nothing is sent, waited for or ticked under the lock). -1 when this engine offers no share
+    /// (not in a room, departing, no forwarder), else 1 when a datagram was queued and 0 when not. The volunteer's
+    /// worker thread; never re-enters the engine.
+    virtual int VolunteerForward(const std::function<bool(eden_room_m3b_relay_forwarder*, bool allow)>& forward) {
+        (void)forward;
+        return -1;
+    }
+    /// 0.3.2 volunteering: this member is in a live room (its own match for the volunteer: nothing new). Any thread.
+    virtual bool InRoom() const {
+        return false;
+    }
+    /// 0.3.2 volunteering: a blocked pair of this room needs the forwarding place back; taken once. Any thread.
+    virtual bool TakeVolunteerReclaim() {
+        return false;
     }
     /// Graceful leave, on the member's network thread under its lock: true when this member carries its departure
     /// vote on its current control (it certifies and no hand-over runs). From then on it answers only the
@@ -390,6 +413,7 @@ void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::share
     if (auto tunnel = pairs->Tunnel()) {
         member->SetNextAdmissionTunnel(std::move(tunnel)); // 0.3.2: the room connection in a member's tunnel
     }
+    SetVolunteerShare(pairs); // 0.3.2: an outside route shares this member's forwarder while it is in the room
 }
 
 /// R1250 A: the room creator's own member (Member: Network::RoomMember) and the hub's creator pair engine. The member

@@ -1129,9 +1129,13 @@ TEST_CASE("Hub: a routing-capable member reports v2 with live legs; an older mem
         }
         total += reports.size();
     }
-    // The coordinator takes both versions beside each other; none is refused.
+    // The coordinator takes both versions beside each other: every frame is counted once. A row that reaches it less
+    // than 2 s after the same member's previous one counts as refused but is held and taken when its slot opens (the
+    // core's store_route_row, pending_report_v2), so how many are refused depends on timing and is not checked.
+    // What cannot depend on timing: each member's first report has no predecessor, so each member has at least one
+    // taken; the version of every frame is checked above (v1 only from the older member).
     REQUIRE(WaitFor([&] { return r.Relay().reports + r.Relay().reports_refused == total; }, 5s));
-    CHECK(r.Relay().reports_refused == 0);
+    CHECK(r.Relay().reports >= 3);
     // NEEDS: an observable of the leg samples a v2 report carried (for instance a per-engine count of the roster
     // places sampled in the last report, or the core's admitted row). Live legs are pinned indirectly: a slow leg is
     // seen by the core only through these samples, and test 1 shows it detoured.

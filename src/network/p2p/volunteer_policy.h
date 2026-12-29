@@ -107,9 +107,11 @@ constexpr bool OutsideMayForward(std::size_t forwarded_in_pass, std::size_t outs
 /// What one outside-route forward call hands on, copied out: the core's send callback only queues here (it may run
 /// under the pair engine's lock), and the datagrams go out on the volunteer's socket after the call. `allow` false: the
 /// pass's share is used up (own gameplay first). A datagram not taken is counted in `declined`, never dropped silently.
+/// Up to two per call (Ruling 1359 1): the call that completes a lease renewal acknowledges both ends (core
+/// admission_tunnel.rs renew: one submit per end); every other call hands on at most one.
 template <class To, std::size_t WireMax>
 struct RouteSends {
-    static constexpr std::size_t Max = 1;
+    static constexpr std::size_t Max = 2;
     struct Datagram {
         To to{};
         std::array<std::uint8_t, WireMax> bytes{};

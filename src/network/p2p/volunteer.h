@@ -66,6 +66,7 @@ struct VolunteerCounts {
     std::uint64_t forwarded_bytes = 0;       ///< UDP payload bytes of `forwarded`.
     std::uint64_t forward_consumed = 0;      ///< Frames the route consumed without a send (renewal with no reply).
     std::uint64_t forward_refused = 0;       ///< Route frames refused by the pass's share (own gameplay first).
+    std::uint64_t forward_declined = 0;      ///< Datagrams of a consumed frame's call that the call could not take.
     std::uint64_t forward_shared = 0;        ///< Forward calls on the member's own forwarder (in a room).
     std::uint64_t send_failed = 0;           ///< Datagrams the socket refused.
     std::uint64_t ticks = 0, tick_refused = 0;

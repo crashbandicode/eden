@@ -522,16 +522,19 @@ private:
             (void)call(state->own_forwarder, true); // outside a room: the worker's own forwarder and window
         }
         if (rc == EDEN_DHT_OK) {
+            counts.forward_declined += collect.declined; // the core kept their window; none is lost uncounted
             if (collect.count == 0) {
                 ++counts.forward_consumed; // a renewal answered nothing more, or consumed as typed control
                 return true;
             }
-            const auto& datagram = collect.taken[0];
-            if (SendTo(state->native, ToWire(state->loopback, datagram.to), datagram.bytes.data(), datagram.size)) {
-                ++counts.forwarded;
-                counts.forwarded_bytes += datagram.size;
-            } else {
-                ++counts.send_failed;
+            for (std::size_t i = 0; i < collect.count; ++i) { // a completing renewal: both ends' acks, in order
+                const auto& datagram = collect.taken[i];
+                if (SendTo(state->native, ToWire(state->loopback, datagram.to), datagram.bytes.data(), datagram.size)) {
+                    ++counts.forwarded;
+                    counts.forwarded_bytes += datagram.size;
+                } else {
+                    ++counts.send_failed;
+                }
             }
             return true;
         }

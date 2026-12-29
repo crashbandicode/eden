@@ -89,9 +89,10 @@ TEST_CASE("Volunteering: own gameplay first, the outside route takes only what t
 }
 
 // Ruling 1359 1 (cause A, ssc-carried-seat 19:56Z): the forward call that completes an outside lease renewal
-// acknowledges both ends in one call (core admission_tunnel.rs renew: one submit per end, the creator's first). Here
-// the creator's proof came first and consumed nothing; the guest's proof completes the pair, and the call hands on
-// the creator's ack and then the guest's. Both go out; one the call cannot take is counted.
+// acknowledges both ends in one call (core admission_tunnel.rs renew: one submit per end, in the route's end order).
+// Here, as in the rig, the creator's proof came first and consumed nothing; the guest's proof completes the pair, and
+// the call hands on the guest's ack first and the creator's second, the one the volunteer used to refuse. Both go
+// out; one the call cannot take is counted.
 TEST_CASE("Volunteering: the call that completes a renewal hands on both ends' acknowledgements (0.3.2)",
           "[network][p2p][volunteer]") {
     using Sends = RouteSends<int, 73>;
@@ -107,18 +108,18 @@ TEST_CASE("Volunteering: the call that completes a renewal hands on both ends' a
     CHECK(first.declined == 0);
 
     Sends completing; // the guest's proof completes the pair
-    CHECK(completing.Take(Creator, creator_ack.data(), creator_ack.size()));
     CHECK(completing.Take(Guest, guest_ack.data(), guest_ack.size()));
+    CHECK(completing.Take(Creator, creator_ack.data(), creator_ack.size())); // the second: the creator's
     REQUIRE(completing.count == 2);
     CHECK(completing.declined == 0);
-    CHECK(completing.taken[0].to == Creator);
-    CHECK(completing.taken[0].size == creator_ack.size());
-    CHECK(completing.taken[0].bytes == creator_ack);
-    CHECK(completing.taken[1].to == Guest);
-    CHECK(completing.taken[1].bytes == guest_ack);
+    CHECK(completing.taken[0].to == Guest);
+    CHECK(completing.taken[0].size == guest_ack.size());
+    CHECK(completing.taken[0].bytes == guest_ack);
+    CHECK(completing.taken[1].to == Creator);
+    CHECK(completing.taken[1].bytes == creator_ack);
 
     // A datagram the call cannot send is counted, never dropped silently.
-    CHECK_FALSE(completing.Take(Creator, creator_ack.data(), creator_ack.size())); // more than one per end
+    CHECK_FALSE(completing.Take(Creator, creator_ack.data(), creator_ack.size())); // a third: more than both ends
     CHECK(completing.declined == 1);
     Sends closed;
     closed.allow = false; // the pass's share is used up

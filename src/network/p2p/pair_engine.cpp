@@ -3062,7 +3062,15 @@ private:
         // recovery can beat the relay proof): its grant is released before anything else.
         // 0.3.2: not a room route. A detour runs beside a direct path by design; the chair's route step returns the
         // pair (RETURN_DIRECT, release with notices), and a lost room route rewinds onto that direct path.
-        if (!pair.ended && pair.direct && !route.room) {
+        bool dead = false;
+#ifdef EDEN_P2P_ROOM_ROUTING
+        // 0.3.2 (core dc4a1e0): a room grant whose route never proved before its expiry, or whose gameplay stream
+        // stalled, is released here too, with the same exact sealed release (ReleaseRelayRoute keeps the route and
+        // retries next pass while the release window refuses; the route stops once the release is sealed). Read-only
+        // in the core; no timer of ours.
+        dead = route.room && eden_room_m3b_relay_room_route_failed(route.path, now) != 0;
+#endif
+        if ((!pair.ended && pair.direct && !route.room) || dead) {
             ReleaseRelayRoute(route, now);
             return;
         }

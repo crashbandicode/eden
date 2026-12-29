@@ -83,7 +83,8 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 9c1534a889cc4d76af1b1ad601a138264d0415dd (review/core-0.3.2; 0.3.1 with in-room routing: report v2, route
+# Core 3630dc86458b363cc4f1305427bd6c00f33ee450 (dc4a1e0 + review fixes; on 9c1534a: eden_room_m3b_relay_room_route_failed, a room grant's
+# unproved expiry or stream stall; 0.3.1 with in-room routing: report v2, route
 # step, room grants, chair stream over the admitted room link; on 8ceb3f5, a lossy detour qualifies only by its own
 # loss reports). Its header equals f995703's but for one removed comment.
 # Previous pin: ebb6135ef78d160dd6db66c557cc9640fc5e146a (0.3.0).
@@ -399,7 +400,8 @@ if (_p2p_lib OR _p2p_inc)
                                              eden_room_m3b_relay_report_v2_seal eden_room_m3b_relay_report_v2_accept
                                              eden_room_m3b_relay_observe_local
                                              eden_room_m3b_relay_forwarder_has_room
-                                             eden_room_m3b_relay_path_is_room_route)
+                                             eden_room_m3b_relay_path_is_room_route
+                                             eden_room_m3b_relay_room_route_failed)
                                         string(FIND "${_p2p_v3_header}" "${_p2p_rt_call}" _p2p_rt_at)
                                         if (_p2p_rt_at EQUAL -1)
                                             set(_p2p_routing_ok OFF)

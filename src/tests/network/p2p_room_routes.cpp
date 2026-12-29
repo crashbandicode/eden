@@ -488,10 +488,13 @@ using ReceiveHandle = decltype(std::declval<Network::RoomMember&>().BindOnProxyP
 
 /// A code room of `count` guests over the delay wire, every guest relaying Off unless a case turns one On.
 /// A load over the sender's stream allowance at the helper limit (350,000 B/s each way, Ruling 1346; the core's window
-/// is 17 x 63 ms, about 375 KB): 20 bursts of 40 frames of about 900 B, 50 ms apart (about 720 KB in one second).
-/// One burst stays under the send list's half mark, where RouteBroadcast keeps a frame whole (single_for_reserve).
-constexpr int SpreadBursts = 20;
-constexpr std::uint16_t SpreadEach = 40;
+/// is 17 x 63 ms, about 375 KB): 80 bursts of 10 frames of about 900 B, 12 ms apart (about 720 KB in 0.96 s).
+/// One burst stays under the send list's half mark, where RouteBroadcast keeps a frame whole (single_for_reserve):
+/// the mark is half of RoomMember's raw queue (64 of 128), tested at one copy per other member, so 10 frames to
+/// three others take 30 entries.
+constexpr int SpreadBursts = 80;
+constexpr std::uint16_t SpreadEach = 10;
+constexpr auto SpreadGap = std::chrono::milliseconds(12);
 constexpr std::uint64_t AllowanceBurst = SpreadBursts * SpreadEach;
 
 struct RoutingRoom {
@@ -1569,7 +1572,7 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         r.Pause(0, true);
         const auto a0 = r.Count(0);
         // Over the sender's allowance at the helper limit (350,000 B/s, Ruling 1346), spread over one window.
-        const auto range = r.SpreadBroadcast(0, SpreadBursts, SpreadEach, 50ms, 900);
+        const auto range = r.SpreadBroadcast(0, SpreadBursts, SpreadEach, SpreadGap, 900);
         std::this_thread::sleep_for(300ms);
         const auto c0 = r.Count(0);
         CHECK(c0.single_for_reserve == a0.single_for_reserve); // every frame went as copies, none kept whole
@@ -1731,7 +1734,7 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         r.Pause(0, true);
         const auto a0 = r.Count(0);
         // Over the 350,000 B/s allowance (Ruling 1346), spread over one window.
-        const auto range = r.SpreadBroadcast(0, SpreadBursts, SpreadEach, 50ms, 900);
+        const auto range = r.SpreadBroadcast(0, SpreadBursts, SpreadEach, SpreadGap, 900);
         std::this_thread::sleep_for(300ms);
         const auto c0 = r.Count(0);
         CHECK(c0.single_for_reserve == a0.single_for_reserve); // every frame went as copies, none kept whole

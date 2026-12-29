@@ -2133,12 +2133,13 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         } else {
             // (c) The sender's own allowance (R1007 2; 350,000 B/s each way since Ruling 1346, about 375 KB per 17 x 63 ms
             // window): large frames spread over one window spend it; the copies over it take the hub, counted apart from a
-            // hold; one-to-one packets still arrive in order. 20 bursts of 40 x about 1 KB, 50 ms apart: one burst stays
-            // under the send list's half mark (RouteBroadcast keeps a frame whole above it, single_for_reserve).
+            // hold; one-to-one packets still arrive in order. 80 bursts of 10 x about 1 KB, 12 ms apart (about 720 KB in
+            // 0.96 s): one burst stays under the send list's half mark (64 of RoomMember's 128 raw entries, one copy per
+            // other member), where RouteBroadcast keeps a frame whole (single_for_reserve).
             const auto kept_whole = engines[0]->Count().single_for_reserve;
-            for (int k = 0; k < 20; ++k) {
-                broadcast(40, 900, std::chrono::milliseconds(0));
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            for (int k = 0; k < 80; ++k) {
+                broadcast(10, 900, std::chrono::milliseconds(0));
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
             }
             CHECK(engines[0]->Count().single_for_reserve == kept_whole);
             CHECK(engines[0]->Count().stream_budget_hub > 0);

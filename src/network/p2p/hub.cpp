@@ -150,8 +150,10 @@ void CodeRoomHub::OnIdle(void*) noexcept {}
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <system_error>
@@ -176,6 +178,7 @@ void CodeRoomHub::OnIdle(void*) noexcept {}
 
 #include "monocypher.h"
 #include "network/p2p/bootstrap_dns.h"
+#include "network/p2p/creator_pairs.h"
 #include "network/p2p/room_v3.h"
 #include "network/p2p/room_v3_abi.h"
 #include "network/p2p/routing_cache.h"
@@ -322,6 +325,9 @@ struct CodeRoomHub::Impl {
         // The room has stopped servicing (it held the last references), and Room::Destroy has closed the socket:
         // nothing may be sent from here on.
         socket_closed = true;
+#ifdef EDEN_P2P_CREATOR_LINKS
+        creator_pairs.reset(); // its pair sessions end before the controls they were introduced on
+#endif
 #ifdef EDEN_P2P_ROOM_RELAY
         StopRelay();
 #endif
@@ -520,6 +526,192 @@ struct CodeRoomHub::Impl {
     bool frozen = false;
 
     using MemberId = std::array<std::uint8_t, 16>;
+#ifdef EDEN_P2P_CREATOR_LINKS
+    // --- R1250 A: the creator's own pairs (creator_pairs.h) -------------------------------------------------------
+    //
+    // Started only for a seat whose control agreed creator links (bit 3): without such a seat nothing here runs and
+    // the room behaves as before. The engine is the guests' pair engine in its creator role; the hub feeds it the
+    // roster and map it seals, seals its introductions (seal_own_intro), hands it the datagrams of its pairs' room
+    // addresses and the hub-path frames members address to the creator, and sends what it sends.
+    std::shared_ptr<CreatorPairs> creator_pairs;
+    std::set<MemberId> own_introduced; ///< Guests the creator holds a pair session with (gone with the member).
+    eden_room_m2_roster_info creator_roster{};
+    eden_room_m2_roster_addresses creator_map{};
+    std::mutex creator_mutex; ///< Guards the three below: the engine calls its sink from any thread.
+    std::function<bool(std::span<const std::uint8_t>)> creator_deliver;
+    std::function<bool(std::span<const std::vector<std::uint8_t>>, std::size_t)> creator_room;
+    /// The engine's hub-path frames (to member, frame), sent on the room's service thread (OnIdle).
+    std::deque<std::pair<MemberId, std::vector<std::uint8_t>>> creator_relays;
+    /// The engine's datagrams, queued under its own lock and sent by the same caller right after it returns
+    /// (FlushCreatorDatagrams): no socket send happens under the engine's lock, and none waits for a later pass.
+    struct CreatorSend {
+        Endpoint to;
+        std::vector<std::uint8_t> bytes;
+        std::function<bool()> allow;
+        std::function<void()> sent;
+    };
+    std::deque<CreatorSend> creator_datagrams;
+
+    void FlushCreatorDatagrams() {
+        std::deque<CreatorSend> queued;
+        {
+            std::lock_guard lock{creator_mutex};
+            queued.swap(creator_datagrams);
+        }
+        for (auto& send : queued) {
+            if (send.allow && !send.allow()) {
+                continue; // rechecked at the send, as a member's raw queue does
+            }
+            CreatorDatagram(send.to, std::move(send.bytes));
+            if (send.sent) {
+                send.sent();
+            }
+        }
+    }
+
+    /// A datagram of the creator's pairs on the room socket (tests: on their wire instead).
+    void CreatorDatagram(const Endpoint& to, std::vector<std::uint8_t> bytes) {
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        if (options.allow_loopback && options.test_creator_datagram) {
+            options.test_creator_datagram(to, std::move(bytes)); // test builds only
+            return;
+        }
+#endif
+        if (!socket_closed) {
+            (void)Send(this, ToAbi(to), bytes.data(), bytes.size());
+        }
+    }
+
+    CreatorPairs* CreatorEngine() {
+        if (creator_pairs) {
+            return creator_pairs.get();
+        }
+        {
+            std::lock_guard lock{creator_mutex}; // CodeRoomHub::CreatorEngine reads it from other threads
+            creator_pairs = MakeCreatorPairs(options.trace);
+        }
+        CodeRoomPairs::Sink sink;
+        sink.datagram = [this](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()>,
+                               std::function<bool()> allow) {
+            std::lock_guard lock{creator_mutex};
+            creator_datagrams.push_back({to, std::move(bytes), std::move(allow), {}});
+        };
+        sink.datagram_sent = [this](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()>,
+                                    std::function<bool()> allow, std::function<void()> sent) {
+            std::lock_guard lock{creator_mutex};
+            creator_datagrams.push_back({to, std::move(bytes), std::move(allow), std::move(sent)});
+        };
+        sink.relay = [this](std::span<const std::uint8_t, 16> member, std::span<const std::uint8_t> frame) {
+            MemberId to{};
+            std::copy(member.begin(), member.end(), to.begin());
+            std::lock_guard lock{creator_mutex};
+            creator_relays.emplace_back(to, std::vector<std::uint8_t>(frame.begin(), frame.end()));
+            return true;
+        };
+        sink.deliver = [this](std::span<const std::uint8_t> message) {
+            std::function<bool(std::span<const std::uint8_t>)> deliver;
+            {
+                std::lock_guard lock{creator_mutex};
+                deliver = creator_deliver;
+            }
+            return deliver && deliver(message);
+        };
+        sink.room = [this](std::span<const std::vector<std::uint8_t>> copies, std::size_t reserve) {
+            std::function<bool(std::span<const std::vector<std::uint8_t>>, std::size_t)> room;
+            {
+                std::lock_guard lock{creator_mutex};
+                room = creator_room;
+            }
+            return room && room(copies, reserve);
+        };
+        sink.control = [](std::span<const std::uint8_t>) { return false; }; // the creator holds no member control
+        creator_pairs->Bind(std::move(sink));
+        creator_pairs->SetRoom(creator_roster, creator_map, std::span<const std::uint8_t, 16>{creator_id});
+        Trace("creator links: the creator's pair engine started");
+        return creator_pairs.get();
+    }
+
+    /// The creator's pair with the guest of `seat`, when its control agreed creator links: one introduction sealed
+    /// on that guest's control (no candidates); the creator's session goes to its engine with the seat's observed
+    /// room address as the pair's only address.
+    void IntroduceCreator(std::uint64_t seat, const Endpoint& room_address, std::uint64_t generation,
+                          std::uint32_t lifetime_ms) {
+        const auto it = controls.find(seat);
+        if (it == controls.end() || !it->second.mapped ||
+            eden_room_m3b_creator_links_capable(it->second.control) == 0 || room_address.port == 0) {
+            return;
+        }
+        const auto guest = IdOf(it->second.info);
+        if (own_introduced.contains(guest)) {
+            return;
+        }
+        eden_room_m2_intro_info intro{};
+        std::copy(std::begin(it->second.info.room), std::end(it->second.info.room), intro.room);
+        intro.coordinator_generation = it->second.info.coordinator_generation;
+        intro.roster_generation = generation;
+        auto a = creator_id;
+        auto b = guest;
+        if (b < a) {
+            std::swap(a, b);
+        }
+        std::copy(a.begin(), a.end(), intro.members[0]);
+        std::copy(b.begin(), b.end(), intro.members[1]);
+        intro.lifetime_ms = lifetime_ms;
+        std::uint8_t secret[32]{};
+        std::uint8_t challenge[16]{};
+        if (!OsRandomBytes(intro.pair, sizeof(intro.pair)) || !OsRandomBytes(secret, sizeof(secret)) ||
+            !OsRandomBytes(challenge, sizeof(challenge))) {
+            Trace("creator link: no randomness");
+            crypto_wipe(secret, sizeof(secret));
+            return;
+        }
+        std::uint8_t frame[512];
+        eden_room_m2_pair* pair = nullptr;
+        const auto opened_ms = SteadyMs(); // the pair engine's clock
+        const auto n = eden_room_m2_seal_own_intro(it->second.control, &intro, secret, opened_ms, challenge, frame,
+                                                   sizeof(frame), &pair);
+        crypto_wipe(secret, sizeof(secret));
+        crypto_wipe(challenge, sizeof(challenge));
+        if (n == 0 || pair == nullptr) {
+            Trace("creator link not introduced");
+            if (pair != nullptr) {
+                eden_room_m2_pair_stop(pair);
+            }
+            return;
+        }
+        if (!Send(seat, frame, n)) {
+            eden_room_m2_pair_stop(pair);
+            crypto_wipe(frame, sizeof(frame));
+            return;
+        }
+        crypto_wipe(frame, sizeof(frame));
+        if (CreatorEngine()->AdoptOwnPair(pair, intro, opened_ms, room_address)) {
+            own_introduced.insert(guest);
+            Trace("creator link introduced");
+        }
+    }
+
+    /// The engine's hub-path frames, on the room's service thread: to each member as the room forwards a member's.
+    /// A frame for a member that left, or whose connection is gone, is counted and dropped: it never sends anyone
+    /// away, ends the room or holds the pass (the room's own path for that member ended with it).
+    void SendCreatorRelays(CodeRoomHub& hub) {
+        std::deque<std::pair<MemberId, std::vector<std::uint8_t>>> queued;
+        {
+            std::lock_guard lock{creator_mutex};
+            queued.swap(creator_relays);
+        }
+        for (const auto& [to, frame] : queued) {
+            const auto seat = std::find_if(controls.begin(), controls.end(),
+                                           [&](const auto& entry) { return IdOf(entry.second.info) == to; });
+            if (seat == controls.end() || link == nullptr ||
+                !link->SendCarried(seat->first, creator_id, std::span<const std::uint8_t>{frame})) {
+                if (hub.relay_counts.creator_dropped.fetch_add(1) == 0) {
+                    Trace("creator link: a hub-path frame dropped (its member is gone)"); // once; the count has the rest
+                }
+            }
+        }
+    }
+#endif
     static MemberId IdOf(const eden_room_m2_member_info& info) {
         MemberId id{};
         std::copy(std::begin(info.member), std::end(info.member), id.begin());
@@ -610,6 +802,15 @@ struct CodeRoomHub::Impl {
         }
 #ifdef EDEN_P2P_ROOM_RELAY
         RelayRoster(roster);
+#endif
+#ifdef EDEN_P2P_CREATOR_LINKS
+        // The creator's own engine sees the same roster and map as the guests (members that left take their pair
+        // with the creator along).
+        creator_roster = roster;
+        creator_map = map;
+        if (creator_pairs) {
+            creator_pairs->SetRoom(roster, map, std::span<const std::uint8_t, 16>{creator_id});
+        }
 #endif
         const std::uint64_t generation = roster.generation;
         std::uint8_t frame[512];
@@ -724,6 +925,17 @@ struct CodeRoomHub::Impl {
                 Trace("introduction not sent");
             }
         }
+#ifdef EDEN_P2P_CREATOR_LINKS
+        // R1250 A: after the guests' pairs, the creator's own with the joined guest (its seat agreed creator links;
+        // contract 4.2). Its only address is the seat's room connection as the hub sees it.
+        if (const auto s = seats.find(seat); s != seats.end()) {
+            Endpoint room_address = s->second.peer; // the exact tuple of its room connection, whatever its scope
+            if (options.allow_loopback && options.test_pair_candidate && room_address.ip == LoopbackIpv4) {
+                room_address = options.test_pair_candidate(room_address); // a fixture's wire end for that loopback socket
+            }
+            IntroduceCreator(seat, room_address, generation, timing->introduction_lifetime_ms);
+        }
+#endif
     }
 #endif
 
@@ -888,6 +1100,12 @@ struct CodeRoomHub::Impl {
     static constexpr std::uint64_t ChairRowIntervalMs = 2000;
     bool chair_row_taken = true;           ///< 0.3.2: the core took the creator's last local row (traced on a change).
     std::uint64_t chair_row_offered_ms = 0; ///< 0.3.2: when the creator's last local row was offered (0: never).
+#ifdef EDEN_P2P_CREATOR_LINKS
+    bool creator_consent_told = false; ///< R1250 A: the creator's engine holds the pool's current snapshot.
+    std::uint64_t creator_row_offered_ms = 0; ///< R1250 A: when its own pairs' samples were last offered (0: never).
+    bool creator_row_taken = false; ///< R1250 A: the core took the last ones (traced on a change, the first included).
+    std::set<MemberId> creator_direct; ///< R1250 A: this pass, the guests whose creator pair is direct both ways.
+#endif
     std::set<std::uint64_t> consent_told;  ///< Seats sealed the current snapshot (sent, or retired trying).
     std::set<MemberId> consenting;         ///< The pool's consent rows: a changed intent flips its member's row.
     std::set<MemberPair> fallen;           ///< The hub carried the pair's fallback and not yet its accept.
@@ -981,6 +1199,9 @@ struct CodeRoomHub::Impl {
         routing_only_snapshot = true;
 #endif
         consent_told.clear();
+#ifdef EDEN_P2P_CREATOR_LINKS
+        creator_consent_told = false; // the new pool's snapshot goes to the creator's engine too
+#endif
         consenting.clear();
         relay_grants.clear();
         // Fallen pairs of members still listed carry over; nothing stranded or proved does (its next hub data
@@ -1039,6 +1260,9 @@ struct CodeRoomHub::Impl {
     /// participants. NO_RESULT means the slot is already free (a member's release, or a pool that dropped it with a
     /// consent change): nothing to tell then.
     void ReleaseGrant(CodeRoomHub& hub, const RelayGrant& grant, const char* why) {
+#ifdef EDEN_P2P_CREATOR_LINKS
+        DropCreatorEnd(grant, why); // no notice reaches the creator's own end: it ends here
+#endif
         eden_room_m3b_relay_release_receipt* receipt = nullptr;
         if (eden_room_m3b_relay_release_with_notice(relay_pool, grant.room.data(), grant.term, grant.roster_generation,
                                                     grant.serial, &receipt) != EDEN_DHT_OK ||
@@ -1062,11 +1286,130 @@ struct CodeRoomHub::Impl {
                                                   grant.serial, now, &receipt) != EDEN_DHT_OK ||
             receipt == nullptr) {
             Trace("relay grant already free: room route: direct again");
+#ifdef EDEN_P2P_CREATOR_LINKS
+            DropCreatorEnd(grant, "already free");
+#endif
+            return;
+        }
+#ifdef EDEN_P2P_CREATOR_LINKS
+        if (creator_pairs && CreatorEndpoint(grant)) {
+            // R1250 A: the creator's own end gets no notice (one fewer): it applies the same receipt to its path
+            // and drains as a member's would. A receipt that releases at once (the carrier leg failed) drains
+            // nothing: the route is lost.
+            const auto guest = OtherEnd(grant, creator_id);
+            const bool drained =
+                creator_pairs->ReturnOwnRoute(guest, [receipt](eden_room_m3b_relay_path* path) -> std::uint64_t {
+                    std::uint64_t drain_until = 0;
+                    return eden_room_m3b_relay_return_own(receipt, path, &drain_until) == EDEN_DHT_OK ? drain_until
+                                                                                                    : 0;
+                });
+            if (!drained) {
+                creator_pairs->DropOwnRoute(guest, "returned without drain");
+            }
+        }
+#endif
+        (void)NotifyRelease(hub, receipt);
+        ++hub.relay_counts.released;
+        Trace("relay grant released: room route: direct again");
+    }
+#endif
+
+#ifdef EDEN_P2P_CREATOR_LINKS
+    // --- R1250 A: routes with the creator as an endpoint -----------------------------------------------------------
+    //
+    // The route step treats the creator's pairs as any pair (its evidence below: its own direct legs and samples).
+    // A detour of a creator pair is an ordinary room grant: its material goes to the guest endpoint and the carrier;
+    // the creator opens its own end from the pool (relay_path_own) on its own pair session. A healthy return applies
+    // the receipt to that end (return_own, ReturnGrant); a route the creator gives up is freed with release_own; any
+    // other release ends its end here, as a notice would at a member.
+
+    bool CreatorEndpoint(const RelayGrant& grant) const {
+        return grant.endpoints.first == creator_id || grant.endpoints.second == creator_id;
+    }
+
+    static MemberId OtherEnd(const RelayGrant& grant, const MemberId& one) {
+        return grant.endpoints.first == one ? grant.endpoints.second : grant.endpoints.first;
+    }
+
+    void DropCreatorEnd(const RelayGrant& grant, const char* why) {
+        if (creator_pairs && grant.room_route && CreatorEndpoint(grant)) {
+            creator_pairs->DropOwnRoute(OtherEnd(grant, creator_id), why);
+        }
+    }
+
+    /// A new room grant naming the creator as an endpoint: its own end opens now. Refused (its pair is gone or not
+    /// seated): the grant is freed at once, the carrier not barred.
+    bool OpenCreatorEnd(CodeRoomHub& hub, RelayGrant& grant, std::uint64_t now) {
+        const auto opened = creator_pairs->OpenOwnRoute(
+            OtherEnd(grant, creator_id), [&](eden_room_m2_pair* pair) {
+                return eden_room_m3b_relay_path_own(relay_pool, grant.slot, pair, now, &RoomAbi::OsEntropy, nullptr);
+            });
+        if (!opened) {
+            ReleaseOwn(hub, grant, false, now, "creator end not opened");
+            return false;
+        }
+        grant.told |= grant.endpoints.first == creator_id ? 1 : 2; // no material to itself
+        Trace("room route: the creator's own end opened");
+        return true;
+    }
+
+    void ReleaseOwn(CodeRoomHub& hub, const RelayGrant& grant, bool failed, std::uint64_t now, const char* why) {
+        eden_room_m3b_relay_release_receipt* receipt = nullptr;
+        if (eden_room_m3b_relay_release_own(relay_pool, grant.serial, failed ? 1 : 0, now, &receipt) !=
+                EDEN_DHT_OK ||
+            receipt == nullptr) {
+            Trace(std::string{"relay grant already free: "} + why);
             return;
         }
         (void)NotifyRelease(hub, receipt);
         ++hub.relay_counts.released;
-        Trace("relay grant released: room route: direct again");
+        Trace(std::string{"relay grant released by the creator: "} + why);
+    }
+
+    /// The routes the creator's engine gave up (never proved, stalled): each grant freed and its participants told.
+    void ServiceCreatorReleases(CodeRoomHub& hub, std::uint64_t now) {
+        if (!creator_pairs) {
+            return;
+        }
+        for (const auto& [guest, failed] : creator_pairs->TakeOwnReleases()) {
+            const auto ends = Ordered(creator_id, guest);
+            const auto it = std::find_if(relay_grants.begin(), relay_grants.end(), [&](const RelayGrant& g) {
+                return g.room_route && g.endpoints == ends;
+            });
+            if (it == relay_grants.end() || relay_pool == nullptr) {
+                continue; // already freed by someone else
+            }
+            ReleaseOwn(hub, *it, failed, now, failed ? "room route failed" : "room route given up");
+            relay_grants.erase(it);
+        }
+    }
+
+    /// The creator's own pairs as evidence: their direct legs (proved) and live samples, the report a member's v2
+    /// would carry, offered on the core's report pace. Without creator pairs nothing changes.
+    void ObserveCreatorPairs(std::uint64_t now) {
+        creator_direct.clear();
+        if (!creator_pairs) {
+            return;
+        }
+        for (const auto& id : creator_pairs->DirectOwnPairs()) {
+            creator_direct.insert(id);
+        }
+        if (creator_row_offered_ms != 0 && now - creator_row_offered_ms < ChairRowIntervalMs) {
+            return;
+        }
+        eden_room_m3b_relay_leg_sample legs[8]{};
+        std::uint16_t ack_delay = EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN;
+        std::uint64_t sampled_at = 0;
+        if (!creator_pairs->SampleOwnLegs(now, legs, ack_delay, sampled_at)) {
+            return;
+        }
+        creator_row_offered_ms = now;
+        const bool taken =
+            eden_room_m3b_relay_observe_creator_pairs(relay_pool, legs, ack_delay, sampled_at, now) == EDEN_DHT_OK;
+        if (taken != creator_row_taken) {
+            creator_row_taken = taken;
+            Trace(taken ? "creator pair samples taken" : "creator pair samples refused by the core");
+        }
     }
 #endif
 
@@ -1089,6 +1432,11 @@ struct CodeRoomHub::Impl {
         const auto requester = IdOf(member.info);
         auto reached = NotifyRelease(hub, receipt);
         reached.insert(requester);
+#ifdef EDEN_P2P_CREATOR_LINKS
+        if (creator_pairs) {
+            reached.insert(creator_id); // the creator's own end needs no notice (DropCreatorEnd below)
+        }
+#endif
         const auto names = [&](const RelayGrant& grant, const MemberId& id) {
             return grant.endpoints.first == id || grant.endpoints.second == id || grant.relay == id;
         };
@@ -1103,6 +1451,9 @@ struct CodeRoomHub::Impl {
                               [&](const RelayGrant& grant) { return names(grant, requester); });
         }
         if (it != relay_grants.end()) {
+#ifdef EDEN_P2P_CREATOR_LINKS
+            DropCreatorEnd(*it, "released by a member");
+#endif
             relay_grants.erase(it);
         }
         Trace("relay release taken");
@@ -1136,6 +1487,9 @@ struct CodeRoomHub::Impl {
                 consent_changed = true;
                 routing_only_snapshot = false; // an intent changed: every seat is told, as before 0.3.2
                 consent_told.clear();
+#ifdef EDEN_P2P_CREATOR_LINKS
+                creator_consent_told = false;
+#endif
                 stranded.clear(); // observed again under the new consent
                 proved.clear();
                 kept_on_hub.clear();
@@ -1397,9 +1751,15 @@ struct CodeRoomHub::Impl {
                 // is not a proved leg.
                 const bool granted = std::any_of(relay_grants.begin(), relay_grants.end(),
                                                  [&](const RelayGrant& g) { return g.endpoints == leg; });
+                bool own_direct = false;
+#ifdef EDEN_P2P_CREATOR_LINKS
+                // R1250 A: a creator pair's leg is proved by the creator's own engine (no collection asks it).
+                own_direct = (*members[i] == creator_id && creator_direct.contains(*members[j])) ||
+                             (*members[j] == creator_id && creator_direct.contains(*members[i]));
+#endif
                 if (stranded.contains(leg) && !granted) {
                     bit(evidence.stranded, i, j);
-                } else if (proved.contains(leg)) {
+                } else if (proved.contains(leg) || own_direct) {
                     bit(evidence.proved, i, j);
                 }
                 if (granted) {
@@ -1499,6 +1859,9 @@ struct CodeRoomHub::Impl {
     void ServiceRoomRoutes(CodeRoomHub& hub, const std::set<MemberId>& seated, std::uint64_t now) {
         auto& counts = hub.relay_counts;
         ObserveChairLegs(now);
+#ifdef EDEN_P2P_CREATOR_LINKS
+        ObserveCreatorPairs(now);
+#endif
         const auto id_of = [](const std::uint8_t (&raw)[16]) {
             MemberId id{};
             std::copy(std::begin(raw), std::end(raw), id.begin());
@@ -1537,6 +1900,11 @@ struct CodeRoomHub::Impl {
                     grant.relay = creator_id;
                     grant.told |= RelayBit;
                 }
+#ifdef EDEN_P2P_CREATOR_LINKS
+                if (creator_pairs && CreatorEndpoint(grant) && !OpenCreatorEnd(hub, grant, now)) {
+                    return; // freed at once: no second ask in this pass
+                }
+#endif
                 relay_grants.push_back(std::move(grant));
                 ++counts.allocations;
                 Trace(std::string{"room route: detour allocated"} +
@@ -1597,6 +1965,14 @@ struct CodeRoomHub::Impl {
                     ++counts.consents_sent;
                 }
             }
+#ifdef EDEN_P2P_CREATOR_LINKS
+            // R1250 A (Ruling 1254 a): the creator's engine holds the same snapshot as an owned object from the pool,
+            // refreshed with each one the pool seals; it has no control to open a sealed one on.
+            if (creator_pairs && !creator_consent_told) {
+                creator_consent_told = true;
+                creator_pairs->SetOwnConsent(eden_room_m3b_relay_pool_consent(relay_pool));
+            }
+#endif
         }
         std::set<MemberId> seated;
         for (const auto seat : consent_told) {
@@ -1617,6 +1993,12 @@ struct CodeRoomHub::Impl {
         // deadline at this pin).
         std::erase_if(relay_grants, [&](const RelayGrant& grant) {
             bool holds = seated.contains(grant.endpoints.first) && seated.contains(grant.endpoints.second);
+#ifdef EDEN_P2P_CREATOR_LINKS
+            if (grant.room_route && creator_pairs && CreatorEndpoint(grant)) {
+                // R1250 A: the creator is always seated; its pair holds while the guest's seat does.
+                holds = seated.contains(OtherEnd(grant, creator_id));
+            }
+#endif
             if (grant.room_route) {
                 // The route step owns its evidence (legs, loss, cost) and returns the pair itself; here only a party
                 // that left its seat ends it at once (a lost route is never delayed, R1224 change 3).
@@ -3260,6 +3642,13 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
         disposition != EDEN_ROOM_M1_NOT_MINE) {
         return true;
     }
+#ifdef EDEN_P2P_CREATOR_LINKS
+    // R1250 A: probes and pair frames of the creator's own pairs share the seat's exact tuple (never an ENet header).
+    if (impl.creator_pairs && impl.creator_pairs->OnRoomDatagram(from, std::span<const std::uint8_t>{data, size})) {
+        impl.FlushCreatorDatagrams(); // its answers (probe replies, acknowledgements), outside its lock
+        return true;
+    }
+#endif
     // Transport traffic: only an attaching or active seat's exact tuple, or the creator over loopback (its exact
     // tuple is registered before CONNECT).
     if (impl.FindRoute(from) != nullptr || impl.CarrierRoute(from)) {
@@ -3274,6 +3663,51 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
 
 void CodeRoomHub::CreatorBound(const Network::CodeRoomTuple& tuple) {
     creator_tuple.store(CreatorKey(tuple.ipv4, tuple.port));
+}
+
+std::shared_ptr<CodeRoomPairs> CodeRoomHub::CreatorEngine() const {
+#ifdef EDEN_P2P_CREATOR_LINKS
+    std::lock_guard lock{impl->creator_mutex};
+    return impl->creator_pairs;
+#else
+    return nullptr;
+#endif
+}
+
+void CodeRoomHub::AttachCreatorMember(
+    std::function<bool(std::span<const std::uint8_t>)> deliver,
+    std::function<bool(std::span<const std::vector<std::uint8_t>>, std::size_t)> room) {
+#ifdef EDEN_P2P_CREATOR_LINKS
+    std::lock_guard lock{impl->creator_mutex};
+    impl->creator_deliver = std::move(deliver);
+    impl->creator_room = std::move(room);
+#else
+    (void)deliver;
+    (void)room;
+#endif
+}
+
+void CodeRoomHub::FlushCreatorDatagrams() {
+#ifdef EDEN_P2P_CREATOR_LINKS
+    impl->FlushCreatorDatagrams();
+#endif
+}
+
+void CodeRoomHub::CreatorDatagram(const Endpoint& from, std::span<const std::uint8_t> data) {
+#if defined(EDEN_P2P_CREATOR_LINKS) && defined(EDEN_P2P_PLANNED_FIXTURES)
+    std::shared_ptr<CreatorPairs> engine;
+    {
+        std::lock_guard lock{impl->creator_mutex};
+        engine = impl->creator_pairs;
+    }
+    if (engine && impl->options.allow_loopback && impl->options.test_creator_datagram) {
+        (void)engine->OnRoomDatagram(from, data); // test builds only: the fixture's wire in place of the socket
+        impl->FlushCreatorDatagrams();
+    }
+#else
+    (void)from;
+    (void)data;
+#endif
 }
 
 void CodeRoomHub::OnIdle(void* context) noexcept {
@@ -3336,6 +3770,18 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
 #endif
 #ifdef EDEN_P2P_ROOM_RELAY
     impl.ServiceRelay(*self, now);
+#endif
+#ifdef EDEN_P2P_CREATOR_LINKS
+    // R1250 A: the creator's own pairs' timers, then what they put on the hub path (on this, the room's thread).
+    if (impl.creator_pairs) {
+        const auto stage = self->hand_over.load();
+        impl.creator_pairs->SetHandOver(!(stage == HubHandOver::None || stage == HubHandOver::Refused ||
+                                          stage == HubHandOver::Cancelled)); // contract 4.8
+        impl.creator_pairs->OnHubIdle();
+        impl.SendCreatorRelays(*self);
+        impl.ServiceCreatorReleases(*self, now); // the routes it gave up in that pass
+        impl.FlushCreatorDatagrams();
+    }
 #endif
 
     CodeDisplay shown_now;
@@ -3528,6 +3974,9 @@ void CodeRoomHub::Release(std::uint64_t seat) {
         const auto departed = Impl::IdOf(it->second.info);
         std::erase_if(impl->introduced,
                       [&](const auto& pair) { return pair.first == departed || pair.second == departed; });
+#ifdef EDEN_P2P_CREATOR_LINKS
+        impl->own_introduced.erase(departed); // its pair with the creator goes with the next roster (SetRoom)
+#endif
 #if defined(EDEN_P2P_ROOM_RELAY) || defined(EDEN_P2P_ROOM_PLANNED)
         impl->ForgetObserved(departed);
 #endif
@@ -3568,6 +4017,33 @@ void CodeRoomHub::Joined(std::uint64_t seat) {
     impl->Introduce(seat);
 #else
     (void)seat;
+#endif
+}
+
+bool CodeRoomHub::RelayToCreator(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
+                                 std::span<const std::uint8_t> frame) {
+#ifdef EDEN_P2P_CREATOR_LINKS
+    // R1250 A: a hub-path frame of a creator pair: the creator opens it itself (contract 4.4), as a guest's engine
+    // opens the room's forwarded frame (sender word || frame).
+    auto& d = *impl;
+    const auto sender = d.controls.find(from_seat);
+    if (!d.creator_pairs || sender == d.controls.end() ||
+        !std::equal(to.begin(), to.end(), d.creator_id.begin())) {
+        return false;
+    }
+    std::vector<std::uint8_t> body(16 + frame.size());
+    const auto from = Impl::IdOf(sender->second.info);
+    std::copy(from.begin(), from.end(), body.begin());
+    std::copy(frame.begin(), frame.end(), body.begin() + 16);
+    constexpr std::uint8_t CodeRoomRelayType = 0x1b; // the room's pair envelope (room.ixx IdCodeRoomRelay)
+    d.creator_pairs->OnFrame(CodeRoomRelayType, body);
+    d.FlushCreatorDatagrams();
+    return true;
+#else
+    (void)from_seat;
+    (void)to;
+    (void)frame;
+    return false;
 #endif
 }
 

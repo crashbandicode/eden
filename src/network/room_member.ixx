@@ -300,6 +300,10 @@ public:
     /// Stage both hooks for the next Join on the joining thread, like SetCodeRoomProver.
     void SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPairRouter router,
                               const void* visit = nullptr);
+    /// R1250 A: the room creator's own member. Its messages are offered to its router first (the creator's pair
+    /// engine;
+    /// false: the room carries it as before), and SendCodeRoomProxies takes its split broadcasts. Any thread.
+    void SetCreatorRouter(CodeRoomPairRouter router);
     /// A watcher holds the pair engine alive. Only the visit that installed it may move the socket.
     bool CodeSwapRunning() const;
     bool OwnsCodeVisit(const void* visit) const;

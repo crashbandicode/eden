@@ -75,6 +75,9 @@ SessionOptions Offline(const LocalDht& dht) {
     SessionOptions options;
     options.bootstrap_nodes = {dht.address};
     options.allow_loopback = true;
+    // R1250 A: these fixtures predate creator links and count their pairs without them; the creator's own pairs
+    // are covered in p2p_room_routes.cpp.
+    options.test_without_creator_links = true;
     return options;
 }
 

@@ -108,6 +108,12 @@ struct SessionOptions {
     /// Tests only (0.3.2), with allow_loopback: this member (a guest, or the creator's hub: an older host) does not
     /// offer in-room routing (capability bit 2), as an older peer in a routing build. False: as built.
     bool test_without_room_routing = false;
+    /// Tests only (R1250 A), with allow_loopback: this member (or the creator's hub) offers in-room routing but not
+    /// creator links (capability bit 3), as a 0.3.1 build before them. False: as built.
+    bool test_without_creator_links = false;
+    /// Tests only (R1250 A), with allow_loopback, on the creator: where the creator's own pair datagrams go instead of
+    /// the room socket (a test wire); the test feeds what arrives back through CodeRoomHub::CreatorDatagram.
+    std::function<void(const Endpoint& to, std::vector<std::uint8_t> bytes)> test_creator_datagram;
     /// Tests only (0.3.2), with allow_loopback, on the creator: the creator routes the room but is never an
     /// intermediary candidate (its loopback ENet legs would beat any delayed guest leg). False: as built.
     bool test_creator_not_intermediary = false;

@@ -127,6 +127,8 @@ public:
     IPv4Address pending_fake_ip{};
     bool challenge_answered = false;
     std::atomic<bool> code_room_member{false}; ///< The current join uses a prover (for the frontends).
+    /// R1250 A: the room creator's own member whose messages its pair engine routes (SetCreatorRouter).
+    std::atomic<bool> creator_router{false};
     /// Code rooms: the gate for the next Join and the current one; a challenge waits here until it opens.
     std::function<bool()> next_join_gate;
     std::function<bool()> join_gate;
@@ -1738,6 +1740,13 @@ void RoomMember::SetNextCodeRoomHooks(CodeRoomMessageHandler handler, CodeRoomPa
     room_member_impl->next_hooks = {std::move(handler), std::move(router), visit, {}};
 }
 
+void RoomMember::SetCreatorRouter(CodeRoomPairRouter router) {
+    std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
+    room_member_impl->code_room_router =
+        router ? std::make_shared<const CodeRoomPairRouter>(std::move(router)) : nullptr;
+    room_member_impl->creator_router.store(room_member_impl->code_room_router != nullptr);
+}
+
 void RoomMember::SetNextCodeRoomDeparture(CodeRoomDeparture departure) {
     room_member_impl->next_hooks.departure = std::move(departure);
 }
@@ -1797,8 +1806,8 @@ bool RoomMember::SendCodeRoomProxies(std::span<const std::vector<u8>> copies, st
         }
     }
     auto& impl = *room_member_impl;
-    if (!impl.code_room_member.load()) {
-        return false;
+    if (!impl.code_room_member.load() && !impl.creator_router.load()) {
+        return false; // a guest of a room by code, or (R1250 A) the room creator splitting its own broadcast
     }
     std::lock_guard lock(impl.send_list_mutex);
     if (impl.lingering.load() || impl.outbound_failed.load()) {
@@ -1996,6 +2005,7 @@ void RoomMember::Leave() {
         std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
         room_member_impl->code_room_handler.reset();
         room_member_impl->code_room_router.reset();
+        room_member_impl->creator_router.store(false);
     }
     {
         std::lock_guard lock(room_member_impl->send_list_mutex);
@@ -2041,6 +2051,7 @@ AdoptedSocket RoomMember::DetachSocket() {
         std::lock_guard lock(impl.code_room_hooks_mutex);
         impl.code_room_handler.reset();
         impl.code_room_router.reset();
+        impl.creator_router.store(false);
     }
     {
         std::lock_guard lock(impl.send_list_mutex);

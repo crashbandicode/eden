@@ -211,6 +211,11 @@ public:
         std::lock_guard lock{mutex};
         policy = std::move(next);
     }
+    /// The endpoint that end nd sends from and receives at, from now on (a socket bound after the wire started).
+    void Rebind(std::size_t end, const Endpoint& at) {
+        std::lock_guard lock{mutex};
+        ends[end] = at;
+    }
     void Send(std::size_t from, const Endpoint& to, std::vector<std::uint8_t> bytes) {
         {
             std::lock_guard lock{mutex};
@@ -266,7 +271,7 @@ private:
         }
     }
 
-    const std::vector<Endpoint> ends;
+    std::vector<Endpoint> ends; ///< Guarded by mutex (Rebind).
     std::vector<Network::RawIntercept> hooks;
     Policy policy;
     std::multimap<Clock::time_point, InFlight> queue;
@@ -482,6 +487,7 @@ using ReceiveHandle = decltype(std::declval<Network::RoomMember&>().BindOnProxyP
 /// A code room of `count` guests over the delay wire, every guest relaying Off unless a case turns one On.
 struct RoutingRoom {
     static constexpr std::size_t Most = 5;
+    static constexpr std::size_t CreatorEnd = Most; ///< R1250 A: the creator's end of the wire (after the guests').
 
     explicit RoutingRoom(std::size_t count_, std::set<std::size_t> old_ = {}) : count{count_}, old{std::move(old_)} {
         for (auto& on : consent) {
@@ -519,6 +525,12 @@ struct RoutingRoom {
         for (auto& guest : guests) {
             guest->Leave();
         }
+        if (hub) {
+            hub->AttachCreatorMember({}, {}); // nothing reaches the creator's member from here on
+        }
+        if (creator_handle) {
+            creator.Unbind(*creator_handle);
+        }
         if (creator_joined) {
             creator.Leave();
         }
@@ -528,6 +540,38 @@ struct RoutingRoom {
     }
     RoutingRoom(const RoutingRoom&) = delete;
     RoutingRoom& operator=(const RoutingRoom&) = delete;
+
+    /// R1250 A: the creator's end of the wire is the room's own address (what each guest's room connection names), and
+    /// what arrives there goes to the creator's pair engine. The creator's member takes what the engine delivers.
+    void AttachCreatorOverWire(std::uint16_t room_port) {
+        wire.Rebind(CreatorEnd, Endpoint{0x7F000001u, room_port});
+        Network::RawIntercept hook;
+        hook.context = hub;
+        hook.on_datagram = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                              std::size_t size, const std::uint8_t**, std::size_t*) noexcept {
+            static_cast<CodeRoomHub*>(ctx)->CreatorDatagram(Endpoint{ip, port}, std::span<const std::uint8_t>{data, size});
+            return true;
+        };
+        hook.on_idle = [](void*) noexcept {};
+        wire.Install(CreatorEnd, std::move(hook));
+        hub->AttachCreatorMember(
+            [this](std::span<const std::uint8_t> message) { return creator.DeliverCodeRoomMessage(message); },
+            [this](std::span<const std::vector<std::uint8_t>> copies, std::size_t reserve) {
+                return creator.SendCodeRoomProxies(copies, reserve);
+            });
+        creator.SetCreatorRouter([weak = std::weak_ptr<CodeRoomHub>{hub}](std::span<const std::uint8_t> message) {
+            const auto h = weak.lock();
+            const auto engine = h ? h->CreatorEngine() : nullptr;
+            if (!engine) {
+                return false;
+            }
+            const bool routed = engine->Route(message);
+            h->FlushCreatorDatagrams(); // as the product's router (AttachCreatorPairs)
+            return routed;
+        });
+        creator_handle = creator.BindOnProxyPacketReceived(
+            [this](const Network::ProxyPacket& packet) { creator_inbox.Add(packet); });
+    }
 
     /// The room, its creator and every guest, each guest pair direct.
     void Open() {
@@ -546,6 +590,18 @@ struct RoutingRoom {
         if (old_host) {
             MakeOldMember(host_options);
         }
+        if (creator_links) {
+            // R1250 A: the creator's own pair datagrams travel on the wire as end CreatorEnd (test builds only).
+            host_options.test_creator_datagram = [this](const Endpoint& to, std::vector<std::uint8_t> bytes) {
+                {
+                    std::lock_guard lock{creator_sent_mutex};
+                    creator_sent_to.emplace(to.ip, to.port);
+                }
+                wire.Send(CreatorEnd, to, std::move(bytes));
+            };
+        } else {
+            host_options.test_without_creator_links = true; // every case before creator links
+        }
         Outcome host_done;
         host = Session::Host(host_options, nullptr, host_done.Fn());
         REQUIRE(host_done.future.wait_for(20s) == std::future_status::ready);
@@ -561,6 +617,9 @@ struct RoutingRoom {
                             "Host", {}, {}, std::move(opened->socket)));
         created = true;
         const auto shared_hub = hub;
+        if (creator_links) {
+            AttachCreatorOverWire(opened->local_port);
+        }
         creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "",
                      {}, [shared_hub](std::uint16_t port) { return shared_hub->BindCreator(port); });
         creator_joined = true;
@@ -570,10 +629,18 @@ struct RoutingRoom {
         for (std::size_t i = 0; i < count; ++i) {
             Join(i);
         }
+        // Each guest's pairs with the other guests, and with the creator when both offer creator links.
+        const auto expected = [&](std::size_t i) {
+            return static_cast<std::uint32_t>(count - 1 + (creator_links && !without_creator_links.contains(i) ? 1 : 0));
+        };
         const bool direct = WaitFor(
             [&] {
-                return std::all_of(engines.begin(), engines.end(),
-                                   [&](const auto& e) { return e->Count().direct == count - 1; });
+                for (std::size_t i = 0; i < engines.size(); ++i) {
+                    if (engines[i]->Count().direct != expected(i)) {
+                        return false;
+                    }
+                }
+                return true;
             },
             15s);
         INFO(Summary());
@@ -585,6 +652,9 @@ struct RoutingRoom {
         options.trace = [&log = logs[i]](const std::string& line) { log.Add(line); };
         if (old.contains(i)) {
             MakeOldMember(options);
+        }
+        if (without_creator_links.contains(i)) {
+            options.test_without_creator_links = true; // a 0.3.1 build before creator links
         }
         Outcome done;
         sessions.push_back(Session::Join(code, options, nullptr, done.Fn()));
@@ -691,6 +761,18 @@ struct RoutingRoom {
         guests[i]->SendProxyPacket(packet);
         return n;
     }
+    /// The creator's own match broadcast (R1250 A rooms only), numbered from 0x7400.
+    void CreatorBroadcastOne() {
+        Network::ProxyPacket packet{};
+        packet.local_endpoint = {Network::Domain::INET, creator.GetFakeIpAddress(), 7000};
+        auto all = creator.GetFakeIpAddress();
+        all[3] = 255;
+        packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = true;
+        packet.data = Numbered(next_creator_broadcast++);
+        creator.SendProxyPacket(packet);
+    }
     /// A match: every guest not paused broadcasts once per 16 ms, so each pair's stream (and its live timing) runs.
     void StartGame() {
         game = std::thread([this] {
@@ -701,6 +783,9 @@ struct RoutingRoom {
                         if (!paused[i]) {
                             (void)BroadcastOne(i);
                         }
+                    }
+                    if (creator_links && !creator_paused) {
+                        CreatorBroadcastOne(); // R1250 A: the creator plays too, so its own pairs carry and sample
                     }
                 }
                 std::this_thread::sleep_for(16ms);
@@ -912,7 +997,18 @@ struct RoutingRoom {
                                      {0x0A4D0002u, 41002},
                                      {0x0A4D0003u, 41003},
                                      {0x0A4D0004u, 41004},
-                                     {0x0A4D0005u, 41005}};
+                                     {0x0A4D0005u, 41005},
+                                     {0x0A4D00FFu, 41255}}; ///< [CreatorEnd]: rebound to the room's address
+    /// R1250 A: set before Open(): the creator plays as a pair member (creator links) over the wire as end CreatorEnd,
+    /// at the room's own address. False: the creator's hub offers no creator links (every case before them).
+    bool creator_links = false;
+    std::atomic<bool> creator_paused{false}; ///< R1250 A: the creator's own match traffic stops (StartGame).
+    std::uint16_t next_creator_broadcast = 0x7400;
+    std::set<std::size_t> without_creator_links; ///< Set before Open(): guests that do not offer creator links.
+    Inbox creator_inbox;  ///< What the creator's member received from the guests.
+    std::optional<ReceiveHandle> creator_handle;
+    std::mutex creator_sent_mutex;
+    std::set<std::pair<std::uint32_t, std::uint16_t>> creator_sent_to; ///< Every address the creator's pairs sent to.
     std::shared_ptr<Links> links = std::make_shared<Links>();
     std::array<GuestLog, Most> logs;
     GuestLog hub_log;
@@ -2227,4 +2323,348 @@ TEST_CASE("Hub: a healthy return to direct loses no gameplay copy, through a gue
     CHECK(r.Count(1).relay_lost == lost[1]);
     CHECK(r.Count(0).fallbacks == 0);
     CHECK(r.Count(1).fallbacks == 0);
+}
+
+// --- 10. The creator as a pair member (R1250 A, CONTRACT-creator-links section 7) ------------------------------------
+//
+// With creator links (capability bit 3, test option creator_links) the creator holds a pair session with each guest
+// whose seat agreed them, on the room's established connection only: the seat's observed address at the creator and
+// the room's address at the guest (the wire's end CreatorEnd is the room's own address). Its one-to-one packets and
+// its broadcast copies then go on those pairs like a guest's, and a guest's packets to the creator likewise. A guest
+// without the bit keeps the room connection with the creator, exactly as today.
+
+namespace {
+
+/// `n` numbered one-to-one messages between guest `i` and the creator; `to_creator` picks the direction.
+void CreatorUnicast(RoutingRoom& r, std::size_t i, bool to_creator, std::uint16_t n, std::vector<std::uint16_t>& sent) {
+    Network::ProxyPacket packet{};
+    const auto guest = r.guests[i]->GetFakeIpAddress();
+    const auto creator = r.creator.GetFakeIpAddress();
+    packet.local_endpoint = {Network::Domain::INET, to_creator ? guest : creator, 7000};
+    packet.remote_endpoint = {Network::Domain::INET, to_creator ? creator : guest, 7001};
+    packet.protocol = Network::Protocol::UDP;
+    packet.broadcast = false;
+    for (std::uint16_t k = 0; k < n; ++k) {
+        const std::uint16_t number = r.next_unicast++;
+        sent.push_back(number);
+        packet.data = Numbered(number);
+        if (to_creator) {
+            r.guests[i]->SendProxyPacket(packet);
+        } else {
+            r.creator.SendProxyPacket(packet);
+        }
+    }
+}
+
+std::array<std::uint8_t, 4> AddressOfMember(Network::RoomMember& member) {
+    std::array<std::uint8_t, 4> out{};
+    const auto ip = member.GetFakeIpAddress();
+    std::copy(ip.begin(), ip.end(), out.begin());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("Hub: the creator's pair proves on the room address only and carries one-to-one both ways (0.3.1 R1250 A)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.Open();
+    // Each guest's seat agreed creator links: the creator introduced itself to both, and every pair proved,
+    // the creator's included (a guest's direct pairs: the other guest and the creator).
+    const bool proved = WaitFor(
+        [&] {
+            const auto engine = r.hub->CreatorEngine();
+            return engine && engine->Count().proved >= 2 && r.Count(0).direct == 2 && r.Count(1).direct == 2;
+        },
+        15s);
+    INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    REQUIRE(proved);
+    CHECK(r.hub_log.Count("creator link introduced") == 2);
+    {
+        // Contract 4.2: the creator's pairs sent only to the seats' observed addresses (the guests' wire ends).
+        std::lock_guard lock{r.creator_sent_mutex};
+        CHECK_FALSE(r.creator_sent_to.empty());
+        for (const auto& [ip, port] : r.creator_sent_to) {
+            INFO("creator sent to " << ip << ":" << port);
+            CHECK(std::any_of(r.ends.begin(), r.ends.begin() + 2,
+                              [&](const Endpoint& e) { return e.ip == ip && e.port == port; }));
+        }
+    }
+
+    // One-to-one both ways on the creator's pairs: each delivered once and in order, the reliable lane direct.
+    const auto engine = r.hub->CreatorEngine();
+    const auto c0 = engine->Count();
+    const auto g0 = r.Count(0);
+    std::vector<std::uint16_t> up;
+    std::vector<std::uint16_t> down;
+    CreatorUnicast(r, 0, true, 5, up);
+    CreatorUnicast(r, 0, false, 5, down);
+    const auto guest_address = AddressOfMember(*r.guests[0]);
+    const auto creator_address = AddressOfMember(r.creator);
+    const auto unicast_from = [](Inbox& inbox, const std::array<std::uint8_t, 4>& sender) {
+        auto got = inbox.From(sender);
+        std::erase_if(got, [](std::uint16_t n) { return n >= FirstBroadcast; });
+        return got;
+    };
+    REQUIRE(WaitFor([&] { return unicast_from(r.creator_inbox, guest_address).size() >= up.size(); }, 10s));
+    REQUIRE(WaitFor([&] { return unicast_from(r.inboxes[0], creator_address).size() >= down.size(); }, 10s));
+    std::this_thread::sleep_for(100ms);
+    CHECK(unicast_from(r.creator_inbox, guest_address) == up);
+    CHECK(unicast_from(r.inboxes[0], creator_address) == down);
+    CHECK(r.Count(0).sent_direct - g0.sent_direct == 5);
+    CHECK(engine->Count().sent_direct - c0.sent_direct == 5);
+}
+
+TEST_CASE("Hub: the creator's broadcast splits onto its direct pairs and arrives once (0.3.1 R1250 A)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.Open();
+    REQUIRE(WaitFor(
+        [&] {
+            const auto engine = r.hub->CreatorEngine();
+            return engine && engine->Count().proved >= 2;
+        },
+        15s));
+    const auto engine = r.hub->CreatorEngine();
+    const auto before = engine->Count();
+    Network::ProxyPacket packet{};
+    packet.local_endpoint = {Network::Domain::INET, r.creator.GetFakeIpAddress(), 7000};
+    auto all = r.creator.GetFakeIpAddress();
+    all[3] = 255;
+    packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+    packet.protocol = Network::Protocol::UDP;
+    packet.broadcast = true;
+    const std::uint16_t first = 0x7000;
+    constexpr std::uint16_t n = 20;
+    for (std::uint16_t k = 0; k < n; ++k) {
+        packet.data = Numbered(static_cast<std::uint16_t>(first + k));
+        r.creator.SendProxyPacket(packet);
+        std::this_thread::sleep_for(16ms);
+    }
+    const auto creator_address = AddressOfMember(r.creator);
+    for (std::size_t i = 0; i < 2; ++i) {
+        INFO("guest " << i);
+        const auto in_range = [&] {
+            auto got = r.inboxes[i].From(creator_address);
+            std::erase_if(got, [&](std::uint16_t v) { return v < first || v >= first + n; });
+            return got;
+        };
+        REQUIRE(WaitFor([&] { return in_range().size() >= n; }, 5s));
+        std::this_thread::sleep_for(100ms);
+        const auto got = in_range();
+        for (std::uint16_t k = 0; k < n; ++k) {
+            CHECK(std::count(got.begin(), got.end(), static_cast<std::uint16_t>(first + k)) == 1);
+        }
+    }
+    // Every copy rode a direct creator pair's stream lane: one per guest per broadcast, none through the room.
+    CHECK(engine->Count().stream_sent - before.stream_sent == 2 * n);
+}
+
+TEST_CASE("Hub: a guest without creator links keeps the room path with the creator (0.3.1 R1250 A)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.without_creator_links = {1};
+    r.Open();
+    REQUIRE(WaitFor(
+        [&] {
+            const auto engine = r.hub->CreatorEngine();
+            return engine && engine->Count().proved >= 1 && r.Count(0).direct == 2;
+        },
+        15s));
+    std::this_thread::sleep_for(2s);
+    INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    CHECK(r.hub_log.Count("creator link introduced") == 1); // guest 0 only
+    CHECK(r.Count(1).direct == 1);                           // guest 1: the other guest only
+    CHECK(r.hub->CreatorEngine()->Count().pairs == 1);
+    // Its one-to-one with the creator stays the room's: delivered once and in order, no pair involved.
+    const auto g1 = r.Count(1);
+    std::vector<std::uint16_t> up;
+    CreatorUnicast(r, 1, true, 5, up);
+    const auto guest_address = AddressOfMember(*r.guests[1]);
+    const auto unicast_from = [&] {
+        auto got = r.creator_inbox.From(guest_address);
+        std::erase_if(got, [](std::uint16_t n) { return n >= FirstBroadcast; });
+        return got;
+    };
+    REQUIRE(WaitFor([&] { return unicast_from().size() >= up.size(); }, 10s));
+    CHECK(unicast_from() == up);
+    CHECK(r.Count(1).sent_direct == g1.sent_direct);
+    CHECK(r.Count(1).sent_hub == g1.sent_hub);
+}
+
+TEST_CASE("Hub: a planned hand-over takes the creator pairs back to the hub path first (0.3.1 R1250 A)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.Open();
+    REQUIRE(WaitFor(
+        [&] {
+            const auto engine = r.hub->CreatorEngine();
+            return engine && engine->Count().proved >= 2;
+        },
+        15s));
+    REQUIRE(WaitFor([&] { return r.hub->VoterKeys() == 2; }, 10s));
+    const auto engine = r.hub->CreatorEngine();
+    const auto before = engine->Count().fallbacks;
+    const std::array<std::uint32_t, 2> guest_before{r.Count(0).fallbacks, r.Count(1).fallbacks};
+    REQUIRE(r.hub->BeginHandOver(true));
+    INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    // The creator's end: both its pairs leave the direct path at once (the existing fallback), and none recovers
+    // while the hand-over runs.
+    REQUIRE(WaitFor([&] { return engine->Count().fallbacks >= before + 2; }, 10s));
+    CHECK(r.hub_log.Count("creator links: hand-over, creator pairs back on the hub path") == 1);
+    const auto none_direct = [&] {
+        const auto now = engine->PairsNow();
+        return std::none_of(now.begin(), now.end(), [](const auto& pair) { return pair.direct; });
+    };
+    CHECK(none_direct());
+    // Each guest's end, once its cohort is registered (the planned flow got that far): its pair with the creator
+    // falls back too. A hand-over this fixture refuses earlier still leaves the creator's end on the hub path.
+    if (r.hub_log.Count("planned") != 0 && r.hub->HandOver() != Network::P2P::HubHandOver::Refused) {
+        REQUIRE(WaitFor([&] { return r.Count(0).fallbacks > guest_before[0] && r.Count(1).fallbacks > guest_before[1]; },
+                        10s));
+    }
+    std::this_thread::sleep_for(1s);
+    if (r.hub->HandOver() != Network::P2P::HubHandOver::Refused &&
+        r.hub->HandOver() != Network::P2P::HubHandOver::Cancelled) {
+        CHECK(none_direct());
+    }
+}
+
+TEST_CASE("Hub: the creator's late frames to a member that left are dropped and end nothing (0.3.1 R1250 A)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    // a0d9's SSC finding, ruled out here: the creator's game keeps sending to a member for a moment after it left.
+    // Those frames are counted and dropped (or take the room path as today); no member is sent away, the room stays,
+    // and the sending turn never waits on them.
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.Open();
+    REQUIRE(WaitFor(
+        [&] {
+            const auto engine = r.hub->CreatorEngine();
+            return engine && engine->Count().proved >= 2;
+        },
+        15s));
+    const auto gone = r.guests[1]->GetFakeIpAddress();
+    const auto creator = r.creator.GetFakeIpAddress();
+    r.Leave(1);
+    Network::ProxyPacket packet{};
+    packet.local_endpoint = {Network::Domain::INET, creator, 7000};
+    packet.remote_endpoint = {Network::Domain::INET, gone, 7001};
+    packet.protocol = Network::Protocol::UDP;
+    packet.broadcast = false;
+    const auto started = std::chrono::steady_clock::now();
+    for (std::uint16_t k = 0; k < 50; ++k) {
+        packet.data = Numbered(r.next_unicast++);
+        r.creator.SendProxyPacket(packet);
+        std::this_thread::sleep_for(2ms);
+    }
+    CHECK(std::chrono::steady_clock::now() - started < 2s); // the sending turn never waits on them
+    REQUIRE(WaitFor([&] { return r.hub->Seats().members == 2; }, 10s)); // the creator and guest 0 stay
+    INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    // The room and the other guest go on: the creator's one-to-one with guest 0 still arrives, once and in order.
+    std::vector<std::uint16_t> down;
+    CreatorUnicast(r, 0, false, 5, down);
+    const auto creator_address = AddressOfMember(r.creator);
+    const auto unicast_from = [&] {
+        auto got = r.inboxes[0].From(creator_address);
+        std::erase_if(got, [](std::uint16_t n) { return n >= FirstBroadcast; });
+        return got;
+    };
+    REQUIRE(WaitFor([&] { return unicast_from().size() >= down.size(); }, 10s));
+    CHECK(unicast_from() == down);
+    CHECK(r.hub_log.Count("disconnecting") == 0);
+    CHECK(r.guests[0]->IsConnected());
+}
+
+TEST_CASE("Hub: without a seat that agreed creator links the creator's engine never starts (0.3.1 R1250 A)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    // The creator offers creator links; neither guest does. Nothing of the creator's own pairs may run: no engine, no
+    // introduction, no datagram of its own, and the guests' pair with each other as before.
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.without_creator_links = {0, 1};
+    r.Open();
+    REQUIRE(WaitFor([&] { return r.Count(0).direct == 1 && r.Count(1).direct == 1; }, 15s));
+    std::this_thread::sleep_for(2s);
+    INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    CHECK(r.hub->CreatorEngine() == nullptr);
+    CHECK(r.hub_log.Count("creator link") == 0);
+    CHECK(r.hub_log.Count("creator links:") == 0);
+    CHECK(r.creator_sent_to.empty());
+    CHECK(r.Count(0).pairs == 1);
+    CHECK(r.Count(1).pairs == 1);
+}
+
+TEST_CASE("Hub: a slow creator pair takes a detour through a guest and returns losing nothing (0.3.1 R1250 A)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.Open();
+    REQUIRE(WaitFor(
+        [&] {
+            const auto engine = r.hub->CreatorEngine();
+            return engine && engine->Count().proved >= 2;
+        },
+        15s));
+    r.StartGame();
+    // The creator's link to guest 0 is slow; guest 1 is fast to both: the route step gives the creator pair a
+    // detour through guest 1 under the same rules as any pair.
+    r.SetDelay(0, RoutingRoom::CreatorEnd, SlowDelay);
+    const auto creator_count = [&] {
+        const auto c = r.hub->CreatorEngine()->Count();
+        return "creator direct=" + std::to_string(c.direct) + " fallbacks=" + std::to_string(c.fallbacks) +
+               " proved=" + std::to_string(c.relay_proved) + " routes=" + std::to_string(c.relay_routes) +
+               " sent_direct=" + std::to_string(c.sent_direct) + " sent_hub=" + std::to_string(c.sent_hub) +
+               " stream_sent=" + std::to_string(c.stream_sent) + " stream_received=" + std::to_string(c.stream_received) +
+               " single=" + std::to_string(c.single_broadcasts) + " hub_copies=" + std::to_string(c.hub_copies) +
+               " sampled_at=" + std::to_string(c.route_sampled_at);
+    };
+    const auto state = [&] {
+        return r.Summary() + "\n" + creator_count() + "\n-- hub\n" + r.hub_log.Dump() + "\n-- g0\n" + r.logs[0].Dump() +
+               "\n-- g1\n" + r.logs[1].Dump();
+    };
+    // The creator opens its own end locally (no grant material to itself): the guest endpoint and the carrier get it.
+    if (!WaitFor([&] { return r.Relay().allocations >= 1 && r.Relay().grants_sent >= 2; }, DetourWithin)) {
+        FAIL("no detour of the creator pair\n" << state());
+    }
+    REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).forward_grants == 1; }, 10s));
+    const auto engine = r.hub->CreatorEngine();
+    REQUIRE(WaitFor([&] { return engine->Count().relay_proved == 1; }, 10s));
+    const auto lost = engine->Count().relay_lost;
+    r.SetDelay(0, RoutingRoom::CreatorEnd, BaseDelay);
+    REQUIRE(WaitFor([&] { return engine->Count().relay_returned >= 1 && r.Count(0).relay_returned >= 1; },
+                    ReturnWithin));
+    CHECK(engine->Count().relay_lost == lost); // a return, not a loss
 }

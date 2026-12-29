@@ -169,6 +169,16 @@ public:
         (void)from;
         return std::nullopt;
     }
+    /// R1250 A: a member's `0x1b` frame for the member ID `to` when that is the room's creator, which plays as a pair
+    /// member (creator links): true when the gate took it for the creator's own pair engine, false to treat it as
+    /// RelayTarget does.
+    virtual bool RelayToCreator(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
+                                std::span<const std::uint8_t> frame) {
+        (void)from_seat;
+        (void)to;
+        (void)frame;
+        return false;
+    }
     /// The room disconnected this seat's member because a relayed frame could not be queued for it.
     virtual void RelayFailed(std::uint64_t seat) {
         (void)seat;

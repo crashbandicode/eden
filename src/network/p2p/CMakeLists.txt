@@ -11,6 +11,7 @@ add_library(network_p2p STATIC
     auth.h
     bootstrap_dns.cpp
     bootstrap_dns.h
+    creator_pairs.h
     dht_backend.cpp
     dht_backend.h
     dht_node.cpp
@@ -83,8 +84,11 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core e15cc75bb7e07c5ad370b94bb7f850dd87ffd637 (interim, R1250 B: b76ecd1 + a healthy return drains its released
-# scope, eden_room_m3b_relay_return_room_route / _return_notice_open, EDMI 21). b76ecd1 = 2e3a803 + immediate probe
+# Core 387e93eb31d0eb7713afa625d64330a4a27c4e5b (interim for 0.3.1: ac9a60b + the lobby repair, timing of quiet
+# direct legs and a0d9's fix; adapter tree a6e536ef; header equal to ac9a60b's). ac9a60b = R1250 A: the creator's own
+# links, capability bit 3, eden_room_m2_seal_own_intro / m3b_relay_path_own / _release_own / _return_own /
+# _observe_creator_pairs / _pool_consent; the creator never begins a hand-over. e15cc75 = b76ecd1 + a healthy return
+# drains its released scope, eden_room_m3b_relay_return_room_route / _return_notice_open, EDMI 21. b76ecd1 = 2e3a803 + immediate probe
 # replies stay on the bare ACK path; header unchanged. 2e3a803 = 2dd7906 + a healed pair leaves its detour, RULING 1243. 2dd7906 = 3630dc8 + route samples time the oldest unacknowledged stream send. 3630dc8 = dc4a1e0 + review fixes; on 9c1534a: eden_room_m3b_relay_room_route_failed, a room grant's
 # unproved expiry or stream stall; 0.3.1 with in-room routing: report v2, route
 # step, room grants, chair stream over the admitted room link; on 8ceb3f5, a lossy detour qualifies only by its own
@@ -438,6 +442,24 @@ if (_p2p_lib OR _p2p_inc)
                                                 target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_RETURN_DRAIN)
                                                 set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_RETURN_DRAIN ON)
                                                 message(STATUS "P2P: a healthy return drains its route (EDMI 21)")
+                                                # R1250 A: the creator as an ordinary pair member (capability bit 3).
+                                                set(_p2p_creator_ok ON)
+                                                foreach (_p2p_cr_call eden_room_enable_creator_links
+                                                         eden_room_m3b_creator_links_capable eden_room_m2_seal_own_intro
+                                                         eden_room_m3b_relay_path_own eden_room_m3b_relay_release_own
+                                                         eden_room_m3b_relay_return_own
+                                                         eden_room_m3b_relay_observe_creator_pairs
+                                                         eden_room_m3b_relay_pool_consent)
+                                                    string(FIND "${_p2p_v3_header}" "${_p2p_cr_call}" _p2p_cr_at)
+                                                    if (_p2p_cr_at EQUAL -1)
+                                                        set(_p2p_creator_ok OFF)
+                                                    endif()
+                                                endforeach()
+                                                if (_p2p_creator_ok)
+                                                    target_compile_definitions(network_p2p PRIVATE EDEN_P2P_CREATOR_LINKS)
+                                                    set_property(GLOBAL PROPERTY EDEN_P2P_CREATOR_LINKS ON)
+                                                    message(STATUS "P2P: the creator is a pair member (creator links)")
+                                                endif()
                                             endif()
                                         endif()
                                     endif()

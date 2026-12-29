@@ -211,6 +211,20 @@ inline std::string OfferRoomRouting(eden_room_v3_handle* handle, const SessionOp
     if (const auto enabled = eden_room_enable_room_routing(handle); enabled != EDEN_DHT_OK) {
         return "room routing not enabled rc=" + std::to_string(enabled);
     }
+#ifdef EDEN_P2P_CREATOR_LINKS
+    // R1250 A: the creator as an ordinary pair member (capability bit 3, effective only with bit 2). An older peer
+    // never agrees: its pair with the creator stays the room connection, as today. Tests make an older 0.3.1 member
+    // with test_without_creator_links.
+    bool offer = true;
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    offer = !(options.allow_loopback && options.test_without_creator_links); // test builds only
+#endif
+    if (offer) {
+        if (const auto enabled = eden_room_enable_creator_links(handle, 1); enabled != EDEN_DHT_OK) {
+            return "creator links not enabled rc=" + std::to_string(enabled);
+        }
+    }
+#endif
     return {};
 }
 #endif

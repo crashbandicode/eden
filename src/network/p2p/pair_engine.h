@@ -365,6 +365,34 @@ void AttachCodeRoomPairs(const std::shared_ptr<Member>& member, const std::share
     member->SetRawIntercept(pairs->MakeIntercept(room));
 }
 
+/// R1250 A: the room creator's own member (Member: Network::RoomMember) and the hub's creator pair engine. The member
+/// offers each of its messages to the engine first (Route; false while the hub runs no such engine, so the room
+/// carries it exactly as before) and takes what the engine delivers and the broadcast copies it puts through the
+/// room. Each holds the other weakly. Install before the creator's Join.
+template <typename Member>
+void AttachCreatorPairs(const std::shared_ptr<Member>& member, const std::shared_ptr<CodeRoomHub>& hub) {
+    std::weak_ptr<Member> weak = member;
+    hub->AttachCreatorMember(
+        [weak](std::span<const std::uint8_t> message) {
+            auto m = weak.lock();
+            return m && m->DeliverCodeRoomMessage(message);
+        },
+        [weak](std::span<const std::vector<std::uint8_t>> copies, std::size_t reserve) {
+            auto m = weak.lock();
+            return m && m->SendCodeRoomProxies(copies, reserve);
+        });
+    member->SetCreatorRouter([weak_hub = std::weak_ptr<CodeRoomHub>{hub}](std::span<const std::uint8_t> message) {
+        const auto h = weak_hub.lock();
+        const auto engine = h ? h->CreatorEngine() : nullptr;
+        if (!engine) {
+            return false;
+        }
+        const bool routed = engine->Route(message);
+        h->FlushCreatorDatagrams(); // its datagrams leave now, outside the engine's lock
+        return routed;
+    });
+}
+
 } // namespace Network::P2P
 
 #ifdef EDEN_P2P_ROOM_M2

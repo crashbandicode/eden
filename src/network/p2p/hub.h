@@ -214,6 +214,22 @@ public:
     void Joined(std::uint64_t seat) override;
     std::optional<std::uint64_t> RelayTarget(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
                                              std::array<std::uint8_t, 16>& from) override;
+    /// R1250 A: a member's hub-path frame for the creator's own pairs (creator links): the hub opens it.
+    bool RelayToCreator(std::uint64_t from_seat, std::span<const std::uint8_t, 16> to,
+                        std::span<const std::uint8_t> frame) override;
+    /// R1250 A: the creator's own pair engine, once a seat agreed creator links (null before and without them). The
+    /// creator's room member attaches to it as a guest's member attaches to its engine (Route for its messages);
+    /// `deliver` and `room` take what the engine delivers and the broadcast copies it puts through the room. Any
+    /// thread; the engine itself is serviced on the room's thread.
+    std::shared_ptr<CodeRoomPairs> CreatorEngine() const;
+    void AttachCreatorMember(std::function<bool(std::span<const std::uint8_t>)> deliver,
+                             std::function<bool(std::span<const std::vector<std::uint8_t>>, std::size_t)> room);
+    /// Sends what the creator's engine queued (its datagrams), outside the engine's lock. Called by whoever called
+    /// into the engine, right after: the creator member's router on its sending thread, the room's thread otherwise.
+    void FlushCreatorDatagrams();
+    /// Tests only (with SessionOptions::test_creator_datagram): a datagram for the creator's pairs that the test's
+    /// wire delivered instead of the room socket. On the room's thread or the test's.
+    void CreatorDatagram(const Endpoint& from, std::span<const std::uint8_t> data);
     void RelayFailed(std::uint64_t seat) override;
     /// Participant relay (E-R3): the hub's own observation of a pair frame it carried, by its plain pair header.
     void RelayCarried(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) override;
@@ -287,6 +303,8 @@ public:
         std::uint64_t chair_forwarded = 0;  ///< 0.3.2: carried chair STREAM copies the core authorized.
         std::uint64_t chair_refused = 0;    ///< 0.3.2: carried STREAM frames refused (no chair allocation, allowance).
         std::uint64_t routing_capable = 0;  ///< 0.3.2: seats whose control agreed in-room routing (bit 2), now.
+        /// 0.3.1 R1250 A: the creator's hub-path pair frames dropped (their member left or its seat is gone).
+        std::uint64_t creator_dropped = 0;
     };
     RelayCounts Relay() const {
         RelayCounts c;
@@ -312,6 +330,7 @@ public:
         c.chair_forwarded = relay_counts.chair_forwarded.load();
         c.chair_refused = relay_counts.chair_refused.load();
         c.routing_capable = relay_counts.routing_capable.load();
+        c.creator_dropped = relay_counts.creator_dropped.load();
         return c;
     }
 
@@ -344,7 +363,7 @@ private:
         std::atomic<std::uint64_t> intents{0}, intents_refused{0}, consents_sent{0}, reports{0}, reports_refused{0},
             stranded{0}, allocations{0}, grants_sent{0}, kept_on_hub{0}, release_due{0}, collections{0}, asked{0},
             reached{0}, proved{0}, recollections{0}, released{0}, releases_taken{0}, releases_refused{0},
-            release_notices{0}, chair_forwarded{0}, chair_refused{0}, routing_capable{0};
+            release_notices{0}, chair_forwarded{0}, chair_refused{0}, routing_capable{0}, creator_dropped{0};
     } relay_counts; ///< Written on the room service thread only.
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.

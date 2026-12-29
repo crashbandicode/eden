@@ -236,6 +236,8 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
             return;
         }
         P2P::SetActiveHub(c.hub);
+        // R1250 A: the creator's own messages go to its pair engine first once a guest agreed creator links.
+        P2P::AttachCreatorPairs(member, c.hub);
         member->Join(nickname, "127.0.0.1", c.local_port, 0, Network::NoPreferredIP, c.room_password,
                      "", {}, [hub = c.hub](std::uint16_t port) { return hub->BindCreator(port); });
     } else if (c.role == P2P::Role::Host) {

@@ -1546,6 +1546,11 @@ void Room::RoomImpl::HandleCodeRoomRelay(const ENetEvent* event) {
         return; // only a member's well-formed frame; the creator has no pairs
     }
     const u8* data = event->packet->data;
+    // R1250 A: a frame for the creator's own pairs (creator links) is the hub's to open, not to forward.
+    if (code_gate->RelayToCreator(code->seat, std::span<const u8, 16>{data + 1, 16},
+                                  std::span<const u8>{data + header, size - header})) {
+        return;
+    }
     std::array<u8, 16> from{};
     const auto target = code_gate->RelayTarget(code->seat, std::span<const u8, 16>{data + 1, 16}, from);
     const auto* destination = target ? SeatConnection(*target) : nullptr;

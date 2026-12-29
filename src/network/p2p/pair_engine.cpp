@@ -49,6 +49,7 @@ bool RelayStreamAvailable() {
 #include <utility>
 
 #include "monocypher.h"
+#include "network/p2p/creator_pairs.h"
 #include "network/p2p/os_random.h"
 #include "network/p2p/room_v3_abi.h"
 #include "network/p2p/stage_3b.h"
@@ -244,7 +245,7 @@ private:
 };
 #endif
 
-class GuestPairs final : public CodeRoomPairs, public std::enable_shared_from_this<GuestPairs> {
+class GuestPairs final : public CreatorPairs, public std::enable_shared_from_this<GuestPairs> {
 public:
     GuestPairs(TakeGuestControl take_, std::function<void(const std::string&)> trace_,
                std::optional<InterfaceInfo> local_pair_lan_)
@@ -255,6 +256,19 @@ public:
         } else {
             failed = true;
             Trace("core timing refused; this guest stays on the hub");
+        }
+    }
+
+    /// 0.3.1 (R1250 A): the room creator's own engine. It holds no member control (Seated without one); its roster,
+    /// addresses and pair sessions come from the hub, and its datagrams leave on the room socket.
+    struct CreatorRole {};
+    GuestPairs(CreatorRole, std::function<void(const std::string&)> trace_)
+        : trace{std::move(trace_)}, creator_role{true} {
+        if (const auto& core = RoomAbi::PairTiming()) {
+            timing = *core;
+        } else {
+            failed = true;
+            Trace("core timing refused; the creator plays over the room connection");
         }
     }
 
@@ -623,7 +637,7 @@ public:
             return false;
         }
         std::lock_guard lock{mutex};
-        if (departing || addresses.empty() || control == nullptr) {
+        if (departing || addresses.empty() || !Seated()) {
             return false;
         }
         const std::array<std::uint8_t, 4> to{message[ProxyRemoteIp], message[ProxyRemoteIp + 1],
@@ -681,6 +695,233 @@ public:
         return out;
     }
 
+    // --- 0.3.1 (R1250 A): the room creator's own engine (creator_pairs.h). A guest's engine never gets these calls.
+
+    void SetRoom(const eden_room_m2_roster_info& opened, const eden_room_m2_roster_addresses& map,
+                 std::span<const std::uint8_t, 16> self) override {
+        std::lock_guard lock{mutex};
+        if (!creator_role) {
+            return;
+        }
+        std::copy(self.begin(), self.end(), self_id.begin());
+        ApplyRoster(opened);
+        addresses.clear();
+        for (std::size_t i = 0; i < roster_count; ++i) {
+            MemberId id{};
+            std::copy(std::begin(roster.members[i]), std::end(roster.members[i]), id.begin());
+            addresses[id] = {map.addrs[i][0], map.addrs[i][1], map.addrs[i][2], map.addrs[i][3]};
+        }
+    }
+
+    bool AdoptOwnPair(eden_room_m2_pair* handle, eden_room_m2_intro_info& intro, std::uint64_t opened_ms,
+                      const Endpoint& room_address) override {
+        std::lock_guard lock{mutex};
+        if (!creator_role || failed || handle == nullptr) {
+            if (handle != nullptr) {
+                eden_room_m2_pair_stop(handle);
+            }
+            crypto_wipe(&intro, sizeof(intro));
+            return false;
+        }
+        // The pair's only candidate is the guest's observed room address (contract 4.2): nothing else is probed.
+        intro.candidates[0] = ToAbi(room_address);
+        for (std::size_t i = 1; i < std::size(intro.candidates); ++i) {
+            intro.candidates[i] = {};
+        }
+        AdoptPair(handle, intro, opened_ms);
+        return true;
+    }
+
+    bool OnRoomDatagram(const Endpoint& from, std::span<const std::uint8_t> data) override {
+        {
+            std::lock_guard lock{mutex};
+            // Only pair traffic from a creator pair's own room address is ours: probes, pair frames, recovery and
+            // relay envelopes (none is an ENet header). Everything else on the room socket, that guest's ENet
+            // included, is the hub's.
+            if (!creator_role || !HasOwnPairAt(from) || !OwnPairDatagram(data)) {
+                return false;
+            }
+        }
+        (void)OnDatagram(this, from.ip, from.port, data.data(), data.size(), nullptr, nullptr);
+        return true;
+    }
+
+    /// Whether a datagram on the room socket is pair traffic (never an ENet header): a pair probe, a pair frame, a
+    /// recovery datagram or a relay envelope.
+    static bool OwnPairDatagram(std::span<const std::uint8_t> bytes) {
+        const auto size = bytes.size();
+        if (size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x01")) {
+            return true;
+        }
+        if (StartsWith(bytes, "EDMT\x02")) {
+            return true;
+        }
+#ifdef EDEN_P2P_ROOM_RECOVERY
+        if (size == EDEN_ROOM_M2_PROBE_BYTES && eden_room_m3b_recovery_frame(bytes.data(), size) != 0) {
+            return true;
+        }
+#endif
+#ifdef EDEN_P2P_ROOM_RELAY
+        if (eden_room_m3b_relay_frame(bytes.data(), size) != 0) {
+            return true;
+        }
+#endif
+        return false;
+    }
+
+    /// Whether `at` is a creator pair's room-connection address (that pair's only candidate).
+    bool HasOwnPairAt(const Endpoint& at) const {
+        for (const auto& [id, pair] : pairs) {
+            if (pair.creator_link && FromAbi(pair.candidates[0]) == at) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void OnHubIdle() override {
+        if (creator_role) {
+            OnIdle(this);
+        }
+    }
+
+    static MemberId IdFrom(std::span<const std::uint8_t, 16> raw) {
+        MemberId id{};
+        std::copy(raw.begin(), raw.end(), id.begin());
+        return id;
+    }
+
+    bool OpenOwnRoute(std::span<const std::uint8_t, 16> guest,
+                      const std::function<eden_room_m3b_relay_path*(eden_room_m2_pair*)>& open) override {
+        std::lock_guard lock{mutex};
+        const auto id = IdFrom(guest);
+        const auto it = pairs.find(id);
+        if (!creator_role || RelayFenced() || it == pairs.end() || !it->second.creator_link ||
+            it->second.handle == nullptr) {
+            return false;
+        }
+        auto* path = open(it->second.handle);
+        if (path == nullptr) {
+            return false;
+        }
+        AdoptRelayPath(id, path); // as a guest's grant: the same route from here
+        return relay_routes.contains(id);
+    }
+
+    bool ReturnOwnRoute(std::span<const std::uint8_t, 16> guest,
+                        const std::function<std::uint64_t(eden_room_m3b_relay_path*)>& apply) override {
+        std::lock_guard lock{mutex};
+        const auto id = IdFrom(guest);
+        const auto found = relay_routes.find(id);
+        if (!creator_role || found == relay_routes.end() || found->second.drain_until != 0) {
+            return false;
+        }
+        const auto drain_until = apply(found->second.path);
+        if (drain_until == 0) {
+            return false;
+        }
+        ++counters.relay_notices; // the creator's own end of the return: no notice crosses a control for it
+        BeginReturnDrain(id, found->second, drain_until);
+        return true;
+    }
+
+    void DropOwnRoute(std::span<const std::uint8_t, 16> guest, const char* why) override {
+        std::lock_guard lock{mutex};
+        if (creator_role) {
+            DropRelayRoute(IdFrom(guest), why);
+        }
+    }
+
+    std::vector<std::pair<MemberId, bool>> TakeOwnReleases() override {
+        std::lock_guard lock{mutex};
+        std::vector<std::pair<MemberId, bool>> out;
+        out.swap(own_releases);
+        return out;
+    }
+
+    void SetOwnConsent(eden_room_m3b_relay_consent* consent) override {
+        std::lock_guard lock{mutex};
+        if (!creator_role) {
+            eden_room_m3b_relay_consent_stop(consent);
+            return;
+        }
+        // As OnRelayConsent: a later snapshot of the same pool supersedes the earlier one; room routes stay.
+        ClearRelayConsent(false);
+        DropRelayRoutes("consent", true);
+        relay_consent = consent;
+        if (consent != nullptr) {
+            ++counters.relay_consents;
+        }
+    }
+
+    bool SampleOwnLegs(std::uint64_t now, eden_room_m3b_relay_leg_sample (&legs)[8], std::uint16_t& ack_delay,
+                       std::uint64_t& sampled_at) override {
+#ifdef EDEN_P2P_ROOM_ROUTING
+        std::lock_guard lock{mutex};
+        if (!creator_role) {
+            return false;
+        }
+        const auto samples = SampleLegs(now); // the same samples a guest's report v2 carries
+        std::copy(std::begin(samples.legs), std::end(samples.legs), std::begin(legs));
+        ack_delay = samples.ack_delay;
+        sampled_at = samples.sampled_at;
+        if (sampled_at == 0) {
+            ++counters.route_unsampled;
+        }
+        counters.route_sampled_at = std::max(counters.route_sampled_at, sampled_at);
+        return sampled_at != 0;
+#else
+        (void)now, (void)legs, (void)ack_delay, (void)sampled_at;
+        return false;
+#endif
+    }
+
+    void SetHandOver(bool active) override {
+        std::lock_guard lock{mutex};
+        if (!creator_role || creator_handover == active) {
+            return;
+        }
+        creator_handover = active;
+        Trace(active ? "creator links: hand-over, creator pairs back on the hub path" : "creator links: hand-over off");
+        if (active) {
+            FallBackCreatorPairs();
+        }
+    }
+
+    /// Contract 4.8: before a planned hand-over prepares, both ends of every creator pair take it back to the hub
+    /// path with the existing fallback (everything unacknowledged goes on the room connection in order) and end its
+    /// route without drain. Recovery stays held meanwhile (planned_live at a guest, creator_handover at the creator).
+    void FallBackCreatorPairs() {
+        for (auto& [id, pair] : pairs) {
+            if (!pair.creator_link) {
+                continue;
+            }
+#ifdef EDEN_P2P_ROOM_RELAY
+            DropRelayRoute(id, "hand-over");
+#endif
+            if (!pair.ended) {
+                Fallback(id, pair, "hand-over");
+            }
+        }
+    }
+
+    std::vector<MemberId> DirectOwnPairs() const override {
+        std::lock_guard lock{mutex};
+        std::vector<MemberId> out;
+        for (const auto& [id, pair] : pairs) {
+            if (creator_role && pair.creator_link && pair.route && !pair.ended) {
+                out.push_back(id);
+            }
+        }
+        return out;
+    }
+
+    /// Seated in the room: a guest once it holds its member control; the creator's own engine always (it needs
+    /// none). Every gate that waited for the member control asks this, in both roles.
+    bool Seated() const {
+        return creator_role || control != nullptr;
+    }
+
     Counters Count() const override {
         std::lock_guard lock{mutex};
         auto counted = counters;
@@ -715,6 +956,9 @@ private:
         eden_room_m2_pair* handle = nullptr;
         std::array<eden_dht_endpoint, 4> candidates{};
         std::optional<Endpoint> route; ///< The proved direct tuple.
+        /// R1250 A: a pair with the room's creator (either end): candidates[0], the room connection's address, is
+        /// the only address it probes or accepts (AllowPairDestination).
+        bool creator_link = false;
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
         std::array<std::uint8_t, 16> introduction_id{};
         // Released with this introduction. Keep the actual source for the core's check after arming.
@@ -874,6 +1118,11 @@ private:
     }
 
     bool AllowPairDestination(const Pair& pair, const Endpoint& to, bool require_proof) const {
+        if (pair.creator_link) {
+            // R1250 A (contract 4.2): a pair with the creator uses only the room's established connection, the
+            // creator the seat's observed room address and the guest its room connection's remote address.
+            return to.port != 0 && FromAbi(pair.candidates[0]) == to;
+        }
         if (!IsLocalHint(pair, to)) {
             return true;
         }
@@ -896,17 +1145,18 @@ private:
     }
 #endif
 
+#ifdef EDEN_P2P_ROOM_ROUTING
+    /// Whether this engine's pairs feed the core's route sampler (their control agreed in-room routing; the creator's
+    /// own engine always: its pairs exist only with routing agreed).
+    bool RouteSampling() const {
+        return creator_role || (control != nullptr && eden_room_m3b_relay_control_capable(control) != 0);
+    }
+#endif
+
     /// A direct stream frame of `pair` (data, probe or feedback). On a routing-capable control the core's timing
     /// sample starts at the real send (route_sample.rs: when the socket accepts the datagram): the network thread
     /// stamps the time right after its send, without a lock, and the engine hands it to the core under its own lock
     /// before this pair's next stream seal, stream open or report (NoteStreamSent).
-#ifdef EDEN_P2P_ROOM_ROUTING
-    /// Whether this engine's pairs feed the core's route sampler (their control agreed in-room routing).
-    bool RouteSampling() const {
-        return control != nullptr && eden_room_m3b_relay_control_capable(control) != 0;
-    }
-#endif
-
     void StreamDatagram(const Endpoint& to, const std::uint8_t* bytes, std::size_t size, Pair& pair) {
         std::function<void()> sent;
 #ifdef EDEN_P2P_ROOM_ROUTING
@@ -1346,6 +1596,7 @@ private:
         planned_live.reset(opened, eden_room_m3_roster_stop);
         planned_until = SteadyMs() + SuccessionMs;
         Trace("planned cohort registered");
+        FallBackCreatorPairs(); // R1250 A: the pair with the leaving creator goes back to the hub path first
     }
 
     void OnCollection(std::span<const std::uint8_t> context) {
@@ -2613,14 +2864,14 @@ private:
     };
 
     bool RelayFenced() const {
-        return failed || departing || returning || control == nullptr || roster_count == 0 || planned_live ||
-               PlannedFenced();
+        return failed || departing || returning || !Seated() || roster_count == 0 || planned_live ||
+               PlannedFenced() || creator_handover;
     }
 
     /// R1011 B2: fenced by a planned hand-over alone (no leave, failure, return or missing control/roster). Only the
     /// endpoint's receive of class 4 passes this part of the fence; sending, feedback and forwarding stay fenced.
     bool OnlyHandOverFenced() const {
-        return !(failed || departing || returning || control == nullptr || roster_count == 0) &&
+        return !(failed || departing || returning || !Seated() || roster_count == 0) &&
                (planned_live || PlannedFenced());
     }
 
@@ -2686,7 +2937,7 @@ private:
             if (path == nullptr) {
                 continue;
             }
-            AdoptRelayPath(id, path, now);
+            AdoptRelayPath(id, path);
             return true;
         }
         return false;
@@ -2694,7 +2945,7 @@ private:
 
     /// An endpoint path the core opened for this member's pair with `id`: it becomes the pair's route. Shared by
     /// every way an engine obtains an endpoint path.
-    void AdoptRelayPath(const MemberId& id, eden_room_m3b_relay_path* path, std::uint64_t now) {
+    void AdoptRelayPath(const MemberId& id, eden_room_m3b_relay_path* path) {
         {
             std::array<std::uint8_t, 16> nonce{};
             if (eden_room_m3b_relay_path_nonce(path, nonce.data()) != EDEN_DHT_OK ||
@@ -2802,6 +3053,12 @@ private:
     /// The route's exact release (EDMI 16) is on its way to the coordinator; false while the core's release window
     /// refuses it. Shared by every way an engine ends its own end of a route.
     bool SealRouteRelease(const RelayRoute& route, std::uint64_t now) {
+        if (creator_role) {
+            // The creator holds no control to seal on: the hub frees its grant in the pool (release_own; a dead
+            // route bars its carrier) and tells the other participants (TakeOwnReleases).
+            own_releases.emplace_back(route.far, route.dead);
+            return true;
+        }
         std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_RELAY_RELEASE);
         if (eden_room_m3b_relay_path_release_seal(route.path, control, now, frame.data()) != EDEN_DHT_OK) {
             return false;
@@ -2914,6 +3171,22 @@ private:
 #endif
     }
 
+    /// R1250 B: the route to `far` is returned healthy and drains until `drain_until`. Shared by a member's notice
+    /// (EDMI 21) and the creator's own end (return_own).
+    void BeginReturnDrain(const MemberId& far, RelayRoute& route, std::uint64_t drain_until) {
+        route.drain_until = drain_until;
+        if (route.waiting) {
+            // Reliable frames are never drained: those the route holds unacknowledged go again on the pair's own
+            // path, oldest first, as at a lost route.
+            route.waiting.reset();
+            if (const auto it = pairs.find(far); it != pairs.end()) {
+                eden_room_m3b_relay_lost(it->second.handle);
+                DrainRelay(far, it->second);
+            }
+        }
+        Trace("relay route returned: stream back on the direct lane, draining");
+    }
+
 #ifdef EDEN_P2P_ROOM_RETURN_DRAIN
     /// R1250 B: the coordinator returned a healthy detour to direct (EDMI 21). The core marks the matching handle read
     /// only until `drain_until`: as an endpoint nothing of ours goes on that route or chair stream from now on (the
@@ -2949,17 +3222,7 @@ private:
             if (route.nonce != nonce || route.drain_until != 0) {
                 continue;
             }
-            route.drain_until = drain_until;
-            if (route.waiting) {
-                // Reliable frames are never drained: those the route holds unacknowledged go again on the pair's
-                // own path, oldest first, as at a lost route.
-                route.waiting.reset();
-                if (const auto it = pairs.find(far); it != pairs.end()) {
-                    eden_room_m3b_relay_lost(it->second.handle);
-                    DrainRelay(far, it->second);
-                }
-            }
-            Trace("relay route returned: stream back on the direct lane, draining");
+            BeginReturnDrain(far, route, drain_until);
         }
         for (const auto& [far, handle] : chair_streams) {
             std::array<std::uint8_t, 16> chair_nonce{};
@@ -4003,9 +4266,6 @@ private:
     }
 
 #ifdef EDEN_P2P_ROOM_ROUTING
-    /// Route report v2 (R1224, R1228): one leg sample per roster place (zeroed for ourselves and for a member without
-    /// a live direct leg), the mean ACK delay of the sampled legs (so the chair compares like with like, R1224 change
-    /// 4), and the local time of the newest gameplay observation. The core decides whether one is due.
     /// This member's live leg samples, one place per roster member (zero for itself and for a member without a live
     /// direct leg), their mean ACK delay and the newest sampled_at (0: none). Shared by every report this engine
     /// gives the core.
@@ -4043,6 +4303,9 @@ private:
         return out;
     }
 
+    /// Route report v2 (R1224, R1228): one leg sample per roster place (zeroed for ourselves and for a member without
+    /// a live direct leg), the mean ACK delay of the sampled legs (so the chair compares like with like, R1224 change
+    /// 4), and the local time of the newest gameplay observation. The core decides whether one is due.
     void OfferRouteReportV2(std::uint64_t now) {
         auto [legs, ack_delay, sampled_at] = SampleLegs(now);
         if (sampled_at == 0) {
@@ -4198,6 +4461,12 @@ private:
             Trace("roster refused");
             return;
         }
+        ApplyRoster(opened);
+    }
+
+    /// A new authenticated roster: the room's members and their order (a guest's from its control, the creator's
+    /// from the hub). Members that left take their address, pair and routes with them.
+    void ApplyRoster(const eden_room_m2_roster_info& opened) {
 #ifdef EDEN_P2P_ROOM_PLANNED
         if (roster.generation != opened.generation && !PlannedFenced()) {
             ClearPlanned();
@@ -4278,6 +4547,16 @@ private:
         MemberId other{};
         const bool first = std::equal(self_id.begin(), self_id.end(), info.members[0]);
         std::copy(std::begin(info.members[first ? 1 : 0]), std::end(info.members[first ? 1 : 0]), other.begin());
+        // R1250 A: a pair with the creator. The guest's only candidate is its room connection's remote address (the
+        // introduction carries none); the creator's own engine set the seat's observed address (AdoptOwnPair).
+        const bool creator_link =
+            creator_role || std::equal(other.begin(), other.end(), std::begin(roster.coordinator));
+        if (creator_link && !creator_role) {
+            info.candidates[0] = ToAbi(room);
+            for (std::size_t i = 1; i < std::size(info.candidates); ++i) {
+                info.candidates[i] = {};
+            }
+        }
         if (const auto old = pairs.find(other); old != pairs.end()) {
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
             if (stage) {
@@ -4315,6 +4594,7 @@ private:
         // The core wrote lifetime_ms = the introduction's until_ms - opened_ms: the RouteProof deadline it keeps.
         pair.proof_until_ms = opened_ms + info.lifetime_ms;
         std::copy(std::begin(info.candidates), std::end(info.candidates), pair.candidates.begin());
+        pair.creator_link = creator_link;
         crypto_wipe(&info, sizeof(info));
         pairs.emplace(other, pair);
     }
@@ -4492,14 +4772,14 @@ private:
     /// every call below only queues (the socket and ENet sends run on the member's loop, outside this lock).
     bool RouteBroadcast(std::span<const std::uint8_t> message) {
         std::lock_guard lock{mutex};
-        if (departing || failed || control == nullptr || roster_count == 0) {
+        if (departing || failed || !Seated() || roster_count == 0) {
             return false;
         }
         const auto single = [this] {
             ++counters.single_broadcasts;
             return false;
         };
-        if (std::equal(self_id.begin(), self_id.end(), std::begin(roster.coordinator)) || !sink.room ||
+        if ((std::equal(self_id.begin(), self_id.end(), std::begin(roster.coordinator)) && !creator_role) || !sink.room ||
             !sink.datagram || message.size() > StreamPayloadMax || !AddressOf(self_id)) {
             return single(); // the creator as sender is unchanged (C3); an oversized packet stays whole (C2)
         }
@@ -4537,7 +4817,9 @@ private:
         for (auto& to : stream_to) {
             const auto it = pairs.find(to.id);
             const bool creator = std::equal(to.id.begin(), to.id.end(), std::begin(roster.coordinator));
-            to.pair = !creator && it != pairs.end() && (it->second.direct || it->second.recovery.activated)
+            // R1250 A: the creator is a candidate once it is a pair member (its pair with this guest is direct).
+            const bool member = it != pairs.end() && (!creator || it->second.creator_link);
+            to.pair = member && (it->second.direct || it->second.recovery.activated)
                           ? &it->second
                           : nullptr;
             to.leg = nullptr;
@@ -4555,7 +4837,7 @@ private:
                 detour = route->room;
             }
 #endif
-            if ((to.pair == nullptr || detour) && !creator && it != pairs.end()) {
+            if ((to.pair == nullptr || detour) && member) {
                 if (Pair* leg = RelayCarrying(to.id, it->second, true)) {
                     to.pair = &it->second;
                     to.leg = leg;
@@ -5054,8 +5336,11 @@ private:
                 }
             } else
 #endif
-            if (from == self->room) {
-                // The guest demux: late rendezvous (EDP3, EDMC) and KRPC never reach ENet.
+            if (from == self->room && !(self->HasOwnPairAt(from) &&
+                                         ((size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x01")) ||
+                                          StartsWith(bytes, "EDMT\x02")))) {
+                // The guest demux: late rendezvous (EDP3, EDMC) and KRPC never reach ENet. R1250 A: the pair with
+                // the creator shares the room's tuple; its probes and pair frames (never an ENet header) go on below.
                 consumed = (size >= 4 && (std::memcmp(data, "EDP3", 4) == 0 || std::memcmp(data, "EDMC", 4) == 0)) ||
                            (size > 0 && data[0] == 'd');
             } else if (size == EDEN_ROOM_M2_PROBE_BYTES && StartsWith(bytes, "EDMP\x01")) {
@@ -5083,9 +5368,11 @@ private:
 
     void OnProbe(const Endpoint& from, const std::uint8_t* data,
                  std::vector<std::vector<std::uint8_t>>& deliveries) {
-        // Match introduction scope, but permit a different authenticated NAT mapping.
+        // Match introduction scope, but permit a different authenticated NAT mapping. R1250 A: a pair with the creator
+        // has exactly one address, the room connection's own, whatever its scope (HasOwnPairAt), and accepts no other.
         const auto first = from.ip >> 24;
-        if (from.port == 0 || first == 0 || first == 127 || first >= 224 || (from.ip >> 16) == 0xA9FEu) {
+        if (!HasOwnPairAt(from) &&
+            (from.port == 0 || first == 0 || first == 127 || first >= 224 || (from.ip >> 16) == 0xA9FEu)) {
             return;
         }
         const auto now = SteadyMs();
@@ -5141,6 +5428,9 @@ private:
     /// A recovery datagram from a peer. The core authenticates it on the matching pair (a frame is for one pair
     /// only); receiving never sends: any answer is the pair's next poll in the idle pass.
     void OnRecovery(const Endpoint& from, const std::uint8_t* data) {
+        if (creator_handover) {
+            return; // contract 4.8: the creator's pairs stay on the hub path through a hand-over
+        }
 #ifdef EDEN_P2P_ROOM_PLANNED
         if (planned_live || PlannedFenced()) {
             return;
@@ -5463,9 +5753,9 @@ private:
         Flush();
 #if defined(EDEN_P2P_ROOM_RECOVERY) && defined(EDEN_P2P_ROOM_RELAY)
         // The same fence as the recovery pass (OnSpare): no new fallback while a planned hand-over holds it.
-        bool recovery_held = false;
+        bool recovery_held = creator_handover;
 #ifdef EDEN_P2P_ROOM_PLANNED
-        recovery_held = planned_live || PlannedFenced();
+        recovery_held = recovery_held || planned_live || PlannedFenced();
 #endif
 #endif
         for (auto& [id, pair] : pairs) {
@@ -5610,6 +5900,11 @@ private:
 
     TakeGuestControl take;
     std::function<void(const std::string&)> trace;
+    /// 0.3.1 (R1250 A): the room creator's own engine (no member control; the hub feeds it). False: a guest's.
+    bool creator_role = false;
+    /// The creator's own routes it gave up (far member, dead), for the hub to free (TakeOwnReleases).
+    std::vector<std::pair<MemberId, bool>> own_releases;
+    bool creator_handover = false; ///< The hub's hand-over is under way: creator pairs stay on the hub path.
     std::optional<InterfaceInfo> local_pair_lan;
 
     mutable std::mutex mutex;
@@ -5796,6 +6091,10 @@ private:
 std::shared_ptr<CodeRoomPairs> MakeGuestPairs(TakeGuestControl take, std::function<void(const std::string&)> trace,
                                              std::optional<InterfaceInfo> local_pair_lan) {
     return std::make_shared<GuestPairs>(std::move(take), std::move(trace), local_pair_lan);
+}
+
+std::shared_ptr<CreatorPairs> MakeCreatorPairs(std::function<void(const std::string&)> trace) {
+    return std::make_shared<GuestPairs>(GuestPairs::CreatorRole{}, std::move(trace));
 }
 
 } // namespace Network::P2P

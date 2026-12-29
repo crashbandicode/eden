@@ -791,6 +791,9 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
         }
         if (c->role == P2P::Role::Host) {
             if (c->hub) {
+                // R1250 A: the creator's own messages go to its pair engine first once a guest agreed creator links
+                // (none: the room carries them as before).
+                P2P::AttachCreatorPairs(member, c->hub);
                 member->Join(nick, "127.0.0.1", c->local_port, 0, Network::NoPreferredIP,
                              c->room_password, "", {}, [hub = c->hub](u16 port) {
                                  return hub->BindCreator(port);

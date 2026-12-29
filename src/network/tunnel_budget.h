@@ -96,9 +96,11 @@ private:
         if (now_tick <= tick) {
             return;
         }
+        // What was admitted in an earlier tick has gone out with ENet's next service (or was not sent at all): from
+        // here only the datagrams actually sent count, so a stale estimate never holds the share.
+        pending = 0;
         if (now_tick - tick >= Ticks) {
             rotations.fill(0);
-            pending = 0; // a whole window without a send: nothing admitted is still on its way
         } else {
             for (auto t = tick + 1; t <= now_tick; ++t) {
                 rotations[t % Ticks] = 0;
@@ -119,7 +121,7 @@ private:
     std::array<std::size_t, Ticks> rotations{};
     std::uint64_t tick = 0;
     bool started = false;
-    std::size_t pending = 0; ///< Admitted game copies not yet sent in a datagram (estimated cost).
+    std::size_t pending = 0; ///< Game copies admitted in the current tick, not yet sent (estimated cost).
     Counts counts;
 };
 

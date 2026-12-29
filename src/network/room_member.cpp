@@ -1640,8 +1640,13 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     room_member_impl->tunnel = std::move(tunnel_next);
     room_member_impl->tunnel_attached = false;
     {
+        // Only a room connection that really runs in the tunnel (the tunnel's peer is the address joined): a carried
+        // guest's return to a successor joins on the raw socket and its game copies are never asked.
+        const auto& staged = room_member_impl->tunnel;
+        const bool in_tunnel = staged && staged->PeerIp() == ENET_NET_TO_HOST_32(address.host) &&
+                               staged->PeerPort() == address.port;
         std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
-        room_member_impl->game_tunnel = room_member_impl->tunnel; // null for every connection without a tunnel
+        room_member_impl->game_tunnel = in_tunnel ? staged : nullptr; // null for every connection without a tunnel
     }
     if (room_member_impl->tunnel) {
         // 0.3.2: this room connection runs in a member's tunnel: its ENet datagrams to the room are sealed for it

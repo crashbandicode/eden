@@ -802,6 +802,8 @@ private:
         std::uint64_t stream_term = 0; ///< The authenticated term of the last stream frame.
         std::uint64_t stream_high = 0; ///< Its highest authenticated sequence.
         std::uint64_t stream_accepted = 0; ///< Frames of that term accepted (bare acknowledgements included).
+        std::uint64_t stream_missing_now = 0;    ///< That term's missing now (its part of stream_missing).
+        std::uint64_t stream_carried_unseen = 0; ///< Chair-carried frames before any term was seen here.
     };
 
     void Trace(const std::string& line) const {
@@ -3904,6 +3906,12 @@ private:
             ++counters.relay_rejected;
             return true;
         }
+        // The pair's one stream sequence space: what the chair carried is accounted with the direct lane's frames.
+        if (pair.stream_seen) {
+            StreamAccepted(pair, 0);
+        } else {
+            ++pair.stream_carried_unseen;
+        }
         if (written == 0) {
             return true; // the stream's own paced feedback
         }
@@ -4628,6 +4636,21 @@ private:
         return true;
     }
 
+    /// One accepted frame of the pair's stream in its current term (C6): missing = highest accepted sequence - frames
+    /// accepted, never below zero. `sequence` 0: a frame whose sequence the opener does not give (one the creator's
+    /// chair carried); it shares the pair's one sequence space, so it counts as accepted, and a later direct frame's
+    /// higher sequence then shows no gap for it.
+    void StreamAccepted(Pair& pair, std::uint64_t sequence) {
+        ++pair.stream_accepted;
+        pair.stream_high = std::max(pair.stream_high, sequence);
+        const std::uint64_t now_missing =
+            pair.stream_high > pair.stream_accepted ? pair.stream_high - pair.stream_accepted : 0;
+        // The running sums move by this term's change (modular, as before; they never go below zero overall).
+        pair.stream_missing = pair.stream_missing + now_missing - pair.stream_missing_now;
+        counters.stream_missing = counters.stream_missing + now_missing - pair.stream_missing_now;
+        pair.stream_missing_now = now_missing;
+    }
+
     /// R1002 C5/C6: a stream frame the core opened from the pair's proved tuple (result kind 7).
     void OnStream(const MemberId& from, Pair& pair, const eden_room_m2_result& result,
                   std::span<const std::uint8_t> plain, std::vector<std::vector<std::uint8_t>>& deliveries) {
@@ -4648,18 +4671,16 @@ private:
             }
         } else {
             if (!pair.stream_seen || result.incarnation > pair.stream_term) {
-                pair.stream_seen = true; // a new term: new keys, its sequence starts at 1
+                // A new term: new keys, its sequence starts at 1. Frames the chair carried before the first term was
+                // seen here belong to it (the chair opens no term); a later term starts empty.
+                pair.stream_accepted = pair.stream_seen ? 0 : std::exchange(pair.stream_carried_unseen, 0);
+                pair.stream_seen = true;
                 pair.stream_term = result.incarnation;
                 pair.stream_high = 0;
-                pair.stream_accepted = 0;
+                pair.stream_missing_now = 0;
             }
             const bool late = result.first_sequence < pair.stream_high;
-            const auto before = pair.stream_high - pair.stream_accepted;
-            ++pair.stream_accepted;
-            pair.stream_high = std::max(pair.stream_high, result.first_sequence);
-            const auto after = pair.stream_high - pair.stream_accepted;
-            pair.stream_missing = pair.stream_missing + after - before;
-            counters.stream_missing = counters.stream_missing + after - before;
+            StreamAccepted(pair, result.first_sequence);
             if (late && result.bytes != 0) {
                 ++pair.stream_late;
                 ++counters.stream_late;

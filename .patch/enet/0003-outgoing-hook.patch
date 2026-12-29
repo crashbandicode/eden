@@ -1,0 +1,57 @@
+diff --git a/host.c b/host.c
+index cb0c2b0..98c0380 100644
+--- a/host.c
++++ b/host.c
+@@ -113,6 +113,8 @@ enet_host_create (const ENetAddress * address, size_t peerCount, size_t channelL
+     host -> receiveLimit = 0;
+     host -> receiveExhausted = 0;
+     host -> noReceive = 0;
++    host -> outgoing = NULL;
++    host -> outgoingContext = NULL;
+ 
+     enet_list_clear (& host -> dispatchQueue);
+ 
+diff --git a/include/enet/enet.h b/include/enet/enet.h
+index 53affa3..303c71a 100644
+--- a/include/enet/enet.h
++++ b/include/enet/enet.h
+@@ -345,6 +345,14 @@ typedef enet_uint32 (ENET_CALLBACK * ENetChecksumCallback) (const ENetBuffer * b
+ 
+ /** Callback for intercepting received raw UDP packets. Should return 1 to intercept, 0 to ignore, or -1 to propagate an error. */
+ typedef int (ENET_CALLBACK * ENetInterceptCallback) (struct _ENetHost * host, struct _ENetEvent * event);
++
++/** Sends one outgoing datagram in place of enet_socket_send, for the destination it names. Called on the thread
++    that services the host, right where ENet would send; it may send on host -> socket (itself or transformed) but
++    must not call back into ENet or block. Returns as enet_socket_send does: the bytes sent, 0 when nothing was sent
++    (would block, or a datagram the hook declined: ENet treats it as lost and resends reliable data as usual), or a
++    negative value for a socket error. NULL (the default) keeps the stock send. */
++typedef int (ENET_CALLBACK * ENetOutgoingHook) (struct _ENetHost * host, void * context, const ENetAddress * address,
++                                                const ENetBuffer * buffers, size_t bufferCount);
+  
+ /** An ENet host for communicating with peers.
+   *
+@@ -403,6 +411,8 @@ typedef struct _ENetHost
+    enet_uint32          receiveLimit;                /**< datagrams read per receive pass; 0 keeps the default of 256 */
+    int                  receiveExhausted;            /**< a limited pass made progress: yield before a second pass */
+    int                  noReceive;                   /**< another host reads this socket: never read or wait on it; feed datagrams with enet_host_inject */
++   ENetOutgoingHook     outgoing;                    /**< when set, sends every outgoing datagram in place of enet_socket_send */
++   void *               outgoingContext;             /**< passed to outgoing */
+ } ENetHost;
+ 
+ /**
+diff --git a/protocol.c b/protocol.c
+index dcf0a57..3ff84b3 100644
+--- a/protocol.c
++++ b/protocol.c
+@@ -1736,7 +1736,10 @@ enet_protocol_send_outgoing_commands (ENetHost * host, ENetEvent * event, int ch
+ 
+         currentPeer -> lastSendTime = host -> serviceTime;
+ 
+-        sentLength = enet_socket_send (host -> socket, & currentPeer -> address, host -> buffers, host -> bufferCount);
++        if (host -> outgoing != NULL)
++          sentLength = host -> outgoing (host, host -> outgoingContext, & currentPeer -> address, host -> buffers, host -> bufferCount);
++        else
++          sentLength = enet_socket_send (host -> socket, & currentPeer -> address, host -> buffers, host -> bufferCount);
+ 
+         enet_protocol_remove_sent_unreliable_commands (currentPeer, & sentUnreliableCommands);
+ 

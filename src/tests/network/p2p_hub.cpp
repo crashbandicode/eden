@@ -4983,6 +4983,15 @@ struct AdmissionRoom {
         code = hub->Display().code;
     }
 
+    /// Datagrams the room dropped at the newcomer's tuple that are not the room core's join handshake (EDP3): R1284 1
+    /// forbids the creator pair's probes there, not the rendezvous itself. From the hub's fixture trace lines.
+    std::size_t NonHandshakeDrops() {
+        std::lock_guard lock{hub_log->mutex};
+        return static_cast<std::size_t>(std::count_if(hub_log->traces.begin(), hub_log->traces.end(), [](const auto& t) {
+            return t.first.find("test drop: ") != std::string::npos && t.first.find(" EDP3") == std::string::npos;
+        }));
+    }
+
     /// Every log on one timeline: "+<ms> <who> <line>", ms from the first line traced anywhere.
     std::string Dump() {
         std::vector<std::tuple<std::chrono::steady_clock::time_point, std::string, std::string>> all;
@@ -5361,10 +5370,14 @@ TEST_CASE("Admission: the carried guest's creator pair probes nobody on either s
     Failure failure = Failure::None;
     REQUIRE(r.JoinNewcomer(failure));
     REQUIRE(WaitFor([&] { return r.hub->CreatorEngine() != nullptr; }, std::chrono::seconds(5)));
-    const auto direct = r.dropped->load();
+    const auto direct = r.NonHandshakeDrops();
+    const auto all_before = r.dropped->load();
     std::this_thread::sleep_for(std::chrono::seconds(4)); // several probe intervals
-    INFO("dropped before the window=" << direct << "\n" << r.Dump()); // each drop is on the timeline with its peer
-    CHECK(r.dropped->load() == direct);                       // no probe to or from the room's own tuple
+    INFO("dropped before the window=" << all_before << " after=" << r.dropped->load() << "\n"
+                                      << r.Dump()); // each drop is on the timeline with its direction and magic
+    // R1284 1: no creator-pair probe to or from the room's own tuple. The room core's own join handshake (EDP3, its
+    // Ready retries toward the newcomer's tuple) is the rendezvous, not the pair, and is not counted here.
+    CHECK(r.NonHandshakeDrops() == direct);
     CHECK(r.creator_newcomer->load() == 0);                   // and no creator-pair datagram on the pair wire
     CHECK(r.hub->MemberAdmission().synthetic_swallowed == 0); // nobody even tried a synthetic address
     CHECK(Admitted(*r.guests[1]));

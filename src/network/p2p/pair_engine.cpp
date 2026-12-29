@@ -2573,6 +2573,9 @@ private:
         /// (a measured detour) it carries the gameplay stream only, once proved; the direct path stays up beneath.
         /// On a stranded pair it carries like any route.
         bool room = false;
+        /// 0.3.2: the core called this room route failed (never proved before its expiry, or its stream stalled). It
+        /// carries nothing of ours from then on and stays only until its release is sealed (RelayTurnOne).
+        bool dead = false;
     };
 
     bool RelayFenced() const {
@@ -2920,9 +2923,9 @@ private:
     /// DATA, its delivery ACKs and control stay on the proved direct lane (p2p-dht-libs 23:42:56Z item 1).
     Pair* RelayCarrying(const MemberId& member, const Pair& pair, bool stream = false) {
         const RelayRoute* route = RouteOf(member);
-        if (route == nullptr || !route->proved || relay_consent == nullptr || RelayFenced() ||
+        if (route == nullptr || !route->proved || route->dead || relay_consent == nullptr || RelayFenced() ||
             (!OnHubPath(pair) && !(route->room && stream))) {
-            return nullptr;
+            return nullptr; // a dead room route carries nothing more of ours while its release waits to be sealed
         }
         return RelayLeg(*route);
     }
@@ -3072,8 +3075,20 @@ private:
         // stalled, is released here too, with the same exact sealed release (ReleaseRelayRoute keeps the route and
         // retries next pass while the release window refuses; the route stops once the release is sealed). Read-only
         // in the core; no timer of ours.
-        dead = route.room && eden_room_m3b_relay_room_route_failed(route.path, now) != 0;
+        dead = route.dead || (route.room && eden_room_m3b_relay_room_route_failed(route.path, now) != 0);
 #endif
+        if (dead && !route.dead) {
+            // Once: everything of this pair leaves the dead route for its ordinary path now, whether or not the
+            // release can be sealed in this pass. The stream takes the direct lane or the hub with its next copy
+            // (RelayCarrying); on a pair without a direct path the reliable frames the relay holds unacknowledged go
+            // to the hub at once, oldest first, as at a lost route.
+            route.dead = true;
+            if (OnHubPath(pair)) {
+                route.waiting.reset();
+                eden_room_m3b_relay_lost(pair.handle);
+                DrainRelay(far_id, pair);
+            }
+        }
         if ((!pair.ended && pair.direct && !route.room) || dead) {
             ReleaseRelayRoute(route, now);
             return;

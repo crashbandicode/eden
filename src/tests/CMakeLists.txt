@@ -87,6 +87,10 @@ get_property(_p2p_tests_volunteer GLOBAL PROPERTY EDEN_P2P_VOLUNTEER)
 if (_p2p_tests_volunteer)
     target_compile_definitions(network-hub-tests PRIVATE EDEN_P2P_VOLUNTEER)
 endif()
+get_property(_p2p_tests_volunteer_reclaim GLOBAL PROPERTY EDEN_P2P_VOLUNTEER_RECLAIM)
+if (_p2p_tests_volunteer_reclaim)
+    target_compile_definitions(network-hub-tests PRIVATE EDEN_P2P_VOLUNTEER_RECLAIM)
+endif()
 if (WIN32)
     target_link_libraries(network-hub-tests PRIVATE winmm) # ENet's timer calls
     # windows.h (through ENet and the adapter's headers) defines min/max macros, which break std::min/std::max in

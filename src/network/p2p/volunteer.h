@@ -63,6 +63,7 @@ struct VolunteerCounts {
     std::uint64_t busy = 0, unused_tickets = 0; ///< The core's own counts (busy answers, tickets that never carried).
     std::uint64_t counts_refused = 0;
     std::uint64_t seed_refused = 0;          ///< Bootstrap answers eden_room_v3_seed refused.
+    std::uint64_t reclaims = 0;              ///< Passes told Reclaim (a blocked pair of the own room).
 };
 
 /// The player's setting (Volunteering::Setting): off until turned on. On starts the worker if the program is open;

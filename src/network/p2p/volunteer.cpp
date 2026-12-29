@@ -546,6 +546,9 @@ private:
             inputs.program_open = g.program_open.load() && !stop;
             inputs.own_match = OwnMatch();
             inputs.reclaim = share && share->TakeVolunteerReclaim();
+            if (inputs.reclaim) {
+                ++counts.reclaims; // this pass releases the outside route (the core's close path)
+            }
             inputs.refresh = false; // the volunteer side has no refresh input; the core spaces its own renewals
             const bool running = runner.Turn(inputs, now, [&] { return Core::Open(options, counts); });
             const auto runner_counts = runner.Counts();

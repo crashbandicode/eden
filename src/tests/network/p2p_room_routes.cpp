@@ -491,6 +491,9 @@ struct RoutingRoom {
     static constexpr std::size_t Most = 5;
     static constexpr std::size_t CreatorEnd = Most; ///< R1250 A: the creator's end of the wire (after the guests').
 
+    /// 0.3.2: creator and guests offer member admission (capability bit 4); set before Open.
+    bool admitting = false;
+
     explicit RoutingRoom(std::size_t count_, std::set<std::size_t> old_ = {}) : count{count_}, old{std::move(old_)} {
         for (auto& on : consent) {
             on = std::make_shared<std::atomic<bool>>(false);
@@ -583,6 +586,7 @@ struct RoutingRoom {
         REQUIRE(network.ok);
         REQUIRE(!dht.address.empty());
         auto host_options = Offline(dht);
+        host_options.member_admission = admitting; // 0.3.2: bit 4 everywhere (the blocked-pair marker needs it)
         host_options.test_pair_candidate = [by_port = by_port, by_port_mutex = by_port_mutex](const Endpoint& seen) {
             std::lock_guard lock{*by_port_mutex};
             const auto it = by_port->find(seen.port);
@@ -659,6 +663,7 @@ struct RoutingRoom {
 
     void Join(std::size_t i) {
         auto options = Offline(dht);
+        options.member_admission = admitting;
         options.trace = [&log = logs[i]](const std::string& line) { log.Add(line); };
         if (old.contains(i)) {
             MakeOldMember(options);
@@ -1959,6 +1964,54 @@ TEST_CASE("Hub: a pair without a direct path gets a room route through a capable
     CHECK(r.logs[2].Traced("room route forwarder installed grants=1"));
     CHECK_FALSE(r.logs[2].Traced("relay forwarder installed"));
     CHECK(r.Relay().intents == 0);
+}
+
+// 0.3.2 reclaim (Ruling 1292, CONTRACT-volunteer.md line 45): in a room whose three recipients agreed bit 4, the
+// intermediary of a grant for a BLOCKED pair is told to reclaim its outside place; the intermediary of a LATENCY
+// detour is not. Read only through the core's marker, with the installed grant's own nonce.
+TEST_CASE("Hub: a blocked pair's room grant reclaims the outside place, a latency detour does not (0.3.2)",
+          "[network][p2p][hub][routing][volunteer]") {
+#ifndef EDEN_P2P_VOLUNTEER_RECLAIM
+    SUCCEED("built without the blocked-pair marker (core a04230c or later)");
+#else
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    const bool blocked = GENERATE(true, false);
+    INFO(blocked ? "blocked pair" : "latency detour");
+    RoutingRoom r{3};
+    r.admitting = true;
+    r.Open();
+    r.StartGame();
+    if (blocked) {
+        r.Block(0, 1, true);
+        r.Send(0, 1, 4);
+        REQUIRE(WaitFor([&] { return r.Count(0).fallbacks > 0; }, 10s));
+        REQUIRE(WaitFor(
+            [&] {
+                r.Send(0, 1, 1); // fallen-pair data on the hub: the hub's stranded observation
+                std::this_thread::sleep_for(20ms);
+                return r.Relay().stranded >= 1;
+            },
+            10s));
+    } else {
+        r.SetDelay(0, 1, SlowDelay);
+    }
+    INFO(r.Summary());
+    REQUIRE(r.Granted(1, 20s));
+    REQUIRE(WaitFor([&] { return r.Count(2).forward_grants >= 1; }, 10s));
+    CHECK(r.Count(2).volunteer_reclaim_refused == 0);
+    if (blocked) {
+        CHECK(r.Count(2).volunteer_reclaims >= 1);
+        CHECK(r.logs[2].Traced("room route forwarder serves a blocked pair: outside route reclaimed"));
+        CHECK(r.engines[2]->TakeVolunteerReclaim()); // what the volunteer's next pass takes, once
+        CHECK_FALSE(r.engines[2]->TakeVolunteerReclaim());
+    } else {
+        CHECK(r.Count(2).volunteer_reclaims == 0);
+        CHECK_FALSE(r.engines[2]->TakeVolunteerReclaim());
+    }
+#endif
 }
 // --- 7. The creator as intermediary (chair detour, R1234) ---------------------------------------------------------
 //

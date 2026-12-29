@@ -367,7 +367,10 @@ public:
                 return -1;
             }
         }
-        const bool allow = Volunteering::OutsideMayForward(forward_in_pass, volunteer_in_pass, ForwardPerPass);
+        // Ruling 1296: from the blocked pair's install on, the outside route gets no slot here, so it carries nothing
+        // more even before the volunteer's next pass takes the reclaim and closes it.
+        const bool allow = !volunteer_reclaim.load() &&
+                           Volunteering::OutsideMayForward(forward_in_pass, volunteer_in_pass, ForwardPerPass);
         if (!allow) {
             // This pass's share is used up, or the rest of it is kept for the room's own frames (Ruling 1295 C): an
             // outside frame gets no send.
@@ -4178,6 +4181,26 @@ private:
         for (std::size_t i = 0; i < 2; ++i) {
             std::copy(std::begin(out.members[i]), std::end(out.members[i]), entry.members[i].begin());
         }
+#if defined(EDEN_P2P_VOLUNTEER_RECLAIM) && defined(EDEN_P2P_ROOM_RELAY)
+        // 0.3.2 reclaim (Ruling 1292, CONTRACT-volunteer.md line 45): asked right after this install returned OK, with
+        // this grant's own nonce. OK = the live grant serves a blocked pair of this room: the volunteer's next pass
+        // releases the outside route through the core's close path. NO_RESULT = latency detour, unspecified or stale:
+        // no reclaim. Any other result is counted.
+        switch (const auto reclaims = eden_room_m3b_relay_forwarder_room_reclaims(forwarder, control, relay_consent,
+                                                                                  out.nonce)) {
+        case EDEN_DHT_OK:
+            volunteer_reclaim.store(true);
+            ++counters.volunteer_reclaims;
+            Trace("room route forwarder serves a blocked pair: outside route reclaimed");
+            break;
+        case EDEN_ROOM_V3_NO_RESULT:
+            break;
+        default:
+            (void)reclaims;
+            ++counters.volunteer_reclaim_refused;
+            break;
+        }
+#endif
         const auto same = std::find_if(room_grants.begin(), room_grants.end(),
                                        [&](const RoomGrant& g) { return g.members == entry.members; });
         if (same != room_grants.end()) {
@@ -6378,8 +6401,8 @@ private:
     bool forward_backpressure = false;  ///< This pass's raw queue refused a forwarded datagram.
     std::size_t forward_in_pass = 0;    ///< Forwarded datagrams put on the raw queue since the last idle pass.
     std::size_t volunteer_in_pass = 0;  ///< ... of them, an outside route's (0.3.2 volunteering; Ruling 1295 C).
-    /// 0.3.2 volunteering: a blocked pair of this room needs the forwarding place (Reclaim). Set by nothing yet: the
-    /// member cannot tell a connectivity grant from a latency detour (open point in the volunteer SOURCE post).
+    /// 0.3.2 volunteering: a blocked pair of this room needs the forwarding place (Reclaim). Set when an installed room
+    /// grant carries the core's blocked-pair marker (Ruling 1292); taken once by the volunteer's next pass.
     std::atomic<bool> volunteer_reclaim{false};
 #endif
 #ifdef EDEN_P2P_ROOM_ROUTING

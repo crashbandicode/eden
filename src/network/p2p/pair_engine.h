@@ -200,6 +200,8 @@ public:
         std::uint64_t volunteer_forwarded = 0;     ///< Outside-route datagrams queued under this pass's share.
         std::uint64_t volunteer_share_closed = 0;  ///< Outside frames offered while the share was used up.
         std::uint64_t volunteer_share_refused = 0; ///< No forwarder could be made for the share.
+        std::uint64_t volunteer_reclaims = 0;        ///< Room grants for a blocked pair (outside route reclaimed).
+        std::uint64_t volunteer_reclaim_refused = 0; ///< The core refused the marker read (result counted).
     };
 
     virtual ~CodeRoomPairs() = default;

@@ -295,6 +295,8 @@ def main(argv=None):
     parser.add_argument("--adb", default=os.environ.get("EDEN_ADB", "adb"), help="adb executable (Android seats)")
     parser.add_argument("--adb-port", type=int, default=5037, help="adb server port (Android seats, default 5037)")
     parser.add_argument("--seat", default="android", help="local name of the Android seat's forward (default android)")
+    parser.add_argument("--package", default=os.environ.get("EDEN_ANDROID_PACKAGE", ANDROID_PACKAGE),
+                        help="the Eden app id on the phone, e.g. dev.eden.eden_emulator.relWithDebInfo")
     commands = parser.add_subparsers(dest="command", required=True)
     app_start = commands.add_parser("app-start", help="Android: start Eden with control on and forward its socket")
     app_start.add_argument("--game", help="then game.load this game (its listed path or program id)")
@@ -450,7 +452,7 @@ def main(argv=None):
         parser.error("--socket, EDEN_CONTROL_SOCKET or --android is required")
     try:
         if args.android:
-            seat = AndroidSeat(args.android, args.adb, args.adb_port, seat=args.seat)
+            seat = AndroidSeat(args.android, args.adb, args.adb_port, package=args.package, seat=args.seat)
             if args.command == "app-start":
                 response = seat.start()
                 if args.game:

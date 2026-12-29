@@ -18,7 +18,9 @@ import unittest
 
 TOOLS = Path(__file__).resolve().parents[3] / "tools"
 sys.path.insert(0, str(TOOLS))
-from edenctl import ANDROID_PACKAGE, ANDROID_SOCKET_PREFIX, AndroidSeat, Client  # noqa: E402
+from edenctl import ANDROID_PACKAGE as DEFAULT_PACKAGE, ANDROID_SOCKET_PREFIX, AndroidSeat, Client  # noqa: E402
+
+ANDROID_PACKAGE = os.environ.get("EDEN_ANDROID_PACKAGE", DEFAULT_PACKAGE)
 
 TRANSPORT = os.environ.get("EDEN_CONTROL_ANDROID_TRANSPORT")
 CODE_SHAPE = re.compile(r"(?<![0-9A-Za-z])[0-9A-Z]{4}[- ]?[0-9A-Z]{4}(?![0-9A-Za-z])")
@@ -58,7 +60,7 @@ class AndroidOffByDefaultSource(unittest.TestCase):
 class AndroidSeatContract(unittest.TestCase):
     def setUp(self):
         self.seat = AndroidSeat(TRANSPORT, os.environ.get("EDEN_ADB", "adb"),
-                                int(os.environ.get("EDEN_ADB_PORT", "5037")), seat="contract")
+                                int(os.environ.get("EDEN_ADB_PORT", "5037")), package=ANDROID_PACKAGE, seat="contract")
         self.addCleanup(self.seat.stop)
 
     def shell(self, *args):

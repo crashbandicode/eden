@@ -5210,6 +5210,37 @@ TEST_CASE("Admission: the carried guest's creator pair probes nobody on either s
     CHECK(Admitted(*r.guests[1]));
 }
 
+// Host change, creator side (Rulings 1285 4 B, 1289 C6): once a transfer started, no more nominations; a refused or
+// cancelled attempt leaves the room as before.
+TEST_CASE("Admission: a started transfer stops nominations (0.3.2 host change, creator)",
+          "[network][p2p][hub][admission]") {
+    CHECK(NominatesDuring(HubHandOver::None));
+    CHECK(NominatesDuring(HubHandOver::Refused));
+    CHECK(NominatesDuring(HubHandOver::Cancelled));
+    for (const auto stage : {HubHandOver::Checking, HubHandOver::Leasing, HubHandOver::Retired, HubHandOver::Removing,
+                             HubHandOver::Removed, HubHandOver::Attached, HubHandOver::Failed,
+                             HubHandOver::Collecting, HubHandOver::Prepared, HubHandOver::PlannedRetired}) {
+        INFO("stage " << static_cast<int>(stage));
+        CHECK_FALSE(NominatesDuring(stage));
+    }
+}
+
+// Host change, successor side: a restored room offers neither member nor outside admission; everything else of the
+// options is kept.
+TEST_CASE("Admission: a restored successor offers no member admission (0.3.2 host change, successor)",
+          "[network][p2p][hub][admission]") {
+    SessionOptions options;
+    options.member_admission = true;
+    options.outside_admission = true;
+    options.allow_loopback = true;
+    options.local_port = 41234;
+    const auto successor = SuccessorOptions(options);
+    CHECK_FALSE(successor.member_admission);
+    CHECK_FALSE(successor.outside_admission);
+    CHECK(successor.allow_loopback);
+    CHECK(successor.local_port == 41234);
+}
+
 #ifdef EDEN_P2P_VOLUNTEER
 // --- 0.3.2 volunteering (CONTRACT-volunteer.md a6c5a2c2, Rulings 1269-1288) -----------------------------------------
 namespace {

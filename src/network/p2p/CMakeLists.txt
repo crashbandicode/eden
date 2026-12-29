@@ -436,6 +436,7 @@ if (_p2p_lib OR _p2p_inc)
                                 foreach (_p2p_rs_call eden_room_m3b_relay_stream_seal eden_room_m3b_relay_stream_ack
                                          eden_room_m3b_relay_stream_open eden_room_m3b_relay_stream_budget_dropped
                                          eden_room_m3b_relay_forwarder_stream
+                                         eden_room_m3b_relay_forwarder_stream_unrouted
                                          eden_room_m3b_relay_allocate_reported_with_hub_rtt)
                                     string(FIND "${_p2p_v3_header}" "${_p2p_rs_call}" _p2p_rs_at)
                                     if (_p2p_rs_at EQUAL -1)

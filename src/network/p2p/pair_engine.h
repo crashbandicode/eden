@@ -185,6 +185,9 @@ public:
         /// R1006 B8, this member as a volunteer (the core's forwarder stream stats).
         std::uint64_t forward_stream = 0;
         std::uint64_t forward_stream_budget_dropped = 0;
+        /// FFI batch 1 row 3b: stream copies this helper dropped because it holds no route for it (refused, released,
+        /// never granted).
+        std::uint64_t forward_stream_unrouted = 0;
         std::uint64_t forward_stream_send_dropped = 0;
         // 0.3.2, this member as an admission carrier (R1265 D; counts only).
         std::uint32_t carrier_begun = 0;              ///< 1 once the core took this member as a possible carrier.

@@ -1244,6 +1244,8 @@ public:
             if (eden_room_m3b_relay_forwarder_stream_stats(forwarder, &stats) == EDEN_DHT_OK) {
                 counted.forward_stream = stats.forwarded;
                 counted.forward_stream_budget_dropped = stats.budget_dropped;
+                // FFI-CHANGES-batch1.md row 3b: copies dropped because this helper holds no route for them.
+                counted.forward_stream_unrouted = eden_room_m3b_relay_forwarder_stream_unrouted(forwarder);
                 counted.forward_stream_send_dropped = stats.send_dropped;
             }
         }

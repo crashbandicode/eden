@@ -1123,7 +1123,7 @@ TEST_CASE("Hub: a member named the intermediary of two room grants forwards both
     r.StartGame();
     TwoRoutesThroughTwo(r);
     INFO(r.Summary());
-    CHECK(r.engines[2]->RelayingFor() == 4); // two players per room grant
+    CHECK(r.engines[2]->RelayingFor() == 3); // guests 0, 1 and 3: the two grants share guest 0
     CHECK(r.logs[2].Traced("room route forwarder installed grants=2"));
     CHECK_FALSE(r.logs[2].Traced("relay forwarder installed")); // the volunteer forwarder took no part
 

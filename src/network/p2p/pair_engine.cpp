@@ -3478,7 +3478,16 @@ private:
     };
 
     void UpdateRelaying() {
-        relaying.store(static_cast<std::uint32_t>((forwarding ? 2 : 0) + 2 * room_grants.size()));
+        // The status line's N ("Routing for N players in this room"): the distinct players of the grants held. Two
+        // grants that share a player (0-1 and 0-3) are three players, not four.
+        std::set<MemberId> players;
+        if (forwarding) {
+            players.insert(forwarding->begin(), forwarding->end());
+        }
+        for (const auto& held : room_grants) {
+            players.insert(held.members.begin(), held.members.end());
+        }
+        relaying.store(static_cast<std::uint32_t>(players.size()));
     }
 
     bool InstallRoomForwarder(std::span<const std::uint8_t> frame) {

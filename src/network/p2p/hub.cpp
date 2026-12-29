@@ -1741,6 +1741,14 @@ struct CodeRoomHub::Impl {
     std::set<MemberPair> stranded;         ///< Fallen, and the hub carried its game data since (R812 i).
     std::set<MemberPair> proved;           ///< Mutual direct legs from the core's collection graph (R812 ii).
     std::set<MemberPair> kept_on_hub;      ///< Stranded pairs already counted as left on the hub.
+    /// Ruling 1342 3: pairs of a carried seat whose accept already asked for a collection. The hub reads an accept's
+    /// kind and sequence without a key, so each pair asks once: a member repeating accepts cannot restart the open
+    /// collection pass after pass. Later evidence comes with the steady window, as for every pair.
+    std::set<MemberPair> accept_asked;
+    /// Ruling 1342 2 (as SSC bf6f470): route reports taken per member, and per pair the consent relay that released
+    /// its grant with that relay's report count then. It is not asked again for that pair until it reports again.
+    std::map<MemberId, std::uint64_t> reports_from;
+    std::map<MemberPair, std::pair<MemberId, std::uint64_t>> released_by;
     std::vector<RelayGrant> relay_grants;
     std::optional<RelayAsking> relay_asking;
     bool collection_wanted = false; ///< A new stranded observation asks for a collection.
@@ -1896,6 +1904,14 @@ struct CodeRoomHub::Impl {
     }
 #endif
 
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    /// A seated member whose room connection is carried (by a member or an outside volunteer).
+    bool CarriedMember(const MemberId& id) const {
+        const auto seat = SeatOf(id);
+        return seat && carried.contains(*seat);
+    }
+#endif
+
     /// A member left: nothing proved of its pairs remains (ForgetObserved drops what was observed).
     void ForgetRelayMember(const MemberId& gone) {
         const auto involves = [&](const MemberPair& pair) { return pair.first == gone || pair.second == gone; };
@@ -1903,6 +1919,11 @@ struct CodeRoomHub::Impl {
         std::erase_if(stranded, involves);
         std::erase_if(proved, involves);
         std::erase_if(kept_on_hub, involves);
+        std::erase_if(accept_asked, involves);
+        reports_from.erase(gone);
+        std::erase_if(released_by, [&](const auto& entry) {
+            return involves(entry.first) || entry.second.first == gone;
+        });
     }
 
     /// One EDMI 16 notice per admitted participant of a released grant, sealed and sent in control order; the receipt
@@ -2130,6 +2151,9 @@ struct CodeRoomHub::Impl {
                               [&](const RelayGrant& grant) { return names(grant, requester); });
         }
         if (it != relay_grants.end()) {
+            if (!it->room_route && it->relay && *it->relay == requester) {
+                released_by[it->endpoints] = {requester, reports_from[requester]};
+            }
 #ifdef EDEN_P2P_CREATOR_LINKS
             DropCreatorEnd(*it, "released by a member");
 #endif
@@ -2185,6 +2209,7 @@ struct CodeRoomHub::Impl {
                 if (eden_room_m3b_relay_report_v2_accept(relay_pool, member.control, frame.data(), frame.size(),
                                                          clock()) == EDEN_DHT_OK) {
                     ++counts.reports;
+                    ++reports_from[IdOf(member.info)];
 #if defined(EDEN_P2P_PLANNED_FIXTURES) && defined(EDEN_P2P_ROOM_ROUTING)
                     ++route_trace_reports[IdOf(member.info)]; // test builds: per member, for the route trace
 #endif
@@ -2200,6 +2225,7 @@ struct CodeRoomHub::Impl {
             if (relay_pool != nullptr && frame.size() == EDEN_ROOM_M3B_ROUTE_REPORT &&
                 eden_room_m3b_relay_report_accept(relay_pool, member.control, frame.data(), clock()) == EDEN_DHT_OK) {
                 ++counts.reports;
+                ++reports_from[IdOf(member.info)];
             } else {
                 ++counts.reports_refused; // wrong length, early (the core keeps the latest for its slot), or stale
             }
@@ -2259,6 +2285,24 @@ struct CodeRoomHub::Impl {
             fallen.erase(key);
             stranded.erase(key);
             kept_on_hub.erase(key);
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            // Ruling 1342 3: a carried seat's pair went direct (first that with its carrier, the one member it can
+            // reach): the legs a member route needs can be proved now, so while the seat's creator pair still waits
+            // for its route, the collection opens at once instead of after the steady window. Steady rooms keep
+            // theirs: this asks only for a carried seat without a grant, once for each of its pairs (accept_asked).
+            for (const auto& end : {key.first, key.second}) {
+                const auto creator_leg = Ordered(creator_id, end);
+                if (CarriedMember(end) && stranded.contains(creator_leg) &&
+                    std::none_of(relay_grants.begin(), relay_grants.end(),
+                                 [&](const RelayGrant& g) { return g.endpoints == creator_leg; }) &&
+                    accept_asked.insert(key).second) {
+                    collection_wanted = true;
+                    wanted_by_resume = false;
+                    Trace("relay: a carried seat's pair is direct; collection wanted");
+                    break;
+                }
+            }
+#endif
         } else if (kind == PairData && fallen.contains(key)) {
             if (stranded.insert(key).second) {
                 collection_wanted = true; // a new observation of a pair without a direct path asks for a collection
@@ -2302,6 +2346,27 @@ struct CodeRoomHub::Impl {
         return false;
 #endif
     }
+
+#ifdef EDEN_P2P_ROOM_ROUTING
+    /// Ruling 1342 1: a pair the room-route step serves (both ends and at least one more member negotiated in-room
+    /// routing, as the step reads them) gets its route from that step only, whatever a member's volunteering switch
+    /// says. The consent path stays for a pair with an older member and for outside volunteers.
+    bool RouteStepPair(const eden_room_m3b_route_evidence& evidence, const MemberPair& ends) const {
+        if (std::popcount(static_cast<unsigned>(evidence.capable)) < 3) {
+            return false;
+        }
+        const auto members = RelayMembers();
+        const auto capable = [&](const MemberId& id) {
+            for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
+                if (members[i] && *members[i] == id) {
+                    return (evidence.capable >> i & 1u) != 0;
+                }
+            }
+            return false;
+        };
+        return capable(ends.first) && capable(ends.second);
+    }
+#endif
 
     /// Whether some stranded pair of `seated` members has a candidate, another of `seated`: a consenting one, or
     /// (0.3.2: connectivity fallback inside the room is automatic) a routing-capable one when both endpoints are
@@ -2777,10 +2842,18 @@ struct CodeRoomHub::Impl {
         // An all-Off room grants nothing by consent (the stranded loop below); 0.3.2 room routes need no consent.
         static const std::set<MemberPair> no_pairs;
         const auto& consent_stranded = consenting.empty() ? no_pairs : stranded;
+#ifdef EDEN_P2P_ROOM_ROUTING
+        const auto room_evidence = RouteEvidence(seated);
+#endif
         for (const auto& ends : consent_stranded) {
             if (proved.contains(ends) || !seated.contains(ends.first) || !seated.contains(ends.second)) {
                 continue;
             }
+#ifdef EDEN_P2P_ROOM_ROUTING
+            if (RouteStepPair(room_evidence, ends)) {
+                continue; // Ruling 1342 1: a pair of the room takes its route from the room-route step only
+            }
+#endif
             // Both endpoints stay occupied until release notices precede replacement material (R816).
             if (std::any_of(relay_grants.begin(), relay_grants.end(), [&](const RelayGrant& grant) {
                     return grant.endpoints.first == ends.first || grant.endpoints.first == ends.second ||
@@ -2794,6 +2867,11 @@ struct CodeRoomHub::Impl {
                 const auto id = IdOf(member.info);
                 if (id == ends.first || id == ends.second || ranked.size() == 8 || !qualified(ends, id)) {
                     continue;
+                }
+                if (const auto released = released_by.find(ends);
+                    released != released_by.end() && released->second.first == id &&
+                    released->second.second == reports_from[id]) {
+                    continue; // it released this pair's grant and has not reported since
                 }
                 // Only the relay's ID counts: the core ranks by its admitted reports, not by these fields.
                 eden_room_m3b_relay_option option{};

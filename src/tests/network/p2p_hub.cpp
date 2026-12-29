@@ -34,6 +34,7 @@
 #include "network/code_room_channels.h"
 #include "network/code_room_gate.h"
 #include "network/standby_leg_enet.h"
+#include "network/tunnel_budget.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"
@@ -4873,6 +4874,8 @@ struct AdmissionRoom {
     /// R25 (Ruling 1333): the newcomer reaches nobody on the wire, so all its game copies stay on the room
     /// connection in the tunnel (as in st-v4-trial).
     std::shared_ptr<std::atomic<bool>> isolate_newcomer = std::make_shared<std::atomic<bool>>(false);
+    /// Every guest's in-room forwarding answers yes, as the product's callers always do (R1241). Set before joins.
+    bool consenting = false;
 
     SessionOptions Admitting() const {
         auto options = Offline(dht);
@@ -5100,6 +5103,9 @@ struct AdmissionRoom {
         AttachSplit(guest, joined->pairs, pair_room, slot->Get(), end);
         if (rebind) {
             rebind(guest, joined->pairs);
+        }
+        if (consenting) {
+            joined->pairs->SetRelayConsentSource([] { return true; }); // as yuzu/multiplayer/p2p_room.cpp
         }
         guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
                     Network::NoPreferredIP, "", "", std::move(joined->socket));
@@ -5502,10 +5508,14 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
     });
-    // Ruling 1303: the bound this checks. The first collection opens one pass after the commit, usually before the
-    // guests' pair is proved; the hub asks again once the last is the core's steady window old (60 s), then the
-    // collection and the grant follow: about 80 s. Meanwhile the pair plays through the tunnel (checked above).
-    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 1; }, std::chrono::seconds(80));
+    // Ruling 1342 3 (was Ruling 1303's 80 s): the first collection opens one pass after the commit, usually before the
+    // guests' pair is proved. The collection opens again as soon as that pair goes direct (its accept on the hub),
+    // not a steady window (60 s) later, so the grant follows within seconds. Meanwhile the pair plays through the
+    // tunnel (checked above).
+    const auto committed = std::chrono::steady_clock::now();
+    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 1; }, std::chrono::seconds(20));
+    INFO("grant after " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                                committed).count() << " ms");
     const bool proved = routed && WaitFor([&] { return r.engines[1]->Count().relay_proved >= 1; },
                                           std::chrono::seconds(15));
     stop = true;
@@ -5690,6 +5700,81 @@ TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest
     }
 }
 
+// Ruling 1342, rig st-m4-green on bf6ebd4165: every member's in-room forwarding answers yes, as in the product. The
+// carried newcomer's pair with the third guest then went the consent path, its carrier could not install that grant
+// beside the tunnel, and the pair's slot stayed taken. Point 1: pairs of the room get room routes, so the carrier
+// installs both. (Point 2, the refusal, is proved in the core: seal_refusal and accept_release.)
+TEST_CASE("Admission: with every member forwarding, the carried guest's pairs take room routes (0.3.2, Ruling 1342)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.consenting = true;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    r.isolate_third->store(true);
+    {
+        Failure third = Failure::None;
+        INFO(r.Dump());
+        REQUIRE(r.Join(r.Admitting(), third));
+    }
+    REQUIRE(WaitFor([&] { return r.creator->GetMemberCount() == 4; }, std::chrono::seconds(5)));
+    // Players: 0 carrier, 1 carried newcomer, 2 third guest, 3 creator; broadcasts and one-to-one messages (R1334 B3).
+    const std::array<Network::RoomMember*, 4> players{r.guests[0].get(), r.guests[1].get(), r.guests[2].get(),
+                                                      r.creator.get()};
+    std::atomic<bool> stop{false};
+    std::thread game([&] {
+        Network::ProxyPacket packet{};
+        packet.protocol = Network::Protocol::UDP;
+        std::uint16_t n = 0;
+        while (!stop) {
+            for (std::size_t from = 0; from < players.size(); ++from) {
+                auto* member = players[from];
+                packet.broadcast = true;
+                packet.local_endpoint = {Network::Domain::INET, member->GetFakeIpAddress(), 7000};
+                auto all = member->GetFakeIpAddress();
+                all[3] = 255;
+                packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+                packet.data = {static_cast<std::uint8_t>(from), static_cast<std::uint8_t>(n >> 8),
+                               static_cast<std::uint8_t>(n)};
+                member->SendProxyPacket(packet);
+                if (n % 15 == 0) {
+                    packet.broadcast = false;
+                    packet.data = {0xEE, static_cast<std::uint8_t>(from)};
+                    for (std::size_t to = 0; to < players.size(); ++to) {
+                        if (to != from) {
+                            packet.remote_endpoint = {Network::Domain::INET, players[to]->GetFakeIpAddress(), 7000};
+                            member->SendProxyPacket(packet);
+                        }
+                    }
+                }
+            }
+            ++n;
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    });
+    // Both of the newcomer's pathless pairs on room routes through the carrier, proved at the newcomer.
+    const bool done = WaitFor([&] { return r.engines[0]->Count().forward_grants >= 2 &&
+                                           r.engines[1]->Count().relay_proved >= 2; },
+                              std::chrono::seconds(60));
+    stop = true;
+    game.join();
+    const auto relay = r.hub->Relay();
+    INFO("hub allocations=" << relay.allocations << " releases_taken=" << relay.releases_taken
+                            << " releases_refused=" << relay.releases_refused << "\ncarrier forward_grants="
+                            << r.engines[0]->Count().forward_grants << " relay_grants="
+                            << r.engines[0]->Count().relay_grants << "\nnewcomer relay_proved="
+                            << r.engines[1]->Count().relay_proved << "\n" << r.Dump());
+    CHECK(done);
+    CHECK_FALSE(r.hub_log->Traced("relay allocated candidates")); // no consent grant for a pair of the room
+    CHECK_FALSE(r.logs[0]->Traced("relay grant not installed"));
+}
+
 // R1334 B2: a carried guest's room connection is its tunnel only (EDRA, taken before on_datagram). No raw datagram
 // from its carrier's tuple reaches ENet, whatever it looks like (ENet header, late rendezvous, KRPC): the guest's
 // intercept consumes it. A direct guest is unchanged: an ENet datagram from its room tuple still goes to ENet. The
@@ -5732,10 +5817,33 @@ TEST_CASE("Admission: no raw datagram from a carried guest's carrier reaches its
 }
 
 // R25 (Ruling 1333, rig st-v4-trial): a carried guest that reaches nobody but through its tunnel, in a room whose game
-// is far over the tunnel's window (4 players x 60 copies/s x 400 B). Overload costs game copies, never the seat: the
-// two ENet ends drop game copies before ENet takes them and count them, so the room's control keeps getting through;
-// the guest stays seated for the whole 30 s and the room connection works right after. The other guests, who are not
-// carried, lose nothing.
+// is over the tunnel's share (Ruling 1346: 900 B copies, 60 frames/s from each of the three others down and three copies
+// a frame from the newcomer up: about 207 KB per 1.071 s each way, over the 179,233 B game share). Overload costs game
+// copies, never the seat: the two ENet ends drop game copies before ENet takes them and count them, so the room's
+// control keeps getting through; the guest stays seated for the whole 30 s and the room connection works right after.
+// The other guests, who are not carried, lose nothing.
+constexpr std::size_t OverloadCopy = 900;
+
+// Ruling 1346, the measured peak (69 copies/s per pair direction, 153 B): the 8-player room's five pairs that stay in
+// the tunnel, one direction, a whole 1.071 s window's worth at once: the share admits every copy. Twice that is over it.
+TEST_CASE("Tunnel budget: one direction at the 8-player measured peak loses nothing (0.3.2, Ruling 1346)",
+          "[network][p2p][admission]") {
+    const std::size_t copies = 5 * 69 * 1071 / 1000; // 369
+    Network::TunnelBudget budget;
+    std::size_t admitted = 0;
+    for (std::size_t i = 0; i < copies; ++i) {
+        admitted += budget.AdmitGame(153) ? 1 : 0;
+    }
+    CHECK(admitted == copies);
+    CHECK(budget.Count().game_dropped == 0);
+    Network::TunnelBudget over;
+    std::size_t taken = 0;
+    for (std::size_t i = 0; i < 4 * copies; ++i) {
+        taken += over.AdmitGame(153) ? 1 : 0;
+    }
+    CHECK(taken < 4 * copies); // the share holds; the rest is dropped and counted
+    CHECK(over.Count().game_dropped == 4 * copies - taken);
+}
 TEST_CASE("Admission: a carried guest stays seated through 30 s of game overload on its tunnel (0.3.2, R25)",
           "[network][p2p][hub][admission]") {
     if (!HubAvailable() || !PairsAvailable()) {
@@ -5765,7 +5873,7 @@ TEST_CASE("Admission: a carried guest stays seated through 30 s of game overload
     std::vector<Network::RoomMember::CallbackHandle<Network::ProxyPacket>> handles;
     for (std::size_t to = 0; to < players.size(); ++to) {
         handles.push_back(players[to]->BindOnProxyPacketReceived([&, to](const Network::ProxyPacket& packet) {
-            if (packet.data.size() == 400 && packet.data[0] < 4 && measuring.load()) {
+            if (packet.data.size() == OverloadCopy && packet.data[0] < 4 && measuring.load()) {
                 std::lock_guard lock{mutex};
                 ++received[to][packet.data[0]];
             }
@@ -5785,14 +5893,17 @@ TEST_CASE("Admission: a carried guest stays seated through 30 s of game overload
                 auto all = member->GetFakeIpAddress();
                 all[3] = 255;
                 packet.remote_endpoint = {Network::Domain::INET, all, 7000};
-                packet.data.assign(400, 0x3C);
+                packet.data.assign(OverloadCopy, 0x3C);
                 packet.data[0] = static_cast<std::uint8_t>(from);
                 packet.data[1] = static_cast<std::uint8_t>(n >> 8);
                 packet.data[2] = static_cast<std::uint8_t>(n);
-                member->SendProxyPacket(packet);
-                if (counted) {
-                    std::lock_guard lock{mutex};
-                    ++sent[from];
+                // Ruling 1346: the newcomer sends three copies a frame, so its own direction is over its share too.
+                for (int copy = 0; copy < (from == 1 ? 3 : 1); ++copy) {
+                    member->SendProxyPacket(packet);
+                    if (counted) {
+                        std::lock_guard lock{mutex};
+                        ++sent[from];
+                    }
                 }
             }
             ++n;

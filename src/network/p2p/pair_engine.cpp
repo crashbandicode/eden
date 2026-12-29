@@ -334,6 +334,13 @@ public:
         return voter_key_sent;
     }
 
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    void SetRelayRefusalForTest(std::function<bool()> refuse) override {
+        std::lock_guard lock{mutex};
+        refuse_for_test = std::move(refuse);
+    }
+#endif
+
     void SetRelayConsentSource(std::function<bool()> source) override {
 #ifdef EDEN_P2P_ROOM_RELAY
         std::lock_guard lock{mutex};
@@ -3113,23 +3120,40 @@ private:
             Trace("relay grant not installed (no consent snapshot, or fenced)");
             return;
         }
+        bool refuse = false;
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        refuse = refuse_for_test && refuse_for_test();
+        if (refuse && forwarder == nullptr) {
+            forwarder = eden_room_m3b_relay_forwarder_new(self_id.data());
+        }
+#endif
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
-        if (InstallChairStream(frame)) {
+        if (!refuse && InstallChairStream(frame)) {
             return; // a grant naming the creator: the stream detour over the room carrier
         }
 #endif
-        if (InstallRelayRoute(frame)) {
+        if (!refuse && InstallRelayRoute(frame)) {
             return;
         }
 #ifdef EDEN_P2P_ROOM_ROUTING
-        if (InstallRoomForwarder(frame)) {
+        if (!refuse && InstallRoomForwarder(frame)) {
             return; // a room route through this member: automatic, whatever the volunteer setting
         }
 #endif
-        if (InstallForwarder(frame)) {
+        if (!refuse && InstallForwarder(frame)) {
             return;
         }
         Trace("relay grant not installed (not for this member, or its consent is off)");
+        // Ruling 1343: a grant naming this member as relay that no path took goes back at once with the existing
+        // release (EDMI 16), so the coordinator frees the pair's slot and tries the next way. The core seals it once
+        // per grant and nothing for a grant that is not this member's to carry.
+        std::vector<std::uint8_t> release(EDEN_ROOM_M3B_RELAY_RELEASE);
+        if (forwarder != nullptr &&
+            eden_room_m3b_relay_forwarder_refusal_seal(forwarder, control, relay_consent, frame.data(), SteadyMs(),
+                                                       release.data()) == EDEN_DHT_OK) {
+            outbox.push_back(std::move(release));
+            Trace("relay grant refused: release sent");
+        }
     }
 
     // --- participant relay, the endpoint path (R797 item 4, R808; E-R4; SSC S4) ------------------------------------
@@ -6492,6 +6516,9 @@ private:
     /// consent grant still gives at most one; room routes may give one per peer. Standby is E-M1's.
     std::map<MemberId, RelayRoute> relay_routes;
     eden_room_m3b_relay_forwarder* forwarder = nullptr;      ///< E-R5: the core's one forwarder for this seat.
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    std::function<bool()> refuse_for_test; ///< SetRelayRefusalForTest; test builds only.
+#endif
     std::shared_ptr<const std::array<MemberId, 2>> forwarding;      ///< Its current grant's members, in the grant's order.
     std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).
     bool forward_backpressure = false;  ///< This pass's raw queue refused a forwarded datagram.

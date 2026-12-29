@@ -89,7 +89,11 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 82f49f8ea3d07e8814dbdae3669c6d0740484045, the final 0.3.2 core (Ruling 1331; bundle
+# Core 001aacf483c1f8ab13d050d1f9a704e8a1347708, the 0.3.2 core (Rulings 1336/1339; p23/core-0.3.2-slots, bundle
+# release-0.3.2/core-0.3.2-slots-001aacf.bundle sha256 fa51d656..., adapter tree a26a91e4; headers unchanged): 82f49f8 +
+# f86eb8d (a carrier's admission tunnel takes no room-route place) + 001aacf (a tunnel datagram that finds its stream
+# window full may spend the queued allowance).
+# Before it: 82f49f8ea3d07e8814dbdae3669c6d0740484045 (Ruling 1331; bundle
 # release-0.3.2/pin-core-0.3.2-82f49f8.bundle, adapter tree d3dcba92, the same tree as af13b46): af13b46 (newcomer tries
 # up to four nominated members) with the published 0.3.1 core eeb75d6d6ab53c731ed62a9b23bb2382734d3561 merged in
 # (Ruling 1277 D: direct path and detour judged on one basis; 0c2022a loss figure only from enough frames). That merge

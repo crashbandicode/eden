@@ -280,7 +280,7 @@ public:
         std::uint64_t nominations = 0, nominations_refused = 0, flights = 0, flights_refused = 0, submitted = 0,
                       submit_refused = 0, carried_attachments = 0, carried_committed = 0, carried_refused = 0,
                       sealed = 0, seal_refused = 0, sent_bytes = 0, opened = 0, open_unmatched = 0,
-                      received_bytes = 0;
+                      received_bytes = 0, synthetic_swallowed = 0, open_consumed = 0, nomination_resent = 0;
     };
     MemberAdmissionCounts MemberAdmission() const;
     /// Any thread: staying guests of the predecessor this successor still waits for (zero in an ordinary room).

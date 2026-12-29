@@ -338,6 +338,10 @@ struct CodeRoomHub::Impl {
         // The room has stopped servicing (it held the last references), and Room::Destroy has closed the socket:
         // nothing may be sent from here on.
         socket_closed = true;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        WipePendingNominations(); // R1284 5: nothing of a code is kept past the room
+        crypto_wipe(nominated_code.data(), nominated_code.size());
+#endif
 #ifdef EDEN_P2P_CREATOR_LINKS
         {
             // Its pair sessions end before the controls they were introduced on. Taken out under the lock: the
@@ -400,6 +404,12 @@ struct CodeRoomHub::Impl {
             return 2;
         }
         const Endpoint destination = FromAbi(to);
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        if (self->options.member_admission && SyntheticCarried(destination)) {
+            ++self->admission_counts.synthetic_swallowed; // R1284 2: never on the wire
+            return 0;
+        }
+#endif
 #ifdef EDEN_P2P_PLANNED_FIXTURES
         if (self->options.allow_loopback && self->options.test_drop_peer && self->options.test_drop_peer(destination)) {
             return 0; // test builds: this peer reaches the room only through a member
@@ -553,17 +563,32 @@ struct CodeRoomHub::Impl {
     struct AdmissionCounts {
         std::atomic<std::uint64_t> nominations{0}, nominations_refused{0}, flights{0}, flights_refused{0},
             submitted{0}, submit_refused{0}, carried_attachments{0}, carried_committed{0}, carried_refused{0},
-            sealed{0}, seal_refused{0}, sent_bytes{0}, opened{0}, open_unmatched{0}, received_bytes{0};
+            sealed{0}, seal_refused{0}, sent_bytes{0}, opened{0}, open_unmatched{0}, received_bytes{0},
+            synthetic_swallowed{0}, open_consumed{0}, nomination_resent{0};
     };
     AdmissionCounts admission_counts;
     std::set<std::uint64_t> nominated;                  ///< Seats nominated for the current code.
     std::array<std::uint8_t, 8> nominated_code{};       ///< The code they were nominated under (renewal: again).
+    /// R1284 4: a nomination frame the carrier's control queue has not taken yet, offered again each pass.
+    std::map<std::uint64_t, std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_NOMINATION_BYTES>> pending_nominations;
+
+    void WipePendingNominations() {
+        for (auto& [seat, frame] : pending_nominations) {
+            crypto_wipe(frame.data(), frame.size());
+        }
+        pending_nominations.clear();
+    }
     std::map<std::uint64_t, Endpoint> carried;          ///< Carried seat -> its synthetic ENet address.
     std::map<std::uint64_t, std::uint64_t> carried_at;  ///< Synthetic address key -> carried seat.
     /// Carried seat -> where its carrier saw it (the core's filtered, untrusted hint; zero when absent). The only
     /// address of a carried seat an introduction may name: the synthetic one is never on the wire.
     std::map<std::uint64_t, Endpoint> carried_hint;
     std::uint32_t carried_serial = 0;
+
+    /// 198.18.0.0/15: where carried seats' synthetic ENet addresses live. Nothing addressed there leaves the socket.
+    static bool SyntheticCarried(const Endpoint& to) {
+        return (to.ip & 0xFFFE0000u) == 0xC6120000u;
+    }
 
     /// The synthetic ENet address of a carried seat: 198.18.0.0/15 (benchmarking, never routed), one per seat.
     Endpoint CarriedAddress(std::uint64_t seat) {
@@ -626,6 +651,8 @@ struct CodeRoomHub::Impl {
         }
         if (code != nominated_code) {
             nominated.clear(); // a renewed code: every carrier is nominated again under it
+            WipePendingNominations();
+            crypto_wipe(nominated_code.data(), nominated_code.size());
             nominated_code = code;
         }
         crypto_wipe(code.data(), code.size());
@@ -634,17 +661,30 @@ struct CodeRoomHub::Impl {
                 continue;
             }
             if (!nominated.contains(seat)) {
-                std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_NOMINATION_BYTES> frame{};
-                if (eden_room_m3b_admission_nominate(handle, seat, member.control, utc, now, frame.data()) ==
-                    EDEN_DHT_OK) {
-                    nominated.insert(seat);
+                // R1284 4: the one encoded frame is kept until the control queue takes it; the seat counts as
+                // nominated only then. A refused frame is offered again on the next pass (no second nomination).
+                auto pending = pending_nominations.find(seat);
+                if (pending == pending_nominations.end()) {
+                    std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_NOMINATION_BYTES> frame{};
+                    if (eden_room_m3b_admission_nominate(handle, seat, member.control, utc, now, frame.data()) ==
+                        EDEN_DHT_OK) {
+                        pending = pending_nominations.emplace(seat, frame).first;
+                    } else {
+                        ++admission_counts.nominations_refused; // not eligible now (no proved leg, no place)
+                    }
+                    crypto_wipe(frame.data(), frame.size());
+                } else {
+                    ++admission_counts.nomination_resent;
+                }
+                if (pending != pending_nominations.end()) {
                     Submit submit{this, seat};
-                    if (SubmitControl(&submit, frame.data(), frame.size()) == 0) {
+                    if (SubmitControl(&submit, pending->second.data(), pending->second.size()) == 0) {
+                        crypto_wipe(pending->second.data(), pending->second.size());
+                        pending_nominations.erase(pending);
+                        nominated.insert(seat);
                         ++admission_counts.nominations;
                         Trace("admission: a member nominated");
                     }
-                } else {
-                    ++admission_counts.nominations_refused; // not eligible now (no proved leg, no place): next pass
                 }
             }
             Submit submit{this, seat};
@@ -675,6 +715,10 @@ struct CodeRoomHub::Impl {
                     std::size_t size) {
         const auto seat = CarriedSeatAt(ip, port);
         if (!seat) {
+            if (SyntheticCarried(Endpoint{ip, port})) {
+                ++admission_counts.synthetic_swallowed; // R1284 2: a forgotten seat's ENet (its DISCONNECT): dropped
+                return static_cast<int>(size);
+            }
             return -2;
         }
         std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_WIRE_MAX> wire;
@@ -720,6 +764,12 @@ struct CodeRoomHub::Impl {
                                        &seat, &opened) != EDEN_DHT_OK ||
             opened == 0 || opened > out_capacity || !carried.contains(seat)) {
             ++admission_counts.open_unmatched;
+            if (FindRoute(Endpoint{ip, port}) != nullptr) {
+                // R1284 5: on a carrier's route (a seated member's own tuple) a frame that does not open is consumed
+                // here: forged, repeated or late, never something for the room's ingress.
+                ++admission_counts.open_consumed;
+                return 0;
+            }
             return -1;
         }
         ++admission_counts.opened;
@@ -790,6 +840,12 @@ struct CodeRoomHub::Impl {
 
     /// A datagram of the creator's pairs on the room socket (tests: on their wire instead).
     void CreatorDatagram(const Endpoint& to, std::vector<std::uint8_t> bytes) {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        if (options.member_admission && SyntheticCarried(to)) {
+            ++admission_counts.synthetic_swallowed; // R1284 2: never on the wire, the test wire included
+            return;
+        }
+#endif
 #ifdef EDEN_P2P_PLANNED_FIXTURES
         if (options.allow_loopback && options.test_creator_datagram) {
             options.test_creator_datagram(to, std::move(bytes)); // test builds only
@@ -850,6 +906,15 @@ struct CodeRoomHub::Impl {
         return creator_pairs.get();
     }
 
+    bool CarriedSeat(std::uint64_t seat) const {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        return carried.contains(seat);
+#else
+        (void)seat;
+        return false;
+#endif
+    }
+
     /// The creator's pair with the guest of `seat`, when its control agreed creator links: one introduction sealed
     /// on that guest's control (no candidates); the creator's session goes to its engine with the seat's observed
     /// room address as the pair's only address.
@@ -857,7 +922,8 @@ struct CodeRoomHub::Impl {
                           std::uint32_t lifetime_ms) {
         const auto it = controls.find(seat);
         if (it == controls.end() || !it->second.mapped ||
-            eden_room_m3b_creator_links_capable(it->second.control) == 0 || room_address.port == 0) {
+            eden_room_m3b_creator_links_capable(it->second.control) == 0 ||
+            (room_address.port == 0 && !CarriedSeat(seat))) {
             return;
         }
         const auto guest = IdOf(it->second.info);
@@ -1170,6 +1236,13 @@ struct CodeRoomHub::Impl {
         // contract 4.2). Its only address is the seat's room connection as the hub sees it.
         if (const auto s = seats.find(seat); s != seats.end()) {
             Endpoint room_address = s->second.peer; // the exact tuple of its room connection, whatever its scope
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            if (carried.contains(seat)) {
+                // R1284 1: a carried seat's creator pair has no direct leg: no candidate (its synthetic address is never
+                // on the wire, the carrier's hint is for the other members only); it may only take a member route.
+                room_address = Endpoint{};
+            }
+#endif
             if (options.allow_loopback && options.test_pair_candidate && room_address.ip == LoopbackIpv4) {
                 room_address = options.test_pair_candidate(room_address); // a fixture's wire end for that loopback socket
             }
@@ -4094,7 +4167,8 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
 
 bool CodeRoomHub::CarriedSeats() {
 #ifdef EDEN_P2P_MEMBER_ADMISSION
-    return !impl->carried.empty(); // the room's thread, as the hub's own passes
+    // R1284 2: while member admission is on, so a forgotten carried seat's ENet still meets the swallow.
+    return impl->options.member_admission || !impl->carried.empty();
 #else
     return false;
 #endif
@@ -4133,6 +4207,9 @@ CodeRoomHub::MemberAdmissionCounts CodeRoomHub::MemberAdmission() const {
     c.opened = a.opened.load();
     c.open_unmatched = a.open_unmatched.load();
     c.received_bytes = a.received_bytes.load();
+    c.synthetic_swallowed = a.synthetic_swallowed.load();
+    c.open_consumed = a.open_consumed.load();
+    c.nomination_resent = a.nomination_resent.load();
 #endif
     return c;
 }

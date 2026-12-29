@@ -774,21 +774,37 @@ public:
         }
     }
 
-    /// The idle pass: publications on the guest's own worker, and its tick only while a nomination is live.
-    void ServiceCarrier(std::uint64_t now) {
+    /// The idle pass, under the engine lock: publications on the guest's own worker (its forwarder and control are
+    /// the engine's). True when a nomination is live, so the worker is ticked next, outside the lock.
+    bool ServiceCarrier(std::uint64_t now) {
         if (!carrier_begun || !worker) {
-            return;
+            return false;
         }
         worker([&](eden_room_v3_handle* handle) {
             (void)eden_room_m3b_admission_sync_publications(handle, forwarder, control, now);
             // R1270 A / R1272 3: the core says after the sync whether a nomination is published on this worker.
             nomination_live = eden_room_m3b_admission_publishing(handle) != 0;
-            if (nomination_live) {
-                eden_room_v3_poll polled{};
-                (void)eden_room_v3_tick(handle, RoomAbi::UtcSeconds(), now, &polled);
-                ++counters.carrier_ticks;
-            }
         });
+        return nomination_live;
+    }
+
+    /// The worker's tick, on the servicing thread and outside the engine lock (R1284 3): it touches only the handle,
+    /// under the handle's own lock; the count is handed over under the engine lock.
+    void TickWorker(std::uint64_t now) {
+        WithGuestWorker use;
+        {
+            std::lock_guard lock{mutex};
+            use = worker;
+        }
+        if (!use) {
+            return;
+        }
+        use([&](eden_room_v3_handle* handle) {
+            eden_room_v3_poll polled{};
+            (void)eden_room_v3_tick(handle, RoomAbi::UtcSeconds(), now, &polled);
+        });
+        std::lock_guard lock{mutex};
+        ++counters.carrier_ticks;
     }
 
     /// A datagram from an unknown node for the worker (its DHT replies), only while a nomination is live.
@@ -956,6 +972,17 @@ public:
         if (creator_role) {
             OnIdle(this);
         }
+    }
+
+    /// R1284 2: 198.18.0.0/15 holds only a room's synthetic addresses for carried seats: with member admission on,
+    /// nothing addressed there ever leaves this member's socket.
+    bool SyntheticCarried(const Endpoint& to) const {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        return (worker || admission) && (to.ip & 0xFFFE0000u) == 0xC6120000u;
+#else
+        (void)to;
+        return false;
+#endif
     }
 
     static MemberId IdFrom(std::span<const std::uint8_t, 16> raw) {
@@ -1383,7 +1410,7 @@ private:
 
     void Datagram(const Endpoint& to, const std::uint8_t* bytes, std::size_t size, Pair* pair = nullptr,
                   bool proof_flight = false, std::function<void()> sent = {}) {
-        if (!sink.datagram || size == 0 || to.port == 0) {
+        if (!sink.datagram || size == 0 || to.port == 0 || SyntheticCarried(to)) {
             return;
         }
         std::function<bool()> allow;
@@ -3085,7 +3112,7 @@ private:
     bool RelayDatagram(const eden_dht_endpoint& to, const std::uint8_t* bytes, std::size_t size,
                        bool transit = false) {
         const auto target = FromAbi(to);
-        if (!sink.datagram || size == 0 || target.port == 0) {
+        if (!sink.datagram || size == 0 || target.port == 0 || SyntheticCarried(target)) {
             return false;
         }
         std::function<bool()> allow;
@@ -4766,6 +4793,13 @@ private:
             creator_role || std::equal(other.begin(), other.end(), std::begin(roster.coordinator));
         if (creator_link && !creator_role) {
             info.candidates[0] = ToAbi(room);
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            if (admission) {
+                // R1284 1: this guest reached the room only through a member: its creator pair has no direct leg and
+                // no candidate at all; it starts blocked and leaves the tunnel only for a proved member route.
+                info.candidates[0] = {};
+            }
+#endif
             for (std::size_t i = 1; i < std::size(info.candidates); ++i) {
                 info.candidates[i] = {};
             }
@@ -5945,6 +5979,20 @@ private:
 
     static void OnIdle(void* context) noexcept {
         auto* self = static_cast<GuestPairs*>(context);
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        // R1284 3: the carrier's publications under the engine lock (they use its forwarder and control), then its
+        // worker's tick outside it: the servicing thread owns the worker; the game's send path takes the engine lock.
+        bool tick = false;
+        {
+            std::lock_guard lock{self->mutex};
+            if (!self->departing) {
+                tick = self->ServiceCarrier(SteadyMs());
+            }
+        }
+        if (tick) {
+            self->TickWorker(SteadyMs());
+        }
+#endif
         std::lock_guard lock{self->mutex};
 #ifdef EDEN_P2P_ROOM_RELAY
         self->forward_in_pass = 0; // the member's loop drained its raw queue since the last pass
@@ -5954,9 +6002,6 @@ private:
             return;
         }
         self->Tick(SteadyMs());
-#ifdef EDEN_P2P_MEMBER_ADMISSION
-        self->ServiceCarrier(SteadyMs());
-#endif
     }
 
     void Tick(std::uint64_t now) {

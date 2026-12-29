@@ -400,10 +400,15 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         return fail(Failure::SocketError);
     }
     HandleGuard guard{raw};
+    // 0.3.2: member admission only when this handle took the flag (a refused enable: the join runs exactly as
+    // without it, take_guest included).
+    [[maybe_unused]] bool member_admission = false;
 #ifdef EDEN_P2P_ROOM_ROUTING
     // 0.3.2 (R1224): offer in-room routing before the first tick (the same helper as the hub's).
     if (const auto not_offered = RoomAbi::OfferRoomRouting(raw, options); !not_offered.empty()) {
         strace(not_offered);
+    } else {
+        member_admission = options.member_admission;
     }
 #endif
     eden_room_v3_handle* const handle = raw;
@@ -584,7 +589,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         // 0.3.2: with member admission offered the guest takes its socket with the admission call; the guest whose
         // handshake went through a member gets that tunnel's endpoint too. R1267 rule 2: outputs only on OK.
         eden_room_m3b_admission_endpoint* tunnel_endpoint = nullptr;
-        if (options.member_admission) {
+        if (member_admission) {
             eden_room_m1_guest taken{};
             std::uintptr_t taken_native = Network::AdoptedSocket::Invalid;
             rc = eden_room_m3b_take_guest_with_admission(handle, &taken, &taken_native);
@@ -649,7 +654,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
 #ifdef EDEN_P2P_MEMBER_ADMISSION
             // 0.3.2: the guest's own room handle stays its DHT worker for a later nomination as a carrier (R1270:
             // used only with bit 4 agreed, and ticked only while a nomination is live).
-            options.member_admission
+            member_admission
                 ? WithGuestWorker{[holder](const std::function<void(eden_room_v3_handle*)>& use) {
                       std::lock_guard lock{holder->mutex};
                       if (holder->handle != nullptr) {

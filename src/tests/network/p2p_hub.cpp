@@ -4869,6 +4869,9 @@ struct AdmissionRoom {
     /// R25: the newcomer and the third guest cannot reach each other on the wire (the newcomer reaches only its
     /// carrier, as in the rig's st-m4-green).
     std::shared_ptr<std::atomic<bool>> isolate_third = std::make_shared<std::atomic<bool>>(false);
+    /// R25 (Ruling 1333): the newcomer reaches nobody on the wire, so all its game copies stay on the room
+    /// connection in the tunnel (as in st-v4-trial).
+    std::shared_ptr<std::atomic<bool>> isolate_newcomer = std::make_shared<std::atomic<bool>>(false);
 
     SessionOptions Admitting() const {
         auto options = Offline(dht);
@@ -4985,12 +4988,15 @@ struct AdmissionRoom {
             to_creator.on_idle = [](void*) noexcept {};
             wire->Install(CreatorEnd, std::move(to_creator));
             // R1284 1 on the wire too: pair traffic between the creator's end and the newcomer's is counted.
-            wire->SetPolicy([count = creator_newcomer, isolate = isolate_third](std::size_t from, std::size_t to,
-                                                                               std::span<const std::uint8_t>) {
+            wire->SetPolicy([count = creator_newcomer, isolate = isolate_third, alone = isolate_newcomer](
+                                std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
                 if ((from == CreatorEnd && to == 1) || (from == 1 && to == CreatorEnd)) {
                     count->fetch_add(1);
                 }
                 if (isolate->load() && ((from == 1 && to == 2) || (from == 2 && to == 1))) {
+                    return PairWire::Verdict{PairWire::Fate::Drop};
+                }
+                if (alone->load() && (from == 1 || to == 1)) {
                     return PairWire::Verdict{PairWire::Fate::Drop};
                 }
                 return PairWire::Verdict{};
@@ -5629,6 +5635,122 @@ TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest
         CAPTURE(other);
         CHECK(received[1][other] * 100 >= sent[other] * 99);
         CHECK(received[other][1] * 100 >= sent[1] * 99);
+    }
+}
+
+// R25 (Ruling 1333, rig st-v4-trial): a carried guest that reaches nobody but through its tunnel, in a room whose game
+// is far over the tunnel's window (4 players x 60 copies/s x 400 B). Overload costs game copies, never the seat: the
+// two ENet ends drop game copies before ENet takes them and count them, so the room's control keeps getting through;
+// the guest stays seated for the whole 30 s and the room connection works right after. The other guests, who are not
+// carried, lose nothing.
+TEST_CASE("Admission: a carried guest stays seated through 30 s of game overload on its tunnel (0.3.2, R25)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    r.isolate_newcomer->store(true);
+    Failure failure = Failure::None;
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    {
+        Failure third = Failure::None;
+        INFO(r.Dump());
+        REQUIRE(r.Join(r.Admitting(), third));
+    }
+    REQUIRE(WaitFor([&] { return r.creator->GetMemberCount() == 4; }, std::chrono::seconds(5)));
+
+    const std::array<Network::RoomMember*, 4> players{r.guests[0].get(), r.guests[1].get(), r.guests[2].get(),
+                                                      r.creator.get()};
+    std::mutex mutex;
+    std::array<std::array<std::uint64_t, 4>, 4> received{};
+    std::array<std::uint64_t, 4> sent{};
+    std::atomic<bool> measuring{false};
+    std::vector<Network::RoomMember::CallbackHandle<Network::ProxyPacket>> handles;
+    for (std::size_t to = 0; to < players.size(); ++to) {
+        handles.push_back(players[to]->BindOnProxyPacketReceived([&, to](const Network::ProxyPacket& packet) {
+            if (packet.data.size() == 400 && packet.data[0] < 4 && measuring.load()) {
+                std::lock_guard lock{mutex};
+                ++received[to][packet.data[0]];
+            }
+        }));
+    }
+    std::atomic<bool> stop{false};
+    std::thread game([&] {
+        Network::ProxyPacket packet{};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = true;
+        std::uint16_t n = 0;
+        while (!stop) {
+            const bool counted = measuring.load();
+            for (std::size_t from = 0; from < players.size(); ++from) {
+                auto* member = players[from];
+                packet.local_endpoint = {Network::Domain::INET, member->GetFakeIpAddress(), 7000};
+                auto all = member->GetFakeIpAddress();
+                all[3] = 255;
+                packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+                packet.data.assign(400, 0x3C);
+                packet.data[0] = static_cast<std::uint8_t>(from);
+                packet.data[1] = static_cast<std::uint8_t>(n >> 8);
+                packet.data[2] = static_cast<std::uint8_t>(n);
+                member->SendProxyPacket(packet);
+                if (counted) {
+                    std::lock_guard lock{mutex};
+                    ++sent[from];
+                }
+            }
+            ++n;
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    });
+    // 30 s of overload, the seat sampled every 500 ms.
+    measuring = true;
+    bool seated = true;
+    long long lost_at_ms = -1;
+    const auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(30)) {
+        if (seated && (r.creator->GetMemberCount() != 4 || !Admitted(*r.guests[1]))) {
+            seated = false;
+            lost_at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                               start)
+                             .count();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    measuring = false;
+    stop = true;
+    game.join();
+    for (std::size_t to = 0; to < players.size(); ++to) {
+        players[to]->Unbind(handles[to]);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(2)); // the window drains
+    const bool after = seated && r.Exchange(1, 10);      // the room connection still carries, whole and in order
+    const auto up = r.tunnels[1]->Count();
+    const auto down = r.hub->MemberAdmission();
+    INFO("up sent_bytes=" << up.sent_bytes << " down sent_bytes=" << down.sent_bytes);
+    std::lock_guard lock{mutex};
+    std::string matrix;
+    for (std::size_t to = 0; to < 4; ++to) {
+        for (std::size_t from = 0; from < 4; ++from) {
+            if (to != from) {
+                matrix += std::to_string(from) + ">" + std::to_string(to) + "=" + std::to_string(received[to][from]) +
+                          "/" + std::to_string(sent[from]) + " ";
+            }
+        }
+    }
+    INFO("seat lost at ms=" << lost_at_ms << "\ndelivered (sender>receiver=got/sent) " << matrix << "\n"
+                            << r.Dump());
+    CHECK(seated);
+    CHECK(after);
+    // Not carried: nothing of theirs is asked or dropped.
+    const std::array<std::pair<std::size_t, std::size_t>, 3> others{{{0, 2}, {0, 3}, {2, 3}}};
+    for (const auto& [a, b] : others) {
+        INFO("pair " << a << "-" << b);
+        CHECK(received[b][a] * 100 >= sent[a] * 99);
+        CHECK(received[a][b] * 100 >= sent[b] * 99);
     }
 }
 

@@ -1310,3 +1310,158 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         break;
     }
 }
+// --- 5. Routes per pair -------------------------------------------------------------------------------------------
+//
+// An endpoint keeps one route per far member (EndpointPath is one pair incarnation): guest 0 holds room routes to 1
+// and to 3 at once (test 3's room), each carried and released on its own. A legacy consent grant still replaces any
+// other legacy route, as in an older room.
+
+namespace {
+
+/// Guest `relay` turns relaying On (and keeps it), and the pair a-b loses its direct path with data waiting: it falls
+/// back, its data is on the hub (stranded), and the legs are warm for the collection.
+void StrandWithConsent(RoutingRoom& r, std::size_t relay, std::size_t a, std::size_t b) {
+    const auto intents = r.Relay().intents;
+    r.consent[relay]->store(true);
+    REQUIRE(WaitFor(
+        [&] {
+            return r.Relay().intents > intents &&
+                   std::all_of(r.engines.begin(), r.engines.end(),
+                               [](const auto& e) { return e->Count().relay_consents > 0; });
+        },
+        10s));
+    const auto warm = [&] {
+        for (std::size_t x = 0; x < r.engines.size(); ++x) {
+            for (std::size_t y = 0; y < r.engines.size(); ++y) {
+                bool open = x != y;
+                if (open) {
+                    std::lock_guard lock{r.links->mutex};
+                    open = !r.links->blocked.contains({std::min(x, y), std::max(x, y)});
+                }
+                if (open) {
+                    r.Send(x, y, 1);
+                }
+            }
+        }
+        std::this_thread::sleep_for(200ms);
+    };
+    warm();
+    const auto fallbacks = r.Count(a).fallbacks;
+    const auto stranded = r.Relay().stranded;
+    r.Block(a, b, true);
+    r.Send(a, b, 4);
+    REQUIRE(WaitFor([&] { return r.Count(a).fallbacks > fallbacks; }, 10s));
+    REQUIRE(WaitFor(
+        [&] {
+            r.Send(a, b, 1);
+            std::this_thread::sleep_for(20ms);
+            return r.Relay().stranded > stranded;
+        },
+        10s));
+    warm();
+}
+
+} // namespace
+
+TEST_CASE("Hub: an endpoint holds one route per far member, each carried and released on its own (0.3.2)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    enum class Case { TwoPeers, LegacyOldRoom };
+    const Case which = GENERATE(Case::TwoPeers, Case::LegacyOldRoom);
+    INFO("case " << static_cast<int>(which));
+
+    if (which == Case::LegacyOldRoom) {
+        if (!OldMemberHook()) {
+            SUCCEED(OldMemberNeeds);
+            return;
+        }
+        // An older room (no member capable): slow pairs are never detoured, and a stranded pair with a consenting
+        // member gets today's single legacy route.
+        RoutingRoom r{4, {0, 1, 2, 3}};
+        r.Open();
+        r.StartGame();
+        r.SetDelay(0, 1, SlowDelay);
+        r.SetDelay(0, 3, SlowDelay);
+        std::this_thread::sleep_for(15s);
+        INFO(r.Summary());
+        CHECK(r.Relay().allocations == 0);
+        for (std::size_t i = 0; i < 4; ++i) {
+            CHECK(r.Count(i).relay_routes == 0);
+            CHECK(r.Count(i).forward_grants == 0);
+        }
+        StrandWithConsent(r, 2, 0, 1);
+        REQUIRE(r.Granted(1, 20s));
+        REQUIRE(WaitFor([&] { return r.Count(0).relay_routes == 1 && r.Count(1).relay_routes == 1; }, 10s));
+        CHECK(r.logs[0].Traced("relay route installed"));
+        CHECK_FALSE(r.logs[0].Traced("(room route)"));
+        CHECK(r.logs[2].Traced("relay forwarder installed")); // the volunteer's forwarder, by consent
+        CHECK_FALSE(r.logs[2].Traced("room route forwarder installed"));
+        // NEEDS: a way to hand an endpoint a second legacy grant while its first is held (the hub keeps both
+        // endpoints of a grant exclusive until release, so it never does; a test hook injecting grant material, or a
+        // hub fixture that skips the exclusivity, would do). Then: relay_routes +1, relay_lost +1 for the first
+        // ("replaced"), and only the second pair carried.
+        return;
+    }
+
+    RoutingRoom r{4};
+    r.Open();
+    r.TellSnapshot(1); // nobody consents
+    r.StartGame();
+    TwoRoutesThroughTwo(r);
+    INFO(r.Summary());
+    CHECK(r.logs[0].Count("relay route installed (room route)") == 2);
+    CHECK(r.Count(0).relay_lost == 0);
+
+    // Both carry at once: each broadcast of guest 0 goes through guest 2 to 1 and to 3, direct to 2.
+    const auto carried = [&](bool to_1, bool to_3) {
+        r.Pause(0, true);
+        const std::array b{r.Count(0), r.Count(1), r.Count(2), r.Count(3)};
+        const auto range = r.Broadcast(0, 20, 16ms);
+        for (const std::size_t to : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+            r.Once(0, to, range);
+        }
+        const std::array c{r.Count(0), r.Count(1), r.Count(2), r.Count(3)};
+        CHECK(c[0].stream_sent_relay - b[0].stream_sent_relay == 20u * ((to_1 ? 1u : 0u) + (to_3 ? 1u : 0u)));
+        CHECK(c[0].stream_sent - b[0].stream_sent == 60);
+        if (to_1) {
+            CHECK(c[1].stream_received_relay - b[1].stream_received_relay >= 20);
+        } else {
+            CHECK(c[1].stream_received_relay == b[1].stream_received_relay);
+        }
+        if (to_3) {
+            CHECK(c[3].stream_received_relay - b[3].stream_received_relay >= 20);
+        } else {
+            CHECK(c[3].stream_received_relay == b[3].stream_received_relay);
+        }
+        CHECK(c[0].hub_copies - b[0].hub_copies == 20); // the creator's copy of each only
+        r.Pause(0, false);
+    };
+    carried(true, true);
+
+    // 0-3 is fast again: only its route is returned and released; 0-1 keeps its detour.
+    const auto lost = r.Count(0).relay_lost;
+    r.SetDelay(0, 3, BaseDelay);
+    const bool first = WaitFor([&] { return r.Count(0).relay_lost == lost + 1 && r.Count(3).relay_lost == 1; },
+                               ReturnWithin);
+    if (!first) {
+        UNSCOPED_INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    }
+    REQUIRE(first);
+    std::this_thread::sleep_for(1s);
+    CHECK(r.Count(0).relay_lost == lost + 1);
+    CHECK(r.Count(1).relay_lost == 0);
+    CHECK(r.Count(2).forward_ended == 1);
+    CHECK(r.engines[2]->RelayingFor() == 2);
+    carried(true, false);
+
+    // Then 0-1 as well, on its own.
+    r.SetDelay(0, 1, BaseDelay);
+    REQUIRE(WaitFor([&] { return r.Count(0).relay_lost == lost + 2 && r.Count(1).relay_lost == 1; }, ReturnWithin));
+    REQUIRE(WaitFor([&] { return r.engines[2]->RelayingFor() == 0; }, 10s));
+    carried(false, false);
+    CHECK(r.Relay().allocations == 2);
+    CHECK(r.Relay().released == 2);
+}

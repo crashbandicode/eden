@@ -57,8 +57,14 @@ if (WIN32)
 endif()
 add_test(NAME network-room-tests COMMAND network-room-tests)
 # A multi-member room by code end to end on loopback (hub, room, guest sessions); skips without the adapter.
-add_executable(network-hub-tests network/p2p_hub.cpp network/p2p_stage.cpp network/p2p_recovery.cpp)
+add_executable(network-hub-tests network/p2p_hub.cpp network/p2p_stage.cpp network/p2p_recovery.cpp
+    network/p2p_room_routes.cpp)
 target_link_libraries(network-hub-tests PRIVATE network_p2p network common enet::enet Catch2::Catch2WithMain)
+# 0.3.2 in-room routing: the cases run only where network_p2p was built with the core's routing calls.
+get_property(_p2p_tests_room_routing GLOBAL PROPERTY EDEN_P2P_ROOM_ROUTING)
+if (_p2p_tests_room_routing)
+    target_compile_definitions(network-hub-tests PRIVATE EDEN_P2P_ROOM_ROUTING)
+endif()
 if (WIN32)
     target_link_libraries(network-hub-tests PRIVATE winmm) # ENet's timer calls
 endif()

@@ -1,0 +1,945 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// In-room latency-aware routing (0.3.2): guests over an in-memory wire that can delay or drop each direct leg. A
+// match's game broadcasts run on every pair, so each member's route report v2 carries live leg timing; one pair is
+// made slow and the coordinator's route step (the core's, from those reports) gives it a detour through a faster
+// member: a room route, automatic, without consent. The delay lives in the test's wire only; the product has no
+// fault or latency switch. Builds without the 0.3.2 core calls (EDEN_P2P_ROOM_ROUTING) skip.
+//
+// Every wait for the core's decision is generous: a detour needs three qualifying reports (2 s apart), and a pair
+// switches its route at most once per 30 s (the core's constants, not ours).
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <future>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include "network/code_room_gate.h"
+#include "network/p2p/dht_node.h"
+#include "network/p2p/hub.h"
+#include "network/p2p/pair_engine.h"
+#include "network/p2p/session.h"
+
+import network;
+
+using namespace Network::P2P;
+using namespace std::chrono_literals;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+/// One jech node on loopback, served on its own thread.
+struct LocalDht {
+    DhtNode node;
+    std::atomic<bool> stop{false};
+    std::thread server;
+    std::string address;
+
+    LocalDht() {
+        std::string error;
+        if (!node.Open(0, true, error)) {
+            return;
+        }
+        address = "127.0.0.1:" + std::to_string(node.LocalPort());
+        server = std::thread([this] {
+            while (!stop) {
+                node.Poll(10, [](const Endpoint&, std::span<const std::uint8_t>) {});
+            }
+        });
+    }
+    ~LocalDht() {
+        stop = true;
+        if (server.joinable()) {
+            server.join();
+        }
+        node.Close();
+    }
+};
+
+SessionOptions Offline(const LocalDht& dht) {
+    SessionOptions options;
+    options.bootstrap_nodes = {dht.address};
+    options.allow_loopback = true;
+    return options;
+}
+
+using Result = std::pair<std::optional<Connection>, Failure>;
+
+struct Outcome {
+    std::promise<Result> promise;
+    std::future<Result> future = promise.get_future();
+    Session::DoneFn Fn() {
+        return [this](std::optional<Connection> c, Failure f) { promise.set_value({std::move(c), f}); };
+    }
+};
+
+bool WaitFor(const std::function<bool()>& done, std::chrono::milliseconds timeout) {
+    const auto until = Clock::now() + timeout;
+    while (!done()) {
+        if (Clock::now() >= until) {
+            return false;
+        }
+        std::this_thread::sleep_for(10ms);
+    }
+    return true;
+}
+
+bool Admitted(const Network::RoomMember& member) {
+    const auto state = member.GetState();
+    return state == Network::RoomMember::State::Joined || state == Network::RoomMember::State::Moderator;
+}
+
+std::string DottedIp(std::uint32_t ip) {
+    return std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 0xff) + "." +
+           std::to_string((ip >> 8) & 0xff) + "." + std::to_string(ip & 0xff);
+}
+
+struct NetworkScope {
+    bool ok = Network::Init();
+    ~NetworkScope() {
+        Network::Shutdown();
+    }
+};
+
+/// True when this build runs in-room routing (the 0.3.2 core calls; network_p2p's EDEN_P2P_ROOM_ROUTING, which the
+/// test CMake list mirrors onto this target).
+bool RoutingBuild() {
+#ifdef EDEN_P2P_ROOM_ROUTING
+    return HubAvailable() && PairsAvailable() && RelayIntentAvailable() && RelayStreamAvailable();
+#else
+    return false;
+#endif
+}
+
+constexpr std::size_t ReportV1Size = 74;  ///< EDMI 15, route report v1 (R801).
+constexpr std::size_t ReportV2Size = 108; ///< EDMI 15, route report v2 (EDEN_ROOM_M3B_ROUTE_REPORT_V2).
+
+/// An older member in a routing build: one whose session does not offer room routing (handshake capability bit 2),
+/// so its control is not routing-capable. The product has no such switch yet.
+/// NEEDS: a test-only SessionOptions field `test_without_room_routing` (bool; with allow_loopback) that skips
+/// eden_room_enable_room_routing in Session::RunSecure. The cases that need it SUCCEED until it exists; generic, so
+/// that this source builds either way.
+template <typename Options = SessionOptions>
+constexpr bool OldMemberHook() {
+    return requires(Options options) { options.test_without_room_routing = true; };
+}
+template <typename Options>
+void MakeOldMember(Options& options) {
+    if constexpr (requires { options.test_without_room_routing = true; }) {
+        options.test_without_room_routing = true;
+    }
+}
+constexpr const char* OldMemberNeeds =
+    "NEEDS: SessionOptions::test_without_room_routing (an older, non-capable member in a routing build)";
+
+/// The guests' pair datagrams between non-loopback test endpoints, carried in memory. A per-datagram policy drops
+/// it or holds it for a delay (one way); delivery runs on the wire's own thread, in due order, as a socket's would.
+class DelayWire {
+public:
+    struct Verdict {
+        bool drop = false;
+        std::chrono::milliseconds delay{0};
+    };
+    using Policy = std::function<Verdict(std::size_t from, std::size_t to, std::span<const std::uint8_t> bytes)>;
+
+    explicit DelayWire(std::vector<Endpoint> ends_) : ends{std::move(ends_)}, hooks(ends.size()) {
+        pump = std::thread([this] { Run(); });
+    }
+    ~DelayWire() {
+        {
+            std::lock_guard lock{mutex};
+            stop = true;
+        }
+        wake.notify_all();
+        pump.join();
+    }
+    DelayWire(const DelayWire&) = delete;
+    DelayWire& operator=(const DelayWire&) = delete;
+
+    void Install(std::size_t end, Network::RawIntercept hook) {
+        std::lock_guard lock{mutex};
+        hooks[end] = std::move(hook);
+    }
+    void SetPolicy(Policy next) {
+        std::lock_guard lock{mutex};
+        policy = std::move(next);
+    }
+    void Send(std::size_t from, const Endpoint& to, std::vector<std::uint8_t> bytes) {
+        {
+            std::lock_guard lock{mutex};
+            const auto it = std::find(ends.begin(), ends.end(), to);
+            if (it == ends.end()) {
+                return; // nobody listens there
+            }
+            const auto dest = static_cast<std::size_t>(it - ends.begin());
+            Verdict verdict{};
+            if (policy) {
+                verdict = policy(from, dest, bytes);
+            }
+            if (verdict.drop) {
+                return;
+            }
+            // Equal due times keep their send order (multimap inserts after equal keys).
+            queue.emplace(Clock::now() + verdict.delay, InFlight{from, dest, std::move(bytes)});
+        }
+        wake.notify_all();
+    }
+
+private:
+    struct InFlight {
+        std::size_t from;
+        std::size_t to;
+        std::vector<std::uint8_t> bytes;
+    };
+
+    void Run() {
+        std::unique_lock lock{mutex};
+        while (!stop) {
+            if (queue.empty()) {
+                wake.wait(lock);
+                continue;
+            }
+            const auto due = queue.begin()->first;
+            if (Clock::now() < due) {
+                wake.wait_until(lock, due);
+                continue;
+            }
+            InFlight item = std::move(queue.begin()->second);
+            queue.erase(queue.begin());
+            const auto hook = hooks[item.to];
+            const auto from = ends[item.from];
+            lock.unlock();
+            if (hook) {
+                const std::uint8_t* reply = nullptr;
+                std::size_t reply_size = 0;
+                (void)hook.on_datagram(hook.context.get(), from.ip, from.port, item.bytes.data(), item.bytes.size(),
+                                       &reply, &reply_size);
+            }
+            lock.lock();
+        }
+    }
+
+    const std::vector<Endpoint> ends;
+    std::vector<Network::RawIntercept> hooks;
+    Policy policy;
+    std::multimap<Clock::time_point, InFlight> queue;
+    bool stop = false;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::thread pump;
+};
+
+/// Sees each control frame the engine handed to its member and the member took.
+using ControlTap = std::function<void(std::span<const std::uint8_t> frame)>;
+
+/// R1002: the member's hub route for an engine's addressed broadcast copies, where the Sink has one.
+template <typename Sink, typename Member>
+void BindRoomRoute(Sink& sink, const std::weak_ptr<Member>& weak) {
+    if constexpr (requires { sink.room; }) {
+        sink.room = [weak](std::span<const std::vector<std::uint8_t>> copies, std::size_t reserve) {
+            auto m = weak.lock();
+            return m && m->SendCodeRoomProxies(copies, reserve);
+        };
+    }
+}
+
+/// AttachCodeRoomPairs, except that the pair datagrams travel on the wire as end `end`.
+void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
+                    const Endpoint& room, DelayWire& wire, std::size_t end, ControlTap tap) {
+    std::weak_ptr<Network::RoomMember> weak = member;
+    CodeRoomPairs::Sink sink;
+    sink.relay = [weak](std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
+        auto m = weak.lock();
+        return m && m->SendCodeRoomRelay(id, frame);
+    };
+    sink.datagram = [&wire, end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()>,
+                                 std::function<bool()> allow) {
+        if (allow && !allow()) {
+            return;
+        }
+        wire.Send(end, to, std::move(bytes));
+    };
+    sink.deliver = [weak](std::span<const std::uint8_t> message) {
+        auto m = weak.lock();
+        return m && m->DeliverCodeRoomMessage(message);
+    };
+    sink.control = [weak, on_control = std::move(tap)](std::span<const std::uint8_t> frame) {
+        auto m = weak.lock();
+        const bool sent = m && m->SendCodeRoomControl(frame);
+        if (sent && on_control) {
+            on_control(frame);
+        }
+        return sent;
+    };
+    BindRoomRoute(sink, weak);
+    pairs->Bind(std::move(sink));
+    member->SetNextCodeRoomHooks(
+        [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
+        [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); }, pairs.get());
+    auto hook = pairs->MakeIntercept(room);
+    wire.Install(end, hook);
+    // The real post-flush poll on the member loop; only the physical send is substituted.
+    struct Link {
+        Network::RawIntercept inner;
+        DelayWire& wire;
+        std::size_t end;
+    };
+    Network::RawIntercept outer;
+    outer.context = std::make_shared<Link>(Link{std::move(hook), wire, end});
+    outer.on_datagram = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                           std::size_t size, const std::uint8_t** reply, std::size_t* length) noexcept {
+        auto& inner = static_cast<Link*>(ctx)->inner;
+        return inner.on_datagram(inner.context.get(), ip, port, data, size, reply, length);
+    };
+    outer.on_idle = [](void* ctx) noexcept {
+        auto& inner = static_cast<Link*>(ctx)->inner;
+        inner.on_idle(inner.context.get());
+    };
+    outer.on_spare = [](void* ctx, Network::RawIntercept::Spare& out) noexcept {
+        auto& link = *static_cast<Link*>(ctx);
+        if (link.inner.on_spare) {
+            link.inner.on_spare(link.inner.context.get(), out);
+            if (out.size) {
+                link.wire.Send(link.end, Endpoint{out.ip, out.port},
+                               std::vector<std::uint8_t>(out.bytes.begin(), out.bytes.begin() + out.size));
+                out.size = 0;
+            }
+        }
+    };
+    member->SetRawIntercept(std::move(outer));
+}
+
+bool IsKind(std::span<const std::uint8_t> bytes, const char (&magic)[6]) {
+    return bytes.size() >= 5 && std::equal(magic, magic + 5, bytes.begin());
+}
+
+/// One party's trace lines (counts and kinds only).
+struct GuestLog {
+    std::mutex mutex;
+    std::vector<std::pair<std::string, Clock::time_point>> traces;
+
+    void Add(const std::string& line) {
+        std::lock_guard lock{mutex};
+        traces.emplace_back(line, Clock::now());
+    }
+    bool Traced(const std::string& part) {
+        return Count(part) != 0;
+    }
+    std::size_t Count(const std::string& part) {
+        std::lock_guard lock{mutex};
+        return static_cast<std::size_t>(std::count_if(traces.begin(), traces.end(), [&](const auto& t) {
+            return t.first.find(part) != std::string::npos;
+        }));
+    }
+    std::string Dump() {
+        std::lock_guard lock{mutex};
+        std::string all;
+        for (const auto& [text, at] : traces) {
+            all += text + "\n";
+        }
+        return all;
+    }
+};
+
+/// The route reports (EDMI 15) one guest's member took: length and time.
+struct ControlLog {
+    std::mutex mutex;
+    std::vector<std::pair<std::size_t, Clock::time_point>> reports;
+
+    void Add(std::span<const std::uint8_t> frame) {
+        if (frame.size() < 6 || !IsKind(frame, "EDMI\x01") || frame[5] != 15) {
+            return;
+        }
+        std::lock_guard lock{mutex};
+        reports.emplace_back(frame.size(), Clock::now());
+    }
+    std::vector<std::pair<std::size_t, Clock::time_point>> Reports() {
+        std::lock_guard lock{mutex};
+        return reports;
+    }
+};
+
+std::vector<std::uint8_t> Numbered(std::uint16_t n) {
+    return {static_cast<std::uint8_t>(n >> 8), static_cast<std::uint8_t>(n), 0xD1};
+}
+
+/// Numbers below this are one-to-one room messages; from it on, game broadcasts.
+constexpr std::uint16_t FirstBroadcast = 10000;
+
+/// The numbered room messages one guest received (padding allowed), with each sender's room address.
+struct Inbox {
+    std::mutex mutex;
+    std::vector<std::pair<std::array<std::uint8_t, 4>, std::uint16_t>> got;
+
+    void Add(const Network::ProxyPacket& packet) {
+        if (packet.data.size() < 3 || packet.data[2] != 0xD1) {
+            return;
+        }
+        std::array<std::uint8_t, 4> from{};
+        std::copy(packet.local_endpoint.ip.begin(), packet.local_endpoint.ip.end(), from.begin());
+        std::lock_guard lock{mutex};
+        got.emplace_back(from, static_cast<std::uint16_t>(packet.data[0] << 8 | packet.data[1]));
+    }
+    std::vector<std::uint16_t> From(const std::array<std::uint8_t, 4>& sender) {
+        std::lock_guard lock{mutex};
+        std::vector<std::uint16_t> numbers;
+        for (const auto& [from, n] : got) {
+            if (from == sender) {
+                numbers.push_back(n);
+            }
+        }
+        return numbers;
+    }
+};
+
+/// One-way delay of every guest leg (so that each leg has a nonzero smoothed round trip), and of a slow leg.
+constexpr auto BaseDelay = 5ms;
+constexpr auto SlowDelay = 80ms;
+/// A detour: three qualifying reports after the delay shows in the samples. A return: the 30 s switch interval
+/// after the detour, then three more. Generous bounds, not product figures.
+constexpr auto DetourWithin = 45s;
+constexpr auto ReturnWithin = 90s;
+
+/// What the wire does to each guest leg, and what it saw.
+struct Links {
+    std::mutex mutex;
+    std::map<std::pair<std::size_t, std::size_t>, std::chrono::milliseconds> delay; ///< One way; BaseDelay if absent.
+    std::set<std::pair<std::size_t, std::size_t>> blocked;
+    /// Relay envelopes (EDMR) per (from, to, class): 1 proof, 2 control, 3 data, 4 gameplay stream.
+    std::map<std::tuple<std::size_t, std::size_t, std::uint8_t>, std::uint64_t> relayed;
+    /// Direct stream-lane data frames (EDMT v2 kind 9, longer than a bare acknowledgement) per (from, to).
+    std::map<std::pair<std::size_t, std::size_t>, std::uint64_t> streamed;
+};
+
+using ReceiveHandle = decltype(std::declval<Network::RoomMember&>().BindOnProxyPacketReceived({}));
+
+/// A code room of `count` guests over the delay wire, every guest relaying Off unless a case turns one On.
+struct RoutingRoom {
+    static constexpr std::size_t Most = 5;
+
+    explicit RoutingRoom(std::size_t count_, std::set<std::size_t> old_ = {}) : count{count_}, old{std::move(old_)} {
+        for (auto& on : consent) {
+            on = std::make_shared<std::atomic<bool>>(false);
+        }
+        for (auto& n : next_broadcast) {
+            n = FirstBroadcast;
+        }
+        for (auto& p : paused) {
+            p = false;
+        }
+        wire.SetPolicy([links = links](std::size_t from, std::size_t to, std::span<const std::uint8_t> bytes) {
+            std::lock_guard lock{links->mutex};
+            if (IsKind(bytes, "EDMR\x01") && bytes.size() > 6) {
+                ++links->relayed[{from, to, bytes[6]}];
+            }
+            if (IsKind(bytes, "EDMT\x02") && bytes.size() > 64 && bytes[5] == 9) {
+                ++links->streamed[{from, to}];
+            }
+            const auto key = std::pair{std::min(from, to), std::max(from, to)};
+            DelayWire::Verdict verdict;
+            verdict.drop = links->blocked.contains(key);
+            const auto it = links->delay.find(key);
+            verdict.delay = it == links->delay.end() ? std::chrono::milliseconds{BaseDelay} : it->second;
+            return verdict;
+        });
+    }
+    ~RoutingRoom() {
+        StopGame();
+        for (std::size_t i = 0; i < std::min(handles.size(), guests.size()); ++i) {
+            guests[i]->Unbind(handles[i]);
+        }
+        for (auto& guest : guests) {
+            guest->Leave();
+        }
+        if (creator_joined) {
+            creator.Leave();
+        }
+        if (created) {
+            room.Destroy();
+        }
+    }
+    RoutingRoom(const RoutingRoom&) = delete;
+    RoutingRoom& operator=(const RoutingRoom&) = delete;
+
+    /// The room, its creator and every guest, each guest pair direct.
+    void Open() {
+        REQUIRE(network.ok);
+        REQUIRE(!dht.address.empty());
+        auto host_options = Offline(dht);
+        host_options.test_pair_candidate = [by_port = by_port, by_port_mutex = by_port_mutex](const Endpoint& seen) {
+            std::lock_guard lock{*by_port_mutex};
+            const auto it = by_port->find(seen.port);
+            return it == by_port->end() ? Endpoint{} : it->second;
+        };
+        host_options.trace = [this](const std::string& line) { hub_log.Add(line); };
+        Outcome host_done;
+        host = Session::Host(host_options, nullptr, host_done.Fn());
+        REQUIRE(host_done.future.wait_for(20s) == std::future_status::ready);
+        auto [opened, host_failure] = host_done.future.get();
+        REQUIRE(host_failure == Failure::None);
+        REQUIRE(opened.has_value());
+        hub = opened->hub;
+        REQUIRE(hub != nullptr);
+        REQUIRE(room.SetCodeRoomGate(hub));
+        REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+        room.SetRawIntercept(hub->MakeIntercept());
+        REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                            "Host", {}, {}, std::move(opened->socket)));
+        created = true;
+        const auto shared_hub = hub;
+        creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "",
+                     {}, [shared_hub](std::uint16_t port) { return shared_hub->BindCreator(port); });
+        creator_joined = true;
+        REQUIRE(WaitFor([&] { return Admitted(creator); }, 5s));
+        REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, 20s));
+        code = hub->Display().code;
+        for (std::size_t i = 0; i < count; ++i) {
+            Join(i);
+        }
+        const bool direct = WaitFor(
+            [&] {
+                return std::all_of(engines.begin(), engines.end(),
+                                   [&](const auto& e) { return e->Count().direct == count - 1; });
+            },
+            15s);
+        INFO(Summary());
+        REQUIRE(direct);
+    }
+
+    void Join(std::size_t i) {
+        auto options = Offline(dht);
+        options.trace = [&log = logs[i]](const std::string& line) { log.Add(line); };
+        if (old.contains(i)) {
+            MakeOldMember(options);
+        }
+        Outcome done;
+        sessions.push_back(Session::Join(code, options, nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(30s) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        REQUIRE(joined->pairs != nullptr);
+        {
+            std::lock_guard lock{*by_port_mutex};
+            (*by_port)[joined->local_port] = ends[i];
+        }
+        auto guest = std::make_shared<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        guests.push_back(guest); // left by the destructor from here on, whatever follows
+        AttachOverWire(guest, joined->pairs, joined->peer, wire, i,
+                       [&control_log = sent[i]](std::span<const std::uint8_t> frame) { control_log.Add(frame); });
+        joined->pairs->SetRelayConsentSource([on = consent[i]] { return on->load(); });
+        handles.push_back(guest->BindOnProxyPacketReceived(
+            [&inbox = inboxes[i]](const Network::ProxyPacket& packet) { inbox.Add(packet); }));
+        guest->Join("Guest", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                    Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, 10s));
+        engines.push_back(joined->pairs);
+    }
+
+    CodeRoomHub::RelayCounts Relay() const {
+        return hub->Relay();
+    }
+    CodeRoomPairs::Counters Count(std::size_t i) const {
+        return engines[i]->Count();
+    }
+
+    void SetDelay(std::size_t a, std::size_t b, std::chrono::milliseconds one_way) {
+        std::lock_guard lock{links->mutex};
+        links->delay[{std::min(a, b), std::max(a, b)}] = one_way;
+    }
+    void Block(std::size_t a, std::size_t b, bool on) {
+        std::lock_guard lock{links->mutex};
+        if (on) {
+            links->blocked.insert({std::min(a, b), std::max(a, b)});
+        } else {
+            links->blocked.erase({std::min(a, b), std::max(a, b)});
+        }
+    }
+    std::uint64_t Relayed(std::size_t from, std::size_t to, std::uint8_t kind) {
+        std::lock_guard lock{links->mutex};
+        const auto it = links->relayed.find({from, to, kind});
+        return it == links->relayed.end() ? 0 : it->second;
+    }
+    std::uint64_t Streamed(std::size_t from, std::size_t to) {
+        std::lock_guard lock{links->mutex};
+        const auto it = links->streamed.find({from, to});
+        return it == links->streamed.end() ? 0 : it->second;
+    }
+
+    /// The coordinator tells a consent snapshot only when an intent changes its pool's consent. Guest `i` turns
+    /// relaying On and Off again, so every member holds the snapshot of a pool in which nobody consents.
+    void TellSnapshot(std::size_t i) {
+        const auto intents = Relay().intents;
+        std::vector<std::uint32_t> held;
+        for (const auto& engine : engines) {
+            held.push_back(engine->Count().relay_consents);
+        }
+        const auto all_held = [&](std::uint32_t more) {
+            for (std::size_t k = 0; k < engines.size(); ++k) {
+                if (engines[k]->Count().relay_consents < held[k] + more) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        consent[i]->store(true);
+        REQUIRE(WaitFor([&] { return Relay().intents >= intents + 1 && all_held(1); }, 10s));
+        consent[i]->store(false);
+        REQUIRE(WaitFor([&] { return Relay().intents >= intents + 2 && all_held(2); }, 10s));
+    }
+
+    /// One game broadcast from guest `i` (its stream: one addressed copy per other member). Returns its number.
+    std::uint16_t BroadcastOne(std::size_t i, std::size_t pad = 0) {
+        Network::ProxyPacket packet{};
+        packet.local_endpoint = {Network::Domain::INET, guests[i]->GetFakeIpAddress(), 7000};
+        auto all = guests[i]->GetFakeIpAddress();
+        all[3] = 255;
+        packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = true;
+        const std::uint16_t n = next_broadcast[i]++;
+        packet.data = Numbered(n);
+        packet.data.resize(packet.data.size() + pad, 0x5A);
+        guests[i]->SendProxyPacket(packet);
+        return n;
+    }
+    /// A match: every guest not paused broadcasts once per 16 ms, so each pair's stream (and its live timing) runs.
+    void StartGame() {
+        game = std::thread([this] {
+            while (!game_stop) {
+                {
+                    std::lock_guard lock{game_mutex};
+                    for (std::size_t i = 0; i < guests.size(); ++i) {
+                        if (!paused[i]) {
+                            (void)BroadcastOne(i);
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(16ms);
+            }
+        });
+    }
+    /// Guest `i`'s match traffic stops (or resumes) after the pass in progress, so a case can count its own sends.
+    void Pause(std::size_t i, bool on) {
+        paused[i] = on;
+        std::lock_guard lock{game_mutex};
+    }
+    void StopGame() {
+        game_stop = true;
+        if (game.joinable()) {
+            game.join();
+        }
+    }
+    /// Guest `i` leaves the room (its match traffic first).
+    void Leave(std::size_t i) {
+        Pause(i, true);
+        guests[i]->Leave();
+    }
+    /// `n` broadcasts from guest `i` on the test thread (its match traffic paused), one per `spacing`: [first, last).
+    std::pair<std::uint16_t, std::uint16_t> Broadcast(std::size_t i, std::uint16_t n, std::chrono::milliseconds spacing,
+                                                      std::size_t pad = 0) {
+        Pause(i, true);
+        const std::uint16_t first = next_broadcast[i];
+        for (std::uint16_t k = 0; k < n; ++k) {
+            (void)BroadcastOne(i, pad);
+            std::this_thread::sleep_for(spacing);
+        }
+        return {first, static_cast<std::uint16_t>(first + n)};
+    }
+
+    /// `n` numbered one-to-one messages (reliable pair data) from `from` to `to`.
+    void Send(std::size_t from, std::size_t to, std::uint16_t n) {
+        Network::ProxyPacket packet{};
+        packet.local_endpoint = {Network::Domain::INET, guests[from]->GetFakeIpAddress(), 7000};
+        packet.remote_endpoint = {Network::Domain::INET, guests[to]->GetFakeIpAddress(), 7001};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = false;
+        for (std::uint16_t k = 0; k < n; ++k) {
+            numbered[{from, to}].push_back(next_unicast);
+            packet.data = Numbered(next_unicast++);
+            guests[from]->SendProxyPacket(packet);
+        }
+    }
+    std::array<std::uint8_t, 4> Address(std::size_t i) {
+        std::array<std::uint8_t, 4> sender{};
+        const auto address = guests[i]->GetFakeIpAddress();
+        std::copy(address.begin(), address.end(), sender.begin());
+        return sender;
+    }
+    /// Every one-to-one message `from` sent to `to` arrived once and in order (a late duplicate gets 100 ms).
+    void InOrder(std::size_t from, std::size_t to) {
+        const auto sender = Address(from);
+        const auto unicast = [&] {
+            auto got = inboxes[to].From(sender);
+            std::erase_if(got, [](std::uint16_t n) { return n >= FirstBroadcast; });
+            return got;
+        };
+        const auto& want = numbered[{from, to}];
+        const bool arrived = WaitFor([&] { return unicast().size() >= want.size(); }, 10s);
+        std::this_thread::sleep_for(100ms);
+        INFO("from " << from << " to " << to << " sent " << want.size() << " received " << unicast().size());
+        REQUIRE(arrived);
+        CHECK(unicast() == want);
+    }
+    /// Each broadcast of [first, last) from `from` reached `to` exactly once (`all`), or at most once.
+    void Once(std::size_t from, std::size_t to, std::pair<std::uint16_t, std::uint16_t> range, bool all = true) {
+        const auto sender = Address(from);
+        const auto [first, last] = range;
+        const auto in_range = [&] {
+            auto got = inboxes[to].From(sender);
+            std::erase_if(got, [&](std::uint16_t n) { return n < first || n >= last; });
+            return got;
+        };
+        if (all) {
+            INFO("from " << from << " to " << to);
+            REQUIRE(WaitFor([&] { return in_range().size() >= static_cast<std::size_t>(last - first); }, 5s));
+        }
+        std::this_thread::sleep_for(100ms);
+        const auto got = in_range();
+        for (std::uint16_t n = first; n < last; ++n) {
+            const auto seen = std::count(got.begin(), got.end(), n);
+            INFO("from " << from << " to " << to << " frame " << n);
+            CHECK(seen <= 1);
+            if (all) {
+                CHECK(seen == 1);
+            }
+        }
+    }
+
+    /// Room routes allocated by the route step so far: at least `grants`, each told to both endpoints and the member.
+    bool Granted(std::uint64_t grants, std::chrono::milliseconds within = DetourWithin) {
+        const bool done = WaitFor(
+            [&] {
+                const auto c = Relay();
+                return c.allocations >= grants && c.grants_sent >= 3 * grants;
+            },
+            within);
+        if (!done) {
+            UNSCOPED_INFO(Summary() << "\n-- hub\n" << hub_log.Dump());
+        }
+        return done;
+    }
+
+    /// Counts only (never an ID or address), for a failure's message.
+    std::string Summary() {
+        const auto c = Relay();
+        std::string text = "allocations=" + std::to_string(c.allocations) +
+                           " grants_sent=" + std::to_string(c.grants_sent) + " released=" + std::to_string(c.released) +
+                           " release_due=" + std::to_string(c.release_due) +
+                           " notices=" + std::to_string(c.release_notices) + " taken=" + std::to_string(c.releases_taken) +
+                           " reports=" + std::to_string(c.reports) + " refused=" + std::to_string(c.reports_refused) +
+                           " stranded=" + std::to_string(c.stranded) + " collections=" + std::to_string(c.collections);
+        for (std::size_t i = 0; i < engines.size(); ++i) {
+            const auto g = engines[i]->Count();
+            text += "\n g" + std::to_string(i) + " direct=" + std::to_string(g.direct) +
+                    " fallbacks=" + std::to_string(g.fallbacks) + " reports=" + std::to_string(g.route_reports) +
+                    " grants=" + std::to_string(g.relay_grants) + " routes=" + std::to_string(g.relay_routes) +
+                    " proved=" + std::to_string(g.relay_proved) + " lost=" + std::to_string(g.relay_lost) +
+                    " notices=" + std::to_string(g.relay_notices) + " fwd_grants=" + std::to_string(g.forward_grants) +
+                    " fwd_ended=" + std::to_string(g.forward_ended) +
+                    " relaying=" + std::to_string(engines[i]->RelayingFor()) +
+                    " stream_relay=" + std::to_string(g.stream_sent_relay);
+        }
+        return text;
+    }
+
+    const std::size_t count;
+    const std::set<std::size_t> old;
+    NetworkScope network;
+    LocalDht dht;
+    const std::vector<Endpoint> ends{{0x0A4D0001u, 41001},
+                                     {0x0A4D0002u, 41002},
+                                     {0x0A4D0003u, 41003},
+                                     {0x0A4D0004u, 41004},
+                                     {0x0A4D0005u, 41005}};
+    std::shared_ptr<Links> links = std::make_shared<Links>();
+    DelayWire wire{ends};
+    std::array<GuestLog, Most> logs;
+    GuestLog hub_log;
+    std::array<ControlLog, Most> sent;
+    std::array<Inbox, Most> inboxes;
+    std::array<std::shared_ptr<std::atomic<bool>>, Most> consent;
+    std::shared_ptr<std::map<std::uint16_t, Endpoint>> by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    std::shared_ptr<std::mutex> by_port_mutex = std::make_shared<std::mutex>();
+    std::unique_ptr<Session> host;
+    std::shared_ptr<CodeRoomHub> hub;
+    Network::Room room;
+    Network::RoomMember creator;
+    bool created = false;
+    bool creator_joined = false;
+    std::string code;
+    std::vector<std::shared_ptr<Network::RoomMember>> guests;
+    std::vector<std::shared_ptr<CodeRoomPairs>> engines;
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<ReceiveHandle> handles;
+    std::map<std::pair<std::size_t, std::size_t>, std::vector<std::uint16_t>> numbered; ///< Sent, per direction.
+    std::uint16_t next_unicast = 0;
+    std::array<std::atomic<std::uint16_t>, Most> next_broadcast;
+    std::array<std::atomic<bool>, Most> paused;
+    std::mutex game_mutex;
+    std::atomic<bool> game_stop{false};
+    std::thread game;
+};
+
+} // namespace
+
+// --- 1. The coordinator's route step ------------------------------------------------------------------------------
+//
+// Three guests, guest 0-1 slow (80 ms each way), every other leg 5 ms: the core's step asks for a detour of 0-1
+// through guest 2, which the hub allocates as a room route (RelayGrant::room_route) and distributes like any grant.
+// Nobody consents. RETURN_DIRECT releases it with notices once the pair is fast again; a party leaving its seat ends
+// it; a direct pair's room route is never released as "no longer stranded".
+
+TEST_CASE("Hub: the route step gives a slow direct pair a room route through a faster member (0.3.2)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    enum class Case { Detour, ReturnDirect, RelayLeaves, EndpointLeaves, NobodyEverConsents };
+    const Case which =
+        GENERATE(Case::Detour, Case::ReturnDirect, Case::RelayLeaves, Case::EndpointLeaves, Case::NobodyEverConsents);
+    INFO("case " << static_cast<int>(which));
+
+    RoutingRoom r{3};
+    r.Open();
+    if (which != Case::NobodyEverConsents) {
+        // A snapshot of a pool in which nobody consents: relaying is Off on every guest from here on.
+        r.TellSnapshot(0);
+    }
+    r.StartGame();
+    r.SetDelay(0, 1, SlowDelay);
+
+    INFO(r.Summary());
+    REQUIRE(r.Granted(1));
+    CHECK(r.hub_log.Traced("room route: detour allocated"));
+    // Material to both endpoints and the member, and each installs its part: a room route at the endpoints, a room
+    // grant on the member's own forwarder (its volunteer setting is Off).
+    REQUIRE(WaitFor(
+        [&] {
+            return r.Count(0).relay_routes == 1 && r.Count(1).relay_routes == 1 && r.Count(2).forward_grants == 1;
+        },
+        10s));
+    CHECK(r.logs[0].Traced("relay route installed (room route)"));
+    CHECK(r.logs[1].Traced("relay route installed (room route)"));
+    CHECK(r.logs[2].Traced("room route forwarder installed grants=1"));
+    CHECK(r.Count(2).relay_routes == 0); // the member is no endpoint of it
+    CHECK(r.engines[2]->RelayingFor() == 2);
+    // No consent machinery took part: nothing stranded, nothing collected, nothing kept on the hub.
+    CHECK(r.Relay().stranded == 0);
+    CHECK(r.Relay().collections == 0);
+    CHECK(r.Relay().kept_on_hub == 0);
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK(r.Count(i).relay_answers == 0);
+        CHECK(r.Count(i).fallbacks == 0); // the pair stays direct beneath its detour
+    }
+    REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
+    // NEEDS: a hub counter of declined room-route requests (eden_room_m3b_relay_allocate_room_route refusing the
+    // step's request). The core revalidates the request against the same evidence in the same pass, so a decline
+    // cannot be provoked over the wire; "ends the pass without a second ask" is pinned only as: one allocation for
+    // the pair, and no decline trace repeated within one pass.
+    CHECK(r.hub_log.Count("room route: request not allocated") <= r.hub_log.Count("room route: detour allocated"));
+
+    switch (which) {
+    case Case::Detour:
+    case Case::NobodyEverConsents: {
+        // The route stays while the pair is direct and still slow: never released as "no longer stranded" (the pair
+        // never was), never released by an endpoint as direct both ways, and never asked for twice.
+        std::this_thread::sleep_for(5s);
+        const auto c = r.Relay();
+        CHECK(c.allocations == 1);
+        CHECK(c.released == 0);
+        CHECK(c.release_due == 0);
+        CHECK(c.releases_taken == 0);
+        CHECK_FALSE(r.hub_log.Traced("pair no longer stranded"));
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK(r.Count(i).relay_released == 0);
+            CHECK(r.Count(i).relay_lost == 0);
+        }
+        CHECK(r.engines[2]->RelayingFor() == 2);
+        break;
+    }
+    case Case::ReturnDirect: {
+        // The pair is fast again: the step returns it (RETURN_DIRECT, after the core's switch interval) and the hub
+        // releases the room route with one notice per participant. Each ends its part on the notice.
+        const auto before = r.Relay();
+        r.SetDelay(0, 1, BaseDelay);
+        const bool returned = WaitFor([&] { return r.Relay().released == before.released + 1; }, ReturnWithin);
+        if (!returned) {
+            UNSCOPED_INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+        }
+        REQUIRE(returned);
+        CHECK(r.hub_log.Traced("relay grant released: room route: direct again"));
+        CHECK(r.Relay().release_notices - before.release_notices == 3);
+        CHECK(r.Relay().releases_taken == before.releases_taken); // the hub released it, no endpoint did
+        CHECK(r.Relay().release_due == before.release_due);
+        REQUIRE(WaitFor(
+            [&] {
+                return r.Count(0).relay_notices >= 1 && r.Count(1).relay_notices >= 1 &&
+                       r.engines[2]->RelayingFor() == 0;
+            },
+            10s));
+        // A lost room route on a direct pair: the route goes, the stream resumes on the direct lane.
+        CHECK(r.Count(0).relay_lost == 1);
+        CHECK(r.Count(1).relay_lost == 1);
+        CHECK(r.logs[0].Traced("stream back on the direct lane"));
+        CHECK(r.Count(2).forward_ended == 1);
+        CHECK(r.logs[2].Traced("room route forwarder ended why=released"));
+        CHECK(r.Relay().allocations == 1);
+        break;
+    }
+    case Case::RelayLeaves:
+    case Case::EndpointLeaves: {
+        // A party leaves its seat: the room route ends at once. The hub releases it as "party left" on its next pass,
+        // unless the new roster's pool came first (its grants go with the old pool); never as "no longer stranded".
+        const auto before = r.Relay();
+        const auto stays = which == Case::RelayLeaves ? std::size_t{0} : std::size_t{2};
+        const auto before_stays = r.Count(stays);
+        r.Leave(which == Case::RelayLeaves ? 2 : 1);
+        if (which == Case::RelayLeaves) {
+            REQUIRE(WaitFor([&] { return r.Count(0).relay_lost == 1 && r.Count(1).relay_lost == 1; }, 10s));
+        } else {
+            REQUIRE(WaitFor(
+                [&] {
+                    return r.Count(0).relay_lost == 1 && r.Count(2).forward_ended == before_stays.forward_ended + 1 &&
+                           r.engines[2]->RelayingFor() == 0;
+                },
+                10s));
+        }
+        REQUIRE(WaitFor(
+            [&] {
+                return r.Relay().release_due > before.release_due ||
+                       r.hub_log.Traced("relay grants left with the old roster");
+            },
+            10s));
+        if (r.Relay().release_due > before.release_due) {
+            CHECK(r.hub_log.Traced("relay grant released: room route party left"));
+        }
+        CHECK_FALSE(r.hub_log.Traced("pair no longer stranded"));
+        CHECK_FALSE(r.hub_log.Traced("room route: direct again"));
+        break;
+    }
+    }
+}

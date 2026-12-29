@@ -713,7 +713,8 @@ struct CodeRoomHub::Impl {
                         held_over.erase(seat);
                     } else if (held_over.erase(seat) != 0) {
                         // Nominated before the transfer and refused now: the core still holds it (or cannot take
-                        // it now). Not asked again until the next code (no ask on every pass).
+                        // it now). Counted once here; its later refusals are not counted (it is still asked each
+                        // pass, so a revoked nomination is renewed as soon as the core allows).
                         nominated.insert(seat);
                         ++admission_counts.nomination_held_over;
                     } else if (!nominated.contains(seat)) {

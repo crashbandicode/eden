@@ -305,15 +305,18 @@ enum class CreatorHandOver : std::uint8_t {
     Done,       ///< The successor reported installation. Follower joins are scored separately.
     Failed,     ///< Fenced since the freeze, without a successor in time: the room should close.
     /// The planned flow cancelled before Retire (no direct Leave qualifier, a fallen leg, a roster change, no
-    /// reports in time): the room, its members and admission are kept and the creator stays. Do not close it.
+    /// reports in time): the room, its members and admission are kept and the creator stays. Its caller decides:
+    /// the hand-over control keeps the room; the creator's Leave closes it (LeaveKeepsRoom, R48).
     Cancelled,
 };
 
 /// The creator's Leave Room (desktop and Android close workers): whether the room by code stays after the creator's
-/// hand-over ended in `result`. A room kept here keeps its guests and its creator hosting; otherwise the creator
-/// leaves and closes it for everyone with the normal room-closed notice.
-inline bool LeaveKeepsRoom(CreatorHandOver result) {
-    return result == CreatorHandOver::Cancelled;
+/// hand-over ended in `result`. R48: never. A creator that clicked Leave leaves; whatever the hand-over ended in, the
+/// creator then closes the room for everyone with the normal room-closed notice, as an SSC host does. A hand-over that
+/// went through (Done) already moved the room to its successor, so the close ends only the creator's own part. A
+/// Cancelled hand-over keeps the room only where nobody asked to leave (the hand-over control, R837 2(c)).
+inline bool LeaveKeepsRoom([[maybe_unused]] CreatorHandOver result) {
+    return false;
 }
 
 /// The creator's hand-over texts while it leaves (the same close workers).
@@ -330,7 +333,7 @@ enum class HandOverFlow : std::uint8_t {
 
 /// Creator: asks for the hand-over and waits until it is done, failed or cancelled, at most the window. Blocks; call
 /// it off the GUI and network threads. The caller then leaves and closes the room as before, except after NotReady
-/// (it may stay) and Cancelled (it must stay: the room carries on).
+/// (it may stay) and Cancelled (the hub kept the room; a Leave still closes it: LeaveKeepsRoom).
 template <typename Member>
 CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std::shared_ptr<Member>& creator,
                              const HandOverLog& log, const HandOverStatus& status,

@@ -3830,7 +3830,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         };
         if (which == Case::ProductionCancelled) {
             // Nobody reaches every other survivor directly: the front end's call returns Cancelled, which keeps the
-            // room (the frontends then neither leave nor destroy it), and its members carry on in it.
+            // room in the hub (a Leave then closes it: LeaveKeepsRoom, R48), and its members carry on in it until then.
             const auto result = HandOverRoom(hub, creator_ref, logger(n), shower(n));
             INFO("creator:\n" << lines(n) << dump());
             CHECK(result == CreatorHandOver::Cancelled);

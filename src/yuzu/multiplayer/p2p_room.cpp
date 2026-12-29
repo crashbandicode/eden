@@ -507,8 +507,8 @@ bool P2PRoomWindow::HandOverOnClose(QWidget* state) {
                 kept = P2P::KeepAfterConcurrentHandOver(hub, g_handing_over, g_hand_over_kept) &&
                        P2P::LeaveKeepsRoom(P2P::CreatorHandOver::Cancelled);
             }
-            // A planned hand-over cancelled before Retire keeps the room: its guests stay and the creator keeps
-            // hosting (R837 2(c)); only a hand-over that did not cancel ends in the close.
+            // R48: Leave leaves. Whatever the hand-over ended in (LeaveKeepsRoom), the room closes for everyone with the
+            // normal notice; a cancelled hand-over keeps a room only from the hand-over control (R837 2(c)).
             if (!kept) {
                 member->SendLdnGoodbye(); // a committed hand-over already sent it (its commit): nothing is left
                 member->Leave();

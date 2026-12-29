@@ -472,8 +472,8 @@ bool HandOverOnLeave(std::function<void()> close) {
                 kept = P2P::KeepAfterConcurrentHandOver(hub, g_handing_over, g_hand_over_kept) &&
                        P2P::LeaveKeepsRoom(P2P::CreatorHandOver::Cancelled);
             }
-            // A planned hand-over cancelled before Retire keeps the room: its guests stay and the creator keeps
-            // hosting (R837 2(c)); only a hand-over that did not cancel ends in the leave and close.
+            // R48: Leave leaves. Whatever the hand-over ended in (LeaveKeepsRoom), the room closes for everyone with the
+            // normal notice; a cancelled hand-over keeps a room only from the hand-over control (R837 2(c)).
             if (kept) {
                 LOG_INFO(Network, "Kept the room by code after a cancelled hand-over");
             } else {

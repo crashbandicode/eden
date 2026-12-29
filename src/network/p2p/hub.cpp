@@ -565,7 +565,8 @@ struct CodeRoomHub::Impl {
         std::atomic<std::uint64_t> nominations{0}, nominations_refused{0}, flights{0}, flights_refused{0},
             submitted{0}, submit_refused{0}, carried_attachments{0}, carried_committed{0}, carried_refused{0},
             sealed{0}, seal_refused{0}, sent_bytes{0}, opened{0}, open_unmatched{0}, received_bytes{0},
-            synthetic_swallowed{0}, open_consumed{0}, nomination_resent{0}, nomination_held_over{0};
+            synthetic_swallowed{0}, open_consumed{0}, nomination_resent{0}, nomination_held_over{0},
+            service_refused{0};
         // 0.3.2 volunteering: the room's outside seats (a newcomer carried by an outside volunteer).
         std::atomic<std::uint64_t> outside_attachments{0}, outside_committed{0}, outside_refused{0}, outside_sealed{0},
             outside_seal_refused{0}, outside_opened{0}, outside_open_refused{0}, outside_renewals_sent{0},
@@ -756,7 +757,13 @@ struct CodeRoomHub::Impl {
                 }
             }
             Submit submit{this, seat};
-            (void)eden_room_m3b_admission_service(handle, seat, member.control, now, &Impl::SubmitControl, &submit);
+            // The core's result is never dropped: it answers OK whenever the room's worker exists and the arguments
+            // hold, so anything else (no room, a poisoned handle) is counted; this seat's expiry and Close then wait
+            // for the next pass, which asks again.
+            if (eden_room_m3b_admission_service(handle, seat, member.control, now, &Impl::SubmitControl, &submit) !=
+                EDEN_DHT_OK) {
+                ++admission_counts.service_refused;
+            }
         }
         eden_room_m3b_admission_attachment attachment{};
         while (eden_room_m3b_next_carried_attachment(handle, now, &attachment) == EDEN_DHT_OK) {
@@ -4425,6 +4432,7 @@ CodeRoomHub::MemberAdmissionCounts CodeRoomHub::MemberAdmission() const {
     c.open_consumed = a.open_consumed.load();
     c.nomination_resent = a.nomination_resent.load();
     c.nomination_held_over = a.nomination_held_over.load();
+    c.service_refused = a.service_refused.load();
     c.outside_attachments = a.outside_attachments.load();
     c.outside_committed = a.outside_committed.load();
     c.outside_refused = a.outside_refused.load();

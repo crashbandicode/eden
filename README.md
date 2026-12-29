@@ -108,6 +108,15 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | Simulated symmetric NAT | One side gets a new source port for every destination (simulated in network namespaces on one Linux machine). The other side uses endpoint-independent mapping, with open filtering and with address-restricted filtering; 2 rows for each filter and hosting direction. Every row showed the real port differing from the advertised one, and the other side learning, authenticating and using it, with no relay (that release had none) | 8 of 8 connected |
 | One live contact | Every default bootstrap server and all but one remembered contact muted, both roles, 5 rows each, over the internet path | 10 of 10 connected |
 
+**0.3.1** (December 29, 2026)
+
+| What was run | Result |
+| --- | --- |
+| Eden on Windows creates a room; Eden on Linux, Eden on an Android phone and a Nintendo Switch (Smash Switch Connect 0.3.1) join by code | A match of three and a match of four to Results; nobody was disconnected |
+| Two players with a slow connection to each other, and a third in the room who is close to both (simulated network) | Ping 51 ms; with 0.3.0 it was 130 ms |
+
+In the match of four, the game ran a little slower while the phone's fighter was in it.
+
 **0.3.0 rooms and matches** (December 27 and 28, 2026; most on test builds made before the released files)
 
 | What was run | Result |

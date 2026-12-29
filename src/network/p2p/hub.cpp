@@ -1520,6 +1520,14 @@ struct CodeRoomHub::Impl {
     /// One pass, after the room's own work: the consent snapshot, the collection, the grants' evidence, selection
     /// and distribution. Only seats that hold the current snapshot take part.
     void ServiceRelay(CodeRoomHub& hub, std::uint64_t now) {
+#ifdef EDEN_P2P_ROOM_ROUTING
+        // 0.3.2: the seats whose control agreed in-room routing (handshake bit 2 offered by both ends), now.
+        hub.relay_counts.routing_capable.store(static_cast<std::uint64_t>(
+            std::count_if(controls.begin(), controls.end(), [](const auto& entry) {
+                return entry.second.control != nullptr &&
+                       eden_room_m3b_relay_control_capable(entry.second.control) != 0;
+            })));
+#endif
         if (relay_pool == nullptr || link == nullptr || frozen) {
             return;
         }
@@ -3140,6 +3148,13 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
         failure = Failure::SocketError;
         return std::nullopt;
     }
+#ifdef EDEN_P2P_ROOM_ROUTING
+    // 0.3.2 (R1224): the creator's host offers in-room routing too, before the first tick; without it bit 2 is never
+    // agreed and no seat's control is routing-capable (reports stay v1, nothing is granted).
+    if (const auto not_offered = RoomAbi::OfferRoomRouting(impl->handle, options); !not_offered.empty()) {
+        impl->Trace(not_offered);
+    }
+#endif
 #ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
     impl->local_reports_enabled = RoomAbi::LocalPairReportsEnabled && options.same_nat_path &&
                                  !options.allow_loopback &&
@@ -3763,6 +3778,13 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
         failure = Failure::SocketError;
         return nullptr;
     }
+#ifdef EDEN_P2P_ROOM_ROUTING
+    // 0.3.2: the successor's host offers in-room routing as the creator's did (SSC's taken room does the same), before
+    // its first tick. It applies to whoever the successor admits from here on.
+    if (const auto not_offered = RoomAbi::OfferRoomRouting(impl->handle, options); !not_offered.empty()) {
+        impl->Trace(not_offered);
+    }
+#endif
     // Returning members only (Ruling 710, as SSC's pause_admission): before the first tick, the adapter drops the
     // installed lease and pauses admission, which disables publication and cancels provisional seats. The restored
     // routes and their controls stay. The hub's own checks below refuse any new seat as well. A planned successor

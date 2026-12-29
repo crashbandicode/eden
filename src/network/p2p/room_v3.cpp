@@ -398,12 +398,9 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     }
     HandleGuard guard{raw};
 #ifdef EDEN_P2P_ROOM_ROUTING
-    // 0.3.2 (R1224): offer in-room routing (handshake capability bit 2, agreed by AND). An older peer never agrees,
-    // and its pairs keep today's rules; a refusal here only leaves this room on today's rules too.
-    if (options.allow_loopback && options.test_without_room_routing) {
-        strace("room routing not offered (test: an older member)");
-    } else if (const auto enabled = eden_room_enable_room_routing(raw); enabled != EDEN_DHT_OK) {
-        strace("room routing not enabled rc=" + std::to_string(enabled));
+    // 0.3.2 (R1224): offer in-room routing before the first tick (the same helper as the hub's).
+    if (const auto not_offered = RoomAbi::OfferRoomRouting(raw, options); !not_offered.empty()) {
+        strace(not_offered);
     }
 #endif
     eden_room_v3_handle* const handle = raw;

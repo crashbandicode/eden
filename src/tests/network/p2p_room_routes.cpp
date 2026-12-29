@@ -534,6 +534,9 @@ struct RoutingRoom {
         if (!creator_intermediary) {
             KeepCreatorOut(host_options);
         }
+        if (old_host) {
+            MakeOldMember(host_options);
+        }
         Outcome host_done;
         host = Session::Host(host_options, nullptr, host_done.Fn());
         REQUIRE(host_done.future.wait_for(20s) == std::future_status::ready);
@@ -832,6 +835,8 @@ struct RoutingRoom {
     const std::set<std::size_t> old;
     /// Set before Open() where the creator may be the intermediary (the chair cases); otherwise it is kept out.
     bool creator_intermediary = false;
+    /// Set before Open(): the creator's hub is an older host that does not offer in-room routing.
+    bool old_host = false;
     NetworkScope network;
     LocalDht dht;
     const std::vector<Endpoint> ends{{0x0A4D0001u, 41001},
@@ -872,6 +877,51 @@ struct RoutingRoom {
 };
 
 } // namespace
+
+// --- 0. The handshake: the hub offers in-room routing as every guest does ---------------------------------------
+//
+// Capability bit 2 is agreed by AND in the join handshake, so the creator's hub must offer it as well (hub.cpp opens
+// its host through RoomAbi::OfferRoomRouting, as room_v3.cpp opens a guest). Read from both ends after real joins:
+// the hub's seats and each guest's own control. An older host (test_without_room_routing on the creator) agrees
+// with nobody, even though every guest offers it.
+
+TEST_CASE("Hub: the creator's hub and joined guests agree in-room routing; an older host agrees with nobody (0.3.2)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    enum class Case { Current, OlderHost };
+    const Case which = GENERATE(Case::Current, Case::OlderHost);
+    INFO("case " << static_cast<int>(which));
+    if (which == Case::OlderHost && !OldMemberHook()) {
+        SUCCEED(OldMemberNeeds);
+        return;
+    }
+
+    RoutingRoom r{2};
+    r.old_host = which == Case::OlderHost;
+    r.Open();
+    const bool current = which == Case::Current;
+    const std::uint64_t seats = current ? 2 : 0; // the guests' seats on the hub (the creator holds none)
+    const std::uint32_t own = current ? 1 : 0;   // each guest's own control
+    // Both guests are seated with a control on the hub; the hub's count follows on its next pass.
+    const bool settled = WaitFor(
+        [&] {
+            return r.Relay().routing_capable == seats && r.Count(0).room_routing == own &&
+                   r.Count(1).room_routing == own;
+        },
+        5s);
+    INFO(r.Summary() << "\nrouting_capable=" << r.Relay().routing_capable << " g0=" << r.Count(0).room_routing
+                     << " g1=" << r.Count(1).room_routing << "\n-- hub\n"
+                     << r.hub_log.Dump());
+    CHECK(settled);
+    CHECK(r.Relay().routing_capable == seats);
+    for (std::size_t i = 0; i < 2; ++i) {
+        CHECK(r.Count(i).room_routing == own);
+    }
+    CHECK(r.hub_log.Traced("room routing not offered") == !current);
+}
 
 // --- 1. The coordinator's route step ------------------------------------------------------------------------------
 //

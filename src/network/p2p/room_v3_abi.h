@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "eden_room_v3.h"
@@ -194,5 +195,24 @@ inline std::uint16_t ConfigureLan(eden_room_v3_config& config, const SessionOpti
     }
     return port;
 }
+
+#ifdef EDEN_P2P_ROOM_ROUTING
+/**
+ * 0.3.2 (R1224): offers in-room routing (handshake capability bit 2, agreed by AND) on a handle just opened, before
+ * its first tick. Every opener calls it: a guest and the two-player session (room_v3.cpp), the code-room hub and its
+ * successor (hub.cpp). An older peer never agrees, and its pairs keep today's rules; a refusal only leaves this room
+ * on today's rules too. SessionOptions::test_without_room_routing (loopback tests only) makes an older member or host.
+ * Returns the trace line when routing is not offered, empty when it is.
+ */
+inline std::string OfferRoomRouting(eden_room_v3_handle* handle, const SessionOptions& options) {
+    if (options.allow_loopback && options.test_without_room_routing) {
+        return "room routing not offered (test: an older member)";
+    }
+    if (const auto enabled = eden_room_enable_room_routing(handle); enabled != EDEN_DHT_OK) {
+        return "room routing not enabled rc=" + std::to_string(enabled);
+    }
+    return {};
+}
+#endif
 
 } // namespace Network::P2P::RoomAbi

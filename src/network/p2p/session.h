@@ -105,8 +105,8 @@ struct SessionOptions {
     /// Tests only (participant relay, E-R3), with allow_loopback: while it returns true, the coordinator tells no
     /// consent snapshot (as when it cannot be sent yet). Empty: none held.
     std::function<bool()> test_hold_relay_consent;
-    /// Tests only (0.3.2), with allow_loopback: this member does not offer in-room routing (capability bit 2), as an
-    /// older peer in a routing build. False: as built.
+    /// Tests only (0.3.2), with allow_loopback: this member (a guest, or the creator's hub: an older host) does not
+    /// offer in-room routing (capability bit 2), as an older peer in a routing build. False: as built.
     bool test_without_room_routing = false;
     /// Tests only (0.3.2), with allow_loopback, on the creator: the creator routes the room but is never an
     /// intermediary candidate (its loopback ENet legs would beat any delayed guest leg). False: as built.

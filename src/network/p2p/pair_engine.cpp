@@ -680,6 +680,9 @@ public:
         std::lock_guard lock{mutex};
         auto counted = counters;
         counted.pairs = static_cast<std::uint32_t>(pairs.size());
+#ifdef EDEN_P2P_ROOM_ROUTING
+        counted.room_routing = control != nullptr && eden_room_m3b_relay_control_capable(control) != 0 ? 1 : 0;
+#endif
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
         if (forwarder != nullptr) {
             eden_room_m3b_relay_stream_stats stats{};

@@ -286,6 +286,7 @@ public:
         std::uint64_t release_notices = 0;  ///< EDMI 16 notices queued for the other grant participants.
         std::uint64_t chair_forwarded = 0;  ///< 0.3.2: carried chair STREAM copies the core authorized.
         std::uint64_t chair_refused = 0;    ///< 0.3.2: carried STREAM frames refused (no chair allocation, allowance).
+        std::uint64_t routing_capable = 0;  ///< 0.3.2: seats whose control agreed in-room routing (bit 2), now.
     };
     RelayCounts Relay() const {
         RelayCounts c;
@@ -310,6 +311,7 @@ public:
         c.release_notices = relay_counts.release_notices.load();
         c.chair_forwarded = relay_counts.chair_forwarded.load();
         c.chair_refused = relay_counts.chair_refused.load();
+        c.routing_capable = relay_counts.routing_capable.load();
         return c;
     }
 
@@ -342,7 +344,7 @@ private:
         std::atomic<std::uint64_t> intents{0}, intents_refused{0}, consents_sent{0}, reports{0}, reports_refused{0},
             stranded{0}, allocations{0}, grants_sent{0}, kept_on_hub{0}, release_due{0}, collections{0}, asked{0},
             reached{0}, proved{0}, recollections{0}, released{0}, releases_taken{0}, releases_refused{0},
-            release_notices{0}, chair_forwarded{0}, chair_refused{0};
+            release_notices{0}, chair_forwarded{0}, chair_refused{0}, routing_capable{0};
     } relay_counts; ///< Written on the room service thread only.
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.

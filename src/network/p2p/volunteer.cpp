@@ -425,6 +425,8 @@ private:
             if (eden_room_v3_seed(state->handle, seeds.data(), static_cast<std::uint32_t>(seeds.size())) ==
                 EDEN_DHT_OK) {
                 state->seeded += static_cast<int>(seeds.size());
+            } else {
+                ++state->counts->seed_refused; // the answer's seeds are dropped; the next answer may still seed
             }
         }
     }

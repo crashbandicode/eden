@@ -83,8 +83,9 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 8ceb3f5c58 (review/core-0.3.2, accepted by p2p-dht-libs; 0.3.1 with in-room routing: report v2, route step,
-# room grants, chair stream over the admitted room link). Its header equals f995703's but for one removed comment.
+# Core 9c1534a889cc4d76af1b1ad601a138264d0415dd (review/core-0.3.2; 0.3.1 with in-room routing: report v2, route
+# step, room grants, chair stream over the admitted room link; on 8ceb3f5, a lossy detour qualifies only by its own
+# loss reports). Its header equals f995703's but for one removed comment.
 # Previous pin: ebb6135ef78d160dd6db66c557cc9640fc5e146a (0.3.0).
 # Release archive SHA-256s: recorded by the first gate build of this pin (Linux, then Windows and Android).
 # Without the adapter the configure step fails: the jech node is the slow path it replaced, and a build that

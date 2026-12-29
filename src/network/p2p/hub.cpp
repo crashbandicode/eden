@@ -659,7 +659,9 @@ struct CodeRoomHub::Impl {
     }
 
     /// Nominations at open and renewal, the carriers' service, then the carried seats on their way in.
-    void ServiceAdmission(std::uint64_t utc, std::uint64_t now) {
+    /// `nominate` false once a transfer started: no new nomination and no re-offered frame (a kept frame waits; a
+    /// refused or cancelled attempt offers it again). Live carriers keep their service.
+    void ServiceAdmission(std::uint64_t utc, std::uint64_t now, bool nominate) {
         std::array<std::uint8_t, 8> code{};
         eden_room_v3_display_state shown{};
         if (eden_room_v3_display(handle, &shown) == EDEN_DHT_OK) {
@@ -677,7 +679,7 @@ struct CodeRoomHub::Impl {
             if (!AdmissionCapable(member)) {
                 continue;
             }
-            if (!nominated.contains(seat)) {
+            if (nominate && !nominated.contains(seat)) {
                 // R1284 4: the one encoded frame is kept until the control queue takes it; the seat counts as
                 // nominated only then. A refused frame is offered again on the next pass (no second nomination).
                 // Written limit (R1284 4, b): if a later frame for this seat was taken in between, the member refuses
@@ -4452,7 +4454,9 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
     }
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     if (impl.options.member_admission && !self->successor_room && impl.link != nullptr) {
-        impl.ServiceAdmission(utc, now); // 0.3.2: nominations, carriers' service, carried seats on their way in
+        // 0.3.2: nominations (none once a transfer started, Rulings 1285 4 B / 1289 C6), carriers' service, carried
+        // seats on their way in.
+        impl.ServiceAdmission(utc, now, NominatesDuring(self->hand_over.load()));
 #ifdef EDEN_P2P_VOLUNTEER
         if (impl.options.outside_admission) {
             impl.ServiceOutside(now); // 0.3.2: the volunteer ticket's refresh, outside seats and their leases
@@ -5019,7 +5023,8 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
                                                   std::shared_ptr<StepTimeline> timeline, SuccessorSeed& seed,
                                                   Failure& failure) {
 #ifdef EDEN_P2P_ROOM_M3
-    auto impl = std::make_unique<Impl>(options, timeline);
+    // 0.3.2 host change (Rulings 1285 4 B, 1289 C6): a successor offers no member and no outside admission.
+    auto impl = std::make_unique<Impl>(SuccessorOptions(options), timeline);
     auto password = MakeCreatorPassword();
     if (!password) {
         failure = Failure::NoRandomness;
@@ -5094,13 +5099,11 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
 #ifdef EDEN_P2P_ROOM_ROUTING
     // 0.3.2: the successor's host offers in-room routing as the creator's did (SSC's taken room does the same), before
     // its first tick. It applies to whoever the successor admits from here on.
-    if (const auto not_offered = RoomAbi::OfferRoomRouting(impl->handle, options); !not_offered.empty()) {
+    // impl->options: SuccessorOptions, so member admission (bit 4) is never enabled at a successor.
+    if (const auto not_offered = RoomAbi::OfferRoomRouting(impl->handle, impl->options); !not_offered.empty()) {
         impl->Trace(not_offered);
         impl->options.member_admission = false; // a refused offer: this room runs the exact 0.3.1 calls
     }
-    // 0.3.2 (Rulings 1285 4 B, 1288): a host change ends outside admission for the room: a successor offers no
-    // volunteer ticket and seats no outside guest (an outside guest of the predecessor joins again).
-    impl->options.outside_admission = false;
 #endif
     // Returning members only (Ruling 710, as SSC's pause_admission): before the first tick, the adapter drops the
     // installed lease and pauses admission, which disables publication and cancels provisional seats. The restored

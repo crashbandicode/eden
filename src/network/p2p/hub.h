@@ -127,14 +127,15 @@ enum class HubHandOver : std::uint8_t {
 /// 0.3.2 host change (Rulings 1285 4 B, 1289 C6), the creator's side: once a transfer has started (any stage but
 /// None, Refused or Cancelled) the creator nominates no member as a carrier.
 constexpr bool NominatesDuring(HubHandOver stage) {
-    (void)stage;
-    return true; // RED STUB
+    return stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Cancelled;
 }
 
 /// 0.3.2 host change, the successor's side: a restored room offers no member admission (and so no outside admission);
 /// a carried or outside guest of the predecessor joins again.
 inline SessionOptions SuccessorOptions(SessionOptions options) {
-    return options; // RED STUB
+    options.member_admission = false;
+    options.outside_admission = false;
+    return options;
 }
 
 class CodeRoomHub final : public Network::CodeRoomGate, public std::enable_shared_from_this<CodeRoomHub> {

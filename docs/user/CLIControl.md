@@ -206,6 +206,56 @@ Use `screenshot /tmp/applet.png --target all` for a composite image. This interf
 covers Qt HLE applets on desktop; Android, guest-rendered applets and external
 host browsers do not expose a Qt dialog through it.
 
+## Room by code
+
+A script can create a room by code, read its code, join with a code and leave
+without clicking through the Direct Connection (P2P) window. Each method presses
+that window's own button on the GUI thread, so the same rules, texts and
+refusals apply. The window opens as from the Multiplayer menu.
+
+```powershell
+/usr/bin/python3 tools/edenctl.py --wait 5 room create
+/usr/bin/python3 tools/edenctl.py room status
+/usr/bin/python3 tools/edenctl.py room code
+/usr/bin/python3 tools/edenctl.py --wait 5 room join    # reads the code from stdin
+/usr/bin/python3 tools/edenctl.py --wait 5 room leave
+```
+
+- `room.create` presses Create Room and returns a job at once. Once the hosted
+  room's code has expired, the button reads New Code; `room.create` then presses
+  that.
+- `room.code` returns `code` (as shown, `XXXX-XXXX`) and `seconds_left` (null
+  when the code does not rotate). It answers only on the room's creator, and only
+  while the code is valid. Otherwise it returns `no_code`.
+- `room.join` takes `{code}` in any form the code field accepts. An invalid code
+  is refused at once with `invalid_code`. A valid one types the code into the
+  field and presses Join, returning a job. `edenctl room join` reads the code from
+  the first line of stdin and refuses command-line arguments. Pipe it in, for
+  example over `ssh`, so it never sits in an argument list or shell history.
+- `room.status` reports `role` (`none`, `creating`, `joining`, `creator`, `guest`,
+  or `room` for an ordinary room), `members`, `capacity`, `attaching`, `admission`
+  (creator: `open`, `ended`, or `closed` once handed over), `code_shown`,
+  `seconds_left`, the window's `progress` and `failure` texts, and `hold` (why
+  the last press was held). It never contains the code. Joining takes time; poll
+  `room.status` until the role is `guest`.
+- `room.leave` cancels an attempt under way, as Cancel does. Otherwise it is
+  Leave Room without its confirmation prompt; the request is the confirmation.
+  A creator with guests hands the room over first, as the menu item does. It is
+  idempotent.
+
+The buttons have no game requirement, so these methods have none either. Two
+button paths would open a modal dialog. With no network interface selected, the
+methods refuse with `no_interface`. While already in a room, Create and Join
+refuse with `in_room`; use `room.leave` first. During an attempt they return
+`busy`. A held press reports `nickname_required`, `lan_online` or `closing`, with
+the same cause as the window's status line.
+
+The code stays out of the control log, which records only the method name and
+error code for `room.*`. It also stays out of error texts, `jobs.list` and
+`ui.tree`. The code label, status line and code field report `redacted: true`
+there without their text, and `ui.set` on the field does not echo its value. A
+`ui.screenshot` of the open window still shows the code, as the screen does.
+
 ## Screenshots and diagnostics
 
 Screenshot dimensions are device pixels. Combined captures account for display

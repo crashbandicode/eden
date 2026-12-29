@@ -12,6 +12,7 @@
 class ControlInput;
 class ControlServer;
 class MainWindow;
+class RoomControl;
 
 // Keeps emulator-specific commands outside the generic Qt inspection server.
 class ControlAdapter final : public QObject {
@@ -25,6 +26,7 @@ private:
     MainWindow& window;
     ControlServer& server;
     std::unique_ptr<ControlInput> input;
+    std::unique_ptr<RoomControl> rooms;
     QElapsedTimer telemetry_clock;
     qint64 last_stats_ms{-1};
     qint64 last_frame_ms{-1};

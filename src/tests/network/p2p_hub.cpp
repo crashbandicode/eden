@@ -34,6 +34,7 @@
 #include "network/code_room_channels.h"
 #include "network/code_room_gate.h"
 #include "network/standby_leg_enet.h"
+#include "network/tunnel_budget.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"
@@ -5839,10 +5840,33 @@ TEST_CASE("Admission: no raw datagram from a carried guest's carrier reaches its
 }
 
 // R25 (Ruling 1333, rig st-v4-trial): a carried guest that reaches nobody but through its tunnel, in a room whose game
-// is far over the tunnel's window (4 players x 60 copies/s x 400 B). Overload costs game copies, never the seat: the
-// two ENet ends drop game copies before ENet takes them and count them, so the room's control keeps getting through;
-// the guest stays seated for the whole 30 s and the room connection works right after. The other guests, who are not
-// carried, lose nothing.
+// is over the tunnel's share (Ruling 1346: 900 B copies, 60 frames/s from each of the three others down and three copies
+// a frame from the newcomer up: about 207 KB per 1.071 s each way, over the 179,233 B game share). Overload costs game
+// copies, never the seat: the two ENet ends drop game copies before ENet takes them and count them, so the room's
+// control keeps getting through; the guest stays seated for the whole 30 s and the room connection works right after.
+// The other guests, who are not carried, lose nothing.
+constexpr std::size_t OverloadCopy = 900;
+
+// Ruling 1346, the measured peak (69 copies/s per pair direction, 153 B): the 8-player room's five pairs that stay in
+// the tunnel, one direction, a whole 1.071 s window's worth at once: the share admits every copy. Twice that is over it.
+TEST_CASE("Tunnel budget: one direction at the 8-player measured peak loses nothing (0.3.2, Ruling 1346)",
+          "[network][p2p][admission]") {
+    const std::size_t copies = 5 * 69 * 1071 / 1000; // 369
+    Network::TunnelBudget budget;
+    std::size_t admitted = 0;
+    for (std::size_t i = 0; i < copies; ++i) {
+        admitted += budget.AdmitGame(153) ? 1 : 0;
+    }
+    CHECK(admitted == copies);
+    CHECK(budget.Count().game_dropped == 0);
+    Network::TunnelBudget over;
+    std::size_t taken = 0;
+    for (std::size_t i = 0; i < 4 * copies; ++i) {
+        taken += over.AdmitGame(153) ? 1 : 0;
+    }
+    CHECK(taken < 4 * copies); // the share holds; the rest is dropped and counted
+    CHECK(over.Count().game_dropped == 4 * copies - taken);
+}
 TEST_CASE("Admission: a carried guest stays seated through 30 s of game overload on its tunnel (0.3.2, R25)",
           "[network][p2p][hub][admission]") {
     if (!HubAvailable() || !PairsAvailable()) {
@@ -5872,7 +5896,7 @@ TEST_CASE("Admission: a carried guest stays seated through 30 s of game overload
     std::vector<Network::RoomMember::CallbackHandle<Network::ProxyPacket>> handles;
     for (std::size_t to = 0; to < players.size(); ++to) {
         handles.push_back(players[to]->BindOnProxyPacketReceived([&, to](const Network::ProxyPacket& packet) {
-            if (packet.data.size() == 400 && packet.data[0] < 4 && measuring.load()) {
+            if (packet.data.size() == OverloadCopy && packet.data[0] < 4 && measuring.load()) {
                 std::lock_guard lock{mutex};
                 ++received[to][packet.data[0]];
             }
@@ -5892,14 +5916,17 @@ TEST_CASE("Admission: a carried guest stays seated through 30 s of game overload
                 auto all = member->GetFakeIpAddress();
                 all[3] = 255;
                 packet.remote_endpoint = {Network::Domain::INET, all, 7000};
-                packet.data.assign(400, 0x3C);
+                packet.data.assign(OverloadCopy, 0x3C);
                 packet.data[0] = static_cast<std::uint8_t>(from);
                 packet.data[1] = static_cast<std::uint8_t>(n >> 8);
                 packet.data[2] = static_cast<std::uint8_t>(n);
-                member->SendProxyPacket(packet);
-                if (counted) {
-                    std::lock_guard lock{mutex};
-                    ++sent[from];
+                // Ruling 1346: the newcomer sends three copies a frame, so its own direction is over its share too.
+                for (int copy = 0; copy < (from == 1 ? 3 : 1); ++copy) {
+                    member->SendProxyPacket(packet);
+                    if (counted) {
+                        std::lock_guard lock{mutex};
+                        ++sent[from];
+                    }
                 }
             }
             ++n;

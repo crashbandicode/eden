@@ -23,16 +23,20 @@ namespace Network {
 
 class TunnelBudget {
 public:
-    /// The carrier's window, as the core spends it (adapter relay.rs Bytes::spend, admission_tunnel.rs forward):
-    /// 17 ticks of 63 ms, 32,768 B per direction, each forwarded datagram charged its sealed size plus 28 B (IPv4
-    /// and UDP headers, `stream_wire_cost`). Unchanged here; only mirrored.
+    /// The carrier's allowance, as the core spends it (adapter relay.rs Bytes::spend_shared, admission_tunnel.rs
+    /// forward): 17 ticks of 63 ms, 374,850 B for everything one helper carries, both directions together (Ruling
+    /// 1346: 350,000 B/s up and down), each forwarded datagram charged its sealed size plus 28 B (IPv4 and UDP
+    /// headers, `stream_wire_cost`). Unchanged here; only mirrored.
     static constexpr std::uint64_t TickMs = 63;
     static constexpr std::size_t Ticks = 17;
-    static constexpr std::size_t Window = 32 * 1024;
+    static constexpr std::size_t Window = 374'850;
     static constexpr std::size_t IpUdp = 28;
-    /// What game copies may use of the window: three quarters. The last quarter (8,192 B per 1.071 s) is kept for
-    /// room control, acknowledgements and resends.
-    static constexpr std::size_t GameShare = Window - Window / 4;
+    /// Each ENet end mirrors its own direction only, so it takes half of the helper's one allowance.
+    static constexpr std::size_t Direction = Window / 2;
+    /// Kept for room control, acknowledgements and resends: 8,192 B per 1.071 s, as before Ruling 1346.
+    static constexpr std::size_t ControlShare = 8 * 1024;
+    /// What game copies may use of this direction: 179,233 B per 1.071 s.
+    static constexpr std::size_t GameShare = Direction - ControlShare;
     /// A game copy's cost before ENet framed and sealed it: its message, an ENet reliable command (12 B), the
     /// tunnel's inner seal (at most 56 B), EDRA (64 B) and IPv4/UDP (28 B). ENet may pack several copies into one
     /// datagram, so this is an upper estimate.

@@ -2013,13 +2013,13 @@ TEST_CASE("Hub: a blocked pair's room grant reclaims the outside place, a latenc
     }
 #endif
 }
-// 0.3.2 reclaim, the older consent grant (a11f's question to Ruling 1292): with a member consenting (as every Eden
-// member does in product), a blocked pair goes the legacy consent path and the intermediary installs its consent
-// forwarder, not a room grant. That install reclaims the outside place too.
-TEST_CASE("Hub: a blocked pair's consent grant reclaims the outside place as well (0.3.2)",
+// 0.3.2 reclaim with a member consenting (as every Eden member does in product; a11f's question to Ruling 1292). Since
+// Ruling 1342 1 a blocked pair of the room takes the room-route step even then, never the consent path: the
+// intermediary installs the room grant, which reclaims the outside place as before. The own room still comes first.
+TEST_CASE("Hub: with a member consenting, a blocked pair's room grant still reclaims the outside place (0.3.2)",
           "[network][p2p][hub][routing][volunteer]") {
-#ifndef EDEN_P2P_VOLUNTEER
-    SUCCEED("built without the volunteer calls");
+#ifndef EDEN_P2P_VOLUNTEER_RECLAIM
+    SUCCEED("built without the blocked-pair marker (core a04230c or later)");
 #else
     if (!RoutingBuild()) {
         SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
@@ -2033,9 +2033,11 @@ TEST_CASE("Hub: a blocked pair's consent grant reclaims the outside place as wel
     StrandWithConsent(r, 2, 0, 1); // guest 2 consents: the pair 0-1 is stranded and collected
     INFO(r.Summary());
     REQUIRE(r.Granted(1, 20s));
-    REQUIRE(WaitFor([&] { return r.logs[2].Traced("relay forwarder installed"); }, 10s));
+    REQUIRE(WaitFor([&] { return r.logs[2].Traced("room route forwarder installed"); }, 10s));
+    CHECK_FALSE(r.logs[2].Traced("relay forwarder installed")); // no consent grant for a pair of the room
+    CHECK_FALSE(r.hub_log.Traced("relay allocated candidates"));
     CHECK(r.Count(2).volunteer_reclaims >= 1);
-    CHECK(r.logs[2].Traced("relay forwarder serves a stranded pair: outside route reclaimed"));
+    CHECK(r.logs[2].Traced("room route forwarder serves a blocked pair: outside route reclaimed"));
     CHECK(r.engines[2]->TakeVolunteerReclaim());
     CHECK_FALSE(r.engines[2]->TakeVolunteerReclaim());
 #endif

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <tuple>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -4829,13 +4830,85 @@ struct AdmissionRoom {
     std::vector<std::shared_ptr<AdmissionGuest>> tunnels;
     /// 0.3.2 volunteering: rooms and joins also offer outside admission (set before Open).
     bool outside = false;
+    /// The pair wire (as the other hub cases with a proved guest pair): the carrier is end 0, the newcomer end 1, the
+    /// creator end 2 at the room's own tuple. Only pair traffic travels on it; every EDRA datagram (the carried
+    /// join's handshake and tunnel) stays on the real sockets, where the room drops the newcomer's tuple.
+    static constexpr std::size_t CreatorEnd = 2;
+    struct WireSlot {
+        std::mutex mutex;
+        std::shared_ptr<PairWire> wire;
+        std::shared_ptr<PairWire> Get() {
+            std::lock_guard lock{mutex};
+            return wire;
+        }
+    };
+    std::shared_ptr<WireSlot> slot = std::make_shared<WireSlot>();
+    std::shared_ptr<std::map<std::uint16_t, Endpoint>> by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    std::shared_ptr<std::mutex> by_port_mutex = std::make_shared<std::mutex>();
+    const std::array<Endpoint, 2> guest_ends{Endpoint{0x0A4E0001u, 42001}, Endpoint{0x0A4E0002u, 42002}};
+    /// Pair datagrams on the wire between the creator's end and the newcomer's (either way).
+    std::shared_ptr<std::atomic<std::uint64_t>> creator_newcomer = std::make_shared<std::atomic<std::uint64_t>>(0);
 
     SessionOptions Admitting() const {
         auto options = Offline(dht);
         options.member_admission = true;
         options.outside_admission = outside;
         options.test_without_creator_links = false; // a carrier needs a proved creator leg
+        options.test_route_trace = true;            // the hub traces each route step whose inputs or result changed
         return options;
+    }
+
+    /// AttachCodeRoomPairs (hooks, departure, tunnel), except that the engine's pair datagrams go on the wire as end
+    /// `end`; EDRA datagrams (a carrier's forwarding, the carried join) keep the member's real socket.
+    static void AttachSplit(const std::shared_ptr<Network::RoomMember>& member,
+                            const std::shared_ptr<CodeRoomPairs>& pairs, const Endpoint& room,
+                            const std::shared_ptr<PairWire>& wire, std::size_t end) {
+        auto sink = MemberSink(member);
+        sink.datagram = [real = sink.datagram, weak = std::weak_ptr<PairWire>{wire},
+                         end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed,
+                              std::function<bool()> allow) {
+            if (IsKind(bytes, "EDRA\x01")) {
+                real(to, std::move(bytes), std::move(failed), std::move(allow));
+                return;
+            }
+            if (allow && !allow()) {
+                return;
+            }
+            if (auto w = weak.lock()) {
+                w->Send(end, to, std::move(bytes), std::move(failed));
+            }
+        };
+        // Kept, as RoutingRoom's wire does: the engine samples its routes (report v2) only with datagram_sent
+        // (pair_engine.cpp RouteSampling); the timing note starts where the wire accepts the datagram.
+        sink.datagram_sent = [real = sink.datagram_sent, weak = std::weak_ptr<PairWire>{wire},
+                              end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed,
+                                   std::function<bool()> allow, std::function<void()> sent) {
+            if (IsKind(bytes, "EDRA\x01")) {
+                real(to, std::move(bytes), std::move(failed), std::move(allow), std::move(sent));
+                return;
+            }
+            if (allow && !allow()) {
+                return;
+            }
+            if (auto w = weak.lock()) {
+                w->Send(end, to, std::move(bytes), std::move(failed));
+            }
+            if (sent) {
+                sent();
+            }
+        };
+        pairs->Bind(std::move(sink));
+        member->SetNextCodeRoomHooks(
+            [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },
+            [pairs](std::span<const std::uint8_t> message) { return pairs->Route(message); }, pairs.get());
+        member->SetNextCodeRoomDeparture({[pairs] { return pairs->BeginDeparture(); },
+                                          [pairs] { return pairs->DepartureVoted(); }});
+        auto hook = pairs->MakeIntercept(room);
+        wire->Install(end, hook);              // pair traffic from the wire
+        member->SetRawIntercept(std::move(hook)); // EDRA and anything else on the real socket
+        if (auto tunnel = pairs->Tunnel()) {
+            member->SetNextAdmissionTunnel(std::move(tunnel));
+        }
     }
 
     void Open() {
@@ -4845,12 +4918,27 @@ struct AdmissionRoom {
         REQUIRE(newcomer_port != 0);
         auto options = Admitting();
         options.trace = [log = hub_log](const std::string& line) { TraceInto(log, line); };
-        options.test_drop_peer = [drop = drop, dropped = dropped, port = newcomer_port](const Endpoint& peer) {
+        options.test_drop_peer = [drop = drop, dropped = dropped, port = newcomer_port,
+                                  log = hub_log](const Endpoint& peer) {
             const bool hit = drop->load() && peer.port == port;
             if (hit) {
-                dropped->fetch_add(1);
+                // Traced with its time, so the case's dump shows what was sending to or from the newcomer then.
+                TraceInto(log, "test: dropped at the room's tuple, peer " + DottedIp(peer.ip) + ":" +
+                                   std::to_string(peer.port) + " count=" + std::to_string(dropped->fetch_add(1) + 1));
             }
             return hit;
+        };
+        // The guests' tuples as the hub sees them become their wire ends (the creator's pair and the guests' own).
+        options.test_pair_candidate = [by_port = by_port, by_port_mutex = by_port_mutex](const Endpoint& seen) {
+            std::lock_guard lock{*by_port_mutex};
+            const auto it = by_port->find(seen.port);
+            return it == by_port->end() ? Endpoint{} : it->second;
+        };
+        // The creator's own pair datagrams travel on the wire as its end (test builds only).
+        options.test_creator_datagram = [slot = slot](const Endpoint& to, std::vector<std::uint8_t> bytes) {
+            if (auto wire = slot->Get()) {
+                wire->Send(CreatorEnd, to, std::move(bytes), nullptr);
+            }
         };
         Outcome done;
         host = Session::Host(options, nullptr, done.Fn());
@@ -4860,6 +4948,29 @@ struct AdmissionRoom {
         REQUIRE(opened.has_value());
         hub = opened->hub;
         REQUIRE(hub != nullptr);
+        {
+            auto wire = std::make_shared<PairWire>(
+                std::vector<Endpoint>{guest_ends[0], guest_ends[1], Endpoint{0x7F000001u, opened->local_port}});
+            Network::RawIntercept to_creator;
+            to_creator.context = hub;
+            to_creator.on_datagram = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                                        std::size_t size, const std::uint8_t**, std::size_t*) noexcept {
+                static_cast<CodeRoomHub*>(ctx)->CreatorDatagram(Endpoint{ip, port},
+                                                                std::span<const std::uint8_t>{data, size});
+                return true;
+            };
+            to_creator.on_idle = [](void*) noexcept {};
+            wire->Install(CreatorEnd, std::move(to_creator));
+            // R1284 1 on the wire too: pair traffic between the creator's end and the newcomer's is counted.
+            wire->SetPolicy([count = creator_newcomer](std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
+                if ((from == CreatorEnd && to == 1) || (from == 1 && to == CreatorEnd)) {
+                    count->fetch_add(1);
+                }
+                return PairWire::Verdict{};
+            });
+            std::lock_guard lock{slot->mutex};
+            slot->wire = std::move(wire);
+        }
         REQUIRE(room.SetCodeRoomGate(hub));
         REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
         room.SetRawIntercept(hub->MakeIntercept());
@@ -4875,10 +4986,35 @@ struct AdmissionRoom {
         code = hub->Display().code;
     }
 
+    /// Datagrams the room dropped at the newcomer's tuple that are not the room core's join handshake (EDP3): R1284 1
+    /// forbids the creator pair's probes there, not the rendezvous itself. From the hub's fixture trace lines.
+    std::size_t NonHandshakeDrops() {
+        std::lock_guard lock{hub_log->mutex};
+        return static_cast<std::size_t>(std::count_if(hub_log->traces.begin(), hub_log->traces.end(), [](const auto& t) {
+            return t.first.find("test drop: ") != std::string::npos && t.first.find(" EDP3") == std::string::npos;
+        }));
+    }
+
+    /// Every log on one timeline: "+<ms> <who> <line>", ms from the first line traced anywhere.
     std::string Dump() {
-        std::string text = "-- hub\n" + hub_log->Dump();
+        std::vector<std::tuple<std::chrono::steady_clock::time_point, std::string, std::string>> all;
+        const auto take = [&](const std::shared_ptr<GuestLog>& log, const std::string& who) {
+            std::lock_guard lock{log->mutex};
+            for (const auto& [text, at] : log->traces) {
+                all.emplace_back(at, who, text);
+            }
+        };
+        take(hub_log, "hub");
         for (std::size_t i = 0; i < logs.size(); ++i) {
-            text += "-- guest " + std::to_string(i) + "\n" + logs[i]->Dump();
+            take(logs[i], "guest" + std::to_string(i));
+        }
+        std::stable_sort(all.begin(), all.end(),
+                         [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
+        std::string text;
+        const auto start = all.empty() ? std::chrono::steady_clock::time_point{} : std::get<0>(all.front());
+        for (const auto& [at, who, line] : all) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(at - start).count();
+            text += "+" + std::to_string(ms) + " " + who + " " + line + "\n";
         }
         return text;
     }
@@ -4902,9 +5038,15 @@ struct AdmissionRoom {
         if (result != Failure::None || !joined.has_value()) {
             return false;
         }
+        const auto end = guests.size(); // the carrier is end 0, the newcomer end 1
+        REQUIRE(end < guest_ends.size());
+        {
+            std::lock_guard lock{*by_port_mutex};
+            (*by_port)[joined->local_port] = guest_ends[end];
+        }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
-        AttachCodeRoomPairs(guest, joined->pairs, joined->peer);
+        AttachSplit(guest, joined->pairs, joined->peer, slot->Get(), end);
         if (rebind) {
             rebind(guest, joined->pairs);
         }
@@ -4988,6 +5130,11 @@ struct AdmissionRoom {
         creator->Leave();
         if (created) {
             room.Destroy();
+        }
+        std::shared_ptr<PairWire> wire;
+        {
+            std::lock_guard lock{slot->mutex};
+            wire = std::move(slot->wire); // nothing new goes on it; its pump ends with the last holder
         }
     }
 };
@@ -5172,8 +5319,20 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
     r.Open();
     r.JoinCarrier();
     Failure failure = Failure::None;
-    INFO(r.Dump());
     REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    // Ruling 1303: while the pair waits for its member route, the creator and the carried guest play through the
+    // tunnel: room messages both ways arrive whole and in order, and the tunnel and the hub seal and open more.
+    {
+        const auto tunnel_before = r.tunnels[1]->Count();
+        const auto hub_before = r.hub->MemberAdmission();
+        CHECK(r.hub->Relay().allocations == 0); // no member route yet
+        CHECK(r.Exchange(1, 10));
+        CHECK(r.tunnels[1]->Count().sealed > tunnel_before.sealed);
+        CHECK(r.tunnels[1]->Count().opened > tunnel_before.opened);
+        CHECK(r.hub->MemberAdmission().sealed > hub_before.sealed);
+        CHECK(r.hub->MemberAdmission().opened > hub_before.opened);
+    }
     // Gameplay both ways so the members report their legs.
     std::atomic<bool> stop{false};
     std::thread game([&] {
@@ -5194,11 +5353,23 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
     });
-    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 1; }, std::chrono::seconds(45));
+    // Ruling 1303: the bound this checks. The first collection opens one pass after the commit, usually before the
+    // guests' pair is proved; the hub asks again once the last is the core's steady window old (60 s), then the
+    // collection and the grant follow: about 80 s. Meanwhile the pair plays through the tunnel (checked above).
+    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 1; }, std::chrono::seconds(80));
     const bool proved = routed && WaitFor([&] { return r.engines[1]->Count().relay_proved >= 1; },
                                           std::chrono::seconds(15));
     stop = true;
     game.join();
+    // Taken at the end: the whole join and the 45 s of routing, with the hub's route-step trace.
+    const auto relay = r.hub->Relay();
+    const auto carrier = r.engines[0]->Count();
+    const auto carried = r.engines[1]->Count();
+    INFO("hub reports=" << relay.reports << " refused=" << relay.reports_refused << " asked=" << relay.asked
+                        << " consents_sent=" << relay.consents_sent << " allocations=" << relay.allocations
+                        << "\ncarrier route_reports=" << carrier.route_reports << " consents=" << carrier.relay_consents
+                        << "\ncarried route_reports=" << carried.route_reports << " consents=" << carried.relay_consents
+                        << "\n" << r.Dump());
     CHECK(routed);
     CHECK(proved);
     CHECK(r.engines[0]->Count().forward_grants >= 1); // the carrier carries it
@@ -5216,12 +5387,17 @@ TEST_CASE("Admission: the carried guest's creator pair probes nobody on either s
     r.Open();
     r.JoinCarrier();
     Failure failure = Failure::None;
-    INFO(r.Dump());
     REQUIRE(r.JoinNewcomer(failure));
     REQUIRE(WaitFor([&] { return r.hub->CreatorEngine() != nullptr; }, std::chrono::seconds(5)));
-    const auto direct = r.dropped->load();
+    const auto direct = r.NonHandshakeDrops();
+    const auto all_before = r.dropped->load();
     std::this_thread::sleep_for(std::chrono::seconds(4)); // several probe intervals
-    CHECK(r.dropped->load() == direct);                       // no probe to or from the room's own tuple
+    INFO("dropped before the window=" << all_before << " after=" << r.dropped->load() << "\n"
+                                      << r.Dump()); // each drop is on the timeline with its direction and magic
+    // R1284 1: no creator-pair probe to or from the room's own tuple. The room core's own join handshake (EDP3, its
+    // Ready retries toward the newcomer's tuple) is the rendezvous, not the pair, and is not counted here.
+    CHECK(r.NonHandshakeDrops() == direct);
+    CHECK(r.creator_newcomer->load() == 0);                   // and no creator-pair datagram on the pair wire
     CHECK(r.hub->MemberAdmission().synthetic_swallowed == 0); // nobody even tried a synthetic address
     CHECK(Admitted(*r.guests[1]));
 }

@@ -412,6 +412,7 @@ struct CodeRoomHub::Impl {
 #endif
 #ifdef EDEN_P2P_PLANNED_FIXTURES
         if (self->options.allow_loopback && self->options.test_drop_peer && self->options.test_drop_peer(destination)) {
+            self->Trace("test drop: the room's core sent " + std::to_string(size) + " B " + Head(data, size));
             return 0; // test builds: this peer reaches the room only through a member
         }
 #endif
@@ -603,6 +604,25 @@ struct CodeRoomHub::Impl {
     /// 0.3.2 volunteering: the carried seats whose carrier is an outside volunteer (seal_outside / open_outside and
     /// the outside lease), not a member of this room. Also in `carried` (their synthetic ENet address, their hint).
     std::set<std::uint64_t> outside;
+
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    /// Test builds: a datagram's first bytes for a trace line (printable ASCII as is, others as hex).
+    static std::string Head(const std::uint8_t* data, std::size_t size) {
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string text;
+        for (std::size_t i = 0; i < size && i < 6; ++i) {
+            const auto c = data[i];
+            if (c >= 0x20 && c < 0x7f) {
+                text += static_cast<char>(c);
+            } else {
+                text += "\\x";
+                text += digits[c >> 4];
+                text += digits[c & 15];
+            }
+        }
+        return text;
+    }
+#endif
 
     /// 198.18.0.0/15: where carried seats' synthetic ENet addresses live. Nothing addressed there leaves the socket.
     static bool SyntheticCarried(const Endpoint& to) {
@@ -1791,7 +1811,47 @@ struct CodeRoomHub::Impl {
         eden_room_m3b_relay_pool_stop(relay_pool);
         relay_pool = nullptr;
         relay_grants.clear();
+        // R1303 A: at Close, the carried seats' creator legs go too (StrandCarried adds them only while admitting).
+        std::erase_if(stranded, [&](const MemberPair& p) { return p.first == creator_id || p.second == creator_id; });
     }
+
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    /// R1303 A: a committed carried seat's creator pair has no direct leg (R1260 A, R1284 1): it counts as stranded
+    /// with the creator from the commit on, so the pass asks the reachability collection that proves the carrier's
+    /// legs and the route step can choose a member route. Re-derived on every pass (a new pool or a consent change
+    /// clears `stranded`): only with member admission on, only for a carried seat that holds a control (committed)
+    /// and the pool's snapshot (seated), and never once a hand-over froze the room; a leg no longer wanted (the seat
+    /// left, a hand-over) goes at once. Admission off: `carried` is empty and no creator leg is ever stranded, so
+    /// nothing changes. Any other stranded pair keeps its own observation and its own collection (CollectionNeeded
+    /// looks at every stranded pair).
+    void StrandCarried(const std::set<MemberId>& seated) {
+        std::set<MemberPair> want;
+        if (options.member_admission && !frozen) {
+            for (const auto& [seat, address] : carried) {
+                const auto it = controls.find(seat);
+                if (it != controls.end() && seated.contains(IdOf(it->second.info))) {
+                    want.insert(Ordered(creator_id, IdOf(it->second.info)));
+                }
+            }
+        }
+        std::erase_if(stranded, [&](const MemberPair& p) {
+            return (p.first == creator_id || p.second == creator_id) && !want.contains(p);
+        });
+        for (const auto& leg : want) {
+            if (stranded.insert(leg).second) {
+                collection_wanted = true; // as a new stranded observation
+                wanted_by_resume = false;
+                Trace("relay: a carried seat's creator pair is stranded (no direct leg)");
+            } else if (!collection_wanted && RecollectionDue(leg)) {
+                // As RelayObserved's resumed data (R828 item 6): the first collection may come before the carrier's
+                // pair with the newcomer was proved; one more once the last is a steady window old and no grant
+                // names either end. A creator leg never passes through RelayObserved, so it is asked here.
+                collection_wanted = true;
+                wanted_by_resume = true;
+            }
+        }
+    }
+#endif
 
     /// A member left: nothing proved of its pairs remains (ForgetObserved drops what was observed).
     void ForgetRelayMember(const MemberId& gone) {
@@ -2205,10 +2265,17 @@ struct CodeRoomHub::Impl {
     /// routing-capable too, which is three capable members. A pair with an older member needs a volunteer, as before.
     bool CollectionNeeded(const std::set<MemberId>& seated) const {
         for (const auto& ends : stranded) {
-            if (proved.contains(ends) || !seated.contains(ends.first) || !seated.contains(ends.second)) {
+            // R1303 A: a stranded leg with the creator is only ever a live carried seat's creator pair (StrandCarried,
+            // member admission on); the creator is then an end without a seat. Every other leg as before.
+            const bool creator_leg = ends.first == creator_id || ends.second == creator_id;
+            const auto end_seated = [&](const MemberId& id) {
+                return seated.contains(id) || (creator_leg && id == creator_id);
+            };
+            const auto end_capable = [&](const MemberId& id) { return creator_leg && id == creator_id ? true : RoutingCapable(id); };
+            if (proved.contains(ends) || !end_seated(ends.first) || !end_seated(ends.second)) {
                 continue;
             }
-            const bool capable_pair = RoutingCapable(ends.first) && RoutingCapable(ends.second);
+            const bool capable_pair = end_capable(ends.first) && end_capable(ends.second);
             for (const auto& relay : seated) {
                 if (relay != ends.first && relay != ends.second &&
                     (consenting.contains(relay) || (capable_pair && RoutingCapable(relay)))) {
@@ -2608,6 +2675,9 @@ struct CodeRoomHub::Impl {
                 seated.insert(IdOf(it->second.info));
             }
         }
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        StrandCarried(seated);
+#endif
         ServiceCollection(hub, seated, now);
         const auto qualified = [&](const MemberPair& ends, const MemberId& relay) {
             return seated.contains(relay) && consenting.contains(relay) && proved.contains(Ordered(ends.first, relay)) &&
@@ -4279,6 +4349,7 @@ bool CodeRoomHub::OnDatagram(void* context, std::uint32_t ip, std::uint16_t port
     const Endpoint from{ip, port};
 #ifdef EDEN_P2P_PLANNED_FIXTURES
     if (impl.options.allow_loopback && impl.options.test_drop_peer && impl.options.test_drop_peer(from)) {
+        impl.Trace("test drop: the room's socket received " + std::to_string(size) + " B " + Impl::Head(data, size));
         return true; // test builds: this peer reaches the room only through a member
     }
 #endif

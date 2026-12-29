@@ -4651,7 +4651,10 @@ private:
         }
         const std::uint16_t spare = relay_source && relay_source() ? 0xFFFF : 0;
         std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_ROUTE_REPORT);
-        if (eden_room_m3b_relay_report_seal(control, relay_consent, rtt, spare, now, frame.data()) != EDEN_DHT_OK) {
+        // FFI batch 1 row 1: with this member's forwarder a non-zero spare means "willing" and the core reports the
+        // forwarder's measured headroom (a null forwarder passes the product's value as before).
+        if (eden_room_m3b_relay_report_seal(control, relay_consent, forwarder, rtt, spare, now, frame.data()) !=
+            EDEN_DHT_OK) {
             return; // not due: unchanged, or inside the 2 s interval
         }
         // Sealed: it keeps its control order whatever the sink does (the core counts it as said).
@@ -4710,8 +4713,9 @@ private:
         }
         counters.route_sampled_at = std::max(counters.route_sampled_at, sampled_at);
         std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_ROUTE_REPORT_V2);
-        if (eden_room_m3b_relay_report_v2_seal(control, relay_consent, legs, 0xFFFF, ack_delay, sampled_at, now,
-                                               frame.data()) != EDEN_DHT_OK) {
+        // FFI batch 1 row 2: the same, the forwarder's measured headroom instead of a fixed spare.
+        if (eden_room_m3b_relay_report_v2_seal(control, relay_consent, forwarder, legs, 0xFFFF, ack_delay, sampled_at,
+                                               now, frame.data()) != EDEN_DHT_OK) {
             ++counters.route_report_skips;
             return; // not due
         }

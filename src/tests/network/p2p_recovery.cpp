@@ -2141,6 +2141,16 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             for (const auto& engine : engines) {
                 senders_before.push_back(engine->Count());
             }
+            // Every Stream envelope (class 4) an endpoint put on the wire for the helper: game copies and also the bare
+            // acknowledgements, probes and announcements (pair_engine.cpp relay_stream_ack), which no sender counter
+            // tells apart from direct ones but the helper forwards and charges like copies.
+            const auto stream_envelopes = [&] {
+                std::lock_guard lock{*blocked_mutex};
+                return static_cast<std::uint64_t>(std::count_if(envelopes->begin(), envelopes->end(), [](const Envelope& e) {
+                    return e.from != 2 && e.kind == 4;
+                }));
+            };
+            const auto wire_before = stream_envelopes();
             const auto helper_before = engines[2]->Count();
             // Below the limit (everything before this load) the helper declined nothing.
             CHECK(helper_before.forward_stream_budget_dropped == 0);
@@ -2157,10 +2167,12 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             in_order(1, 0);
             // Above the limit the helper may decline copies the sender let through (core c2e2f57, relay.rs
             // Bytes::spend_shared: one 374,850 B window for both directions on the helper's own ticks, so it can see up
-            // to twice one sender's allowance). Every copy any member put on the relay (both directions: the load, the
-            // one-to-one packets and the far end's own frames) is forwarded or counted as a helper drop; none is lost
-            // uncounted, and none is dropped on a full send list.
-            const auto offered = [&] {
+            // to twice one sender's allowance). Every Stream envelope that reached the helper (both directions: the
+            // load, the one-to-one packets, and each end's bare acknowledgements and probes) is forwarded or counted as
+            // a helper drop; none is lost uncounted, and none is dropped on a full send list. The senders' own game
+            // copies are part of what the wire saw, never more.
+            const auto offered = [&] { return stream_envelopes() - wire_before; };
+            const auto copies = [&] {
                 std::uint64_t sum = 0;
                 for (std::size_t i = 0; i < engines.size(); ++i) {
                     if (i == 2) {
@@ -2179,9 +2191,10 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
                        (h.forward_stream_send_dropped - helper_before.forward_stream_send_dropped);
             };
             CHECK(WaitFor([&] { return handled() == offered(); }, std::chrono::seconds(5)));
-            INFO("offered " << offered() << " handled " << handled() << " helper drops "
+            INFO("offered " << offered() << " (game copies " << copies() << ") handled " << handled() << " helper drops "
                             << engines[2]->Count().forward_stream_budget_dropped - helper_before.forward_stream_budget_dropped);
             CHECK(handled() == offered());
+            CHECK(copies() <= offered());
             CHECK(engines[2]->Count().forward_stream_send_dropped == helper_before.forward_stream_send_dropped);
         }
         break;

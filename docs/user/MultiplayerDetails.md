@@ -1,0 +1,81 @@
+# User Handbook - Multiplayer details
+
+How room codes work, and what their limits are. To just play, see [Multiplayer](Multiplayer.md).
+
+## How players connect
+
+- Players find each other on the public BitTorrent DHT, or directly on the same network, then open a direct path.
+- Gameplay goes straight between two players who can connect directly.
+- Two players in the same house can connect directly, even when the room's creator is somewhere else.
+- Two guests who cannot connect directly reach each other through the room creator, or through a third player in the room.
+- Creating or joining a room publishes your public IP address and port on the DHT, where anyone who looks up the code can see them.
+
+## Faster routes
+
+Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down. There is no switch for it. You cannot read or change what you carry. On desktop, the room window shows, for example, **Routing for 2 players in this room** while you do it.
+
+| Topic | What to know | Watch |
+| --- | --- | --- |
+| When it is used | Only when the route through another player in the same room is clearly faster than the direct one. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/34ca134f94871a9d92aeb93d9f9f7b109fd0ad43" autoplay muted loop playsinline controls></video><br>[0.3.0 and 0.3.1 side by side](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/src/branch/main/docs/media/eden-031-faster-route.mp4)<br>Watch: the ping above each side (simulated network). |
+| Who needs 0.3.1 | The room's creator, both players of a pair and the one in between. Otherwise that pair plays as before. | |
+| After a hand-over | Faster routes stay off for the players who stay, until the room is made again. Blocked connections still work as in 0.3.0. | |
+| Wrong timing reports | A player's program that reports wrong timing on purpose can make up to two pairs' connections slower. It cannot read or redirect them. | |
+
+## Why can't we connect?
+
+| Situation | What happens | What to do |
+| --- | --- | --- |
+| One side has symmetric NAT and the other has symmetric or port-restricted NAT | Joining the creator fails. | Let someone else create the room, or use a [room server](MultiplayerServerRooms.md). |
+| A network or VPN blocks the public lookup | You cannot create a room by code. You can still join one in the same house. | Turn the VPN off, or let a friend create the room. |
+| Players in one house use a VPN | They find each other by room code, unless the VPN blocks the home network. | Turn the VPN off if they do not. |
+
+## Room codes
+
+| Question | Answer |
+| --- | --- |
+| What does it look like? | Eight letters and digits, XXXX-XXXX. |
+| How long does it last? | A new one appears every 5 minutes. The previous one keeps working for 60 seconds after its deadline. |
+| How do I type it? | Capitals and the hyphen are optional. O, I and L are read as 0, 1 and 1. |
+| Who can get in? | Eight in a room made with Eden, the creator included. Four in a room made with Smash Switch Connect. |
+
+## Handing the room over
+
+A creator using Eden can leave without ending the room for the others: press **Hand over room** in the room window, or just leave or close the room. The button appears once at least one guest is in the room. The room pauses for about a second.
+
+A creator using Smash Switch Connect cannot hand a room over: its room closes for everyone when the creator leaves.
+
+One of the guests takes the room over and the others follow. Each keeps its place and room address. The creator stays until the hand-over is done, for at most 20 seconds, and then leaves. The new host's room keeps taking new players.
+
+| Message | Who sees it | What it means |
+| --- | --- | --- |
+| **Handing the room over… stay in the room** | Creator | The hand-over is running. |
+| **Room handed over · you can leave** | Creator | A guest has set up the room as its new host. The others join it there. |
+| **Hand-over did not finish · the room closes when you leave** | Creator | No guest could take the room in time, or a player left meanwhile. |
+| **Not ready to hand over · try again in a moment** | Creator | A player has just joined and is not set up yet. |
+| **You host this room now** | The guest that took the room | The players who return stay, and new players can join. |
+| **Room has a new host** | The other guests | Shown for three seconds. |
+
+A room can be handed over once: the new host cannot hand it over again. A match is not carried over: it ends with the old host.
+
+If the host leaves a local room in Smash, the others can see an error window (2054-2618). OK returns them to the main menu.
+
+## Compatibility
+
+Everyone in a room needs 0.3.0 or 0.3.1: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. The two versions can share a room; the faster routes of 0.3.1 need 0.3.1 on the room's creator and on the players who use or carry them. An SSC creator's room holds four players, an Eden creator's room holds eight. Matches of four with Eden and SSC players have been played in both.
+
+Older builds cannot share a room with 0.3.0 or 0.3.1. If a 0.3.0 player tries an older room, the message is usually **Update required**. Eden 2026.12.26 trying a 0.3.0 room says the other player's Eden uses an incompatible direct-connection version. SSC 0.2.8 says **Could not connect. Check code, version and network.**
+
+## Room addresses (known limitation)
+
+Each player gets a room address. When the room forwards a game or local-wireless message to one player, it checks the sender and looks up the destination separately.
+
+- **Sender checks.** The room checks the source address against the sending connection. Pair traffic belongs to a session between two members. Room controls use the authenticated connection for that particular stay in the room. The authenticated player list belongs to one room generation.
+- **Destination checks.** For a message forwarded by room address alone, the room looks up whoever holds that address when it forwards the message. A delayed message can therefore reach a replacement player.
+- **Reuse interval.** The automatic allocator works around the pool in order, skipping occupied and reserved addresses. In a typical small room, about 253 automatic grants separate uses of an address. There is no guaranteed minimum after a player leaves. The cursor may already be close to that address. A requested address can affect which slots the allocator skips, and a new host starts after its own address.
+- **Why it is accepted:** about 253 grants inside one room is enough for private rooms. Generation-aware addressing is to be reconsidered if Eden adds persistent public matchmaking rooms.
+
+## Remembered contacts
+
+Eden remembers DHT contacts that answered in earlier rooms, so it can try them when you open another room.
+
+**Advanced:** to turn this off on desktop, close Eden and put these two lines in the `[UI]` section of `qt-config.ini`: `Multiplayer\p2p_routing_cache\default=false` and `Multiplayer\p2p_routing_cache=false`. On Android, run `adb shell setprop debug.eden.p2p.routing_off 1` (resets on reboot).

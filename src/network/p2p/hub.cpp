@@ -326,7 +326,16 @@ struct CodeRoomHub::Impl {
         // nothing may be sent from here on.
         socket_closed = true;
 #ifdef EDEN_P2P_CREATOR_LINKS
-        creator_pairs.reset(); // its pair sessions end before the controls they were introduced on
+        {
+            // Its pair sessions end before the controls they were introduced on. Taken out under the lock: the
+            // creator member's sending thread reads the pointer under it (CodeRoomHub::CreatorEngine); the engine
+            // ends outside it, as its sink takes the same lock.
+            std::shared_ptr<CreatorPairs> ending;
+            {
+                std::lock_guard lock{creator_mutex};
+                ending.swap(creator_pairs);
+            }
+        }
 #endif
 #ifdef EDEN_P2P_ROOM_RELAY
         StopRelay();

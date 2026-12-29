@@ -84,7 +84,8 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core dde99c0ff6e58d5e499ee38ccd2285836bd62756 (0.3.2 admission, R1267, a0d9 YES; p23/core-0.3.2-admission; adapter tree
+# Core 85a7a76148fb8e788523f579e6b36f707684f5bf (0.3.2 admission + the exported carried-join fixture, adapter tree 9624c2d8;
+# header equal to dde99c0's). dde99c0ff6e58d5e499ee38ccd2285836bd62756 (0.3.2 admission, R1267, a0d9 YES; p23/core-0.3.2-admission; adapter tree
 # 4fd1049f; header = ff3c86f's + admission through a room member, bit 4, EDMI 22-24, EDRA). ff3c86f7caff778bac705999df2b8d256a855d2f (0.3.1, Ruling 1266 A, a0d9 YES: 387e93e + the creator's carried legs
 # costed from its own pair rows, the room transport's loss no longer a routing reason; adapter tree a5422eec; header
 # equal to 387e93e's). 387e93e = ac9a60b + the lobby repair, timing of quiet direct legs and a0d9's fix. ac9a60b = R1250 A: the creator's own

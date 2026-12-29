@@ -5004,14 +5004,26 @@ TEST_CASE("Admission: a joiner that reaches only one member joins through it (0.
     r.JoinCarrier();
     Failure failure = Failure::None;
     const bool joined = r.JoinNewcomer(failure);
-    INFO("failure " << Describe(failure) << "\ncarrier datagrams=" << r.engines[0]->Count().carrier_datagrams
-                    << " flights=" << r.engines[0]->Count().carrier_flights << "\nhub flights="
-                    << r.hub->MemberAdmission().flights << "\n" << r.Dump());
+    // Every place a creator reply can be lost on its way down, in path order: the creator's core and submit, the
+    // carrier's control switch (an unknown kind), the carrier's core, and its socket queue toward the joiner.
+    const auto carrier = r.engines[0]->Count();
+    const auto hub = r.hub->MemberAdmission();
+    INFO("failure " << Describe(failure) << "\ncarrier datagrams=" << carrier.carrier_datagrams
+                    << " refused=" << carrier.carrier_datagrams_refused << " flights=" << carrier.carrier_flights
+                    << " refused=" << carrier.carrier_flights_refused << "\nhub flights=" << hub.flights
+                    << " refused=" << hub.flights_refused << " submitted=" << hub.submitted
+                    << " submit_refused=" << hub.submit_refused << "\ncarrier controls=" << carrier.carrier_controls
+                    << " refused=" << carrier.carrier_controls_refused << " replies=" << carrier.carrier_replies
+                    << " unknown_kind=" << carrier.control_unknown << " udp_sent=" << carrier.carrier_udp_sent
+                    << " udp_refused=" << carrier.carrier_udp_refused << "\n"
+                    << r.Dump());
     REQUIRE(joined);
     REQUIRE(r.tunnels[1] != nullptr); // its room connection runs in the member's tunnel
     CHECK(r.hub->MemberAdmission().carried_committed == 1);
-    CHECK(r.engines[0]->Count().carrier_flights >= 1);
-    CHECK(r.engines[0]->Count().carrier_flights_refused == 0);
+    CHECK(carrier.carrier_flights >= 1);
+    CHECK(carrier.carrier_flights_refused == 0);
+    CHECK(carrier.carrier_replies >= 1); // the creator's replies went down (EDMI 23 at the carrier)
+    CHECK(carrier.control_unknown == 0);
     REQUIRE(WaitFor([&] { return r.creator->GetMemberCount() == 3; }, std::chrono::seconds(5)));
     CHECK(r.Exchange(1, 10));
     const auto tunnel = r.tunnels[1]->Count();

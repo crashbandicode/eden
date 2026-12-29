@@ -692,7 +692,8 @@ public:
     // --- 0.3.2: this member as an admission carrier (CONTRACT-admission-through-member) -------------------------
     //
     // A member whose control agreed bit 4 offers the core its one forwarder for carried joins (admission_member_begin).
-    // The creator's nomination and route grants/closes (EDMI 22, 24) are applied with admission_member_control; a
+    // The creator's nomination, its replies to a joiner's flights and route grants/closes (EDMI 22, 23, 24) are
+    // applied with admission_member_control (a reply goes to the joiner through CarrierUdp); a
     // joiner's EDRA handshake datagrams go to admission_member_receive (its flights onto this member's control,
     // EDMI 23, through a submit callback that drops a refused frame: the carried join fails, the seat stays); a bound
     // route's datagrams in either direction go to admission_member_forward. Every UDP send is the core's chosen
@@ -742,7 +743,8 @@ public:
         }
     }
 
-    /// The creator's nomination (22) or route grant/close (24) for this member.
+    /// The creator's nomination (22), its reply to a carried joiner's flight (23: the core sends it to the joiner
+    /// through CarrierUdp) or a route grant/close (24) for this member.
     void OnCarrierControl(std::uint8_t kind, std::span<const std::uint8_t> frame) {
         const auto now = SteadyMs();
         BeginCarrier(now);
@@ -753,7 +755,10 @@ public:
             return;
         }
         ++counters.carrier_controls;
-        (void)kind; // whether a nomination is live is the core's answer after the next sync (ServiceCarrier)
+        if (kind == EDEN_ROOM_WIRE_MEMBER_ADMISSION_FLIGHT) {
+            ++counters.carrier_replies;
+        }
+        // Whether a nomination is live is the core's answer after the next sync (ServiceCarrier).
     }
 
     /// An EDRA datagram at this member: a bound route's (either direction) or a joiner's handshake.
@@ -1520,6 +1525,7 @@ private:
             break;
 #ifdef EDEN_P2P_MEMBER_ADMISSION
         case EDEN_ROOM_WIRE_MEMBER_ADMISSION_NOMINATION:
+        case EDEN_ROOM_WIRE_MEMBER_ADMISSION_FLIGHT: // the creator's reply, sent down to the joiner by the core
         case EDEN_ROOM_WIRE_MEMBER_ADMISSION_ROUTE:
             OnCarrierControl(frame[5], frame);
             break;
@@ -1534,6 +1540,7 @@ private:
 #endif
 #endif
         default:
+            ++counters.control_unknown; // no case in this build: dropped, but never silently
             break;
         }
     }

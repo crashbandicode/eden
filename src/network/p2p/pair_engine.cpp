@@ -2723,13 +2723,49 @@ private:
             path_owner.push_back(far);
         }
         std::uint32_t matched = 0;
+#ifdef EDEN_P2P_ROOM_CHAIR_STREAM
+        // 0.3.2 (R1235, f995703): one open for everything this member holds. Bit i is route i; bit 8 the volunteer
+        // forwarder; bit 9 the room forwarder (its entries reconciled by nonce); `released` the grant nonce the notice
+        // names, which ends exactly the chair stream holding that nonce.
+        std::array<std::uint8_t, 16> released{};
+        if (eden_room_m3b_relay_release_notice_open_v2(control, frame.data(), paths.empty() ? nullptr : paths.data(),
+                                                        paths.size(), forwarder, room_forwarder, &matched,
+                                                        released.data()) != EDEN_DHT_OK) {
+            Trace("relay release notice refused");
+            return;
+        }
+        ++counters.relay_notices;
+        if (std::any_of(released.begin(), released.end(), [](std::uint8_t b) { return b != 0; })) {
+            std::vector<MemberId> ended;
+            for (const auto& [far, handle] : chair_streams) {
+                std::array<std::uint8_t, 16> nonce{};
+                if (eden_room_m3b_chair_stream_nonce(handle, nonce.data()) == EDEN_DHT_OK && nonce == released) {
+                    ended.push_back(far);
+                }
+            }
+            for (const auto& far : ended) {
+                StopChairStream(far, nullptr);
+                Trace("chair stream released: stream back on the direct lane");
+            }
+        }
+        for (std::size_t i = 0; i < path_owner.size(); ++i) {
+            if ((matched & (1u << i)) != 0) {
+                DropRelayRoute(path_owner[i], "released by the coordinator");
+            }
+        }
+        if ((matched & (1u << 9)) != 0) {
+            RevalidateRoomGrants("released");
+        }
+        if ((matched & (1u << 8)) != 0) {
+            StopForwarder("released"); // bit 8: the core cleared the volunteer forwarder's grant and its queue
+        }
+#else
         auto* notice_forwarder = forwarder;
 #ifdef EDEN_P2P_ROOM_ROUTING
         // The open takes the owning forwarder (p2p-dht-libs 23:42:56Z item 3): the room forwarder while it holds room
         // grants and no volunteer grant is held; the volunteer one otherwise. After bit 8 the room entries are
-        // reconciled by nonce (RevalidateRoomGrants), never cleared wholesale. RESIDUAL: a member holding a volunteer
-        // grant AND room grants at once (an older peer in the room) offers the volunteer forwarder; a notice for one
-        // of its room grants is then refused here, and that grant ends with its legs or the next roster.
+        // reconciled by nonce (RevalidateRoomGrants). RESIDUAL (closed by the v2 opener above): a member holding a
+        // volunteer grant AND room grants at once offers the volunteer forwarder here.
         const bool room_notice = forwarding == nullptr && room_forwarder != nullptr && !room_grants.empty();
         if (room_notice) {
             notice_forwarder = room_forwarder;
@@ -2741,13 +2777,6 @@ private:
             return;
         }
         ++counters.relay_notices;
-#ifdef EDEN_P2P_ROOM_CHAIR_STREAM
-        // PROVISIONAL (contract 00:14:15Z): the 0.3.2 notice opener will return the released nonce so that only that
-        // chair handle ends. Until the header has it, any opened notice ends this member's chair streams (they hold
-        // no path the notice could match). Each stream resumes on its direct lane, and the hub re-grants any detour
-        // its route step still chooses on its next pass.
-        StopChairStreams(nullptr);
-#endif
         for (std::size_t i = 0; i < path_owner.size(); ++i) {
             if ((matched & (1u << i)) != 0) {
                 DropRelayRoute(path_owner[i], "released by the coordinator");
@@ -2762,6 +2791,7 @@ private:
 #endif
             StopForwarder("released"); // bit 8: the core cleared the forwarder's grant and its queue
         }
+#endif
     }
 
     /// A member's pair ends (it left, or a new introduction replaces it): a route through it or to it ends first.
@@ -3553,7 +3583,7 @@ private:
         }
         std::size_t written = 0;
         if (eden_room_m3b_chair_stream_seal(it->second, pair.handle, control, message.data(), message.size(), now,
-                                            chair_frame.data(), chair_frame.size(), &written) != EDEN_DHT_OK ||
+                                            chair_frame.data(), &written) != EDEN_DHT_OK ||
             written == 0 || written > chair_frame.size()) {
             StopChairStream(to, "seal");
             return false;
@@ -3575,10 +3605,11 @@ private:
         if (it == chair_streams.end() || frame.size() <= 5 || frame[5] != StreamFrameKind) {
             return false;
         }
-        std::array<std::uint8_t, PayloadMax> plain{};
+        std::array<std::uint8_t, 1024> plain{}; // the header's open output: uint8_t[1024]
         std::size_t written = 0;
         if (eden_room_m3b_chair_stream_open(it->second, pair.handle, control, frame.data(), frame.size(), SteadyMs(),
-                                            plain.data(), plain.size(), &written) != EDEN_DHT_OK) {
+                                            plain.data(), &written) != EDEN_DHT_OK ||
+            written > plain.size()) {
             ++counters.relay_rejected;
             return true;
         }
@@ -3603,11 +3634,17 @@ private:
                 StopChairStream(far, pair == pairs.end() ? nullptr : "fenced");
                 continue;
             }
+            // A lost carriage (the core's read of no stream progress on the chair route): the stream goes back to the
+            // proved direct lane at once; never delayed by the per-pair switching limit.
+            if (eden_room_m3b_chair_stream_stalled(chair_streams.at(far), now) != 0) {
+                StopChairStream(far, "stalled");
+                continue;
+            }
             std::size_t written = 0;
             if (eden_room_m3b_chair_stream_seal(chair_streams.at(far), pair->second.handle, control, nullptr, 0, now,
-                                                chair_frame.data(), chair_frame.size(), &written) == EDEN_DHT_OK &&
+                                                chair_frame.data(), &written) == EDEN_DHT_OK &&
                 written != 0 && written <= chair_frame.size()) {
-                (void)Relay(far, chair_frame.data(), written);
+                (void)Relay(far, chair_frame.data(), written); // empty input: the paced stream feedback, when due
             }
         }
     }
@@ -5327,7 +5364,7 @@ private:
     /// Only the gameplay STREAM rides it (pair-sealed, in the existing carried pair message); DATA, ACKs and control
     /// stay on the direct lane. No relay path, no forwarder.
     std::map<MemberId, eden_room_m3b_chair_stream*> chair_streams;
-    std::array<std::uint8_t, FrameMax> chair_frame{}; ///< One carried chair copy or feedback (scratch).
+    std::array<std::uint8_t, 1080> chair_frame{}; ///< One carried chair copy or feedback (the header's seal output).
 #endif
 #ifdef EDEN_P2P_ROOM_RELAY_STREAM
     std::array<std::uint8_t, 1144> relay_outer{}; ///< One relayed stream datagram (the contract's outer[1144]).

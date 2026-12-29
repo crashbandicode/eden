@@ -386,6 +386,7 @@ public:
     std::optional<CodeRoomTuple> SeatTuple(u64 seat) override;
     std::uint32_t SeatRoundTrip(u64 seat) override;
     std::optional<SeatLinkReading> SeatLink(u64 seat) override;
+    bool SendCarried(u64 seat, const std::array<u8, 16>& from_word, std::span<const u8> frame) override;
     std::optional<std::array<u8, 4>> CreatorAddress() override;
     void Retire(u64 seat) override;
     void ForwardCreatorGoodbye() override;
@@ -1429,6 +1430,27 @@ std::uint32_t Room::RoomImpl::SeatRoundTrip(u64 seat) {
     return connection == nullptr ? 0 : connection->peer->roundTripTime;
 }
 
+bool Room::RoomImpl::SendCarried(u64 seat, const std::array<u8, 16>& from_word, std::span<const u8> frame) {
+    const auto* destination = SeatConnection(seat);
+    if (destination == nullptr || frame.empty() || frame.size() > CodeRoomRelayMax) {
+        return false;
+    }
+    std::vector<u8> bytes;
+    bytes.reserve(1 + from_word.size() + frame.size());
+    bytes.push_back(static_cast<u8>(IdCodeRoomRelay));
+    bytes.insert(bytes.end(), from_word.begin(), from_word.end());
+    bytes.insert(bytes.end(), frame.begin(), frame.end());
+    ENetPacket* packet = enet_packet_create(bytes.data(), bytes.size(), ENET_PACKET_FLAG_RELIABLE);
+    if (packet == nullptr) {
+        return false;
+    }
+    if (enet_peer_send(destination->peer, 0, packet) != 0) {
+        enet_packet_destroy(packet);
+        return false;
+    }
+    return true;
+}
+
 std::optional<CodeRoomLink::SeatLinkReading> Room::RoomImpl::SeatLink(u64 seat) {
     const auto* connection = SeatConnection(seat);
     if (connection == nullptr || connection->peer == nullptr || connection->peer->roundTripTime == 0) {
@@ -1533,8 +1555,8 @@ void Room::RoomImpl::HandleCodeRoomRelay(const ENetEvent* event) {
     if (destination == nullptr || destination->peer == event->peer) {
         return;
     }
-    if (!code_gate->RelayAdmit(code->seat, *target, std::span<const u8>{data + header, size - header})) {
-        return; // R1234: an unauthorized or over-allowance chair stream copy; a datagram the game may lose
+    if (!code_gate->RelayAdmit(code->seat, *target, from, std::span<const u8>{data + header, size - header})) {
+        return; // R1234/R1235: a pair STREAM frame; the hub sent the core's authorized chair copy itself, or none
     }
     std::vector<u8> bytes(data, data + size);
     std::copy(from.begin(), from.end(), bytes.begin() + 1); // the hub's word for the sender, never the sender's

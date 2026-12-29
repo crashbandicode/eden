@@ -82,6 +82,15 @@ public:
         (void)seat;
         return std::nullopt;
     }
+    /// 0.3.2 (R1235): queue one carried pair message (`0x1b`, the hub's sender word, the frame) for this seat's
+    /// member, as the room forwards a member's own: reliable, channel 0. False when it could not be queued.
+    virtual bool SendCarried(std::uint64_t seat, const std::array<std::uint8_t, 16>& from_word,
+                             std::span<const std::uint8_t> frame) {
+        (void)seat;
+        (void)from_word;
+        (void)frame;
+        return false;
+    }
     /// Ends this seat's member connection (a control frame it needed could not be queued); its Release follows.
     virtual void Retire(std::uint64_t seat) = 0;
     /// A committed hand-over: the local creator's own native LDN goodbye (RunLdnGoodbyes, in this process) goes out
@@ -161,12 +170,15 @@ public:
         (void)to_seat;
         (void)frame;
     }
-    /// 0.3.2 (R1234): before the room queues a member's `0x1b` pair frame for `to_seat`. False drops it: the hub
-    /// refuses a pair-sealed chair STREAM copy that no current chair allocation authorizes, or one over its
-    /// forwarding allowance. Every other pair frame is admitted as before.
-    virtual bool RelayAdmit(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) {
+    /// 0.3.2 (R1234): before the room queues a member's `0x1b` pair frame for `to_seat`, with the hub's word for its
+    /// sender (`from_word`, as RelayTarget named it). False: the room does not queue the original. For a pair STREAM
+    /// frame the hub hands it to the core, which submits the authorized chair copy itself (the hub sends that with
+    /// CodeRoomLink::SendCarried) or refuses it. Every other pair frame is admitted as before.
+    virtual bool RelayAdmit(std::uint64_t from_seat, std::uint64_t to_seat, const std::array<std::uint8_t, 16>& from_word,
+                            std::span<const std::uint8_t> frame) {
         (void)from_seat;
         (void)to_seat;
+        (void)from_word;
         (void)frame;
         return true;
     }

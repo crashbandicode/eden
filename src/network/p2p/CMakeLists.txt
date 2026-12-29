@@ -414,7 +414,9 @@ if (_p2p_lib OR _p2p_inc)
                                         set(_p2p_chair_ok ON)
                                         foreach (_p2p_ch_call eden_room_m3b_chair_grant_open eden_room_m3b_chair_stream_seal
                                                  eden_room_m3b_chair_stream_open eden_room_m3b_chair_stream_forward
-                                                 eden_room_m3b_chair_stream_release_seal eden_room_m3b_chair_stream_stop)
+                                                 eden_room_m3b_chair_stream_release_seal eden_room_m3b_chair_stream_stop
+                                                 eden_room_m3b_chair_stream_nonce eden_room_m3b_chair_stream_stalled
+                                                 eden_room_m3b_relay_release_notice_open_v2)
                                             string(FIND "${_p2p_v3_header}" "${_p2p_ch_call}" _p2p_ch_at)
                                             if (_p2p_ch_at EQUAL -1)
                                                 set(_p2p_chair_ok OFF)

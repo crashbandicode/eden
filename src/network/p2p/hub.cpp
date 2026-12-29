@@ -112,7 +112,8 @@ std::optional<std::uint64_t> CodeRoomHub::RelayTarget(std::uint64_t, std::span<c
 }
 void CodeRoomHub::RelayFailed(std::uint64_t) {}
 void CodeRoomHub::RelayCarried(std::uint64_t, std::uint64_t, std::span<const std::uint8_t>) {}
-bool CodeRoomHub::RelayAdmit(std::uint64_t, std::uint64_t, std::span<const std::uint8_t>) {
+bool CodeRoomHub::RelayAdmit(std::uint64_t, std::uint64_t, const std::array<std::uint8_t, 16>&,
+                             std::span<const std::uint8_t>) {
     return true;
 }
 void CodeRoomHub::ControlFrom(std::uint64_t, std::span<const std::uint8_t>) {}
@@ -1386,21 +1387,36 @@ struct CodeRoomHub::Impl {
     /// A carried pair STREAM copy (RelayAdmit): the core authorizes it only for the two endpoints of the current
     /// chair allocation with both controls admitted and live, and charges the creator's forwarding allowance; it
     /// never opens the pair ciphertext. Refused copies are dropped (a stream datagram the game may lose).
-    bool ChairStreamAdmit(CodeRoomHub& hub, std::uint64_t from_seat, std::uint64_t to_seat,
-                          std::span<const std::uint8_t> frame) {
+    struct ChairSubmit {
+        CodeRoomLink* link = nullptr;
+        std::uint64_t seat = 0;
+        const std::array<std::uint8_t, 16>* from_word = nullptr;
+        bool sent = false;
+    };
+
+    static std::uint32_t ChairSubmitTo(void* context, const std::uint8_t* bytes, std::size_t size) {
+        auto* to = static_cast<ChairSubmit*>(context);
+        to->sent = to->link != nullptr &&
+                   to->link->SendCarried(to->seat, *to->from_word, std::span<const std::uint8_t>{bytes, size});
+        return to->sent ? 1 : 0;
+    }
+
+    void ChairStreamAdmit(CodeRoomHub& hub, std::uint64_t from_seat, std::uint64_t to_seat,
+                          const std::array<std::uint8_t, 16>& from_word, std::span<const std::uint8_t> frame) {
         const auto from = controls.find(from_seat);
         const auto to = controls.find(to_seat);
-        if (relay_pool == nullptr || from == controls.end() || to == controls.end()) {
+        if (relay_pool == nullptr || link == nullptr || from == controls.end() || to == controls.end()) {
             ++hub.relay_counts.chair_refused;
-            return false;
+            return;
         }
+        ChairSubmit submit{link, to_seat, &from_word};
         if (eden_room_m3b_chair_stream_forward(relay_pool, from->second.control, to->second.control, frame.data(),
-                                               frame.size(), clock()) != EDEN_DHT_OK) {
+                                               frame.size(), clock(), &ChairSubmitTo, &submit) != EDEN_DHT_OK ||
+            !submit.sent) {
             ++hub.relay_counts.chair_refused;
-            return false;
+            return;
         }
         ++hub.relay_counts.chair_forwarded;
-        return true;
     }
 #endif
 
@@ -3845,21 +3861,24 @@ void CodeRoomHub::RelayCarried(std::uint64_t from_seat, std::uint64_t to_seat, s
 #endif
 }
 
-bool CodeRoomHub::RelayAdmit(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) {
+bool CodeRoomHub::RelayAdmit(std::uint64_t from_seat, std::uint64_t to_seat,
+                             const std::array<std::uint8_t, 16>& from_word, std::span<const std::uint8_t> frame) {
     // A pair STREAM frame (EDMT v2 kind 9) never rode the hub carrier before 0.3.2 (the stream is direct-only and the
-    // hub copy is a plain message). On it, only a chair detour's copy passes: the core checks the current chair
-    // allocation and both admitted controls, and charges the creator's forwarding allowance. Anything else as before.
+    // hub copy is a plain message). On it, the original is never queued: the core checks the current chair
+    // allocation and both admitted controls, charges the creator's forwarding allowance and submits the authorized
+    // copy, which the hub sends; or it refuses. Anything else as before.
     const bool stream = frame.size() > 5 && std::memcmp(frame.data(), "EDMT\x02", 5) == 0 && frame[5] == 9;
     if (!stream) {
         return true;
     }
 #ifdef EDEN_P2P_ROOM_CHAIR_STREAM
-    return impl->ChairStreamAdmit(*this, from_seat, to_seat, frame);
+    impl->ChairStreamAdmit(*this, from_seat, to_seat, from_word, frame);
 #else
     (void)from_seat;
     (void)to_seat;
-    return false; // no chair carriage in this build: a stray stream frame is not carried
+    (void)from_word;
 #endif
+    return false;
 }
 
 std::optional<Connection> Session::RunHub(Failure& failure) {

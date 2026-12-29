@@ -218,7 +218,8 @@ public:
     /// Participant relay (E-R3): the hub's own observation of a pair frame it carried, by its plain pair header.
     void RelayCarried(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) override;
     /// 0.3.2 (R1234): a carried pair STREAM frame passes only as a chair copy the core authorizes and charges.
-    bool RelayAdmit(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) override;
+    bool RelayAdmit(std::uint64_t from_seat, std::uint64_t to_seat, const std::array<std::uint8_t, 16>& from_word,
+                    std::span<const std::uint8_t> frame) override;
     // M3 (room service thread): a member's own control frame; the hub records its voting key (enrolment only:
     // an ordinary room seals no cohort, takes no lease and waits for no vote).
     void ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) override;

@@ -20,6 +20,7 @@
 #include "input_common/drivers/virtual_amiibo.h"
 #include "input_common/drivers/virtual_gamepad.h"
 #include "input_common/main.h"
+#include "jni/control/android_control.h"
 #include "jni/emu_window/emu_window.h"
 #include "jni/native.h"
 #include "network/p2p/session.h"
@@ -72,6 +73,9 @@ void EmuWindow_Android::OnFrameDisplayed() {
     Network::P2P::MarkFirstGameplayFrame(); // timing: one atomic load unless armed
     UpdateObservedFrameRate();
     UpdateFrameRateHint();
+
+    // Input macros (control socket): one sample per presented frame, before TAS, as the desktop's render window.
+    AndroidControl::OnFrameDisplayed();
 
     // Advance TAS playback by one frame per displayed frame, as the desktop frontend does.
     EmulationSession::GetInstance().GetInputSubsystem().GetTas()->UpdateThread();

@@ -10,7 +10,9 @@ add_library(frontend_control STATIC
     control_recording.cpp
     control_recording.h
     control_room.cpp
-    control_room.h)
+    control_room.h
+    macro_file.cpp
+    macro_file.h)
 
 if (UNIX)
     target_sources(frontend_control PRIVATE
@@ -34,7 +36,9 @@ if (TARGET hid_core AND TARGET input_common)
         control_input.cpp
         control_input.h
         control_settings.cpp
-        control_settings.h)
+        control_settings.h
+        macro_engine.cpp
+        macro_engine.h)
     create_target_directory_groups(frontend_control_emu)
     target_link_libraries(frontend_control_emu PUBLIC frontend_control PRIVATE common hid_core input_common)
 endif()

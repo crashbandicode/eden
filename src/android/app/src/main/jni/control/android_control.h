@@ -7,6 +7,11 @@
 
 #include "frontend_common/control/control_room.h"
 
+namespace AndroidControl {
+/// Once per presented frame (EmuWindow_Android::OnFrameDisplayed): advances macro recording and playback.
+void OnFrameDisplayed();
+} // namespace AndroidControl
+
 namespace AndroidP2P {
 /// What the room-by-code dialog would show, for room.status/room.code (multiplayer/p2p_jni.cpp).
 Control::RoomSnapshot ControlSnapshot();

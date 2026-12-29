@@ -17,7 +17,8 @@ add_executable(eden-control-posix-fixture
     ${CONTROL}/control_posix_server.cpp
     ${CONTROL}/control_protocol.cpp
     ${CONTROL}/control_recording.cpp
-    ${CONTROL}/control_room.cpp)
+    ${CONTROL}/control_room.cpp
+    ${CONTROL}/macro_file.cpp)
 target_include_directories(eden-control-posix-fixture PRIVATE ../../..)
 target_link_libraries(eden-control-posix-fixture PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
 # The flags Eden builds these sources with (src/CMakeLists.txt, ENABLE_WERROR), so the fixture catches the same errors.

@@ -173,6 +173,47 @@ class PosixControl(desktop.LiveControl):
             self.assertEqual(self.error("recording.start", format="mp4", path="/x/t.mp4", take_id=bad)["code"],
                              "recording_failed")
 
+    def macro_document(self):
+        motion = [{"delta_us": 10000, "gyro": [0, 0.25, -0.5], "accel": [0, 0, -1]},
+                  {"delta_us": 16666, "gyro": [0, 0, 0], "accel": [0.125, 0, -1]}]
+        return {"format": "eden-input-macro", "version": 1, "name": "Ready press", "game_id": "01006A800016E000",
+                "player": 0, "duration_frames": 90, "bindings": {"keyboard": "", "gamepad": ""},
+                "parent": {"name": "", "marker": ""}, "markers": [{"name": "Marker1", "frame": 30}],
+                "events": [{"frame": 0, "buttons": 0, "sticks": [0, 0, 0, 0], "triggers": [0, 0], "motion": motion},
+                           {"frame": 30, "buttons": 1024, "sticks": [0.5, -1, 0, 0.75], "triggers": [0, 1],
+                            "motion": motion}]}
+
+    def test_macro_codec_round_trips_a_desktop_file(self):
+        """The shared codec reads the desktop's format and writes it back unchanged (the desktop moves onto it later)."""
+        source, out = self.root / "in.edenmacro.json", self.root / "out.edenmacro.json"
+        source.write_text(json.dumps(self.macro_document()), encoding="utf-8")
+        self.assertEqual(self.call("fixture.macro_roundtrip", path=str(source), out=str(out)),
+                         {"events": 2, "markers": 1})
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8")), self.macro_document())
+        # No overwrite, as the desktop's Save.
+        self.assertEqual(self.error("fixture.macro_roundtrip", path=str(source), out=str(out))["message"],
+                         "The destination already exists.")
+
+    def test_macro_codec_texts_are_the_desktop_ones(self):
+        desktop_source = (SOURCE / "yuzu" / "macro_file.cpp").read_text(encoding="utf-8")
+        # (change, text the shared codec reports, the desktop source fragment it comes from)
+        for change, expected, fragment in (
+                (lambda d: d["events"][0].update(frame=1), "the first event must be at frame 0",
+                 "the first event must be at frame 0"),
+                (lambda d: d.update(player=10), "player must be an integer in [0, 9]", "must be an integer in [%1, %2]"),
+                (lambda d: d["events"][1].update(frame=90), "frame is not before duration_frames",
+                 "frame is not before duration_frames"),
+                (lambda d: d.update(extra=1), "unknown key \"extra\"", "unknown key \\\"%1\\\""),
+                (lambda d: d["markers"].append({"name": "Marker1", "frame": 1}), "duplicate marker name",
+                 "duplicate marker name")):
+            document = self.macro_document()
+            change(document)
+            path = self.root / "bad.edenmacro.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            message = self.error("fixture.macro_roundtrip", path=str(path), out=str(self.root / "never.json"))["message"]
+            self.assertIn(expected, message)
+            self.assertIn(fragment, desktop_source, expected)  # the desktop's own wording
+
     def raw(self, timeout=2):
         connection = desktop.RawConnection.__new__(desktop.RawConnection)
         connection.buffer = bytearray()

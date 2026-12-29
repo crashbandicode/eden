@@ -28,6 +28,7 @@
 #include "frontend_common/control/control_dispatcher.h"
 #include "frontend_common/control/control_posix_server.h"
 #include "frontend_common/control/control_recording.h"
+#include "frontend_common/control/macro_file.h"
 
 namespace {
 
@@ -241,10 +242,21 @@ int main(int argc, char** argv) {
     std::atomic<bool> attached{true};
     Control::Dispatcher::Frontend frontend;
     frontend.platform = "fixture";
-    frontend.methods = Json::array({"status", "fixture.room", "recording.start", "recording.stop", "recording.status"});
+    frontend.methods = Json::array({"status", "fixture.room", "recording.start", "recording.stop", "recording.status",
+                                       "fixture.macro_roundtrip"});
     frontend.handler = [&](const std::string& method, const Json& params) -> Json {
         if (method == "status") {
             return Control::Success(Json{{"ready", true}, {"powered_on", false}, {"running", false}});
+        }
+        if (method == "fixture.macro_roundtrip") {
+            // The shared macro codec: load a file and save it again (no overwrite).
+            Control::Macro::Document document;
+            std::string error;
+            if (!Control::Macro::Load(params.value("path", std::string{}), document, error) ||
+                !Control::Macro::Save(params.value("out", std::string{}), document, error)) {
+                return Control::Error("invalid_file", error);
+            }
+            return Control::Success(Json{{"events", document.events.size()}, {"markers", document.markers.size()}});
         }
         if (method == "recording.start") {
             // The shared request rules with a stand-in recorder (no game, no encoder).

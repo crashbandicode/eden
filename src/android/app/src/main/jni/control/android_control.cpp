@@ -31,6 +31,9 @@
 #include "frontend_common/control/control_posix_server.h"
 #include "frontend_common/control/control_room.h"
 #include "frontend_common/control/control_settings.h"
+#include "frontend_common/control/macro_engine.h"
+#include "hid_core/frontend/emulated_controller.h"
+#include <fstream>
 #include "common/stb.h"
 #include "core/hle/service/ldn/ldn_mitm_runtime.h"
 #include "jni/control/android_control.h"
@@ -52,6 +55,9 @@ using Control::Json;
 
 constexpr uid_t RootUid = 0;
 constexpr uid_t ShellUid = 2000; // AID_SHELL: adbd, which carries `adb forward`
+
+/// The macro engine the presenting thread advances (null until control starts).
+std::atomic<Control::Macro::Engine*> active_engine{nullptr};
 
 /// One worker thread for jobs, in order, like the desktop's GUI-thread jobs. Process lifetime.
 class Worker {
@@ -422,6 +428,17 @@ public:
         while (files_root.size() > 1 && files_root.back() == '/') {
             files_root.pop_back();
         }
+        if (!macros) {
+            macros = std::make_unique<Control::Macro::Engine>(EdenMacroInput(), MacroPlatform());
+            active_engine.store(macros.get(), std::memory_order_release);
+            // The macro engine's 16 ms timer (countdown, gates, deferred saves), as the desktop's.
+            std::thread([this] {
+                for (;;) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{Control::Macro::Engine::TickMs});
+                    macros->Tick();
+                }
+            }).detach();
+        }
         if (!settings) {
             Control::SettingsControl::Frontend frontend;
             frontend.powered_on = [] { return EmulationSession::GetInstance().System().IsPoweredOn(); };
@@ -602,6 +619,81 @@ private:
             });
         }
         return Control::Error("unknown_method", "Unknown emulator control method");
+    }
+
+    static InputCommon::InputSubsystem& EdenMacroInput() {
+        return EmulationSession::GetInstance().GetInputSubsystem();
+    }
+
+    /// The desktop's GateFor/DevicesReady texts; Android has no modal dialogs over the game screen to gate on.
+    Control::Macro::Engine::Platform MacroPlatform() {
+        Control::Macro::Engine::Platform macro;
+        macro.directory = files_root + "/input_macros";
+        macro.gate = [](int index, std::string& error) {
+            auto& session = EmulationSession::GetInstance();
+            auto& system = session.System();
+            if (system.IsShuttingDown()) {
+                error = "The game is shutting down.";
+                return false;
+            }
+            if (!EmulationSession::LoadingComplete()) {
+                error = "The game is still loading.";
+                return false;
+            }
+            if (!system.IsPoweredOn()) {
+                error = "The game is not running.";
+                return false;
+            }
+            if (!session.IsRunning() || session.IsPaused()) {
+                error = "Emulation is paused.";
+                return false;
+            }
+            if (index >= 0 && index <= Control::Macro::MaxPlayer) {
+                if (auto* controller = system.HIDCore().GetEmulatedControllerByIndex(static_cast<std::size_t>(index));
+                    controller && controller->IsConfiguring()) {
+                    error = "Controller input is being configured.";
+                    return false;
+                }
+            }
+            error.clear();
+            return true;
+        };
+        macro.controller_at = [](int index) -> Core::HID::EmulatedController* {
+            if (index < 0 || index > Control::Macro::MaxPlayer) {
+                return nullptr;
+            }
+            return EmulationSession::GetInstance().System().HIDCore().GetEmulatedControllerByIndex(
+                static_cast<std::size_t>(index));
+        };
+        macro.program_id = []() -> std::uint64_t {
+            auto& system = EmulationSession::GetInstance().System();
+            return system.IsPoweredOn() ? system.GetApplicationProcessProgramID() : 0;
+        };
+        macro.playback_starting = [this](int index) { input->ResetPlayer(index); };
+        const std::string root = files_root;
+        macro.path_allowed = [root](const std::string& candidate) {
+            return !root.empty() && candidate.starts_with(root + "/") && candidate.find("/../") == std::string::npos;
+        };
+        // Linked library files (outside input_macros, still under the files directory) persist beside it.
+        const std::string links = macro.directory + "/linked_files.json";
+        macro.linked_files_changed = [links](const std::vector<std::string>& files, std::string& error) {
+            std::ofstream out(links, std::ios::trunc);
+            out << Json(files).dump() << '\n';
+            if (!out) {
+                error = "Cannot write the linked macro list.";
+            }
+        };
+        if (std::ifstream in{links}) {
+            const Json stored = Json::parse(in, nullptr, false);
+            if (stored.is_array()) {
+                for (const auto& entry : stored) {
+                    if (entry.is_string() && macro.path_allowed(entry.get<std::string>())) {
+                        macro.linked_files.push_back(entry.get<std::string>());
+                    }
+                }
+            }
+        }
+        return macro;
     }
 
     /// The desktop's LdnStatus (control_adapter.cpp), same fields.
@@ -788,7 +880,17 @@ private:
             return Game(method, params);
         }
         if (method.starts_with("input.")) {
+            if (macros->OwnsInput() && method != "input.schema" && method != "input.state") {
+                return Control::Error("input_busy", "Macro playback owns input; use macro.stop first");
+            }
             return input->Handle(method, params);
+        }
+        if (method == "macro.bind" || method == "macro.shortcuts") {
+            return Control::Error("not_on_android", "Macro shortcuts bind desktop keyboard and gamepad keys for a "
+                                                    "person; scripts call macro.play");
+        }
+        if (method.starts_with("macro.")) {
+            return macros->Handle(method, params);
         }
         if (method.starts_with("recording.")) {
             return recorder.Handle(method, params);
@@ -814,7 +916,9 @@ private:
                                          "recording.stop", "recording.status", "settings.list",
                                          "settings.get", "settings.set", "settings.save", "log.filter",
                                          "ldn.configure", "ldn.start", "ldn.stop", "ldn.status",
-                                         "renderer.screenshot"});
+                                         "renderer.screenshot", "macro.list", "macro.inspect", "macro.record",
+                                         "macro.record_from", "macro.marker", "macro.play", "macro.stop",
+                                         "macro.status"});
         frontend.params = {
             {"game.load", "{path: a game of Eden's game list, by its listed path or program id (hex)} -> job; "
                           "launches it as a tap in the list does; the job ends once the game is powered on; "
@@ -838,12 +942,22 @@ private:
             {"ldn.start", "{} -> LDN status; starts selected ldn_mitm listeners on the selected real IPv4 interface, UDP/TCP 11452; idempotent; no game or frontend room needed"},
             {"ldn.stop", "{} -> LDN status; closes owned ldn_mitm listeners/peers; idempotent; does not stop Eden or LAN Online"},
             {"ldn.status", "{} -> configured_backend,active_backend,running,configured_interface,interface,ip,port,role,peers,counters{received,sent,malformed},last_error,airplane_mode,lan_online; counters are decimal strings; running reports actual listeners"},
+            {"macro.list", "{} -> directory, macros, errors"},
+            {"macro.inspect", "{name|path} -> full macro document and path"},
+            {"macro.record", "{name, player?:0..9=0, path?:absolute under the files directory, countdown_ms?:3000}; new named recording, no overwrite"},
+            {"macro.play", "{name|path, player?:0..9}; immediately replay saved inputs; requires matching initial game state"},
+            {"macro.record_from", "{name|path, marker, new_name, output_path?:absolute, player?:0..9, countdown_ms?:3000}; replay prefix blue then record new tail red"},
+            {"macro.stop", "{} -> finalize recording or stop playback and release its inputs"},
+            {"macro.marker", "{name?:string}; mark current recording position"},
+            {"macro.status", "{} -> state, cue, name, path, player, frame, duration_frames, countdown_remaining, paused, error"},
             {"renderer.screenshot", "{path: absolute .png under the app's files directory}; returns job, PNG from the next presented guest frame; result path,width,height,backend,applet; never overwrites"}};
         frontend.errors = Json::array({"invalid_path", "no_game", "game_loaded", "load_failed", "timeout",
                                         "recording_failed", "unknown_setting", "modal_active",
                                         "not_runtime_modifiable", "invalid_value", "ldn_not_selected",
                                         "invalid_configuration", "ldn_start_failed", "not_running",
-                                        "capture_failed", "capture_timeout"});
+                                        "capture_failed", "capture_timeout", "input_busy", "not_recording",
+                                        "not_found", "invalid_file", "already_exists", "io_error",
+                                        "not_on_android"});
         frontend.handler = [this](const std::string& method, const Json& params) { return Handle(method, params); };
         return frontend;
     }
@@ -854,6 +968,7 @@ private:
     std::unique_ptr<Control::Jobs> jobs;
     std::unique_ptr<AndroidRoom> room;
     std::unique_ptr<Control::Input> input;
+    std::unique_ptr<Control::Macro::Engine> macros;
     std::unique_ptr<Control::SettingsControl> settings;
     std::string files_root;
     AndroidRecorder recorder;
@@ -868,6 +983,14 @@ Controller& Instance() {
 }
 
 } // namespace
+
+namespace AndroidControl {
+void OnFrameDisplayed() {
+    if (auto* engine = active_engine.load(std::memory_order_acquire)) {
+        engine->AdvanceFrame();
+    }
+}
+} // namespace AndroidControl
 
 extern "C" {
 

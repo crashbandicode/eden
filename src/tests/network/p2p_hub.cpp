@@ -5210,6 +5210,33 @@ TEST_CASE("Admission: a joiner that comes seconds after the member's nomination 
     CHECK(carrier.carrier_flights >= 1);
 }
 
+// R1311 A: the rig's options (r971_mesh_032: OfferCodeRoomAdmission on every member), so outside admission is on as
+// in every product room by code, and no volunteer exists. The newcomer must still join through the member.
+TEST_CASE("Admission: with outside admission on and no volunteer, a joiner still joins through the member (0.3.2)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    const int late_s = GENERATE(0, 8);
+    CAPTURE(late_s);
+    AdmissionRoom r;
+    r.outside = true;
+    r.Open();
+    r.JoinCarrier();
+    std::this_thread::sleep_for(std::chrono::seconds(late_s));
+    Failure failure = Failure::None;
+    const bool joined = r.JoinNewcomer(failure);
+    const auto carrier = r.engines[0]->Count();
+    INFO("failure " << Describe(failure) << "\ncarrier datagrams=" << carrier.carrier_datagrams
+                    << " refused=" << carrier.carrier_datagrams_refused << " flights=" << carrier.carrier_flights
+                    << " controls=" << carrier.carrier_controls << " ticks=" << carrier.carrier_ticks << "\n"
+                    << r.Dump());
+    REQUIRE(joined);
+    CHECK(r.hub->MemberAdmission().carried_committed == 1);
+    CHECK(carrier.carrier_flights >= 1);
+}
+
 // The tunnel's sizes: a room message of 4,000 B crosses it in ENet fragments both ways (every ENet datagram at
 // most 1,024 B); the endpoint seals exactly 1,024 B and refuses 1,025 B before copying anything.
 TEST_CASE("Admission: the tunnel carries 1,024 B datagrams, fragments larger messages and refuses 1,025 B (0.3.2)",

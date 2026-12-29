@@ -4875,7 +4875,25 @@ struct AdmissionRoom {
                 w->Send(end, to, std::move(bytes), std::move(failed));
             }
         };
-        sink.datagram_sent = {}; // as AttachOverWire: the engine sends through `datagram`
+        // Kept, as RoutingRoom's wire does: the engine samples its routes (report v2) only with datagram_sent
+        // (pair_engine.cpp RouteSampling); the timing note starts where the wire accepts the datagram.
+        sink.datagram_sent = [real = sink.datagram_sent, weak = std::weak_ptr<PairWire>{wire},
+                              end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed,
+                                   std::function<bool()> allow, std::function<void()> sent) {
+            if (IsKind(bytes, "EDRA\x01")) {
+                real(to, std::move(bytes), std::move(failed), std::move(allow), std::move(sent));
+                return;
+            }
+            if (allow && !allow()) {
+                return;
+            }
+            if (auto w = weak.lock()) {
+                w->Send(end, to, std::move(bytes), std::move(failed));
+            }
+            if (sent) {
+                sent();
+            }
+        };
         pairs->Bind(std::move(sink));
         member->SetNextCodeRoomHooks(
             [pairs](std::uint8_t type, std::span<const std::uint8_t> body) { pairs->OnFrame(type, body); },

@@ -1915,14 +1915,18 @@ TEST_CASE("Hub: an endpoint releases a room route that never proves or whose str
     REQUIRE(r.Granted(1));
     REQUIRE(WaitFor([&] { return r.Count(0).relay_routes == 1 && r.Count(1).relay_routes == 1; }, 10s));
     const auto installed = Clock::now();
-    const auto released_all = [&](std::uint32_t times) {
-        return r.Count(0).relay_released == times && r.Count(1).relay_released == times;
-    };
 
     switch (which) {
     case Case::Unproved: {
-        // The grant's proof window (10 s) passes without a proof: both endpoints release it, not before.
-        const bool released = WaitFor([&] { return released_all(1); }, 20s);
+        // The grant's proof window (10 s) passes without a proof: the route ends at both endpoints, not before. Each
+        // releases it itself, or, when the other endpoint's release came first, ends it on the hub's release notice
+        // (counted as lost); at least one released it.
+        const auto ended = [&](std::size_t i) { return r.Count(i).relay_released + r.Count(i).relay_lost == 1; };
+        const bool released = WaitFor(
+            [&] {
+                return ended(0) && ended(1) && r.Count(0).relay_released + r.Count(1).relay_released >= 1;
+            },
+            20s);
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - installed);
         if (!released) {
             UNSCOPED_INFO(r.Summary() << "\n-- guest 0\n" << r.logs[0].Dump());
@@ -1931,12 +1935,13 @@ TEST_CASE("Hub: an endpoint releases a room route that never proves or whose str
         INFO("released " << elapsed.count() << " ms after the install");
         CHECK(elapsed >= 9s);
         CHECK(elapsed <= 15s);
-        CHECK(r.logs[0].Traced("relay route released: direct both ways"));
+        CHECK((r.logs[0].Traced("relay route released: direct both ways") ||
+               r.logs[1].Traced("relay route released: direct both ways")));
         CHECK(r.Relay().releases_taken >= 1);
         for (const std::size_t i : {std::size_t{0}, std::size_t{1}}) {
             INFO("guest " << i);
             CHECK(r.Count(i).relay_proved == 0);
-            CHECK(r.Count(i).relay_lost == 0);
+            CHECK(r.Count(i).relay_released + r.Count(i).relay_lost == 1); // ended once, either way
             CHECK(r.Count(i).fallbacks == 0);
         }
         // The pair stayed direct: one-to-one messages both ways, once each and in order.

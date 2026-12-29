@@ -883,7 +883,11 @@ struct CodeRoomHub::Impl {
     /// refuses one above its own forwarding limit (FORWARD_LIMIT = 16 * 1024, relay.rs; RouteReport::valid_legs); it
     /// clamps only a member's sealed report v2. SSC passes the same figure (allocate.rs).
     static constexpr std::uint16_t ChairSpare = 16 * 1024;
-    bool chair_row_taken = true; ///< 0.3.2: the core took the creator's last local row (traced on a change only).
+    /// 0.3.2: the core's report interval (MIN_INTERVAL_MS, 2 s; a member's reports keep it too): a row offered sooner
+    /// is held as pending, not taken.
+    static constexpr std::uint64_t ChairRowIntervalMs = 2000;
+    bool chair_row_taken = true;           ///< 0.3.2: the core took the creator's last local row (traced on a change).
+    std::uint64_t chair_row_offered_ms = 0; ///< 0.3.2: when the creator's last local row was offered (0: never).
     std::set<std::uint64_t> consent_told;  ///< Seats sealed the current snapshot (sent, or retired trying).
     std::set<MemberId> consenting;         ///< The pool's consent rows: a changed intent flips its member's row.
     std::set<MemberPair> fallen;           ///< The hub carried the pair's fallback and not yet its accept.
@@ -1417,7 +1421,10 @@ struct CodeRoomHub::Impl {
             legs[i].loss_basis_points = clamp(std::min<std::uint32_t>(reading->loss_basis_points, 10000));
             any = true;
         }
-        if (any) {
+        // One row per the core's report interval, as a member reports: the core holds a row offered sooner as pending
+        // and answers it like a refusal (store_route_row), so only a row offered on this pace tells a real refusal.
+        if (any && (chair_row_offered_ms == 0 || now - chair_row_offered_ms >= ChairRowIntervalMs)) {
+            chair_row_offered_ms = now;
             const bool taken =
                 eden_room_m3b_relay_observe_local(relay_pool, legs, ChairSpare, 0, now, now) == EDEN_DHT_OK;
             if (taken != chair_row_taken) {

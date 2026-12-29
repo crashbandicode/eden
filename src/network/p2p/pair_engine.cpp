@@ -748,7 +748,7 @@ private:
         /// header is what the note reads; `sent_at` is written once by the network thread right after the socket
         /// accepted the frame (0: not sent). A later seal replaces it, as the core keeps the newest sealed frame only.
         struct StreamNote {
-            std::array<std::uint8_t, EDEN_ROOM_M2_PAIR_OVERHEAD + 8> head{};
+            std::array<std::uint8_t, EDEN_ROOM_M2_PAIR_OVERHEAD + 8> head; // value-initialized by emplace()
             std::shared_ptr<std::atomic<std::uint64_t>> sent_at;
         };
         std::optional<StreamNote> stream_note;
@@ -2652,16 +2652,16 @@ private:
                 Trace("relay route refused: no nonce at install");
                 return true;
             }
-            bool room = false;
+            bool room_route = false;
 #ifdef EDEN_P2P_ROOM_ROUTING
             // From the verified grant itself: a capable control can carry a legacy consent grant too (contract e52fd07).
-            room = eden_room_m3b_relay_path_is_room_route(path) == EDEN_DHT_OK;
+            room_route = eden_room_m3b_relay_path_is_room_route(path) == EDEN_DHT_OK;
 #endif
             // Replacement only after the new material authenticated: this pair's old route goes (its frames to the hub).
             // Routes are per pair (EndpointPath is one pair incarnation, p2p-dht-libs 23:42:56Z item 5); a legacy
             // consent grant still replaces any other legacy route, as the core gives one of those at a time.
             DropRelayRoute(id, "replaced");
-            if (!room) {
+            if (!room_route) {
                 std::vector<MemberId> legacy;
                 for (const auto& [far, route] : relay_routes) {
                     if (!route.room) {
@@ -2676,9 +2676,9 @@ private:
             route.path = path;
             route.far = id;
             route.nonce = nonce;
-            route.room = room;
+            route.room = room_route;
             ++counters.relay_routes;
-            Trace(room ? "relay route installed (room route)" : "relay route installed");
+            Trace(room_route ? "relay route installed (room route)" : "relay route installed");
             return true;
         }
         return false;
@@ -2718,10 +2718,10 @@ private:
         if (found == relay_routes.end()) {
             return;
         }
-        const bool room = found->second.room;
+        const bool was_room = found->second.room;
         StopRelayRoute(far);
         if (const auto it = pairs.find(far); it != pairs.end()) {
-            if (room && !OnHubPath(it->second)) {
+            if (was_room && !OnHubPath(it->second)) {
                 // 0.3.2, a lost measured detour: only the stream went that way and nothing reliable was retained
                 // there, so the route goes and the stream resumes on the still-proved direct lane with its next
                 // frame (the first direct seal resets the stream wait). No rewind, no hub (p2p-dht-libs item 2).
@@ -3471,17 +3471,17 @@ private:
             EDEN_DHT_OK) {
             return false; // not a room grant for this member, or over the core's limit
         }
-        RoomGrant grant;
-        std::copy(std::begin(out.nonce), std::end(out.nonce), grant.nonce.begin());
+        RoomGrant entry;
+        std::copy(std::begin(out.nonce), std::end(out.nonce), entry.nonce.begin());
         for (std::size_t i = 0; i < 2; ++i) {
-            std::copy(std::begin(out.members[i]), std::end(out.members[i]), grant.members[i].begin());
+            std::copy(std::begin(out.members[i]), std::end(out.members[i]), entry.members[i].begin());
         }
         const auto same = std::find_if(room_grants.begin(), room_grants.end(),
-                                       [&](const RoomGrant& g) { return g.members == grant.members; });
+                                       [&](const RoomGrant& g) { return g.members == entry.members; });
         if (same != room_grants.end()) {
-            *same = grant; // a newer grant for the same pair replaces the older one in the core
+            *same = entry; // a newer grant for the same pair replaces the older one in the core
         } else {
-            room_grants.push_back(grant);
+            room_grants.push_back(entry);
         }
         ++counters.forward_grants;
         UpdateRelaying();
@@ -3523,9 +3523,9 @@ private:
         UpdateRelaying();
     }
 
-    std::optional<std::pair<Pair*, Pair*>> RoomLegs(const RoomGrant& grant) {
-        const auto a = pairs.find(grant.members[0]);
-        const auto b = pairs.find(grant.members[1]);
+    std::optional<std::pair<Pair*, Pair*>> RoomLegs(const RoomGrant& entry) {
+        const auto a = pairs.find(entry.members[0]);
+        const auto b = pairs.find(entry.members[1]);
         if (a == pairs.end() || b == pairs.end() || a == b || a->second.handle == nullptr ||
             b->second.handle == nullptr) {
             return std::nullopt;
@@ -3539,21 +3539,21 @@ private:
         if (forwarder == nullptr || room_grants.empty() || relay_consent == nullptr || bytes.size() < 24) {
             return false;
         }
-        const auto grant = std::find_if(room_grants.begin(), room_grants.end(), [&](const RoomGrant& g) {
+        const auto match = std::find_if(room_grants.begin(), room_grants.end(), [&](const RoomGrant& g) {
             return std::equal(g.nonce.begin(), g.nonce.end(), bytes.begin() + 8);
         });
-        if (grant == room_grants.end()) {
+        if (match == room_grants.end()) {
             return false;
         }
-        const auto legs = RoomLegs(*grant);
+        const auto legs = RoomLegs(*match);
         if (!legs) {
-            ClearRoomGrant(static_cast<std::size_t>(grant - room_grants.begin()), "pair");
+            ClearRoomGrant(static_cast<std::size_t>(match - room_grants.begin()), "pair");
             return true;
         }
         const auto state = RelayState();
         if (bytes.size() > 6 && bytes[6] == EDEN_ROOM_M3B_RELAY_STREAM) {
             // Gameplay is never queued: one datagram handed to the submit in this call, or dropped and counted.
-            room_transit = grant->live;
+            room_transit = match->live;
             (void)eden_room_m3b_relay_forwarder_stream_room(forwarder, legs->first->handle, legs->second->handle,
                                                             &state, ToAbi(from), bytes.data(), bytes.size(), SteadyMs(),
                                                             relay_outer.data(), &GuestPairs::ForwarderSubmit, this);
@@ -3828,16 +3828,16 @@ private:
                 continue;
             }
             NoteStreamSent(it->second);
-            eden_room_m3b_relay_stream_timing timing{};
-            if (eden_room_m3b_relay_stream_sample(it->second.handle, now, &timing) != EDEN_DHT_OK) {
+            eden_room_m3b_relay_stream_timing sample{};
+            if (eden_room_m3b_relay_stream_sample(it->second.handle, now, &sample) != EDEN_DHT_OK) {
                 continue; // no live direct leg: the place stays zero ("no sample")
             }
-            legs[i] = timing.leg;
-            if (timing.mean_ack_delay_ms != EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN) {
-                ack_delay_sum += timing.mean_ack_delay_ms;
+            legs[i] = sample.leg;
+            if (sample.mean_ack_delay_ms != EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN) {
+                ack_delay_sum += sample.mean_ack_delay_ms;
                 ++ack_delay_count;
             }
-            sampled_at = std::max(sampled_at, timing.sampled_at_ms);
+            sampled_at = std::max(sampled_at, sample.sampled_at_ms);
         }
         const std::uint16_t ack_delay =
             ack_delay_count == 0 ? EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN

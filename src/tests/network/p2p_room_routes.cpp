@@ -815,6 +815,15 @@ struct RoutingRoom {
                     " fwd_ended=" + std::to_string(g.forward_ended) +
                     " relaying=" + std::to_string(engines[i]->RelayingFor()) +
                     " stream_relay=" + std::to_string(g.stream_sent_relay);
+            // 0.3.2 route timing: whether this member's live sample advanced and why a report was or was not sealed.
+            if constexpr (requires { g.route_notes; }) {
+                text += "\n    timing notes=" + std::to_string(g.route_notes) +
+                        " notes_refused=" + std::to_string(g.route_notes_refused) +
+                        " sampled_at=" + std::to_string(g.route_sampled_at) +
+                        " sampled_moved_at=" + std::to_string(g.route_sampled_moved) +
+                        " report_skips=" + std::to_string(g.route_report_skips) +
+                        " unsampled=" + std::to_string(g.route_unsampled);
+            }
         }
         return text;
     }

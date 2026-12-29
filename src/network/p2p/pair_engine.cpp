@@ -915,8 +915,12 @@ private:
         if (at == 0) {
             return; // not sent yet, or refused: no sample
         }
-        (void)eden_room_m3b_relay_note_stream_dispatch(pair.handle, pair.stream_note->head.data(),
-                                                       pair.stream_note->head.size(), at);
+        if (eden_room_m3b_relay_note_stream_dispatch(pair.handle, pair.stream_note->head.data(),
+                                                     pair.stream_note->head.size(), at) == EDEN_DHT_OK) {
+            ++counters.route_notes;
+        } else {
+            ++counters.route_notes_refused;
+        }
         pair.stream_note.reset();
 #else
         (void)pair;
@@ -3850,9 +3854,16 @@ private:
         const std::uint16_t ack_delay =
             ack_delay_count == 0 ? EDEN_ROOM_M3B_ACK_DELAY_UNKNOWN
                                  : static_cast<std::uint16_t>(ack_delay_sum / ack_delay_count);
+        if (sampled_at == 0) {
+            ++counters.route_unsampled;
+        } else if (sampled_at > counters.route_sampled_at) {
+            counters.route_sampled_moved = now;
+        }
+        counters.route_sampled_at = std::max(counters.route_sampled_at, sampled_at);
         std::vector<std::uint8_t> frame(EDEN_ROOM_M3B_ROUTE_REPORT_V2);
         if (eden_room_m3b_relay_report_v2_seal(control, relay_consent, legs, 0xFFFF, ack_delay, sampled_at, now,
                                                frame.data()) != EDEN_DHT_OK) {
+            ++counters.route_report_skips;
             return; // not due
         }
         relay_report_queued = frame;

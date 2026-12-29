@@ -124,6 +124,13 @@ public:
         std::uint32_t relay_consents = 0; ///< Relay consent snapshots (EDMI 13) opened on this member's control.
         std::uint32_t relay_grants = 0;   ///< Relay grant material (EDMI 14) received for installation (E-R4/E-R5).
         std::uint32_t route_reports = 0;  ///< Route reports (EDMI 15) sealed and queued for the coordinator.
+        // 0.3.2 route timing, log and test output only (why a member reports or not):
+        std::uint64_t route_notes = 0;         ///< Stream sends noted to the core (note_stream_dispatch accepted).
+        std::uint64_t route_notes_refused = 0; ///< Notes the core refused (frame not the pair's current stream).
+        std::uint64_t route_sampled_at = 0;    ///< The newest sampled_at_ms read for the last report attempt.
+        std::uint64_t route_sampled_moved = 0; ///< When (engine ms) that value last advanced.
+        std::uint64_t route_report_skips = 0;  ///< Report v2 attempts the core did not seal (not due).
+        std::uint64_t route_unsampled = 0;     ///< Report v2 attempts with no live leg sample at all.
         std::uint32_t relay_answers = 0;  ///< Answers (EDAE 10) to the coordinator's relay collections, queued.
         /// E-R4, the endpoint path. Routes installed from grant material for one of this member's pairs, each only
         /// once the core gave its EDMR nonce at install (R808).

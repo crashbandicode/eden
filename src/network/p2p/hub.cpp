@@ -651,6 +651,8 @@ struct CodeRoomHub::Impl {
     }
 
     /// Nominations at open and renewal, the carriers' service, then the carried seats on their way in.
+    ///
+    /// Every capable seat is asked on every pass (see the loop); a nominated seat's refusal is not counted.
     void ServiceAdmission(std::uint64_t utc, std::uint64_t now) {
         std::array<std::uint8_t, 8> code{};
         eden_room_v3_display_state shown{};
@@ -669,7 +671,11 @@ struct CodeRoomHub::Impl {
             if (!AdmissionCapable(member)) {
                 continue;
             }
-            if (!nominated.contains(seat)) {
+            {
+                // Asked on every pass, also for a seat already nominated: the core revokes a nomination by itself
+                // (room full, admission paused, invite over) and only its own answer says when a fresh one is due.
+                // It gives none while it still holds this seat's nomination for the current invite, so a nominated
+                // seat costs one refused call a pass and gets no second frame; that refusal is not counted.
                 // R1284 4: the one encoded frame is kept until the control queue takes it; the seat counts as
                 // nominated only then. A refused frame is offered again on the next pass (no second nomination).
                 // Written limit (R1284 4, b): if a later frame for this seat was taken in between, the member refuses
@@ -680,7 +686,7 @@ struct CodeRoomHub::Impl {
                     if (eden_room_m3b_admission_nominate(handle, seat, member.control, utc, now, frame.data()) ==
                         EDEN_DHT_OK) {
                         pending = pending_nominations.emplace(seat, frame).first;
-                    } else {
+                    } else if (!nominated.contains(seat)) {
                         ++admission_counts.nominations_refused; // not eligible now (no proved leg, no place)
                     }
                     crypto_wipe(frame.data(), frame.size());

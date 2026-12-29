@@ -2137,6 +2137,10 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             // 0.96 s): one burst stays under the send list's half mark (64 of RoomMember's 128 raw entries, one copy per
             // other member), where RouteBroadcast keeps a frame whole (single_for_reserve).
             const auto kept_whole = engines[0]->Count().single_for_reserve;
+            const auto sender_before = engines[0]->Count();
+            const auto helper_before = engines[2]->Count();
+            // Below the limit (everything before this load) the helper declined nothing.
+            CHECK(helper_before.forward_stream_budget_dropped == 0);
             for (int k = 0; k < 80; ++k) {
                 broadcast(10, 900, std::chrono::milliseconds(0));
                 std::this_thread::sleep_for(std::chrono::milliseconds(12));
@@ -2148,7 +2152,26 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             send(1, 0, 3);
             in_order(0, 1);
             in_order(1, 0);
-            CHECK(engines[2]->Count().forward_stream_budget_dropped == 0); // the sender spends first
+            // Above the limit the helper may decline copies the sender let through (core c2e2f57, relay.rs
+            // Bytes::spend_shared: one 374,850 B window for both directions on the helper's own ticks, so it can see up
+            // to twice one sender's allowance). Every copy the sender put on the relay is forwarded or counted as a
+            // helper drop; none is lost uncounted, and none is dropped on a full send list.
+            const auto offered = [&] {
+                const auto c = engines[0]->Count();
+                return (c.stream_sent_relay - sender_before.stream_sent_relay) -
+                       (c.stream_relay_refused - sender_before.stream_relay_refused);
+            };
+            const auto handled = [&] {
+                const auto h = engines[2]->Count();
+                return (h.forward_stream - helper_before.forward_stream) +
+                       (h.forward_stream_budget_dropped - helper_before.forward_stream_budget_dropped) +
+                       (h.forward_stream_send_dropped - helper_before.forward_stream_send_dropped);
+            };
+            CHECK(WaitFor([&] { return handled() == offered(); }, std::chrono::seconds(5)));
+            INFO("offered " << offered() << " handled " << handled() << " helper drops "
+                            << engines[2]->Count().forward_stream_budget_dropped - helper_before.forward_stream_budget_dropped);
+            CHECK(handled() == offered());
+            CHECK(engines[2]->Count().forward_stream_send_dropped == helper_before.forward_stream_send_dropped);
         }
         break;
     }

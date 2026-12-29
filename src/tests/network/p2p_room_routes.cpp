@@ -1318,20 +1318,26 @@ TEST_CASE("Hub: a proved room route on a direct pair carries its gameplay stream
         std::this_thread::sleep_for(1s); // a leave's new roster settles
         r.Pause(0, true);
         const auto a0 = r.Count(0);
+        const auto direct_01 = r.Streamed(0, 1);
         const auto range = r.Broadcast(0, 10, 16ms);
         r.Once(0, 1, range);
         const auto c0 = r.Count(0);
         CHECK(c0.relay_lost == b0.relay_lost + 1);
         CHECK(c0.relay_rewound == b0.relay_rewound);
-        CHECK(c0.stream_sent_relay == a0.stream_sent_relay);
-        CHECK(c0.stream_sent - a0.stream_sent == 10); // to guest 1, direct
+        CHECK(r.Streamed(0, 1) - direct_01 >= 10); // to guest 1, on the direct lane
         if (which == Case::LostLeave) {
-            CHECK(c0.hub_copies - a0.hub_copies == 10); // the creator's copy of each only
+            CHECK(c0.stream_sent_relay == a0.stream_sent_relay);
+            CHECK(c0.stream_sent - a0.stream_sent == 10); // to guest 1 only
+            CHECK(c0.hub_copies - a0.hub_copies == 10);   // the creator's copy of each only
             CHECK(c0.fallbacks == b0.fallbacks);
         } else {
             r.Once(0, 2, range);
-            CHECK(c0.hub_copies - a0.hub_copies == 20); // the creator's and guest 2's (its pair is on the hub)
-            CHECK(c0.fallbacks == b0.fallbacks + 1);    // 0-2 only: 0-1 stays direct
+            // 0-2 has no direct path now. Its copies take the hub until the room's automatic connectivity fallback
+            // routes the pair through guest 1 (three capable members, no volunteer needed); either may hold here.
+            const auto hub = c0.hub_copies - a0.hub_copies;
+            CHECK(hub >= 10); // the creator's copy of each
+            CHECK(hub <= 20); // and guest 2's while its pair is on the hub
+            CHECK(c0.fallbacks == b0.fallbacks + 1); // 0-2 only: 0-1 stays direct
         }
         CHECK(r.Count(1).fallbacks == 0);
         break;
@@ -1588,6 +1594,42 @@ TEST_CASE("Hub: in a mixed room only capable pairs detour; an older member's pai
     // The capable pair's detour is untouched by it.
     CHECK(r.Count(0).relay_lost == 0);
     CHECK(r.Count(2).forward_ended == 0);
+}
+// --- 6b. Connectivity fallback without a volunteer ----------------------------------------------------------------
+//
+// Three capable guests, nobody volunteers. 0-1 loses its direct path with data waiting: the hub's stranded
+// observation opens a reachability collection for the room's own routing (three routing-capable members), the legs
+// through guest 2 are proved, and the core's route step gives the pair a room route through it. No intent, no
+// volunteer forwarder. (A pair with an older member gets no collection without a volunteer: test 6.)
+
+TEST_CASE("Hub: a pair without a direct path gets a room route through a capable member, nobody volunteering (0.3.2)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{3};
+    r.Open();
+    r.StartGame();
+    CHECK(r.Relay().collections == 0);
+    r.Block(0, 1, true);
+    r.Send(0, 1, 4);
+    REQUIRE(WaitFor([&] { return r.Count(0).fallbacks > 0; }, 10s));
+    REQUIRE(WaitFor(
+        [&] {
+            r.Send(0, 1, 1); // fallen-pair data on the hub: the hub's stranded observation
+            std::this_thread::sleep_for(20ms);
+            return r.Relay().stranded >= 1;
+        },
+        10s));
+    INFO(r.Summary());
+    REQUIRE(WaitFor([&] { return r.Relay().collections >= 1; }, 10s));
+    REQUIRE(r.Granted(1, 20s));
+    REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
+    CHECK(r.logs[0].Traced("relay route installed (room route)"));
+    CHECK(r.logs[2].Traced("room route forwarder installed grants=1"));
+    CHECK_FALSE(r.logs[2].Traced("relay forwarder installed"));
+    CHECK(r.Relay().intents == 0);
 }
 // --- 7. The creator as intermediary (chair detour, R1234) ---------------------------------------------------------
 //

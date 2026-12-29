@@ -92,7 +92,7 @@ And everyone who continues or had contributed to the project! <3
 
 ## Topologies covered
 
-This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through a guest who offered to help, see [how players connect](./docs/user/Multiplayer.md#how-players-connect).
+This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through another player in the room. Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down. See [how players connect](./docs/user/Multiplayer.md#how-players-connect).
 
 
 These network layouts were tested for the 2026-12-23 release, with two players per room. Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.
@@ -116,7 +116,7 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | Eight in one room (all on Eden in this run) | All eight joined by code; three of them played a match to Results; then a hand-over with seven staying |
 | Five players (two Eden, three SSC) in an Eden room; the creator hands over after two matches | Matches of four to Results, two before and one after the hand-over |
 | Room created by an SSC player: two SSC and two Eden players, all in Eden | One match of four to Results |
-| Four players, one pair relayed by a third guest who turned it on | Two matches to Results |
+| Four players, one pair relayed by a third guest | Two matches to Results |
 | Four players, a volunteer relaying between an SSC player and an Android player | About 2 min 18 s of battle with nothing missing; our test tool cut the match short |
 | One player with 2 % packet loss added | Match to Results |
 | Simulated network, Eden players only, no game | 50 of 59 scenarios passed; 9 expected or already known results |

@@ -109,16 +109,6 @@
           </property>
          </widget>
         </item>
-        <item row="7" column="0" colspan="2">
-         <widget class="QCheckBox" name="p2p_relay_consent">
-          <property name="text">
-           <string>Let other players in this room connect through me</string>
-          </property>
-          <property name="toolTip">
-           <string>In a room by code, allow the room to route other players' connections through this computer when they cannot reach each other directly. Off by default. Takes effect in the current room within a moment. This includes their gameplay and can use up to about 0.6 Mbit/s up and down.</string>
-          </property>
-         </widget>
-        </item>
        </layout>
       </widget>
      </item>

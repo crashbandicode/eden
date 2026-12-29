@@ -273,10 +273,11 @@ P2PRoomWindow::P2PRoomWindow(QWidget* parent)
 void P2PRoomWindow::UpdateRelayStatus() {
     const auto pairs = g_guest_pairs.lock();
     const auto relayed = pairs ? pairs->RelayingFor() : 0u;
-    const bool show = Settings::values.p2p_relay_consent.GetValue() && relayed >= 1;
+    const bool show = relayed >= 1; // in-room routing needs no setting (R1241)
     relay_status->setVisible(show);
     if (show) {
-        relay_status->setText(tr("Relaying for %1 players").arg(relayed)); // as given, also for 1
+        relay_status->setText(relayed == 1 ? tr("Routing for 1 player in this room")
+                                           : tr("Routing for %1 players in this room").arg(relayed));
     }
 }
 
@@ -809,9 +810,8 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
                 member->SetCodeRoomProver(c->prover, c->local_report);
                 member->SetCodeRoomCapacity(c->capacity); // the early control cap (R744)
                 if (c->pairs) {
-                    // The player's relay consent (off by default), read by the engine and sent on a change.
-                    c->pairs->SetRelayConsentSource(
-                        [] { return Settings::values.p2p_relay_consent.Published(); });
+                    // In-room forwarding is always offered; there is no setting for it (R1241).
+                    c->pairs->SetRelayConsentSource([] { return true; });
                     // With pairs: the same demux, plus direct paths to the other guests.
                     P2P::AttachCodeRoomPairs(member, c->pairs, c->peer);
                 } else {

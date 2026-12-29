@@ -88,8 +88,8 @@ On Android:
 
 - Gameplay goes straight between two players who can connect directly.
 - Two players in the same house can connect directly, even when the room's creator is somewhere else.
-- Two guests who cannot connect directly reach each other through the room creator, or through a third guest who offered to help.
-- To offer, turn on **Let other players in this room connect through me** in the Network settings. It is off by default and uses up to about 0.6 Mbit/s up and down. You cannot read or change what you carry. The room window then shows **Relaying for N players**.
+- Two guests who cannot connect directly reach each other through the room creator, or through a third player in the room.
+- Players in a room automatically help carry each other's gameplay when that gives a better connection. This can use up to about 0.6 Mbit/s up and down. You cannot read or change what you carry. While you carry gameplay for others, the room window shows **Routing for N players in this room**.
 - You still have to reach the creator: joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT.
 
 

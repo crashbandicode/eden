@@ -138,32 +138,6 @@ struct TouchFromButtonMap {
     std::vector<std::string> buttons;
 };
 
-// Settings stay on the configuration thread. Publish just the live consent bit for
-// network service, including changes made through BasicSetting::LoadString.
-class RelayConsentSetting final : public Setting<bool> {
-public:
-    explicit RelayConsentSetting(Linkage& registry)
-        : Setting<bool>{registry, false, "p2p_relay_consent", Category::Network,
-                        Specialization::Default, true, true} {}
-
-    void SetValue(const bool& enabled) override {
-        Setting<bool>::SetValue(enabled);
-        published.store(GetValue());
-    }
-
-    const bool& operator=(const bool& enabled) override {
-        SetValue(enabled);
-        return GetValue();
-    }
-
-    [[nodiscard]] bool Published() const {
-        return published.load();
-    }
-
-private:
-    std::atomic<bool> published{false};
-};
-
 struct Values {
     Linkage linkage{};
 
@@ -1034,9 +1008,6 @@ struct Values {
     Setting<std::string> lan_online_extra_destinations{
         linkage, std::string(), "lan_online_extra_destinations", Category::Network};
     Setting<bool> ldn_mitm{linkage, false, "ldn_mitm", Category::Network};
-    // Participant relay consent for rooms by code (Ruling 763): when on, this player lets the coordinator route
-    // other members' traffic through it. Read while a room is joined; the member re-sends its intent on a change.
-    RelayConsentSetting p2p_relay_consent{linkage};
 
     // WebService
     Setting<std::string> web_api_url{linkage, "api.ynet-fun.xyz", "web_api_url",

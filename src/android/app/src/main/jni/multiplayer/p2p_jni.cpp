@@ -266,8 +266,8 @@ void OnDone(std::uint64_t gen, std::optional<P2P::Connection> connection, P2P::F
             member->SetCodeRoomProver(c.prover, c.local_report);
             member->SetCodeRoomCapacity(c.capacity); // the early control cap (R744)
             if (c.pairs) {
-                // The player's relay consent (off by default), read by the engine and sent on a change.
-                c.pairs->SetRelayConsentSource([] { return Settings::values.p2p_relay_consent.Published(); });
+                // In-room forwarding is always offered; there is no setting for it (R1241).
+                c.pairs->SetRelayConsentSource([] { return true; });
                 // With pairs: the same demux, plus direct paths to the other guests.
                 P2P::AttachCodeRoomPairs(member, c.pairs, c.peer);
             } else {

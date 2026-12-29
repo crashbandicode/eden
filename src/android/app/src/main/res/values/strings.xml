@@ -1453,8 +1453,6 @@
 
     <string name="airplane_mode">Airplane Mode</string>
     <string name="airplane_mode_description">Passes Airplane Mode to the Switch OS</string>
-    <string name="p2p_relay_consent">Let other players in this room connect through me</string>
-    <string name="p2p_relay_consent_description">In a room by code, allow the room to route other players\' connections through this device when they cannot reach each other directly. Off by default. Takes effect in the current room within a moment. This includes their gameplay and can use up to about 0.6 Mbit/s up and down.</string>
 
     <string name="enable_overlay">Enable Overlay Applet</string>
     <string name="enable_overlay_description">Enables Horizon\'s built-in overlay applet. Press and hold the home button for 1 second to show it.</string>

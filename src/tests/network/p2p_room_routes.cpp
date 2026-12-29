@@ -460,6 +460,8 @@ struct Links {
     std::mutex mutex;
     std::map<std::pair<std::size_t, std::size_t>, std::chrono::milliseconds> delay; ///< One way; BaseDelay if absent.
     std::set<std::pair<std::size_t, std::size_t>> blocked;
+    /// Guests whose relay envelopes (EDMR, either way) the wire drops: a dead intermediary whose own legs stay live.
+    std::set<std::size_t> relay_cut;
     /// Relay envelopes (EDMR) per (from, to, class): 1 proof, 2 control, 3 data, 4 gameplay stream.
     std::map<std::tuple<std::size_t, std::size_t, std::uint8_t>, std::uint64_t> relayed;
     /// Direct stream-lane data frames (EDMT v2 kind 9, longer than a bare acknowledgement) per (from, to).
@@ -492,7 +494,9 @@ struct RoutingRoom {
             }
             const auto key = std::pair{std::min(from, to), std::max(from, to)};
             DelayWire::Verdict verdict;
-            verdict.drop = links->blocked.contains(key);
+            verdict.drop = links->blocked.contains(key) ||
+                           (IsKind(bytes, "EDMR\x01") &&
+                            (links->relay_cut.contains(from) || links->relay_cut.contains(to)));
             const auto it = links->delay.find(key);
             verdict.delay = it == links->delay.end() ? std::chrono::milliseconds{BaseDelay} : it->second;
             return verdict;
@@ -610,6 +614,14 @@ struct RoutingRoom {
     void SetDelay(std::size_t a, std::size_t b, std::chrono::milliseconds one_way) {
         std::lock_guard lock{links->mutex};
         links->delay[{std::min(a, b), std::max(a, b)}] = one_way;
+    }
+    void CutRelay(std::size_t member, bool on) {
+        std::lock_guard lock{links->mutex};
+        if (on) {
+            links->relay_cut.insert(member);
+        } else {
+            links->relay_cut.erase(member);
+        }
     }
     void Block(std::size_t a, std::size_t b, bool on) {
         std::lock_guard lock{links->mutex};
@@ -1778,5 +1790,118 @@ TEST_CASE("Room: a seat's ENet loss reads as basis points on the core's grid of 
         CHECK(bp % 10 == 0);
         CHECK(bp <= 10000);
         CHECK(bp * scale >= raw * 10000); // rounded up, never below the measured loss
+    }
+}
+
+// --- 8. A dead room route is released ------------------------------------------------------------------------------
+//
+// Three guests, 0-1 slow, a detour through guest 2 (test 1's room). An endpoint releases its room route (the exact
+// sealed release, relay_released) when the core says it failed: never proved before the grant's expiry, or its
+// gameplay stream stalled. The pair stays direct throughout. The intermediary is "dead" by its relay envelopes only
+// (the wire drops every EDMR to or from it): cutting its legs instead would end the route on the leg loss first.
+
+TEST_CASE("Hub: an endpoint releases a room route that never proves or whose stream stalls (0.3.2)",
+          "[network][p2p][hub][routing]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    enum class Case { Unproved, Stalled, Healthy };
+    const Case which = GENERATE(Case::Unproved, Case::Stalled, Case::Healthy);
+    INFO("case " << static_cast<int>(which));
+
+    RoutingRoom r{3};
+    r.Open();
+    r.StartGame();
+    if (which == Case::Unproved) {
+        r.CutRelay(2, true); // no proof through guest 2 ever completes
+    }
+    r.SetDelay(0, 1, SlowDelay);
+    INFO(r.Summary());
+    REQUIRE(r.Granted(1));
+    REQUIRE(WaitFor([&] { return r.Count(0).relay_routes == 1 && r.Count(1).relay_routes == 1; }, 10s));
+    const auto installed = Clock::now();
+    const auto released_all = [&](std::uint32_t times) {
+        return r.Count(0).relay_released == times && r.Count(1).relay_released == times;
+    };
+
+    switch (which) {
+    case Case::Unproved: {
+        // The grant's proof window (10 s) passes without a proof: both endpoints release it, not before.
+        const bool released = WaitFor([&] { return released_all(1); }, 20s);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - installed);
+        if (!released) {
+            UNSCOPED_INFO(r.Summary() << "\n-- guest 0\n" << r.logs[0].Dump());
+        }
+        REQUIRE(released);
+        INFO("released " << elapsed.count() << " ms after the install");
+        CHECK(elapsed >= 9s);
+        CHECK(elapsed <= 15s);
+        CHECK(r.logs[0].Traced("relay route released: direct both ways"));
+        CHECK(r.Relay().releases_taken >= 1);
+        for (const std::size_t i : {std::size_t{0}, std::size_t{1}}) {
+            INFO("guest " << i);
+            CHECK(r.Count(i).relay_proved == 0);
+            CHECK(r.Count(i).relay_lost == 0);
+            CHECK(r.Count(i).fallbacks == 0);
+        }
+        // The pair stayed direct: one-to-one messages both ways, once each and in order.
+        r.Send(0, 1, 5);
+        r.Send(1, 0, 5);
+        r.InOrder(0, 1);
+        r.InOrder(1, 0);
+        break;
+    }
+    case Case::Stalled: {
+        REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
+        const auto carried = r.Count(0).stream_sent_relay;
+        REQUIRE(WaitFor([&] { return r.Count(0).stream_sent_relay >= carried + 20; }, 5s));
+        // The intermediary dies for the route: its stream stalls, and the endpoints release the route.
+        const auto before = std::array{r.Count(0), r.Count(1)};
+        r.CutRelay(2, true);
+        const bool released = WaitFor(
+            [&] {
+                return r.Count(0).relay_released == before[0].relay_released + 1 &&
+                       r.Count(1).relay_released == before[1].relay_released + 1;
+            },
+            20s);
+        if (!released) {
+            UNSCOPED_INFO(r.Summary() << "\n-- guest 0\n" << r.logs[0].Dump());
+        }
+        REQUIRE(released);
+        CHECK(r.logs[0].Traced("relay route released: direct both ways"));
+        // The stream resumes on the direct lane: nothing through the dead route, nothing on the hub for guest 1.
+        std::this_thread::sleep_for(500ms);
+        r.Pause(0, true);
+        const auto a0 = r.Count(0);
+        const auto range = r.Broadcast(0, 10, 16ms);
+        r.Once(0, 1, range);
+        const auto c0 = r.Count(0);
+        CHECK(c0.stream_sent_relay == a0.stream_sent_relay);
+        CHECK(c0.stream_sent - a0.stream_sent == 20); // to guest 1 and to guest 2, both direct
+        CHECK(c0.hub_copies - a0.hub_copies == 10);   // the creator's copy of each only
+        CHECK(c0.relay_lost == before[0].relay_lost); // released, not lost
+        CHECK(c0.relay_rewound == before[0].relay_rewound);
+        CHECK(c0.fallbacks == 0);
+        CHECK(r.Count(1).fallbacks == 0);
+        break;
+    }
+    case Case::Healthy: {
+        // A proved detour that carries: no release over 25 s of match traffic.
+        REQUIRE(WaitFor([&] { return r.Count(0).relay_proved == 1 && r.Count(1).relay_proved == 1; }, 10s));
+        const auto before = std::array{r.Count(0), r.Count(1)};
+        std::this_thread::sleep_for(25s);
+        for (std::size_t i = 0; i < 2; ++i) {
+            INFO("guest " << i);
+            const auto c = r.Count(i);
+            CHECK(c.relay_released == before[i].relay_released);
+            CHECK(c.relay_lost == before[i].relay_lost);
+            CHECK(c.stream_sent_relay > before[i].stream_sent_relay); // still carrying
+            CHECK(c.fallbacks == 0);
+        }
+        CHECK_FALSE(r.logs[0].Traced("relay route released"));
+        CHECK(r.Relay().releases_taken == 0);
+        break;
+    }
     }
 }

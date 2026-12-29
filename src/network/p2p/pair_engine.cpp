@@ -3128,7 +3128,9 @@ private:
         const auto now = SteadyMs();
         eden_room_m3b_relay_output out{};
         if (bytes[6] == EDEN_ROOM_M3B_RELAY_PROOF) {
-            if (!far->second.ended && far->second.direct) {
+            // 0.3.2: not a room route. A measured detour is proved beside the live direct path by design, and never
+            // carries before that proof.
+            if (!route.room && !far->second.ended && far->second.direct) {
                 return; // No proof replies after the return, including delayed first flights.
             }
             std::array<std::uint8_t, EDEN_ROOM_M3B_RELAY_FRAME> reply{};

@@ -1219,14 +1219,30 @@ struct CodeRoomHub::Impl {
         return timing && now >= *collection_opened_ms && now - *collection_opened_ms >= timing->steady_window_ms;
     }
 
-    /// Whether some stranded pair of `seated` members has a consenting candidate: another of `seated`.
+    /// 0.3.2: whether this member's control negotiated in-room routing (capability bit 2). False without a seat.
+    bool RoutingCapable(const MemberId& id) const {
+#ifdef EDEN_P2P_ROOM_ROUTING
+        const auto seat = SeatOf(id);
+        const auto it = seat ? controls.find(*seat) : controls.end();
+        return it != controls.end() && eden_room_m3b_relay_control_capable(it->second.control) != 0;
+#else
+        (void)id;
+        return false;
+#endif
+    }
+
+    /// Whether some stranded pair of `seated` members has a candidate, another of `seated`: a consenting one, or
+    /// (0.3.2: connectivity fallback inside the room is automatic) a routing-capable one when both endpoints are
+    /// routing-capable too, which is three capable members. A pair with an older member needs a volunteer, as before.
     bool CollectionNeeded(const std::set<MemberId>& seated) const {
         for (const auto& ends : stranded) {
             if (proved.contains(ends) || !seated.contains(ends.first) || !seated.contains(ends.second)) {
                 continue;
             }
+            const bool capable_pair = RoutingCapable(ends.first) && RoutingCapable(ends.second);
             for (const auto& relay : seated) {
-                if (relay != ends.first && relay != ends.second && consenting.contains(relay)) {
+                if (relay != ends.first && relay != ends.second &&
+                    (consenting.contains(relay) || (capable_pair && RoutingCapable(relay)))) {
                     return true;
                 }
             }
@@ -1286,6 +1302,13 @@ struct CodeRoomHub::Impl {
             if (!seated.contains(IdOf(member.info)) || relay_asking->asked.contains(seat)) {
                 continue;
             }
+#ifdef EDEN_P2P_ROOM_ROUTING
+            // 0.3.2: while nobody volunteers, the collection is for the room's own routing and asks its
+            // routing-capable members only; an older member is asked as before, once somebody volunteers.
+            if (consenting.empty() && !RoutingCapable(IdOf(member.info))) {
+                continue;
+            }
+#endif
             std::uint8_t message[EDEN_ROOM_M3_AUTHORITY_MAX]{};
             std::uint8_t frame[EDEN_ROOM_M3_AUTHORITY_MAX + 32]{};
             std::size_t length = 0;

@@ -71,6 +71,17 @@ public:
         (void)seat;
         return 0;
     }
+    /// 0.3.2 (R1234): the room's own ENet reading of this seat's connection, the creator's leg to that member: round
+    /// trip and its variance (ms) and reliable packet loss (basis points, 0..10000). nullopt when unknown.
+    struct SeatLinkReading {
+        std::uint32_t rtt_ms = 0;
+        std::uint32_t rtt_variance_ms = 0;
+        std::uint32_t loss_basis_points = 0;
+    };
+    virtual std::optional<SeatLinkReading> SeatLink(std::uint64_t seat) {
+        (void)seat;
+        return std::nullopt;
+    }
     /// Ends this seat's member connection (a control frame it needed could not be queued); its Release follows.
     virtual void Retire(std::uint64_t seat) = 0;
     /// A committed hand-over: the local creator's own native LDN goodbye (RunLdnGoodbyes, in this process) goes out
@@ -149,6 +160,15 @@ public:
         (void)from_seat;
         (void)to_seat;
         (void)frame;
+    }
+    /// 0.3.2 (R1234): before the room queues a member's `0x1b` pair frame for `to_seat`. False drops it: the hub
+    /// refuses a pair-sealed chair STREAM copy that no current chair allocation authorizes, or one over its
+    /// forwarding allowance. Every other pair frame is admitted as before.
+    virtual bool RelayAdmit(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) {
+        (void)from_seat;
+        (void)to_seat;
+        (void)frame;
+        return true;
     }
     /// A committed member's own `0x1a` frame (without the type byte) on its seat's channel, e.g. its voting key.
     /// The hub opens it with that seat's control; framing alone grants nothing.

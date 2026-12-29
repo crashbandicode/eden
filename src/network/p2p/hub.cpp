@@ -112,6 +112,9 @@ std::optional<std::uint64_t> CodeRoomHub::RelayTarget(std::uint64_t, std::span<c
 }
 void CodeRoomHub::RelayFailed(std::uint64_t) {}
 void CodeRoomHub::RelayCarried(std::uint64_t, std::uint64_t, std::span<const std::uint8_t>) {}
+bool CodeRoomHub::RelayAdmit(std::uint64_t, std::uint64_t, std::span<const std::uint8_t>) {
+    return true;
+}
 void CodeRoomHub::ControlFrom(std::uint64_t, std::span<const std::uint8_t>) {}
 bool CodeRoomHub::BeginHandOver(bool) {
     return false;
@@ -142,6 +145,7 @@ void CodeRoomHub::OnIdle(void*) noexcept {}
 #else
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -1310,6 +1314,11 @@ struct CodeRoomHub::Impl {
             rows[j] = static_cast<std::uint8_t>(rows[j] | (1u << i));
         };
         for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
+            if (members[i] && *members[i] == creator_id && CreatorRoutes()) {
+                // R1234: the creator is a candidate when it negotiated routing too (its legs: ObserveChairLegs).
+                evidence.capable = static_cast<std::uint8_t>(evidence.capable | (1u << i));
+                continue;
+            }
             if (!members[i] || !seated.contains(*members[i])) {
                 continue;
             }
@@ -1343,8 +1352,63 @@ struct CodeRoomHub::Impl {
     /// eight). A detour request is revalidated and allocated by the core and becomes a grant here, distributed below
     /// like any other; RETURN_DIRECT releases the pair's room route with notices. No number of ours: margin,
     /// hysteresis and limits are the core's named constants (R1224 change 5).
+    /// The creator's legs (R1234): its own ENet reading of each member's room connection, given to the core as the
+    /// chair's local report row (receive ACK adjustment 0; spare = the core's clamp of its forwarding allowance). No
+    /// report to itself, no probe; the core still needs both endpoints' own direct reports to choose the chair.
+    void ObserveChairLegs(std::uint64_t now) {
+        eden_room_m3b_relay_leg_sample legs[8]{};
+        const auto members = RelayMembers();
+        bool any = false;
+        const auto clamp = [](std::uint32_t v) { return static_cast<std::uint16_t>(std::min<std::uint32_t>(v, 0xFFFE)); };
+        for (std::size_t i = 0; i < members.size() && i < 8; ++i) {
+            if (!members[i] || *members[i] == creator_id) {
+                continue;
+            }
+            const auto seat = SeatOf(*members[i]);
+            const auto reading = seat ? link->SeatLink(*seat) : std::nullopt;
+            if (!reading) {
+                continue; // no reading: the place stays zero ("no sample")
+            }
+            legs[i].srtt_ms = clamp(reading->rtt_ms);
+            legs[i].rttvar_ms = clamp(reading->rtt_variance_ms);
+            legs[i].loss_basis_points = clamp(std::min<std::uint32_t>(reading->loss_basis_points, 10000));
+            any = true;
+        }
+        if (any) {
+            (void)eden_room_m3b_relay_observe_local(relay_pool, legs, 0xFFFF, 0, now, now);
+        }
+    }
+
+#ifdef EDEN_P2P_ROOM_CHAIR_STREAM
+    /// A carried pair STREAM copy (RelayAdmit): the core authorizes it only for the two endpoints of the current
+    /// chair allocation with both controls admitted and live, and charges the creator's forwarding allowance; it
+    /// never opens the pair ciphertext. Refused copies are dropped (a stream datagram the game may lose).
+    bool ChairStreamAdmit(CodeRoomHub& hub, std::uint64_t from_seat, std::uint64_t to_seat,
+                          std::span<const std::uint8_t> frame) {
+        const auto from = controls.find(from_seat);
+        const auto to = controls.find(to_seat);
+        if (relay_pool == nullptr || from == controls.end() || to == controls.end()) {
+            ++hub.relay_counts.chair_refused;
+            return false;
+        }
+        if (eden_room_m3b_chair_stream_forward(relay_pool, from->second.control, to->second.control, frame.data(),
+                                               frame.size(), clock()) != EDEN_DHT_OK) {
+            ++hub.relay_counts.chair_refused;
+            return false;
+        }
+        ++hub.relay_counts.chair_forwarded;
+        return true;
+    }
+#endif
+
+    /// Whether the creator offers in-room routing (its own room handle enabled it, room_v3.cpp).
+    bool CreatorRoutes() const {
+        return !(options.allow_loopback && options.test_without_room_routing);
+    }
+
     void ServiceRoomRoutes(CodeRoomHub& hub, const std::set<MemberId>& seated, std::uint64_t now) {
         auto& counts = hub.relay_counts;
+        ObserveChairLegs(now);
         const auto id_of = [](const std::uint8_t (&raw)[16]) {
             MemberId id{};
             std::copy(std::begin(raw), std::end(raw), id.begin());
@@ -1352,8 +1416,8 @@ struct CodeRoomHub::Impl {
         };
         for (int step = 0; step < 28; ++step) {
             const auto evidence = RouteEvidence(seated);
-            if (evidence.capable == 0) {
-                return; // no capable member: today's rules only
+            if (std::popcount(static_cast<unsigned>(evidence.capable)) < 3) {
+                return; // a route needs two capable endpoints and a capable intermediary: today's rules only
             }
             eden_room_m3b_route_decision decision{};
             if (eden_room_m3b_relay_route_step(relay_pool, &evidence, now, &decision) != EDEN_DHT_OK) {
@@ -1376,6 +1440,13 @@ struct CodeRoomHub::Impl {
                 grant.endpoints = ends;
                 grant.candidates = {id_of(decision.relay)};
                 grant.room_route = true;
+                if (id_of(decision.relay) == creator_id) {
+                    // R1234: the creator as intermediary. The same sealed grant goes to both endpoints only; the
+                    // creator installs no forwarder and no relay path, and carries the pair's STREAM copies over the
+                    // admitted room connection (RelayAdmit, ChairStreamAdmit).
+                    grant.relay = creator_id;
+                    grant.told |= RelayBit;
+                }
                 relay_grants.push_back(std::move(grant));
                 ++counts.allocations;
                 Trace(std::string{"room route: detour allocated"} +
@@ -3767,6 +3838,23 @@ void CodeRoomHub::RelayCarried(std::uint64_t from_seat, std::uint64_t to_seat, s
     (void)from_seat;
     (void)to_seat;
     (void)frame;
+#endif
+}
+
+bool CodeRoomHub::RelayAdmit(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) {
+    // A pair STREAM frame (EDMT v2 kind 9) never rode the hub carrier before 0.3.2 (the stream is direct-only and the
+    // hub copy is a plain message). On it, only a chair detour's copy passes: the core checks the current chair
+    // allocation and both admitted controls, and charges the creator's forwarding allowance. Anything else as before.
+    const bool stream = frame.size() > 5 && std::memcmp(frame.data(), "EDMT\x02", 5) == 0 && frame[5] == 9;
+    if (!stream) {
+        return true;
+    }
+#ifdef EDEN_P2P_ROOM_CHAIR_STREAM
+    return impl->ChairStreamAdmit(*this, from_seat, to_seat, frame);
+#else
+    (void)from_seat;
+    (void)to_seat;
+    return false; // no chair carriage in this build: a stray stream frame is not carried
 #endif
 }
 

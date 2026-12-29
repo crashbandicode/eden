@@ -217,6 +217,8 @@ public:
     void RelayFailed(std::uint64_t seat) override;
     /// Participant relay (E-R3): the hub's own observation of a pair frame it carried, by its plain pair header.
     void RelayCarried(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) override;
+    /// 0.3.2 (R1234): a carried pair STREAM frame passes only as a chair copy the core authorizes and charges.
+    bool RelayAdmit(std::uint64_t from_seat, std::uint64_t to_seat, std::span<const std::uint8_t> frame) override;
     // M3 (room service thread): a member's own control frame; the hub records its voting key (enrolment only:
     // an ordinary room seals no cohort, takes no lease and waits for no vote).
     void ControlFrom(std::uint64_t seat, std::span<const std::uint8_t> frame) override;
@@ -281,6 +283,8 @@ public:
         std::uint64_t releases_taken = 0;   ///< EDMI 16 from a member that freed its exact grant.
         std::uint64_t releases_refused = 0; ///< EDMI 16 of the wrong length, stale, repeated or throttled.
         std::uint64_t release_notices = 0;  ///< EDMI 16 notices queued for the other grant participants.
+        std::uint64_t chair_forwarded = 0;  ///< 0.3.2: carried chair STREAM copies the core authorized.
+        std::uint64_t chair_refused = 0;    ///< 0.3.2: carried STREAM frames refused (no chair allocation, allowance).
     };
     RelayCounts Relay() const {
         RelayCounts c;
@@ -303,6 +307,8 @@ public:
         c.releases_taken = relay_counts.releases_taken.load();
         c.releases_refused = relay_counts.releases_refused.load();
         c.release_notices = relay_counts.release_notices.load();
+        c.chair_forwarded = relay_counts.chair_forwarded.load();
+        c.chair_refused = relay_counts.chair_refused.load();
         return c;
     }
 
@@ -335,7 +341,7 @@ private:
         std::atomic<std::uint64_t> intents{0}, intents_refused{0}, consents_sent{0}, reports{0}, reports_refused{0},
             stranded{0}, allocations{0}, grants_sent{0}, kept_on_hub{0}, release_due{0}, collections{0}, asked{0},
             reached{0}, proved{0}, recollections{0}, released{0}, releases_taken{0}, releases_refused{0},
-            release_notices{0};
+            release_notices{0}, chair_forwarded{0}, chair_refused{0};
     } relay_counts; ///< Written on the room service thread only.
     mutable std::mutex snapshot_mutex;
     CodeDisplay display;  ///< Guarded by snapshot_mutex.

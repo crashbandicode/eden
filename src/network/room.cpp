@@ -385,6 +385,7 @@ public:
     std::optional<std::array<u8, 4>> SeatAddress(u64 seat) override;
     std::optional<CodeRoomTuple> SeatTuple(u64 seat) override;
     std::uint32_t SeatRoundTrip(u64 seat) override;
+    std::optional<SeatLinkReading> SeatLink(u64 seat) override;
     std::optional<std::array<u8, 4>> CreatorAddress() override;
     void Retire(u64 seat) override;
     void ForwardCreatorGoodbye() override;
@@ -1428,6 +1429,21 @@ std::uint32_t Room::RoomImpl::SeatRoundTrip(u64 seat) {
     return connection == nullptr ? 0 : connection->peer->roundTripTime;
 }
 
+std::optional<CodeRoomLink::SeatLinkReading> Room::RoomImpl::SeatLink(u64 seat) {
+    const auto* connection = SeatConnection(seat);
+    if (connection == nullptr || connection->peer == nullptr || connection->peer->roundTripTime == 0) {
+        return std::nullopt;
+    }
+    SeatLinkReading reading;
+    reading.rtt_ms = connection->peer->roundTripTime;
+    reading.rtt_variance_ms = connection->peer->roundTripTimeVariance;
+    // ENet keeps reliable packet loss scaled by ENET_PEER_PACKET_LOSS_SCALE (65536 = all lost).
+    reading.loss_basis_points =
+        static_cast<std::uint32_t>((static_cast<std::uint64_t>(connection->peer->packetLoss) * 10000) /
+                                   ENET_PEER_PACKET_LOSS_SCALE);
+    return reading;
+}
+
 bool Room::RoomImpl::SendControl(u64 seat, std::span<const u8> frame) {
     const auto* connection = SeatConnection(seat);
     if (connection == nullptr) {
@@ -1516,6 +1532,9 @@ void Room::RoomImpl::HandleCodeRoomRelay(const ENetEvent* event) {
     const auto* destination = target ? SeatConnection(*target) : nullptr;
     if (destination == nullptr || destination->peer == event->peer) {
         return;
+    }
+    if (!code_gate->RelayAdmit(code->seat, *target, std::span<const u8>{data + header, size - header})) {
+        return; // R1234: an unauthorized or over-allowance chair stream copy; a datagram the game may lose
     }
     std::vector<u8> bytes(data, data + size);
     std::copy(from.begin(), from.end(), bytes.begin() + 1); // the hub's word for the sender, never the sender's

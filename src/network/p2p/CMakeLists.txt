@@ -409,6 +409,22 @@ if (_p2p_lib OR _p2p_inc)
                                         target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_ROUTING)
                                         set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_ROUTING ON)
                                         message(STATUS "P2P: in-room latency-aware routing (route report v2, route step)")
+                                        # R1234: the creator as intermediary over its admitted room carrier (pair-sealed
+                                        # STREAM in the existing carried pair message; no forwarder, no relay path).
+                                        set(_p2p_chair_ok ON)
+                                        foreach (_p2p_ch_call eden_room_m3b_chair_grant_open eden_room_m3b_chair_stream_seal
+                                                 eden_room_m3b_chair_stream_open eden_room_m3b_chair_stream_forward
+                                                 eden_room_m3b_chair_stream_release_seal eden_room_m3b_chair_stream_stop)
+                                            string(FIND "${_p2p_v3_header}" "${_p2p_ch_call}" _p2p_ch_at)
+                                            if (_p2p_ch_at EQUAL -1)
+                                                set(_p2p_chair_ok OFF)
+                                            endif()
+                                        endforeach()
+                                        if (_p2p_chair_ok)
+                                            target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_CHAIR_STREAM)
+                                            set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_CHAIR_STREAM ON)
+                                            message(STATUS "P2P: the creator carries a detour's stream (chair stream)")
+                                        endif()
                                     endif()
                                 endif()
                             else()

@@ -4844,10 +4844,11 @@ struct AdmissionRoom {
     std::uint16_t room_port = 0;
     /// Set by Join when the session gave no answer within its 30 s (it may still hold the newcomer's port).
     bool join_timed_out = false;
-    /// The pair wire (as the other hub cases with a proved guest pair): the carrier is end 0, the newcomer end 1, the
-    /// creator end 2 at the room's own tuple. Only pair traffic travels on it; every EDRA datagram (the carried
-    /// join's handshake and tunnel) stays on the real sockets, where the room drops the newcomer's tuple.
-    static constexpr std::size_t CreatorEnd = 2;
+    /// The pair wire (as the other hub cases with a proved guest pair): the carrier is end 0, the newcomer end 1, an
+    /// optional third guest end 2, the creator end 3 at the room's own tuple. Only pair traffic travels on it; every
+    /// EDRA datagram (the carried join's handshake and tunnel) stays on the real sockets, where the room drops the
+    /// newcomer's tuple.
+    static constexpr std::size_t CreatorEnd = 3;
     struct WireSlot {
         std::mutex mutex;
         std::shared_ptr<PairWire> wire;
@@ -4859,9 +4860,15 @@ struct AdmissionRoom {
     std::shared_ptr<WireSlot> slot = std::make_shared<WireSlot>();
     std::shared_ptr<std::map<std::uint16_t, Endpoint>> by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
     std::shared_ptr<std::mutex> by_port_mutex = std::make_shared<std::mutex>();
-    const std::array<Endpoint, 2> guest_ends{Endpoint{0x0A4E0001u, 42001}, Endpoint{0x0A4E0002u, 42002}};
+    const std::array<Endpoint, 3> guest_ends{Endpoint{0x0A4E0001u, 42001}, Endpoint{0x0A4E0002u, 42002},
+                                             Endpoint{0x0A4E0003u, 42003}};
+    /// Each joined guest's real room-socket port, by wire end (a carried newcomer's room peer is its carrier's).
+    std::vector<std::uint16_t> real_ports;
     /// Pair datagrams on the wire between the creator's end and the newcomer's (either way).
     std::shared_ptr<std::atomic<std::uint64_t>> creator_newcomer = std::make_shared<std::atomic<std::uint64_t>>(0);
+    /// R25: the newcomer and the third guest cannot reach each other on the wire (the newcomer reaches only its
+    /// carrier, as in the rig's st-m4-green).
+    std::shared_ptr<std::atomic<bool>> isolate_third = std::make_shared<std::atomic<bool>>(false);
 
     SessionOptions Admitting() const {
         auto options = Offline(dht);
@@ -4965,7 +4972,8 @@ struct AdmissionRoom {
         room_port = opened->local_port;
         {
             auto wire = std::make_shared<PairWire>(
-                std::vector<Endpoint>{guest_ends[0], guest_ends[1], Endpoint{0x7F000001u, opened->local_port}});
+                std::vector<Endpoint>{guest_ends[0], guest_ends[1], guest_ends[2],
+                                      Endpoint{0x7F000001u, opened->local_port}});
             Network::RawIntercept to_creator;
             to_creator.context = hub;
             to_creator.on_datagram = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
@@ -4977,9 +4985,13 @@ struct AdmissionRoom {
             to_creator.on_idle = [](void*) noexcept {};
             wire->Install(CreatorEnd, std::move(to_creator));
             // R1284 1 on the wire too: pair traffic between the creator's end and the newcomer's is counted.
-            wire->SetPolicy([count = creator_newcomer](std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
+            wire->SetPolicy([count = creator_newcomer, isolate = isolate_third](std::size_t from, std::size_t to,
+                                                                               std::span<const std::uint8_t>) {
                 if ((from == CreatorEnd && to == 1) || (from == 1 && to == CreatorEnd)) {
                     count->fetch_add(1);
+                }
+                if (isolate->load() && ((from == 1 && to == 2) || (from == 2 && to == 1))) {
+                    return PairWire::Verdict{PairWire::Fate::Drop};
                 }
                 return PairWire::Verdict{};
             });
@@ -5063,7 +5075,18 @@ struct AdmissionRoom {
         }
         auto guest = std::make_shared<Network::RoomMember>();
         guest->SetCodeRoomProver(joined->prover);
-        AttachSplit(guest, joined->pairs, joined->peer, slot->Get(), end);
+        // R25: in the product a carrier's tunnel and its pair traffic share one socket, so a carried guest's room
+        // peer (its carrier's tuple) is also where that member's probes and pair frames come from. Here the pair
+        // traffic travels on the wire: the engine gets the carrier's wire end as its room peer, so the two coincide
+        // as they do in the product (the tunnel itself keeps the real tuple).
+        Endpoint pair_room = joined->peer;
+        for (std::size_t i = 0; i < real_ports.size(); ++i) {
+            if (joined->admission != nullptr && joined->peer.port == real_ports[i]) {
+                pair_room = guest_ends[i];
+            }
+        }
+        real_ports.push_back(joined->local_port);
+        AttachSplit(guest, joined->pairs, pair_room, slot->Get(), end);
         if (rebind) {
             rebind(guest, joined->pairs);
         }
@@ -5489,6 +5512,126 @@ TEST_CASE("Admission: the carried guest's blocked creator pair takes a member ro
     CHECK(proved);
     CHECK(r.engines[0]->Count().forward_grants >= 1); // the carrier carries it
 }
+// R25 (rig st-m4-green, proof-af13b46): a carried guest plays with everybody. It reaches only its carrier, which is
+// also its direct peer on the same tuple as the tunnel; a third guest it cannot reach. Its pair with the carrier goes
+// direct on that tuple, its pairs with the third guest and with the creator take member routes through the carrier,
+// and then 30 s of gameplay both ways at about 60 broadcasts per second per player arrive on all three of its pairs.
+TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest and the creator (0.3.2, R25)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    r.isolate_third->store(true);
+    {
+        Failure third = Failure::None;
+        INFO(r.Dump());
+        REQUIRE(r.Join(r.Admitting(), third)); // directly: the room drops only the newcomer's tuple
+    }
+    REQUIRE(r.tunnels[2] == nullptr);
+    REQUIRE(WaitFor([&] { return r.creator->GetMemberCount() == 4; }, std::chrono::seconds(5)));
+
+    // Players: 0 carrier, 1 carried newcomer, 2 third guest, 3 creator. Each broadcasts {sender, seq} every 16 ms.
+    const std::array<Network::RoomMember*, 4> players{r.guests[0].get(), r.guests[1].get(), r.guests[2].get(),
+                                                      r.creator.get()};
+    std::mutex mutex;
+    std::array<std::array<std::uint64_t, 4>, 4> received{}; // [receiver][sender], while `measuring`
+    std::array<std::uint64_t, 4> sent{};                    // per sender, while `measuring`
+    std::atomic<bool> measuring{false};
+    std::vector<Network::RoomMember::CallbackHandle<Network::ProxyPacket>> handles;
+    for (std::size_t to = 0; to < players.size(); ++to) {
+        handles.push_back(players[to]->BindOnProxyPacketReceived([&, to](const Network::ProxyPacket& packet) {
+            if (packet.data.size() == 3 && packet.data[0] < 4 && measuring.load()) {
+                std::lock_guard lock{mutex};
+                ++received[to][packet.data[0]];
+            }
+        }));
+    }
+    std::atomic<bool> stop{false};
+    std::thread game([&] {
+        Network::ProxyPacket packet{};
+        packet.protocol = Network::Protocol::UDP;
+        packet.broadcast = true;
+        std::uint16_t n = 0;
+        while (!stop) {
+            const bool counted = measuring.load();
+            for (std::size_t from = 0; from < players.size(); ++from) {
+                auto* member = players[from];
+                packet.local_endpoint = {Network::Domain::INET, member->GetFakeIpAddress(), 7000};
+                auto all = member->GetFakeIpAddress();
+                all[3] = 255;
+                packet.remote_endpoint = {Network::Domain::INET, all, 7000};
+                packet.data = {static_cast<std::uint8_t>(from), static_cast<std::uint8_t>(n >> 8),
+                               static_cast<std::uint8_t>(n)};
+                member->SendProxyPacket(packet);
+                if (counted) {
+                    std::lock_guard lock{mutex};
+                    ++sent[from];
+                }
+            }
+            ++n;
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    });
+    // The carrier is the newcomer's direct peer: their pair proves on the carrier's tuple (R25 G1: it never did).
+    const bool direct = WaitFor([&] { return r.engines[1]->Count().direct >= 1; }, std::chrono::seconds(20));
+    // Member routes through the carrier for the newcomer's two pathless pairs (third guest, creator). The bound is
+    // the R1303 one (a too-early first collection, then the steady window, a collection and a grant).
+    const bool routed = WaitFor([&] { return r.hub->Relay().allocations >= 2; }, std::chrono::seconds(90));
+    const bool proved = routed && WaitFor([&] { return r.engines[1]->Count().relay_proved >= 2; },
+                                          std::chrono::seconds(15));
+    std::this_thread::sleep_for(std::chrono::seconds(2)); // routes in use before the window opens
+    const auto before = r.engines[1]->Count();
+    measuring = true;
+    std::this_thread::sleep_for(std::chrono::seconds(30));
+    measuring = false;
+    std::this_thread::sleep_for(std::chrono::seconds(1)); // the last copies of the window land
+    const auto after = r.engines[1]->Count();
+    stop = true;
+    game.join();
+    for (std::size_t to = 0; to < players.size(); ++to) {
+        players[to]->Unbind(handles[to]);
+    }
+    const auto relay = r.hub->Relay();
+    std::lock_guard lock{mutex};
+    std::string matrix;
+    for (std::size_t to = 0; to < 4; ++to) {
+        for (std::size_t from = 0; from < 4; ++from) {
+            if (to != from) {
+                matrix += std::to_string(from) + ">" + std::to_string(to) + "=" + std::to_string(received[to][from]) +
+                          "/" + std::to_string(sent[from]) + " ";
+            }
+        }
+    }
+    INFO("delivered (sender>receiver=got/sent) " << matrix << "\nnewcomer direct=" << after.direct
+                                                 << " relay_routes=" << after.relay_routes
+                                                 << " relay_proved=" << after.relay_proved
+                                                 << " route_reports=" << after.route_reports
+                                                 << " sent_hub(window)=" << (after.sent_hub - before.sent_hub)
+                                                 << " fallbacks(window)=" << (after.fallbacks - before.fallbacks)
+                                                 << "\nhub reports=" << relay.reports << " asked=" << relay.asked
+                                                 << " allocations=" << relay.allocations << "\n"
+                                                 << r.Dump());
+    CHECK(direct);
+    CHECK(after.route_reports >= 1); // the newcomer reports its live leg (no report without one)
+    CHECK(routed);
+    CHECK(proved);
+    CHECK(r.engines[0]->Count().forward_grants >= 1); // the carrier carries the newcomer's pairs
+    CHECK(after.fallbacks == before.fallbacks);       // no pair of the newcomer fell back during the window
+    // Every direction of the newcomer's three pairs, at the loss of the others (the 0.3.0 bar: under 1 % missing).
+    for (const std::size_t other : {std::size_t{0}, std::size_t{2}, std::size_t{3}}) {
+        CAPTURE(other);
+        CHECK(received[1][other] * 100 >= sent[other] * 99);
+        CHECK(received[other][1] * 100 >= sent[1] * 99);
+    }
+}
+
 // R1284 1: the carried guest's creator pair has no direct leg and no candidate on either engine: after the carried
 // join nothing goes between the newcomer and the room's own tuple (the room drops and counts it), and nothing is ever
 // addressed to a synthetic 198.18.0.0/15 address (the room swallows and counts that).

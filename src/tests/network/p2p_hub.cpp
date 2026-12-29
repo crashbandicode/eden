@@ -4830,6 +4830,8 @@ struct AdmissionRoom {
     std::vector<std::shared_ptr<AdmissionGuest>> tunnels;
     /// 0.3.2 volunteering: rooms and joins also offer outside admission (set before Open).
     bool outside = false;
+    /// Set by Join when the session gave no answer within its 30 s (it may still hold the newcomer's port).
+    bool join_timed_out = false;
     /// The pair wire (as the other hub cases with a proved guest pair): the carrier is end 0, the newcomer end 1, the
     /// creator end 2 at the room's own tuple. Only pair traffic travels on it; every EDRA datagram (the carried
     /// join's handshake and tunnel) stays on the real sockets, where the room drops the newcomer's tuple.
@@ -5028,8 +5030,10 @@ struct AdmissionRoom {
         logs.push_back(log);
         options.trace = [log](const std::string& line) { TraceInto(log, line); };
         Outcome done;
+        join_timed_out = false;
         sessions.push_back(Session::Join(code, std::move(options), nullptr, done.Fn()));
         if (done.future.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+            join_timed_out = true;
             failure = Failure::SocketError;
             return false;
         }
@@ -5075,6 +5079,53 @@ struct AdmissionRoom {
         auto options = Admitting();
         options.local_port = newcomer_port;
         return Join(options, failure);
+    }
+
+    /// One newcomer Join, in ms after the case's `since`.
+    struct Attempt {
+        long long start_ms = 0;
+        long long end_ms = 0;
+        Failure failure = Failure::None;
+        bool joined = false;
+    };
+
+    /// Ruling 1308 D: the newcomer as a player: a Join that fails is tried again (the same tuple, a new product Join
+    /// with its own unchanged 12 s window) until one goes through or `last_start` after `since` has passed. Only a
+    /// Join the session itself failed is repeated; a Join that timed out (its session may still hold the port) or one
+    /// whose room attach failed after the Join ends the attempts. True when one went through.
+    bool JoinNewcomerRetrying(Failure& failure, std::chrono::steady_clock::time_point since,
+                              std::chrono::seconds last_start, std::vector<Attempt>& attempts) {
+        const auto ms = [since] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - since)
+                .count();
+        };
+        while (true) {
+            Attempt attempt;
+            attempt.start_ms = ms();
+            const auto seated = guests.size();
+            attempt.joined = JoinNewcomer(failure);
+            attempt.end_ms = ms();
+            attempt.failure = failure;
+            attempts.push_back(attempt);
+            if (attempt.joined || join_timed_out || guests.size() != seated || failure == Failure::None) {
+                return attempt.joined;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(1)); // the player reads the message, then joins again
+            if (std::chrono::steady_clock::now() - since >= last_start) {
+                return false;
+            }
+        }
+    }
+
+    /// The first hub trace line containing `text`, in ms after `since`; -1 when there is none.
+    long long FirstHubTraceMs(const std::string& text, std::chrono::steady_clock::time_point since) {
+        std::lock_guard lock{hub_log->mutex};
+        for (const auto& [line, at] : hub_log->traces) {
+            if (line.find(text) != std::string::npos) {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(at - since).count();
+            }
+        }
+        return -1;
     }
 
     /// Room messages from the creator to guest `i` and back: true when all arrived, once each and in order.
@@ -5457,11 +5508,54 @@ struct VolunteerRun {
     }
 };
 
-/// The creator's standby ticket is in place: the volunteer took control traffic and the room's readiness has had
-/// time to publish (bounded; tuned on the first run).
+/// The volunteer works the DHT: it took datagrams in, and the room's first publications have had time to go out. Not
+/// a ticket signal (DHT replies alone satisfy it, and Eden reads no live ticket count): the creator samples the
+/// volunteer directory no faster than its room re-announce (contract, "Public discovery"), so row A and opt-out
+/// also join again after a failed Join (Ruling 1308 D).
 void AwaitTicket() {
     (void)WaitFor([] { return VolunteerCount().ingested >= 4; }, std::chrono::seconds(30));
     std::this_thread::sleep_for(std::chrono::seconds(3));
+}
+
+/// Ruling 1308 D, the case's own bound: the newcomer starts no new Join later than this after the room's opening.
+/// Three of the creator's directory samples (the first when its code is out, then one per 28 s publication refresh,
+/// room.rs PUBLICATION_REFRESH) and one whole 12 s Join after the third fit inside it. No product bound changes.
+constexpr auto NewcomerLastStart = std::chrono::seconds(75);
+
+/// Ruling 1308 D: how long the creator took from opening the room to its first ticket, as closely as the counts allow.
+/// Eden reads no ticket (volunteer_counts gives busy answers and unused tickets only; the creator's outside state has
+/// no getter), so this is a bracket in ms after the Open call:
+/// - "at most": the hub's first outside seat. The creator takes it only on the volunteer's kind 23 flight, which it
+///   opens with its live ticket, and the guest found that volunteer through the ticket's readiness record: the ticket
+///   existed before this point. It also contains the readiness publication and that Join's own wait up to its
+///   outside start (at most 6 s), so it overstates the ticket time by up to that much.
+/// - "after the attempt that started at": the last Join that failed before it. A hint, not a proof: a Join can fail
+///   for another reason, and the ticket can arrive after that Join's outside lookup.
+std::string TicketTiming(AdmissionRoom& r, std::chrono::steady_clock::time_point opening, long long code_ms,
+                         const std::vector<AdmissionRoom::Attempt>& attempts) {
+    const auto seat_ms = r.FirstHubTraceMs("an outside seat on its way in", opening);
+    long long failed_start = -1;
+    std::string list;
+    for (std::size_t i = 0; i < attempts.size(); ++i) {
+        const auto& a = attempts[i];
+        list += "\n  attempt " + std::to_string(i + 1) + ": +" + std::to_string(a.start_ms) + " .. +" +
+                std::to_string(a.end_ms) + " ms " + (a.joined ? "joined" : Describe(a.failure));
+        if (!a.joined && (seat_ms < 0 || a.start_ms < seat_ms)) {
+            failed_start = a.start_ms;
+        }
+    }
+    std::string text = "ticket timing (ms after the Open call): Open returned with the code +" +
+                       std::to_string(code_ms) + "; ";
+    if (seat_ms < 0) {
+        text += "no outside seat, so no ticket seen within the case's bound";
+    } else {
+        text += "first ticket at most +" + std::to_string(seat_ms) + " (the hub's first outside seat)";
+        if (failed_start >= 0) {
+            text += ", after the failed attempt that started at +" + std::to_string(failed_start);
+        }
+        text += seat_ms > 30'000 ? "; this bound is over 30 s" : "; this bound is within 30 s";
+    }
+    return text + list;
 }
 
 } // namespace
@@ -5478,13 +5572,19 @@ TEST_CASE("Volunteering: a newcomer no room path reaches joins through a volunte
     AdmissionRoom r;
     r.outside = true;
     VolunteerRun volunteer{r.dht};
+    const auto opening = std::chrono::steady_clock::now();
     r.Open();
+    const auto code_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - opening).count();
     AwaitTicket();
     Failure failure = Failure::None;
-    const auto started = std::chrono::steady_clock::now();
-    const bool joined = r.JoinNewcomer(failure);
-    const auto took = std::chrono::steady_clock::now() - started;
+    std::vector<AdmissionRoom::Attempt> attempts;
+    const bool joined = r.JoinNewcomerRetrying(failure, opening, NewcomerLastStart, attempts);
+    const auto took = std::chrono::milliseconds{attempts.back().end_ms - attempts.back().start_ms}; // the last Join
+    const auto timing = TicketTiming(r, opening, code_ms, attempts);
+    WARN(timing);
     const auto v = VolunteerCount();
+    INFO(timing);
     INFO("failure " << Describe(failure) << "\nvolunteer opened=" << v.opened << " open_failed=" << v.open_failed
                     << " open_seeds=" << v.open_seeds << " seed_refused=" << v.seed_refused << " passes=" << v.passes
                     << " ticks=" << v.ticks << " tick_refused=" << v.tick_refused << " received=" << v.received
@@ -5570,11 +5670,19 @@ TEST_CASE("Volunteering: opt-out while carrying stops at once and carries nothin
     AdmissionRoom r;
     r.outside = true;
     auto volunteer = std::make_unique<VolunteerRun>(r.dht);
+    const auto opening = std::chrono::steady_clock::now();
     r.Open();
+    const auto code_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - opening).count();
     AwaitTicket();
     Failure failure = Failure::None;
-    INFO(r.Dump() << "-- volunteer\n" << volunteer->log->Dump());
-    REQUIRE(r.JoinNewcomer(failure));
+    std::vector<AdmissionRoom::Attempt> attempts;
+    const bool joined = r.JoinNewcomerRetrying(failure, opening, NewcomerLastStart, attempts);
+    const auto timing = TicketTiming(r, opening, code_ms, attempts);
+    WARN(timing);
+    INFO(timing << "\n" << r.Dump() << "-- volunteer\n" << volunteer->log->Dump());
+    REQUIRE(joined);
+    CHECK(r.hub->MemberAdmission().outside_committed == 1); // the join went through the volunteer
     REQUIRE(r.Exchange(0, 4));
     SetVolunteering(false); // returns after the stop pass
     CHECK(VolunteerCount().running == 0);

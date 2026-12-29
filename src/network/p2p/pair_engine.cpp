@@ -3484,8 +3484,8 @@ private:
         if (forwarding) {
             players.insert(forwarding->begin(), forwarding->end());
         }
-        for (const auto& held : room_grants) {
-            players.insert(held.members.begin(), held.members.end());
+        for (const auto& grant_held : room_grants) {
+            players.insert(grant_held.members.begin(), grant_held.members.end());
         }
         relaying.store(static_cast<std::uint32_t>(players.size()));
     }

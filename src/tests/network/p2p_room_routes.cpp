@@ -618,8 +618,11 @@ struct RoutingRoom {
                             "Host", {}, {}, std::move(opened->socket)));
         created = true;
         const auto shared_hub = hub;
-        if (creator_links) {
+        if (creator_links && creator_attached) {
             AttachCreatorOverWire(opened->local_port);
+        } else if (creator_links) {
+            creator_handle = creator.BindOnProxyPacketReceived(
+                [this](const Network::ProxyPacket& packet) { creator_inbox.Add(packet); });
         }
         creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "",
                      {}, [shared_hub](std::uint16_t port) { return shared_hub->BindCreator(port); });
@@ -632,7 +635,8 @@ struct RoutingRoom {
         }
         // Each guest's pairs with the other guests, and with the creator when both offer creator links.
         const auto expected = [&](std::size_t i) {
-            return static_cast<std::uint32_t>(count - 1 + (creator_links && !without_creator_links.contains(i) ? 1 : 0));
+            return static_cast<std::uint32_t>(
+                count - 1 + (creator_links && creator_attached && !without_creator_links.contains(i) ? 1 : 0));
         };
         const bool direct = WaitFor(
             [&] {
@@ -1004,6 +1008,9 @@ struct RoutingRoom {
     /// at the room's own address. False: the creator's hub offers no creator links (every case before them).
     bool creator_links = false;
     bool route_trace = false; ///< Set before Open(): the hub traces its route steps (Ruling 1263 B).
+    /// Set before Open(): false = a host whose creator member never attaches to its pair engine (a tool or frontend
+    /// without AttachCreatorPairs).
+    bool creator_attached = true;
     std::atomic<bool> creator_paused{false}; ///< R1250 A: the creator's own match traffic stops (StartGame).
     std::uint16_t next_creator_broadcast = 0x7400;
     std::set<std::size_t> without_creator_links; ///< Set before Open(): guests that do not offer creator links.
@@ -2600,6 +2607,37 @@ TEST_CASE("Hub: the creator's late frames to a member that left are dropped and 
     CHECK(unicast_from() == down);
     CHECK(r.hub_log.Count("disconnecting") == 0);
     CHECK(r.guests[0]->IsConnected());
+}
+
+TEST_CASE("Hub: a creator member that never attached to its engine gets no creator pairs; guests keep the room path "
+          "(0.3.1 R1250 A)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    // Both sides offer creator links, but the hosting member never called AttachCreatorPairs: nothing would read the
+    // pair lane. The hub introduces no creator pair, so every guest's one-to-one with the creator stays the room's.
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.creator_attached = false;
+    r.Open();
+    std::this_thread::sleep_for(2s);
+    INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    CHECK(r.hub->CreatorEngine() == nullptr);
+    CHECK(r.hub_log.Count("creator link introduced") == 0);
+    CHECK(r.Count(0).pairs == 1);
+    CHECK(r.Count(1).pairs == 1);
+    std::vector<std::uint16_t> up;
+    CreatorUnicast(r, 0, true, 5, up);
+    const auto guest_address = AddressOfMember(*r.guests[0]);
+    const auto unicast_from = [&] {
+        auto got = r.creator_inbox.From(guest_address);
+        std::erase_if(got, [](std::uint16_t n) { return n >= FirstBroadcast; });
+        return got;
+    };
+    REQUIRE(WaitFor([&] { return unicast_from().size() >= up.size(); }, 10s));
+    CHECK(unicast_from() == up);
 }
 
 TEST_CASE("Hub: without a seat that agreed creator links the creator's engine never starts (0.3.1 R1250 A)",

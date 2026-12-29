@@ -551,6 +551,7 @@ struct CodeRoomHub::Impl {
     std::function<bool(std::span<const std::vector<std::uint8_t>>, std::size_t)> creator_room;
     /// The engine's hub-path frames (to member, frame), sent on the room's service thread (OnIdle).
     std::deque<std::pair<MemberId, std::vector<std::uint8_t>>> creator_relays;
+    bool creator_unattached_traced = false; ///< "no creator member attached" traced (once per room).
     /// The engine's datagrams, queued under its own lock and sent by the same caller right after it returns
     /// (FlushCreatorDatagrams): no socket send happens under the engine's lock, and none waits for a later pass.
     struct CreatorSend {
@@ -653,6 +654,18 @@ struct CodeRoomHub::Impl {
         const auto guest = IdOf(it->second.info);
         if (own_introduced.contains(guest)) {
             return;
+        }
+        {
+            // Nothing would read the pair lane without the creator's own member attached (AttachCreatorPairs): no
+            // creator pair then, and every guest keeps the room path to the creator, as before creator links.
+            std::lock_guard lock{creator_mutex};
+            if (!creator_deliver) {
+                if (!creator_unattached_traced) {
+                    creator_unattached_traced = true;
+                    Trace("creator links: no creator member attached; no creator pair introduced");
+                }
+                return;
+            }
         }
         eden_room_m2_intro_info intro{};
         std::copy(std::begin(it->second.info.room), std::end(it->second.info.room), intro.room);

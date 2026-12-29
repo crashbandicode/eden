@@ -347,6 +347,14 @@ if (_p2p_lib OR _p2p_inc)
                         target_compile_definitions(network_p2p PRIVATE EDEN_P2P_ROOM_STREAM)
                         set_property(GLOBAL PROPERTY EDEN_P2P_ROOM_STREAM ON)
                         message(STATUS "P2P: direct game broadcast stream available (eden_room_m3b_pair_stream)")
+                        # FFI-CHANGES-batch1.md row 5: a cutover the core finished on the peer's stream frame is told
+                        # once (eden_room_m2_direct_active_take). Waits for the core pin that has it (core a3f7089,
+                        # in p23/core-0.3.2-paths from 307cc3f); without it the late ACCEPT alone marks the pair.
+                        string(FIND "${_p2p_v3_header}" "eden_room_m2_direct_active_take" _p2p_direct_active_take)
+                        if (NOT _p2p_direct_active_take EQUAL -1)
+                            target_compile_definitions(network_p2p PRIVATE EDEN_P2P_DIRECT_ACTIVE_TAKE)
+                            message(STATUS "P2P: a cutover finished on the stream is told (eden_room_m2_direct_active_take)")
+                        endif()
                         # The stream hold (R1003 B1): its last progress (B3 evidence for the pair) and hold count.
                         string(FIND "${_p2p_v3_header}" "eden_room_m3b_pair_stream_last_progress" _p2p_stream_progress)
                         string(FIND "${_p2p_v3_header}" "eden_room_m3b_pair_stream_holds" _p2p_stream_holds)

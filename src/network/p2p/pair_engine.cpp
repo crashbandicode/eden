@@ -5861,6 +5861,16 @@ private:
         case StreamOpened: // a copy of the peer's game broadcast, or its bare stream feedback
             if (direct != nullptr && result.bytes <= plain.size()) {
                 OnStream(from, pair, result, plain, deliveries);
+#ifdef EDEN_P2P_DIRECT_ACTIVE_TAKE
+                // FFI-CHANGES-batch1.md row 5: this frame finished the cutover in the core (the peer's ACCEPT was
+                // lost or is late). Told once; mark the pair as case 3 does, or it stays on the hub by our count.
+                if (pair.ended && eden_room_m2_direct_active_take(pair.handle) != 0) {
+                    pair.progress_ms = now;
+                    pair.stall_seen = false;
+                    pair.recovery.activated = true;
+                    RecoveryComplete(pair);
+                }
+#endif
             }
             break;
 #endif

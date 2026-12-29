@@ -290,6 +290,7 @@ public:
         std::vector<u8> bytes;
         std::function<void()> failed;
         std::function<bool()> allow;
+        std::function<void()> sent; ///< 0.3.2: right after the socket accepted it; as `allow`, it takes no lock.
     };
     std::vector<RawDatagram> raw_datagrams; ///< Guarded by send_list_mutex; sent by the loop.
     void HandleCodeRoomFrame(const ENetEvent* event);
@@ -667,6 +668,8 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     if (datagram.failed) {
                         datagram.failed();
                     }
+                } else if (datagram.sent) {
+                    datagram.sent(); // the socket accepted it: the engine's timing note starts here
                 }
             }
             if (server == nullptr) {
@@ -1761,7 +1764,8 @@ bool RoomMember::SendCodeRoomControl(std::span<const u8> frame) {
 }
 
 void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
-                                 std::function<void()> failed, std::function<bool()> allow) {
+                                 std::function<void()> failed, std::function<bool()> allow,
+                                 std::function<void()> sent) {
     if (bytes.empty() || !room_member_impl->code_room_member.load()) {
         return;
     }
@@ -1780,7 +1784,8 @@ void RoomMember::SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vec
         }
         return;
     }
-    room_member_impl->raw_datagrams.push_back({to, std::move(bytes), std::move(failed), std::move(allow)});
+    room_member_impl->raw_datagrams.push_back(
+        {to, std::move(bytes), std::move(failed), std::move(allow), std::move(sent)});
 }
 
 bool RoomMember::SendCodeRoomProxies(std::span<const std::vector<u8>> copies, std::size_t reserve) {

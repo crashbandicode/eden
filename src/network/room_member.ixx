@@ -317,8 +317,11 @@ public:
     /// Code rooms: a raw datagram from the room connection's own socket (pair probes and data). Queued and sent
     /// by the network thread on its next pass. Any thread. ip is in network order as written.
     /// allow, if set, revalidates the route at send time. failed can run on either thread and must be thread-safe.
+    /// sent (0.3.2), if set, runs on the network thread right after the socket accepted the datagram, never after a
+    /// refusal; like allow it must not block or take the caller's locks.
     void SendRawDatagram(const std::array<u8, 4>& ip, u16 port, std::vector<u8> bytes,
-                         std::function<void()> failed = {}, std::function<bool()> allow = {});
+                         std::function<void()> failed = {}, std::function<bool()> allow = {},
+                         std::function<void()> sent = {});
     /// Code rooms: addressed copies of one game broadcast (`IdProxyPacket`, broadcast flag clear) through the room,
     /// which hands each to its one member (R1002 C1). All or none, under the send list's lock; with a nonzero
     /// `reserve` (entries; at least the copies), only while the list plus that many stays at or below the half mark

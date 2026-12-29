@@ -81,6 +81,11 @@ public:
         /// A raw datagram from the member's room socket; failed runs if the socket refuses it.
         std::function<void(const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed,
                            std::function<bool()> allow)> datagram;
+        /// 0.3.2: as `datagram`, and `sent` runs right after the socket accepted the datagram (never after a refusal;
+        /// on the sending thread, without blocking). Only direct stream frames use it, for the core's timing sample.
+        /// Unset: those frames go through `datagram` and give no sample.
+        std::function<void(const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed,
+                           std::function<bool()> allow, std::function<void()> sent)> datagram_sent;
         /// A room message that arrived over a pair, delivered as if the room had sent it.
         std::function<bool(std::span<const std::uint8_t> message)> deliver;
         /// R1002/R1005: addressed copies of one game broadcast through the room (the hub route), all or none; with a
@@ -301,6 +306,16 @@ CodeRoomPairs::Sink MemberSink(const std::shared_ptr<Member>& member) {
                                                  static_cast<std::uint8_t>(to.ip >> 8),
                                                  static_cast<std::uint8_t>(to.ip)};
             m->SendRawDatagram(ip, to.port, std::move(bytes), std::move(failed), std::move(allow));
+        }
+    };
+    sink.datagram_sent = [weak](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed,
+                                std::function<bool()> allow, std::function<void()> sent) {
+        if (auto m = weak.lock()) {
+            const std::array<std::uint8_t, 4> ip{static_cast<std::uint8_t>(to.ip >> 24),
+                                                 static_cast<std::uint8_t>(to.ip >> 16),
+                                                 static_cast<std::uint8_t>(to.ip >> 8),
+                                                 static_cast<std::uint8_t>(to.ip)};
+            m->SendRawDatagram(ip, to.port, std::move(bytes), std::move(failed), std::move(allow), std::move(sent));
         }
     };
     sink.deliver = [weak](std::span<const std::uint8_t> message) {

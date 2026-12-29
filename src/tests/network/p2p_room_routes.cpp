@@ -303,6 +303,17 @@ void AttachOverWire(const std::shared_ptr<Network::RoomMember>& member, const st
         }
         wire.Send(end, to, std::move(bytes));
     };
+    // 0.3.2: the direct stream frames' timing note starts where the wire accepts the datagram (the socket's place).
+    sink.datagram_sent = [&wire, end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()>,
+                                      std::function<bool()> allow, std::function<void()> sent) {
+        if (allow && !allow()) {
+            return;
+        }
+        wire.Send(end, to, std::move(bytes));
+        if (sent) {
+            sent();
+        }
+    };
     sink.deliver = [weak](std::span<const std::uint8_t> message) {
         auto m = weak.lock();
         return m && m->DeliverCodeRoomMessage(message);

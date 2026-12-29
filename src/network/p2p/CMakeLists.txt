@@ -390,6 +390,7 @@ if (_p2p_lib OR _p2p_inc)
                                     set(_p2p_routing_ok ON)
                                     foreach (_p2p_rt_call eden_room_enable_room_routing eden_room_m3b_relay_control_capable
                                              eden_room_m3b_relay_stream_sample eden_room_m3b_relay_route_step
+                                             eden_room_m3b_relay_note_stream_dispatch
                                              eden_room_m3b_relay_allocate_room_route
                                              eden_room_m3b_relay_forwarder_install_room
                                              eden_room_m3b_relay_forwarder_clear_room

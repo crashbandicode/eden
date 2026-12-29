@@ -744,6 +744,16 @@ private:
         } recovery;
         /// The socket refused a direct frame (set on the network thread, after the datagram left this engine).
         std::shared_ptr<std::atomic<bool>> send_failed = std::make_shared<std::atomic<bool>>(false);
+#ifdef EDEN_P2P_ROOM_ROUTING
+        /// 0.3.2: the last direct stream frame sealed for this pair, until its dispatch is noted to the core. The
+        /// header is what the note reads; `sent_at` is written once by the network thread right after the socket
+        /// accepted the frame (0: not sent). A later seal replaces it, as the core keeps the newest sealed frame only.
+        struct StreamNote {
+            std::array<std::uint8_t, EDEN_ROOM_M2_PAIR_OVERHEAD + 8> head{};
+            std::shared_ptr<std::atomic<std::uint64_t>> sent_at;
+        };
+        std::optional<StreamNote> stream_note;
+#endif
         std::uint64_t watermark = 0;  ///< The peer's highest cumulative delivery acknowledgement.
         std::uint64_t next_probe_ms = 0;
         std::uint64_t progress_ms = 0; ///< Start of the current ACK interval, including a held interval.
@@ -877,8 +887,45 @@ private:
     }
 #endif
 
+    /// A direct stream frame of `pair` (data, probe or feedback). On a routing-capable control the core's timing
+    /// sample starts at the real send (route_sample.rs: when the socket accepts the datagram): the network thread
+    /// stamps the time right after its send, without a lock, and the engine hands it to the core under its own lock
+    /// before this pair's next stream seal, stream open or report (NoteStreamSent).
+    void StreamDatagram(const Endpoint& to, const std::uint8_t* bytes, std::size_t size, Pair& pair) {
+        std::function<void()> sent;
+#ifdef EDEN_P2P_ROOM_ROUTING
+        pair.stream_note.reset(); // the core dropped the older sealed frame's sample with this seal
+        if (sink.datagram_sent && control != nullptr && eden_room_m3b_relay_control_capable(control) != 0 &&
+            size >= EDEN_ROOM_M2_PAIR_OVERHEAD + 8) {
+            auto& note = pair.stream_note.emplace();
+            std::copy_n(bytes, note.head.size(), note.head.begin());
+            note.sent_at = std::make_shared<std::atomic<std::uint64_t>>(0);
+            sent = [at = note.sent_at] { at->store(std::max<std::uint64_t>(SteadyMs(), 1)); };
+        }
+#endif
+        Datagram(to, bytes, size, &pair, false, std::move(sent));
+    }
+
+    /// Hands a stamped stream send to the core (eden_room_m3b_relay_note_stream_dispatch). Telemetry only.
+    void NoteStreamSent(Pair& pair) {
+#ifdef EDEN_P2P_ROOM_ROUTING
+        if (!pair.stream_note || pair.handle == nullptr) {
+            return;
+        }
+        const auto at = pair.stream_note->sent_at->load();
+        if (at == 0) {
+            return; // not sent yet, or refused: no sample
+        }
+        (void)eden_room_m3b_relay_note_stream_dispatch(pair.handle, pair.stream_note->head.data(),
+                                                       pair.stream_note->head.size(), at);
+        pair.stream_note.reset();
+#else
+        (void)pair;
+#endif
+    }
+
     void Datagram(const Endpoint& to, const std::uint8_t* bytes, std::size_t size, Pair* pair = nullptr,
-                  bool proof_flight = false) {
+                  bool proof_flight = false, std::function<void()> sent = {}) {
         if (!sink.datagram || size == 0 || to.port == 0) {
             return;
         }
@@ -900,6 +947,11 @@ private:
                     alive->store(true); // read on the next pass
                 }
             };
+        }
+        if (sent && sink.datagram_sent) {
+            sink.datagram_sent(to, std::vector<std::uint8_t>(bytes, bytes + size), std::move(on_failure),
+                               std::move(allow), std::move(sent));
+            return;
         }
         sink.datagram(to, std::vector<std::uint8_t>(bytes, bytes + size), std::move(on_failure), std::move(allow));
     }
@@ -3733,6 +3785,7 @@ private:
             if (id == self_id || it == pairs.end() || it->second.handle == nullptr) {
                 continue;
             }
+            NoteStreamSent(it->second);
             eden_room_m3b_relay_stream_timing timing{};
             if (eden_room_m3b_relay_stream_sample(it->second.handle, now, &timing) != EDEN_DHT_OK) {
                 continue; // no live direct leg: the place stays zero ("no sample")
@@ -4040,12 +4093,13 @@ private:
             // direct. When the lane seals nothing (hold, stall, over 1,016 bytes) the packet is dropped and counted,
             // as a UDP packet may be: no fallback and no plain copy.
             eden_room_m2_result streamed{};
+            NoteStreamSent(pair); // the previous frame's send, before this seal
             if (message.size() <= StreamPayloadMax &&
                 eden_room_m3b_pair_stream_seal(pair.handle, message.data(), message.size(), frame.data(), frame.size(),
                                                &streamed, SteadyMs()) == EDEN_DHT_OK &&
                 streamed.kind == 1 && streamed.bytes != 0 && streamed.bytes <= frame.size()) {
-                Datagram(FromAbi(streamed.endpoint), frame.data(), streamed.bytes, &pair);
-                ++counters.window_streamed; // no dispatch note: see the stream copy site (sample omitted)
+                StreamDatagram(FromAbi(streamed.endpoint), frame.data(), streamed.bytes, pair);
+                ++counters.window_streamed;
                 ++pair.window_streamed;
             } else {
                 ++counters.window_dropped;
@@ -4249,16 +4303,17 @@ private:
                 try_direct = !OnHubPath(*to.pair);
             }
 #endif
+            if (try_direct) {
+                NoteStreamSent(*to.pair); // the previous frame's send, before this seal
+            }
             if (try_direct &&
                 eden_room_m3b_pair_stream_seal(to.pair->handle, copy.data(), message.size(), stream_frames[r].data(),
                                                stream_frames[r].size(), &to.sealed, now) == EDEN_DHT_OK &&
                 to.sealed.kind == 1 && to.sealed.bytes != 0 && to.sealed.bytes <= stream_frames[r].size()) {
                 // Sent once: a copy the socket refuses is lost like any stream datagram (never resent on the hub).
-                Datagram(FromAbi(to.sealed.endpoint), stream_frames[r].data(), to.sealed.bytes, to.pair);
-                // 0.3.2: no eden_room_m3b_relay_note_stream_dispatch here. The socket send happens later on the room
-                // loop's thread, and a note must follow the successful send before this pair's next seal. Eden cannot
-                // give both, so the frame's sample is omitted (p2p-dht-libs 23:42:56Z item 4). The direct leg's
-                // stream Probe and ACK keep the sample fresh.
+                // 0.3.2: the socket send happens later on the room loop's thread; it stamps the send there and the
+                // core gets the note before this pair's next seal (StreamDatagram, NoteStreamSent).
+                StreamDatagram(FromAbi(to.sealed.endpoint), stream_frames[r].data(), to.sealed.bytes, *to.pair);
                 ++counters.stream_sent;
                 ++to.pair->stream_sent;
                 continue;
@@ -4457,6 +4512,7 @@ private:
             return;
         }
         auto& pair = it->second;
+        NoteStreamSent(pair); // before the peer's feedback for that frame can open
         if (!direct && !pair.route && !pair.ended && frame.size() == EDEN_ROOM_M2_PAIR_OVERHEAD + 16 &&
             frame[5] == 2) {
             auto& pending = pair.early_offer.emplace();
@@ -5188,10 +5244,11 @@ private:
                 // Bare feedback, only when the core says it is due (new data, nothing of ours went out meanwhile).
                 std::array<std::uint8_t, FrameMax> feedback{};
                 eden_room_m2_result result{};
+                NoteStreamSent(pair); // the previous frame's send, before this seal
                 if (eden_room_m3b_pair_stream_ack(pair.handle, feedback.data(), feedback.size(), &result, now) ==
                         EDEN_DHT_OK &&
                     result.kind == 1 && result.bytes != 0 && result.bytes <= feedback.size()) {
-                    Datagram(FromAbi(result.endpoint), feedback.data(), result.bytes, &pair);
+                    StreamDatagram(FromAbi(result.endpoint), feedback.data(), result.bytes, pair);
                     ++pair.stream_acks;
                     ++counters.stream_acks;
                 }

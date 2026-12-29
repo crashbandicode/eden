@@ -197,6 +197,18 @@ public:
         std::uint64_t carrier_udp_sent = 0;           ///< Datagrams it sent on (guest or creator leg).
         std::uint64_t carrier_udp_refused = 0;        ///< ... the socket queue refused.
         std::uint64_t carrier_udp_bytes = 0;          ///< UDP payload bytes of carrier_udp_sent.
+        // R25 (Ruling 1332): the tunnel's forwarding by direction. "Down" is from the creator's room tuple toward the
+        // carried guest, "up" everything else. Bytes are the received EDRA datagrams' UDP payload. A tunnel datagram
+        // never waits in a queue (admission_tunnel.rs forward): one not forwarded was over the direction's byte
+        // window or did not open (no reason split exists in the core's result).
+        std::uint64_t carrier_down_forwarded = 0;
+        std::uint64_t carrier_down_bytes = 0;
+        std::uint64_t carrier_down_refused = 0;
+        std::uint64_t carrier_down_refused_bytes = 0;
+        std::uint64_t carrier_up_forwarded = 0;
+        std::uint64_t carrier_up_bytes = 0;
+        std::uint64_t carrier_up_refused = 0;
+        std::uint64_t carrier_up_refused_bytes = 0;
         std::uint64_t carrier_flights = 0;            ///< Handshake flights put on the control (EDMI 23).
         std::uint64_t carrier_flights_refused = 0;    ///< ... the control queue refused: dropped, the seat stays.
         std::uint32_t carrier_ticks = 0;              ///< Worker ticks while a nomination was live (R1270).

@@ -816,14 +816,20 @@ public:
             return;
         }
         const auto now = SteadyMs();
+        const bool down = from == room; // from the creator's room tuple toward the carried guest
         if (eden_room_m3b_admission_member_forward(forwarder, control, now, ToAbi(from), bytes.data(), bytes.size(),
-                                                   &GuestPairs::CarrierUdp, this) == EDEN_DHT_OK ||
-            eden_room_m3b_admission_member_receive(forwarder, control, now, ToAbi(from), bytes.data(), bytes.size(),
-                                                   &GuestPairs::CarrierUdp, &GuestPairs::CarrierSubmit,
-                                                   this) == EDEN_DHT_OK) {
+                                                   &GuestPairs::CarrierUdp, this) == EDEN_DHT_OK) {
+            ++counters.carrier_datagrams;
+            ++(down ? counters.carrier_down_forwarded : counters.carrier_up_forwarded);
+            (down ? counters.carrier_down_bytes : counters.carrier_up_bytes) += bytes.size();
+        } else if (eden_room_m3b_admission_member_receive(forwarder, control, now, ToAbi(from), bytes.data(),
+                                                          bytes.size(), &GuestPairs::CarrierUdp,
+                                                          &GuestPairs::CarrierSubmit, this) == EDEN_DHT_OK) {
             ++counters.carrier_datagrams;
         } else {
             ++counters.carrier_datagrams_refused;
+            ++(down ? counters.carrier_down_refused : counters.carrier_up_refused);
+            (down ? counters.carrier_down_refused_bytes : counters.carrier_up_refused_bytes) += bytes.size();
         }
     }
 

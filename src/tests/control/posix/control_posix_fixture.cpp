@@ -27,6 +27,7 @@
 
 #include "frontend_common/control/control_dispatcher.h"
 #include "frontend_common/control/control_posix_server.h"
+#include "frontend_common/control/control_recording.h"
 
 namespace {
 
@@ -236,13 +237,41 @@ int main(int argc, char** argv) {
     Control::Jobs jobs{[&worker](std::function<void()> task) { worker->Post(std::move(task)); },
                        [&server](const Json& event) { server.Log(event); }};
     FixtureRoom room;
+    Control::RecordingState recording;
     std::atomic<bool> attached{true};
     Control::Dispatcher::Frontend frontend;
     frontend.platform = "fixture";
-    frontend.methods = Json::array({"status", "fixture.room"}); // not {a, b}: that is an object
+    frontend.methods = Json::array({"status", "fixture.room", "recording.start", "recording.stop", "recording.status"});
     frontend.handler = [&](const std::string& method, const Json& params) -> Json {
         if (method == "status") {
             return Control::Success(Json{{"ready", true}, {"powered_on", false}, {"running", false}});
+        }
+        if (method == "recording.start") {
+            // The shared request rules with a stand-in recorder (no game, no encoder).
+            const auto parsed = Control::ParseRecordingStart(params);
+            if (const auto* message = std::get_if<std::string>(&parsed)) {
+                return Control::Error("recording_failed", *message);
+            }
+            const auto& request = std::get<Control::RecordingRequest>(parsed);
+            recording = {};
+            recording.state = "recording";
+            recording.path = request.path;
+            recording.format = request.format == Control::RecordingRequest::Format::Mp4 ? "mp4" : "gif";
+            recording.encoder = "fixture";
+            recording.take_id = request.take_id;
+            recording.duration_ms = request.duration_ms;
+            recording.fps = request.fps;
+            recording.width = request.width;
+            return Control::Success(Control::RecordingStatus(recording));
+        }
+        if (method == "recording.stop") {
+            if (recording.state == "recording") {
+                recording.state = "finished";
+            }
+            return Control::Success(Control::RecordingStatus(recording));
+        }
+        if (method == "recording.status") {
+            return Control::Success(Control::RecordingStatus(recording));
         }
         if (method == "fixture.room") {
             bool keep = attached.load();

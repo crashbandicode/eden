@@ -7,6 +7,8 @@ add_library(frontend_control STATIC
     control_jobs.h
     control_protocol.cpp
     control_protocol.h
+    control_recording.cpp
+    control_recording.h
     control_room.cpp
     control_room.h)
 

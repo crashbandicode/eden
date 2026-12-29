@@ -148,6 +148,31 @@ class PosixControl(desktop.LiveControl):
         self.call("ping")
         self.assertEqual((self.root / "control.jsonl").stat().st_mode & 0o777, 0o600)
 
+    def test_recording_rules_match_the_desktop(self):
+        """recording.start's checks are the desktop's: every refusal text is one of recording_request.h's."""
+        source = (SOURCE / "yuzu" / "recording_request.h").read_text(encoding="utf-8")
+        desktop_texts = {text.replace('\\"', '"') for text in re.findall(r'QStringLiteral\("((?:[^"\\]|\\.)*)"\)', source)}
+        for params in ({}, {"path": "relative.gif"}, {"path": "/x/clip.mp4"}, {"format": "webm", "path": "/x/a.gif"},
+                       {"format": "mp4", "path": "/x/a.mp4", "fps": 61}, {"path": "/x/a.gif", "fps": 31},
+                       {"format": "mp4", "path": "/x/a.mp4", "width": 161}, {"path": "/x/a.gif", "width": 1281},
+                       {"format": "mp4", "path": "/x/a.mp4", "duration_ms": 600001},
+                       {"path": "/x/a.gif", "duration_ms": 99}, {"path": "/x/a.gif", "bitrate_kbps": 1000},
+                       {"format": "mp4", "path": "/x/a.mp4", "bitrate_kbps": 499}):
+            error = self.error("recording.start", **params)
+            self.assertEqual(error["code"], "recording_failed", params)
+            self.assertIn(error["message"], desktop_texts, params)
+
+    def test_recording_take_id_is_echoed(self):
+        started = self.call("recording.start", format="mp4", path="/x/take.mp4", take_id="take-x1.r2")
+        self.assertEqual((started["take_id"], started["state"], started["format"]), ("take-x1.r2", "recording", "mp4"))
+        for key in ("frames", "dropped_frames", "elapsed_ms", "encoder", "error", "source_width", "source_height"):
+            self.assertIn(key, started)
+        self.assertEqual(self.call("recording.status")["take_id"], "take-x1.r2")
+        self.assertEqual(self.call("recording.stop")["state"], "finished")
+        for bad in ("", "a b", "x" * 65, 7, "../x"):
+            self.assertEqual(self.error("recording.start", format="mp4", path="/x/t.mp4", take_id=bad)["code"],
+                             "recording_failed")
+
     def raw(self, timeout=2):
         connection = desktop.RawConnection.__new__(desktop.RawConnection)
         connection.buffer = bytearray()

@@ -507,3 +507,9 @@ if(WIN32)
     target_sources(video_core PRIVATE recording/h264_encoder_mf.cpp recording/h264_encoder_mf.h)
     target_link_libraries(video_core PRIVATE mfplat mfuuid ole32)
 endif()
+
+if (ANDROID)
+    # The phone's own H.264 encoder (NDK MediaCodec) for MP4 recording; ffmpeg there decodes only.
+    target_sources(video_core PRIVATE recording/h264_encoder_mediacodec.cpp recording/h264_encoder_mediacodec.h)
+    target_link_libraries(video_core PRIVATE mediandk)
+endif()

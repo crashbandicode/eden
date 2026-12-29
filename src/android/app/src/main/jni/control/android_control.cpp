@@ -27,12 +27,17 @@
 #include "frontend_common/control/control_dispatcher.h"
 #include "frontend_common/control/control_input.h"
 #include "frontend_common/control/control_jobs.h"
+#include "frontend_common/control/control_recording.h"
 #include "frontend_common/control/control_posix_server.h"
 #include "frontend_common/control/control_room.h"
 #include "jni/control/android_control.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_util.h"
 #include "jni/native.h"
+#include "video_core/recording/h264_encoder.h"
+#include "video_core/recording/session.h"
+#include "video_core/recording/session_target.h"
+#include "video_core/renderer_base.h"
 
 import common.android;
 import common.scm;
@@ -205,10 +210,175 @@ private:
     std::string hold;
 };
 
+/// recording.* with the phone's hardware encoder: the desktop's MP4 path (GifRecorder: shared video_core
+/// recording Session fed by the renderer's readback) without Qt. Files only under the app's own external files
+/// directory, so `adb pull` fetches them and nothing else is written.
+class AndroidRecorder {
+public:
+    void SetRoot(std::string root_) {
+        std::scoped_lock lock{mutex};
+        root = std::move(root_);
+        while (root.size() > 1 && root.back() == '/') {
+            root.pop_back();
+        }
+    }
+
+    Json Handle(const std::string& method, const Json& params) {
+        std::scoped_lock lock{mutex};
+        if (method == "recording.start") {
+            if (auto refused = StartLocked(params); !refused.empty()) {
+                return Control::Error("recording_failed", refused);
+            }
+        } else if (method == "recording.stop") {
+            StopLocked();
+        } else if (method != "recording.status") {
+            return Control::Error("unknown_method", "Unknown recording method");
+        }
+        return Control::Success(StatusLocked());
+    }
+
+    /// Every 100 ms: live stats, the duration limit, and a stop when emulation ended or the encoder failed.
+    void Tick() {
+        std::scoped_lock lock{mutex};
+        if (!session || state.state != "recording") {
+            return;
+        }
+        const auto stats = session->Stats();
+        if (stats.state == VideoCore::Recording::SessionStats::State::Error || target.expired()) {
+            state.error = stats.error.empty() ? std::string{"Emulation stopped while recording."} : stats.error;
+            StopLocked();
+            return;
+        }
+        if (ElapsedMs() >= state.duration_ms) {
+            StopLocked();
+        }
+    }
+
+private:
+    long long ElapsedMs() const {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+            .count();
+    }
+
+    bool Inside(const std::string& path) const {
+        if (root.empty() || !path.starts_with(root + "/") || path.find("/../") != std::string::npos ||
+            path.find("/./") != std::string::npos) {
+            return false;
+        }
+        return true;
+    }
+
+    std::string StartLocked(const Json& params) {
+        if (state.state == "recording") {
+            return "A recording is already active.";
+        }
+        const auto parsed = Control::ParseRecordingStart(params);
+        if (const auto* message = std::get_if<std::string>(&parsed)) {
+            return *message;
+        }
+        const auto& request = std::get<Control::RecordingRequest>(parsed);
+        if (request.format != Control::RecordingRequest::Format::Mp4) {
+            return "GIF recording is desktop-only; use format mp4";
+        }
+        if (!Inside(request.path)) {
+            return "path must be under the app's files directory: " + root + "/";
+        }
+        auto& session_ref = EmulationSession::GetInstance();
+        auto& system = session_ref.System();
+        if (!system.IsPoweredOn() || system.IsShuttingDown() || !session_ref.IsRunning() || session_ref.IsPaused() ||
+            !EmulationSession::LoadingComplete()) {
+            return "Start a game and wait for it to finish loading before recording.";
+        }
+        if (Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Null) {
+            return "Recording requires a graphics renderer.";
+        }
+        // The desktop's height rule (UISettings::CalculateWidth(720, aspect)).
+        u32 aspect_width = 720 * 16 / 9;
+        switch (Settings::values.aspect_ratio.GetValue()) {
+        case Settings::AspectRatio::R4_3: aspect_width = 720 * 4 / 3; break;
+        case Settings::AspectRatio::R21_9: aspect_width = 720 * 21 / 9; break;
+        case Settings::AspectRatio::R16_10: aspect_width = 720 * 16 / 10; break;
+        default: break;
+        }
+        int height = std::max(1, static_cast<int>(static_cast<u32>(request.width) * 720U / aspect_width));
+        height -= height % 2;
+        if (height < 2) {
+            return "Recording height is too small for MP4.";
+        }
+        std::string session_error;
+        VideoCore::Recording::SessionConfig config{std::filesystem::path(request.path),
+                                                   static_cast<u32>(request.width), static_cast<u32>(height),
+                                                   static_cast<u32>(request.fps),
+                                                   static_cast<u32>(request.bitrate_kbps)};
+        auto created = VideoCore::Recording::Session::Create(config, VideoCore::Recording::CreateEncoderCandidates(),
+                                                             session_error);
+        if (!created) {
+            return session_error.empty() ? std::string{"The encoder did not open."} : session_error;
+        }
+        target = system.Renderer().RecordingTarget();
+        if (!VideoCore::Recording::PublishSession(target, created)) {
+            return "Emulation stopped while opening the encoder.";
+        }
+        session = std::move(created);
+        state = {};
+        state.state = "recording";
+        state.path = request.path;
+        state.format = "mp4";
+        state.encoder = session->Stats().encoder;
+        state.take_id = request.take_id;
+        state.duration_ms = request.duration_ms;
+        state.fps = request.fps;
+        state.width = request.width;
+        state.height = height;
+        started = std::chrono::steady_clock::now();
+        return {};
+    }
+
+    void StopLocked() {
+        if (state.state != "recording" || !session) {
+            return;
+        }
+        session->Stop();
+        VideoCore::Recording::PublishSession(target, nullptr);
+        Take(session->Stats());
+        state.state = session->Stats().state == VideoCore::Recording::SessionStats::State::Finished &&
+                              state.error.empty()
+                          ? "finished"
+                          : "error";
+        session.reset();
+    }
+
+    void Take(const VideoCore::Recording::SessionStats& stats) {
+        state.frames = static_cast<long long>(stats.frames);
+        state.dropped_frames = static_cast<long long>(stats.dropped_frames);
+        state.elapsed_ms = stats.elapsed_us / 1000;
+        state.source_width = static_cast<int>(stats.source_width);
+        state.source_height = static_cast<int>(stats.source_height);
+        state.encoder = stats.encoder;
+        if (!stats.error.empty() && state.error.empty()) {
+            state.error = stats.error;
+        }
+    }
+
+    Json StatusLocked() {
+        if (session && state.state == "recording") {
+            Take(session->Stats());
+        }
+        return Control::RecordingStatus(state);
+    }
+
+    std::mutex mutex;
+    std::string root;
+    Control::RecordingState state;
+    std::shared_ptr<VideoCore::Recording::Session> session;
+    std::weak_ptr<VideoCore::Recording::SessionTarget> target;
+    std::chrono::steady_clock::time_point started{};
+};
+
 class Controller {
 public:
-    bool Start(JNIEnv* env, jclass type, const std::string& name, const std::string& log_path, uid_t app_uid,
-               std::string& error) {
+    bool Start(JNIEnv* env, jclass type, const std::string& name, const std::string& log_path,
+               const std::string& files_dir, uid_t app_uid, std::string& error) {
         std::scoped_lock lock{start_mutex};
         if (server.Active()) {
             error = "already listening";
@@ -232,14 +402,18 @@ public:
                 [] { return Settings::values.motion_enabled.GetValue(); });
             // Lease expiry, as the desktop's 20 ms GUI timer; process lifetime like the controller.
             std::thread([this] {
-                for (;;) {
+                for (unsigned tick = 1;; ++tick) {
                     std::this_thread::sleep_for(std::chrono::milliseconds{Control::Input::ExpiryIntervalMs});
                     input->Expire();
+                    if (tick % 5 == 0) {
+                        recorder.Tick(); // 100 ms, as the desktop's status timer
+                    }
                 }
             }).detach();
             dispatcher = std::make_unique<Control::Dispatcher>(
                 *jobs, [this]() -> Control::RoomControl* { return room.get(); }, Frontend());
         }
+        recorder.SetRoot(files_dir);
         Control::PosixServer::Options options;
         options.abstract_name = name;
         options.allowed_uids = {RootUid, ShellUid, app_uid};
@@ -414,6 +588,9 @@ private:
         if (method.starts_with("input.")) {
             return input->Handle(method, params);
         }
+        if (method.starts_with("recording.")) {
+            return recorder.Handle(method, params);
+        }
         return Control::Error("unknown_method", "Unknown emulator control method");
     }
 
@@ -422,7 +599,8 @@ private:
         frontend.platform = "android";
         frontend.methods = Json::array({"status", "game.load", "game.pause", "game.resume", "game.stop", "input.schema",
                                          "input.state", "input.button", "input.stick", "input.motion", "input.touch",
-                                         "input.trigger", "input.ring", "input.reset"});
+                                         "input.trigger", "input.ring", "input.reset", "recording.start",
+                                         "recording.stop", "recording.status"});
         frontend.params = {
             {"game.load", "{path: a game of Eden's game list, by its listed path or program id (hex)} -> job; "
                           "launches it as a tap in the list does; the job ends once the game is powered on; "
@@ -431,8 +609,16 @@ private:
             {"game.resume", "{} -> job; the in-game menu's Resume"},
             {"game.stop", "{} -> job; the in-game menu's Exit, without a prompt; ends once emulation stopped"},
             {"input.button", "{player:0,button:a | buttons:[l,r],state:press|release|tap,duration_ms:100,"
-                             "lease_ms:1000}; buttons = one atomic chord; see input.schema"}};
-        frontend.errors = Json::array({"invalid_path", "no_game", "game_loaded", "load_failed", "timeout"});
+                             "lease_ms:1000}; buttons = one atomic chord; see input.schema"},
+            {"recording.start", "{path:absolute .mp4 under the app's files directory, format:mp4, fps?:1..60=60, "
+                                "width?:even 160..1920=1920, duration_ms?:100..600000=30000, bitrate_kbps?:500..50000, "
+                                "take_id?:[A-Za-z0-9._-]{1,64}}; the phone's hardware H.264 encoder; no overwrite; "
+                                "requires a running loaded game; GIF is desktop-only"},
+            {"recording.stop", "{} -> finalize the recording; idempotent"},
+            {"recording.status", "{} -> state, path, format, encoder, frames, dropped_frames, elapsed_ms, duration_ms, "
+                                 "fps, width, height, source_width, source_height, error, take_id"}};
+        frontend.errors = Json::array({"invalid_path", "no_game", "game_loaded", "load_failed", "timeout",
+                                        "recording_failed"});
         frontend.handler = [this](const std::string& method, const Json& params) { return Handle(method, params); };
         return frontend;
     }
@@ -443,6 +629,7 @@ private:
     std::unique_ptr<Control::Jobs> jobs;
     std::unique_ptr<AndroidRoom> room;
     std::unique_ptr<Control::Input> input;
+    AndroidRecorder recorder;
     std::unique_ptr<Control::Dispatcher> dispatcher;
     std::atomic<bool> game_job_pending{false};
 };
@@ -460,12 +647,14 @@ extern "C" {
 JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_control_ControlBridge_nativeStart(JNIEnv* env, jclass type,
                                                                                     jstring socket_name,
                                                                                     jstring log_path,
+                                                                                    jstring files_dir,
                                                                                     jint app_uid) {
     std::string error;
     const auto name = Common::Android::GetJString(env, socket_name);
     const auto log = Common::Android::GetJString(env, log_path);
+    const auto files = Common::Android::GetJString(env, files_dir);
     if (app_uid < 0 ||
-        !Instance().Start(env, type, name, log, static_cast<uid_t>(app_uid), error)) {
+        !Instance().Start(env, type, name, log, files, static_cast<uid_t>(app_uid), error)) {
         return Common::Android::ToJString(env, error.empty() ? std::string{"invalid uid"} : error);
     }
     return Common::Android::ToJString(env, std::string{});

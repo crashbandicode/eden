@@ -64,8 +64,15 @@ object ControlBridge {
                 if (socketName != name) Log.warning("[Control] already listening; second request ignored")
                 return
             }
-            val directory = File(activity.getExternalFilesDir(null), "control").apply { mkdirs() }
-            val error = nativeStart(name, File(directory, "control.jsonl").absolutePath, Process.myUid())
+            val files = activity.getExternalFilesDir(null)
+            val directory = File(files, "control").apply { mkdirs() }
+            File(files, "recordings").mkdirs() // recording.start paths live under the files directory
+            val error = nativeStart(
+                name,
+                File(directory, "control.jsonl").absolutePath,
+                files?.absolutePath.orEmpty(),
+                Process.myUid()
+            )
             if (error.isEmpty()) {
                 socketName = name
                 Log.info("[Control] control socket listening")
@@ -155,7 +162,7 @@ object ControlBridge {
 
     /** Binds and starts the server; "" on success, else a fixed reason. */
     @JvmStatic
-    private external fun nativeStart(socketName: String, logPath: String, appUid: Int): String
+    private external fun nativeStart(socketName: String, logPath: String, filesDir: String, appUid: Int): String
 
     @JvmStatic
     external fun nativeStop()

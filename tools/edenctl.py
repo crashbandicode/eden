@@ -210,6 +210,23 @@ class AndroidSeat:
                 raise ControlError("the app did not answer on its control socket")
             time.sleep(0.25)
 
+    @property
+    def files_dir(self):
+        """The app's own external files directory: recordings and the control log live here."""
+        return f"/storage/emulated/0/Android/data/{self.package}/files"
+
+    def recording_path(self, name):
+        """A bare file name becomes files/recordings/NAME on the phone; an absolute phone path is kept."""
+        return name if name.startswith("/") else f"{self.files_dir}/recordings/{os.path.basename(name)}"
+
+    def pull(self, remote, local):
+        """Copies one of the app's own files (recordings, control log) to this computer."""
+        remote = self.recording_path(remote)
+        if not remote.startswith(self.files_dir + "/") or "/../" in remote:
+            raise ControlError("pull reads only the app's own files directory")
+        self.adb("pull", remote, os.path.abspath(local), timeout=600)
+        return {"ok": True, "result": {"local": os.path.abspath(local), "bytes": os.path.getsize(local)}}
+
     def stop(self, timeout=30.0):
         state = self._state()
         stopped_game = False
@@ -282,6 +299,9 @@ def main(argv=None):
     app_start = commands.add_parser("app-start", help="Android: start Eden with control on and forward its socket")
     app_start.add_argument("--game", help="then game.load this game (its listed path or program id)")
     commands.add_parser("app-stop", help="Android: game.stop, force-stop Eden and remove the forward")
+    pull = commands.add_parser("pull", help="Android: copy a recording (or the control log) from the app's files")
+    pull.add_argument("remote", help="a bare recording name (files/recordings/NAME) or an absolute phone path")
+    pull.add_argument("local")
     for name in ("ping", "status", "schema", "actions", "tree", "settings"):
         commands.add_parser(name)
     call = commands.add_parser("call", help="invoke any discovered protocol method")
@@ -330,6 +350,7 @@ def main(argv=None):
     record_start.add_argument("--width", type=int)
     record_start.add_argument("--duration-ms", type=int)
     record_start.add_argument("--bitrate-kbps", type=int)
+    record_start.add_argument("--take-id", help="the take this clip belongs to; echoed by recording.status")
     record_commands.add_parser("stop")
     record_commands.add_parser("status")
     macro = commands.add_parser("macro", help="record, branch, and play named input macros")
@@ -423,7 +444,7 @@ def main(argv=None):
                                                "message": "room join takes no arguments; pass the room code on stdin"}})
             return 2
     args = parser.parse_args(argv)
-    if args.command in ("app-start", "app-stop") and not args.android:
+    if args.command in ("app-start", "app-stop", "pull") and not args.android:
         parser.error(args.command + " needs --android TRANSPORT")
     if not args.socket and not args.android:
         parser.error("--socket, EDEN_CONTROL_SOCKET or --android is required")
@@ -439,6 +460,11 @@ def main(argv=None):
             if args.command == "app-stop":
                 print_json(seat.stop())
                 return 0
+            if args.command == "pull":
+                print_json(seat.pull(args.remote, args.local))
+                return 0
+            if args.command == "recording" and args.record_command == "start":
+                args.path = seat.recording_path(args.path)
             args.socket = seat.endpoint()
         if not math.isfinite(args.wait) or args.wait < 0:
             raise ValueError("--wait must be finite and nonnegative")
@@ -494,7 +520,7 @@ def main(argv=None):
             method = "recording." + args.record_command
             if args.record_command == "start":
                 params = {"path": args.path}
-                for key in ("format", "fps", "width", "duration_ms", "bitrate_kbps"):
+                for key in ("format", "fps", "width", "duration_ms", "bitrate_kbps", "take_id"):
                     value = getattr(args, key)
                     if value is not None:
                         params[key] = value

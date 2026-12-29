@@ -878,6 +878,7 @@ struct CodeRoomHub::Impl {
     std::array<std::uint8_t, 16> relay_room{};
     std::uint64_t relay_term = 0;
     bool consent_changed = false;          ///< An intent changed this pool's consent: its snapshot is told.
+    bool routing_only_snapshot = false;    ///< 0.3.2: told for routing only (no intent yet): capable seats only.
     std::set<std::uint64_t> consent_told;  ///< Seats sealed the current snapshot (sent, or retired trying).
     std::set<MemberId> consenting;         ///< The pool's consent rows: a changed intent flips its member's row.
     std::set<MemberPair> fallen;           ///< The hub carried the pair's fallback and not yet its accept.
@@ -963,11 +964,12 @@ struct CodeRoomHub::Impl {
         relay_term = info->coordinator_generation;
         consent_changed = false; // a new pool starts with nobody consenting: nothing new to tell
 #ifdef EDEN_P2P_ROOM_ROUTING
-        // 0.3.2: in-room routing needs every member to hold the pool's snapshot even when nobody ever consents. Report
-        // v2 and room grants are sealed and opened against it. So a new pool tells its (all-Off) snapshot to every
-        // seat at once, and to each seat that joins later (the told loop runs while this is set). An older member
-        // receives the same frame it receives today after any intent change.
+        // 0.3.2: in-room routing needs every capable member to hold the pool's snapshot even when nobody ever
+        // consents. Report v2 and room grants are sealed and opened against it. So a new pool tells its (all-Off)
+        // snapshot at once to every routing-capable seat, and to each that joins later (the told loop runs while this
+        // is set). An older member is told only after an intent changes, exactly as before: it sees nothing new.
         consent_changed = true;
+        routing_only_snapshot = true;
 #endif
         consent_told.clear();
         consenting.clear();
@@ -1102,6 +1104,7 @@ struct CodeRoomHub::Impl {
                 }
                 relay_grants.clear();
                 consent_changed = true;
+                routing_only_snapshot = false; // an intent changed: every seat is told, as before 0.3.2
                 consent_told.clear();
                 stranded.clear(); // observed again under the new consent
                 proved.clear();
@@ -1528,6 +1531,12 @@ struct CodeRoomHub::Impl {
         if (consent_changed && !hold_consent) {
             std::uint8_t frame[EDEN_ROOM_M3B_RELAY_CONSENT];
             for (const auto& [seat, member] : controls) {
+#ifdef EDEN_P2P_ROOM_ROUTING
+                if (routing_only_snapshot && eden_room_m3b_relay_control_capable(member.control) == 0) {
+                    continue; // nobody stated an intent: only routing-capable members need it; an older one sees
+                              // nothing new (it is told once an intent changes, as before)
+                }
+#endif
                 if (consent_told.contains(seat) ||
                     eden_room_m3b_relay_seal_consent(relay_pool, member.control, frame) != EDEN_DHT_OK) {
                     continue; // a control not on this pool's roster yet is told on a later pass

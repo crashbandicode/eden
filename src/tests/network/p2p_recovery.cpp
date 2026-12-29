@@ -999,6 +999,14 @@ struct ControlLog {
     }
 };
 
+bool RoutingBuildHere() {
+#ifdef EDEN_P2P_ROOM_ROUTING
+    return true;
+#else
+    return false;
+#endif
+}
+
 } // namespace
 
 TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collected legs and carries its data there "
@@ -1011,6 +1019,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     enum class Case {
         Grant,
         NoConsent,
+        // 0.3.2: the same room with routing-capable guests: Off covers strangers only, the room routes itself.
+        NoConsentRouting,
         EndpointConsents,
         ConsentChange,
         RosterChange,
@@ -1045,7 +1055,7 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
         ForwardFreeze,
         ForwardWindowAcrossGrants,
     };
-    const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::EndpointConsents, Case::ConsentChange,
+    const Case which = GENERATE(Case::Grant, Case::NoConsent, Case::NoConsentRouting, Case::EndpointConsents, Case::ConsentChange,
                                 Case::RosterChange, Case::Reports, Case::Replace, Case::LostDuring,
                                 Case::LateSnapshot, Case::IdleLegs, Case::Carry, Case::RelayLost, Case::RelayOff,
                                 Case::Stream, Case::BroadcastRelay, Case::VolunteerLeaves, Case::HandOverRelay,
@@ -1159,6 +1169,10 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     host_options.test_hold_relay_consent = [hold_consent] { return hold_consent->load(); };
     auto collection_aged = std::make_shared<std::atomic<bool>>(false);
     host_options.test_relay_collection_aged = [collection_aged] { return collection_aged->load(); };
+    // 0.3.2: the guest intermediary is what these cases pin; the creator's loopback legs would win any choice.
+    if constexpr (requires { host_options.test_creator_not_intermediary = true; }) {
+        host_options.test_creator_not_intermediary = true;
+    }
     host_options.trace = [&hub_log](const std::string& line) {
         std::lock_guard lock{hub_log.mutex};
         hub_log.traces.emplace_back(line, std::chrono::steady_clock::now());
@@ -1224,6 +1238,11 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     const auto volunteer_raw = std::make_shared<RawQueue>();
     const auto join = [&](std::size_t i) {
         auto options = Offline(dht);
+        // 0.3.2: these cases pin the volunteer rules as an older member (SSC 0.3.0, Eden f59a383) lives them: no
+        // capability bit 2, so nothing of in-room routing reaches the room. NoConsentRouting is the capable room.
+        if constexpr (requires { options.test_without_room_routing = true; }) {
+            options.test_without_room_routing = which != Case::NoConsentRouting;
+        }
         options.trace = [&log = logs[i]](const std::string& line) {
             std::lock_guard lock{log.mutex};
             log.traces.emplace_back(line, std::chrono::steady_clock::now());
@@ -1655,6 +1674,29 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
             CHECK(engines[i]->RelayingFor() == 0);
         }
         // Its data still arrives, on the hub, once and in order.
+        CHECK(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
+        in_order(0, 1);
+        break;
+    }
+    case Case::NoConsentRouting: {
+        // 0.3.2, nobody volunteers in a routing-capable room: no intent and no volunteer forwarder, but every member
+        // holds the routing snapshot and reports, and the stranded pair is routed through the capable third member
+        // automatically (a room grant). Without the routing build, as NoConsent.
+        fall(0, 1, 1);
+        if (!RoutingBuildHere()) {
+            SUCCEED("built without in-room routing");
+            break;
+        }
+        REQUIRE(WaitFor([&] { return engines[0]->Count().relay_routes == 1; }, std::chrono::seconds(20)));
+        const auto c = relay();
+        CHECK(c.intents == 0);       // nobody volunteered
+        CHECK(c.consents_sent >= 3); // the routing snapshot, told without an intent
+        CHECK(c.allocations >= 1);
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK(engines[i]->Count().relay_consents >= 1);
+        }
+        CHECK(logs[2].Traced("room route forwarder installed").has_value());
+        CHECK_FALSE(logs[2].Traced("relay forwarder installed").has_value()); // never the volunteer forwarder
         CHECK(WaitFor([&] { return engines[1]->Count().delivered == sent_to[1]; }, std::chrono::seconds(5)));
         in_order(0, 1);
         break;

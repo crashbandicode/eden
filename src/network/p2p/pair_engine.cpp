@@ -931,6 +931,17 @@ public:
         {
             std::lock_guard lock{mutex};
             room = room_;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+            // The tunnel carries the room connection this guest joined with, and only that one. The attach of a
+            // return to a successor (hand_over_swap.h, after PrepareReturn) is a new connection on the raw socket at
+            // the successor's proved tuple: its ENet datagrams come from `room` again, as for any guest.
+            room_in_tunnel = admission != nullptr;
+#ifdef EDEN_P2P_ROOM_M3
+            if (returning) {
+                room_in_tunnel = false;
+            }
+#endif
+#endif
         }
         Network::RawIntercept hook;
         hook.on_datagram = &GuestPairs::OnDatagram;
@@ -5735,10 +5746,12 @@ private:
     /// Whether `from` is this guest's room connection on its raw socket. R25: a guest carried through a member has
     /// its room connection in that member's tunnel (EDRA, taken by on_tunnel before on_datagram); its `room` is the
     /// carrier's tuple, which is also that member's own pair tuple (one socket), so nothing from it is the room's:
-    /// the carrier's probes, pair frames and relay envelopes belong to its pair with this guest.
+    /// the carrier's probes, pair frames and relay envelopes belong to its pair with this guest. Nothing raw from
+    /// that tuple reaches ENet either. Only while the tunnel is the room connection (MakeIntercept): after a return
+    /// to a successor the room is on the raw socket again.
     bool FromRoomConnection(const Endpoint& from) const {
 #ifdef EDEN_P2P_MEMBER_ADMISSION
-        if (admission) {
+        if (room_in_tunnel) {
             return false;
         }
 #endif
@@ -6316,6 +6329,8 @@ private:
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     /// 0.3.2: this guest's room connection in a member's tunnel (set once, before MakeIntercept); null otherwise.
     std::shared_ptr<AdmissionGuest> admission;
+    /// The current room connection runs in that tunnel (set by MakeIntercept, under the lock): no raw room tuple.
+    bool room_in_tunnel = false;
     WithGuestWorker worker;        ///< The guest's own room handle (its DHT worker), or empty.
     bool carrier_begun = false;    ///< The core took this member's forwarder as a possible carrier.
     bool nomination_live = false;  ///< The worker publishes a nomination now (eden_room_m3b_admission_publishing).

@@ -283,8 +283,32 @@ public:
         config.use_lan = 0; // public directory only
         config.entropy = &RoomAbi::OsEntropy;
         config.entropy_context = nullptr;
-        const auto rc = eden_room_m3b_volunteer_open(&config, nullptr, 0, &Core::Send, state.get(), UtcSeconds(),
-                                                     SteadyMs(), &state->handle);
+        // Seeds at open, as the core's own rig builds a volunteer (with_ingress takes them at construction): the
+        // first bootstrap answers, waited for within the existing DNS timeout. Later answers go to eden_room_v3_seed.
+        auto nodes = options.bootstrap_nodes.empty() ? DefaultBootstrapNodes() : options.bootstrap_nodes;
+        state->resolver.Start(nodes, options.bootstrap_dns_timeout_ms);
+        std::vector<eden_dht_endpoint> seeds;
+        const std::uint64_t until = SteadyMs() + options.bootstrap_dns_timeout_ms;
+        while (seeds.empty() && SteadyMs() < until) {
+            for (const auto& answer : state->resolver.Take()) {
+                for (const auto& address : answer.addresses) {
+                    if (answer.ok && seeds.size() < EDEN_DHT_MAX_CONTACTS) {
+                        seeds.push_back(ToAbi(address));
+                    }
+                }
+            }
+            if (seeds.empty()) {
+                if (state->resolver.Done()) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+        counts.open_seeds = seeds.size();
+        state->seeded = static_cast<int>(seeds.size());
+        const auto rc = eden_room_m3b_volunteer_open(&config, seeds.empty() ? nullptr : seeds.data(),
+                                                     static_cast<std::uint32_t>(seeds.size()), &Core::Send,
+                                                     state.get(), UtcSeconds(), SteadyMs(), &state->handle);
         if (rc != EDEN_DHT_OK || state->handle == nullptr) {
             state->handle = nullptr;
             CloseNative(state->native);
@@ -303,8 +327,6 @@ public:
             CloseNative(state->native);
             return std::nullopt;
         }
-        auto nodes = options.bootstrap_nodes.empty() ? DefaultBootstrapNodes() : options.bootstrap_nodes;
-        state->resolver.Start(nodes, options.bootstrap_dns_timeout_ms);
         Core core;
         core.state = std::move(state);
         return core;

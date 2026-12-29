@@ -5484,8 +5484,14 @@ TEST_CASE("Volunteering: a newcomer no room path reaches joins through a volunte
     const auto started = std::chrono::steady_clock::now();
     const bool joined = r.JoinNewcomer(failure);
     const auto took = std::chrono::steady_clock::now() - started;
-    INFO("failure " << Describe(failure) << "\nvolunteer forwarded=" << VolunteerCount().forwarded
-                    << " ingested=" << VolunteerCount().ingested << "\nhub outside attachments="
+    const auto v = VolunteerCount();
+    INFO("failure " << Describe(failure) << "\nvolunteer opened=" << v.opened << " open_failed=" << v.open_failed
+                    << " open_seeds=" << v.open_seeds << " seed_refused=" << v.seed_refused << " passes=" << v.passes
+                    << " ticks=" << v.ticks << " tick_refused=" << v.tick_refused << " received=" << v.received
+                    << " ingested=" << v.ingested << " not_mine=" << v.ingest_not_mine
+                    << " ingest_refused=" << v.ingest_refused << " send_failed=" << v.send_failed
+                    << " service_refused=" << v.service_refused << " forwarded=" << v.forwarded
+                    << " busy=" << v.busy << " unused_tickets=" << v.unused_tickets << "\nhub outside attachments="
                     << r.hub->MemberAdmission().outside_attachments << "\n" << r.Dump() << "-- volunteer\n"
                     << volunteer.log->Dump());
     REQUIRE(joined);

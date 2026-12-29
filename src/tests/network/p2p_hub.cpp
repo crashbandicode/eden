@@ -5186,6 +5186,30 @@ TEST_CASE("Admission: a joiner that reaches only one member joins through it (0.
     CHECK(Admitted(*r.guests[0])); // the member kept its own seat
 }
 
+// R1311 A (rig self test st-m4-green): the joiner comes well after the member was nominated, as in a room that has
+// been open a while; it must still find the member's record and join through it.
+TEST_CASE("Admission: a joiner that comes seconds after the member's nomination still joins through it (0.3.2)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    std::this_thread::sleep_for(std::chrono::seconds(8)); // the rig's newcomer started about 5 s after all joined
+    Failure failure = Failure::None;
+    const bool joined = r.JoinNewcomer(failure);
+    const auto carrier = r.engines[0]->Count();
+    INFO("failure " << Describe(failure) << "\ncarrier datagrams=" << carrier.carrier_datagrams
+                    << " refused=" << carrier.carrier_datagrams_refused << " flights=" << carrier.carrier_flights
+                    << " controls=" << carrier.carrier_controls << " ticks=" << carrier.carrier_ticks << "\n"
+                    << r.Dump());
+    REQUIRE(joined);
+    CHECK(r.hub->MemberAdmission().carried_committed == 1);
+    CHECK(carrier.carrier_flights >= 1);
+}
+
 // The tunnel's sizes: a room message of 4,000 B crosses it in ENet fragments both ways (every ENet datagram at
 // most 1,024 B); the endpoint seals exactly 1,024 B and refuses 1,025 B before copying anything.
 TEST_CASE("Admission: the tunnel carries 1,024 B datagrams, fragments larger messages and refuses 1,025 B (0.3.2)",

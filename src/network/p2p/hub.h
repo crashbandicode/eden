@@ -341,6 +341,8 @@ private:
     static bool OnDatagram(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
                            std::size_t size, const std::uint8_t** reply, std::size_t* reply_size) noexcept;
     static void OnIdle(void* context) noexcept;
+    /// R1250 A (Ruling 1264): the room's spare datagram, last in its pass: the creator's pair recovery.
+    static void OnSpare(void* context, Network::RawIntercept::Spare& out) noexcept;
 
     std::unique_ptr<Impl> impl;
     std::string creator_password;

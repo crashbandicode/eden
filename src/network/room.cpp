@@ -512,6 +512,9 @@ void Room::RoomImpl::StartLoop() {
                     break;
                 }
             }
+            // R1250 A (Ruling 1264): last in the pass, the room socket's one spare datagram (already charged, best
+            // effort): the creator's pair recovery. No hook asks for one without a creator engine.
+            RawInterceptRegistry::Spare(server);
         }
         // Close the connection to all members:
         SendCloseMessage();

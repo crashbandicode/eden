@@ -888,6 +888,21 @@ public:
         }
     }
 
+    void OnHubSpare(Network::RawIntercept::Spare& out) override {
+#ifdef EDEN_P2P_ROOM_RECOVERY
+        std::lock_guard lock{mutex};
+        // Ruling 1264 (as SSC own_recover): the creator's links that ended poll the core's recovery on the room
+        // socket's spare slot, to the seat's room address only (AllowPairDestination keeps a creator pair to its
+        // one candidate), with the existing limits; nothing while a hand-over runs.
+        if (!creator_role || departing || creator_handover) {
+            return;
+        }
+        RecoveryTick(SteadyMs(), out);
+#else
+        (void)out;
+#endif
+    }
+
     /// Contract 4.8: before a planned hand-over prepares, both ends of every creator pair take it back to the hub
     /// path with the existing fallback (everything unacknowledged goes on the room connection in order) and end its
     /// route without drain. Recovery stays held meanwhile (planned_live at a guest, creator_handover at the creator).
@@ -5330,7 +5345,9 @@ private:
             }
 #ifdef EDEN_P2P_ROOM_RECOVERY
             if (size == EDEN_ROOM_M2_PROBE_BYTES && eden_room_m3b_recovery_frame(data, size) != 0) {
-                if (from != self->room) {
+                // Ruling 1264: the creator recovers its pair from the room's own tuple; taken from there only while
+                // this member's introduced creator pair lives at that address.
+                if (from != self->room || self->HasOwnPairAt(from)) {
                     self->OnRecovery(from, data);
                 }
                 return true;
@@ -5456,7 +5473,9 @@ private:
         }
 #endif
         const auto first = from.ip >> 24;
-        if (from.port == 0 || first == 0 || first == 127 || first >= 224 || (from.ip >> 16) == 0xA9FEu) {
+        // Ruling 1264: a creator pair's one address (its room connection) is exempt, whatever its scope.
+        if (!HasOwnPairAt(from) &&
+            (from.port == 0 || first == 0 || first == 127 || first >= 224 || (from.ip >> 16) == 0xA9FEu)) {
             return; // the same source scope as the first proof
         }
         const auto now = SteadyMs();

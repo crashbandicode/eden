@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "eden_room_v3.h"
+#include "network/raw_intercept.h"
 #include "network/p2p/pair_engine.h"
 
 namespace Network::P2P {
@@ -72,6 +73,10 @@ public:
     /// creator pair goes back to the hub path with the existing fallback and its route ends without drain (contract
     /// 4.8); nothing recovers or routes until it is off again.
     virtual void SetHandOver(bool active) = 0;
+    /// Last in the room's service pass (Ruling 1264): one recovery datagram for a creator pair that ended, to that
+    /// seat's room address only, into the room socket's spare slot (sent by the room after this returns). Nothing
+    /// while a hand-over runs.
+    virtual void OnHubSpare(Network::RawIntercept::Spare& out) = 0;
 };
 
 /// The room creator's engine. The hub binds its sink (Bind): `datagram` on the room socket, `relay` into the hub's

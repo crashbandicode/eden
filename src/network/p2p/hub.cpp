@@ -3796,6 +3796,7 @@ Network::RawIntercept CodeRoomHub::MakeIntercept() {
     Network::RawIntercept hook;
     hook.on_datagram = &CodeRoomHub::OnDatagram;
     hook.on_idle = &CodeRoomHub::OnIdle;
+    hook.on_spare = &CodeRoomHub::OnSpare;
     hook.context = shared_from_this();
     return hook;
 }
@@ -3865,6 +3866,32 @@ void CodeRoomHub::AttachCreatorMember(
 #else
     (void)deliver;
     (void)room;
+#endif
+}
+
+void CodeRoomHub::OnSpare(void* context, Network::RawIntercept::Spare& out) noexcept {
+#ifdef EDEN_P2P_CREATOR_LINKS
+    auto* self = static_cast<CodeRoomHub*>(context);
+    std::shared_ptr<CreatorPairs> engine;
+    {
+        std::lock_guard lock{self->impl->creator_mutex};
+        engine = self->impl->creator_pairs;
+    }
+    if (engine) {
+        engine->OnHubSpare(out); // fills `out` under the engine's lock; the room sends it after this returns
+    }
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    auto& d = *self->impl;
+    if (out.size != 0 && out.size <= out.bytes.size() && d.options.allow_loopback && d.options.test_creator_datagram) {
+        // Test builds: the fixture's wire carries the creator's datagrams in place of the room socket.
+        d.CreatorDatagram(Endpoint{out.ip, out.port},
+                          std::vector<std::uint8_t>(out.bytes.begin(), out.bytes.begin() + out.size));
+        out.size = 0;
+    }
+#endif
+#else
+    (void)context;
+    (void)out;
 #endif
 }
 

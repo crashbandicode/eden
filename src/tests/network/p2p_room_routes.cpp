@@ -2609,6 +2609,88 @@ TEST_CASE("Hub: the creator's late frames to a member that left are dropped and 
     CHECK(r.guests[0]->IsConnected());
 }
 
+namespace {
+/// Whether every pair of the creator's engine is direct now.
+bool CreatorAllDirect(RoutingRoom& r) {
+    const auto engine = r.hub->CreatorEngine();
+    if (!engine) {
+        return false;
+    }
+    const auto now = engine->PairsNow();
+    return !now.empty() && std::all_of(now.begin(), now.end(), [](const auto& pair) { return pair.direct; });
+}
+} // namespace
+
+TEST_CASE("Hub: a creator pair returns to its direct path by recovery after a fallback (0.3.1 Ruling 1264)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    // Guest 1 has no creator links: the creator never sends it a recovery datagram, and it never takes one.
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.without_creator_links = {1};
+    r.Open();
+    const auto engine = r.hub->CreatorEngine();
+    REQUIRE(engine);
+    REQUIRE(WaitFor([&] { return CreatorAllDirect(r); }, 15s));
+    r.StartGame();
+    const auto before = engine->Count();
+    const auto guest_before = r.Count(0);
+    r.Block(0, RoutingRoom::CreatorEnd, true);
+    REQUIRE(WaitFor([&] { return engine->Count().fallbacks > before.fallbacks; }, 20s));
+    r.Block(0, RoutingRoom::CreatorEnd, false);
+    const bool back = WaitFor(
+        [&] { return CreatorAllDirect(r) && engine->Count().recovered > before.recovered; }, 30s);
+    INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    CHECK(back);
+    CHECK(engine->Count().recovery_sent > before.recovery_sent); // the creator's own polls, on the room socket
+    CHECK(r.Count(0).recovered > guest_before.recovered);
+    CHECK(r.Count(1).recovery_received == 0); // no creator pair: nothing of the creator's recovery reaches it
+    CHECK(r.Count(1).fallbacks == 0);
+}
+
+TEST_CASE("Hub: creator pairs stay on the room path during a hand-over and recover after it is cancelled "
+          "(0.3.1 Ruling 1264)",
+          "[network][p2p][hub][routing][creator]") {
+    if (!RoutingBuild()) {
+        SUCCEED("built without in-room routing (EDEN_P2P_ROOM_ROUTING)");
+        return;
+    }
+    RoutingRoom r{2};
+    r.creator_links = true;
+    r.Open();
+    const auto engine = r.hub->CreatorEngine();
+    REQUIRE(engine);
+    REQUIRE(WaitFor([&] { return CreatorAllDirect(r); }, 15s));
+    REQUIRE(WaitFor([&] { return r.hub->VoterKeys() == 2; }, 10s));
+    const auto before = engine->Count();
+    REQUIRE(r.hub->BeginHandOver(true));
+    REQUIRE(WaitFor([&] { return engine->Count().fallbacks >= before.fallbacks + 2; }, 10s));
+    // While it runs nothing of the creator's recovery leaves.
+    const auto held = engine->Count().recovery_sent;
+    std::this_thread::sleep_for(2s);
+    const auto stage = r.hub->HandOver();
+    const bool running = stage != Network::P2P::HubHandOver::None && stage != Network::P2P::HubHandOver::Refused &&
+                         stage != Network::P2P::HubHandOver::Cancelled;
+    if (running) {
+        CHECK(engine->Count().recovery_sent == held);
+        r.hub->CancelHandOver();
+    }
+    REQUIRE(WaitFor(
+        [&] {
+            const auto now = r.hub->HandOver();
+            return now == Network::P2P::HubHandOver::Cancelled || now == Network::P2P::HubHandOver::Refused;
+        },
+        30s));
+    // Off again: both creator pairs return to direct by recovery.
+    const bool back = WaitFor([&] { return CreatorAllDirect(r) && engine->Count().recovered >= before.recovered + 2; },
+                              30s);
+    INFO(r.Summary() << "\n-- hub\n" << r.hub_log.Dump());
+    CHECK(back);
+}
+
 TEST_CASE("Hub: a creator member that never attached to its engine gets no creator pairs; guests keep the room path "
           "(0.3.1 R1250 A)",
           "[network][p2p][hub][routing][creator]") {

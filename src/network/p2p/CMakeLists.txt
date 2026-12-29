@@ -89,7 +89,11 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 001aacf483c1f8ab13d050d1f9a704e8a1347708, the 0.3.2 core (Rulings 1336/1339; p23/core-0.3.2-slots, bundle
+# Core 6c5055702e33677ee92f386872a6d39912b4506c, the 0.3.2 core (Rulings 1342/1343/1344 1; p23/core-0.3.2-slots, bundle
+# release-0.3.2/core-0.3.2-slots-6c50557.bundle sha256 5c320178..., adapter tree 0f5a27c9; eden_room_v3.h adds
+# eden_room_m3b_relay_forwarder_refusal_seal): 001aacf + aaa406f (a relay releases a grant it did not install, the
+# existing EDMI 16, once) + 6c50557 (a carried seat's pairs never take the creator as their detour).
+# Before it: 001aacf483c1f8ab13d050d1f9a704e8a1347708 (Rulings 1336/1339; p23/core-0.3.2-slots, bundle
 # release-0.3.2/core-0.3.2-slots-001aacf.bundle sha256 fa51d656..., adapter tree a26a91e4; headers unchanged): 82f49f8 +
 # f86eb8d (a carrier's admission tunnel takes no room-route place) + 001aacf (a tunnel datagram that finds its stream
 # window full may spend the queued allowance).

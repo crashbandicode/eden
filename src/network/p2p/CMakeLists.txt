@@ -83,7 +83,8 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 3630dc86458b363cc4f1305427bd6c00f33ee450 (dc4a1e0 + review fixes; on 9c1534a: eden_room_m3b_relay_room_route_failed, a room grant's
+# Core 2dd7906a497f3feb60cd0e8a1f4d01de8686e7d7 (3630dc8 + route samples time the oldest unacknowledged stream
+# send; header unchanged. 3630dc8 = dc4a1e0 + review fixes; on 9c1534a: eden_room_m3b_relay_room_route_failed, a room grant's
 # unproved expiry or stream stall; 0.3.1 with in-room routing: report v2, route
 # step, room grants, chair stream over the admitted room link; on 8ceb3f5, a lossy detour qualifies only by its own
 # loss reports). Its header equals f995703's but for one removed comment.

@@ -54,6 +54,7 @@ add_executable(network-room-tests network/room.cpp network/code_room.cpp network
 target_link_libraries(network-room-tests PRIVATE network common enet::enet Catch2::Catch2WithMain)
 if (WIN32)
     target_link_libraries(network-room-tests PRIVATE winmm) # ENet's timer calls
+    target_compile_definitions(network-room-tests PRIVATE NOMINMAX) # windows.h min/max macros (see network-hub-tests)
 endif()
 add_test(NAME network-room-tests COMMAND network-room-tests)
 # A multi-member room by code end to end on loopback (hub, room, guest sessions); skips without the adapter.
@@ -71,6 +72,9 @@ if (_p2p_tests_chair_stream)
 endif()
 if (WIN32)
     target_link_libraries(network-hub-tests PRIVATE winmm) # ENet's timer calls
+    # windows.h (through ENet and the adapter's headers) defines min/max macros, which break std::min/std::max in
+    # the test sources under clang-cl. The product's NOMINMAX covers room_member.cpp only; the test target sets it.
+    target_compile_definitions(network-hub-tests PRIVATE NOMINMAX)
 endif()
 add_test(NAME network-hub-tests COMMAND network-hub-tests)
 add_test(NAME bsd_automatic_bind COMMAND tests "[bsd-automatic-bind]")

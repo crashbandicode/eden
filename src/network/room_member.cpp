@@ -1535,10 +1535,14 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     room_member_impl->next_join_gate = nullptr;
     room_member_impl->join_refusal = -1;
     std::shared_ptr<const CodeRoomPairRouter> creator_router_next;
+    // 0.3.2: the tunnel staged for this Join, taken like the hooks above: the Leave below clears what is staged.
+    std::shared_ptr<Network::AdmissionTunnel> tunnel_next;
     {
         std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
         creator_router_next = std::move(room_member_impl->next_creator_router);
         room_member_impl->next_creator_router = nullptr;
+        tunnel_next = std::move(room_member_impl->next_tunnel);
+        room_member_impl->next_tunnel = nullptr;
     }
     // If the member is connected (or still carries a departure vote), kill the connection first: a new visit is
     // a control shutdown for the old one, so nothing lingers.
@@ -1630,11 +1634,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     ENetAddress address{};
     enet_address_set_host(&address, server_addr);
     address.port = server_port;
-    {
-        std::lock_guard lock(room_member_impl->code_room_hooks_mutex);
-        room_member_impl->tunnel = std::move(room_member_impl->next_tunnel);
-        room_member_impl->next_tunnel = nullptr;
-    }
+    room_member_impl->tunnel = std::move(tunnel_next);
     room_member_impl->tunnel_attached = false;
     if (room_member_impl->tunnel) {
         // 0.3.2: this room connection runs in a member's tunnel: its ENet datagrams to the room are sealed for it

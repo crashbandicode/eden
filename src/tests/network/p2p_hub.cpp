@@ -4827,10 +4827,13 @@ struct AdmissionRoom {
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<AdmissionGuest>> tunnels;
+    /// 0.3.2 volunteering: rooms and joins also offer outside admission (set before Open).
+    bool outside = false;
 
     SessionOptions Admitting() const {
         auto options = Offline(dht);
         options.member_admission = true;
+        options.outside_admission = outside;
         options.test_without_creator_links = false; // a carrier needs a proved creator leg
         return options;
     }
@@ -5206,4 +5209,172 @@ TEST_CASE("Admission: the carried guest's creator pair probes nobody on either s
     CHECK(r.hub->MemberAdmission().synthetic_swallowed == 0); // nobody even tried a synthetic address
     CHECK(Admitted(*r.guests[1]));
 }
+
+#ifdef EDEN_P2P_VOLUNTEER
+// --- 0.3.2 volunteering (CONTRACT-volunteer.md a6c5a2c2, Rulings 1269-1288) -----------------------------------------
+namespace {
+
+/// This process volunteers on loopback (the code-free worker, the fixture's DHT) while it lives; the setting is
+/// switched off (the same-pass stop) when it ends. Own match is held off: the fixture's own room runs in this process.
+struct VolunteerRun {
+    std::shared_ptr<GuestLog> log = std::make_shared<GuestLog>();
+
+    explicit VolunteerRun(const LocalDht& dht) {
+        ResetVolunteeringForTests();
+        VolunteerOptions options;
+        options.bootstrap_nodes = {dht.address};
+        options.allow_loopback = true;
+        options.trace = [log = log](const std::string& line) { TraceInto(log, line); };
+        options.test_own_match = [] { return false; };
+        SetVolunteerOptions(std::move(options));
+        SetVolunteering(true);
+    }
+    ~VolunteerRun() {
+        SetVolunteering(false);
+    }
+};
+
+/// The creator's standby ticket is in place: the volunteer took control traffic and the room's readiness has had
+/// time to publish (bounded; tuned on the first run).
+void AwaitTicket() {
+    (void)WaitFor([] { return VolunteerCount().ingested >= 4; }, std::chrono::seconds(30));
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+}
+
+} // namespace
+
+// Row A (Ruling 1269): every direct and member path silent (the room drops the newcomer's tuple, no member is
+// nominated), one volunteer with the room's ticket: the newcomer joins through it inside the 12 s Join with exactly
+// one committed seat, and room messages cross the volunteer's tunnel both ways.
+TEST_CASE("Volunteering: a newcomer no room path reaches joins through a volunteer (0.3.2, row A)",
+          "[network][p2p][hub][admission][volunteer]") {
+    if (!HubAvailable() || !PairsAvailable() || !VolunteeringAvailable()) {
+        SUCCEED("built without the volunteer calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.outside = true;
+    VolunteerRun volunteer{r.dht};
+    r.Open();
+    AwaitTicket();
+    Failure failure = Failure::None;
+    const auto started = std::chrono::steady_clock::now();
+    const bool joined = r.JoinNewcomer(failure);
+    const auto took = std::chrono::steady_clock::now() - started;
+    INFO("failure " << Describe(failure) << "\nvolunteer forwarded=" << VolunteerCount().forwarded
+                    << " ingested=" << VolunteerCount().ingested << "\nhub outside attachments="
+                    << r.hub->MemberAdmission().outside_attachments << "\n" << r.Dump() << "-- volunteer\n"
+                    << volunteer.log->Dump());
+    REQUIRE(joined);
+    CHECK(took < std::chrono::seconds(12) + std::chrono::seconds(10)); // the Join itself; ENet attach after it
+    REQUIRE(r.tunnels[0] != nullptr); // its room connection runs in the volunteer's tunnel
+    CHECK(r.hub->MemberAdmission().outside_committed == 1);
+    CHECK(r.hub->MemberAdmission().carried_committed == 0);
+    CHECK(r.Exchange(0, 10));
+    CHECK(r.hub->MemberAdmission().outside_sealed > 0);
+    CHECK(r.hub->MemberAdmission().outside_opened > 0);
+    CHECK(VolunteerCount().forwarded > 0);
+    CHECK(r.tunnels[0]->Count().attached == 1);
+}
+
+// Row B (Ruling 1269): a healthy direct join with outside admission offered sends nothing outside: no outside seat,
+// no tunnel, nothing carried by the volunteer.
+TEST_CASE("Volunteering: a healthy direct join uses no volunteer (0.3.2, row B)",
+          "[network][p2p][hub][admission][volunteer]") {
+    if (!HubAvailable() || !PairsAvailable() || !VolunteeringAvailable()) {
+        SUCCEED("built without the volunteer calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.outside = true;
+    VolunteerRun volunteer{r.dht};
+    r.Open();
+    AwaitTicket();
+    const auto before = VolunteerCount();
+    Failure failure = Failure::None;
+    INFO(r.Dump());
+    REQUIRE(r.Join(r.Admitting(), failure));
+    CHECK(r.tunnels[0] == nullptr);
+    std::this_thread::sleep_for(std::chrono::seconds(8)); // past the 6 s trigger
+    CHECK(r.hub->MemberAdmission().outside_attachments == 0);
+    CHECK(VolunteerCount().forwarded == before.forwarded);
+}
+
+// Setting off and outside admission off: no worker, no outside call, no refused enable: exactly member admission.
+TEST_CASE("Volunteering: with the setting off and no outside admission nothing of it runs (0.3.2)",
+          "[network][p2p][hub][admission][volunteer]") {
+    if (!HubAvailable() || !PairsAvailable() || !VolunteeringAvailable()) {
+        SUCCEED("built without the volunteer calls");
+        return;
+    }
+    ResetVolunteeringForTests();
+    SetVolunteering(false);
+    const auto counts = VolunteerCount();
+    const auto refused = RefusedEnables();
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    INFO(r.Dump());
+    REQUIRE(r.JoinNewcomer(failure)); // through the member, as before
+    CHECK(VolunteerCount().running == 0);
+    CHECK(VolunteerCount().opened == counts.opened);
+    CHECK(VolunteerCount().passes == counts.passes);
+    const auto adm = r.hub->MemberAdmission();
+    CHECK(adm.outside_attachments == 0);
+    CHECK(adm.outside_service_refused == 0);
+    CHECK(adm.outside_renewals_sent == 0);
+    CHECK(RefusedEnables().outside_admission == refused.outside_admission);
+    CHECK(RefusedEnables().member_admission == refused.member_admission);
+}
+
+// Opt-out while carrying: the worker stops in the same call (the pass after it), nothing more is carried, and the
+// room's own members are unaffected (the outside guest loses its connection as an ordinary disconnect).
+TEST_CASE("Volunteering: opt-out while carrying stops at once and carries nothing more (0.3.2)",
+          "[network][p2p][hub][admission][volunteer]") {
+    if (!HubAvailable() || !PairsAvailable() || !VolunteeringAvailable()) {
+        SUCCEED("built without the volunteer calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.outside = true;
+    auto volunteer = std::make_unique<VolunteerRun>(r.dht);
+    r.Open();
+    AwaitTicket();
+    Failure failure = Failure::None;
+    INFO(r.Dump() << "-- volunteer\n" << volunteer->log->Dump());
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.Exchange(0, 4));
+    SetVolunteering(false); // returns after the stop pass
+    CHECK(VolunteerCount().running == 0);
+    CHECK(VolunteerCount().stopped >= 1);
+    const auto carried = VolunteerCount().forwarded;
+    CHECK_FALSE(r.Exchange(0, 4));
+    CHECK(VolunteerCount().forwarded == carried);
+    CHECK(Admitted(*r.creator)); // the room itself goes on
+    volunteer.reset();
+}
+
+// Exit: StopVolunteering ends the worker whatever the setting, and turning the setting on afterwards starts nothing
+// until the program counts as open again.
+TEST_CASE("Volunteering: program exit stops the worker and nothing starts after it (0.3.2)",
+          "[network][p2p][volunteer]") {
+    if (!VolunteeringAvailable()) {
+        SUCCEED("built without the volunteer calls");
+        return;
+    }
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+    {
+        VolunteerRun volunteer{dht};
+        REQUIRE(WaitFor([] { return VolunteerCount().running == 1; }, std::chrono::seconds(5)));
+        StopVolunteering();
+        CHECK(VolunteerCount().running == 0);
+        SetVolunteering(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK(VolunteerCount().running == 0);
+    }
+    ResetVolunteeringForTests();
+}
+#endif
 #endif

@@ -1938,6 +1938,9 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
     CHECK(b1.stream_sent_relay - b0.stream_sent_relay >= 5); // B's match broadcasts ride the chair too (not paused)
     CHECK(r.Relay().chair_forwarded - hub_before.chair_forwarded >= 30);
     CHECK(r.Relay().chair_refused == hub_before.chair_refused);
+    // Nothing is lost on the chair, so B's stream shows nothing missing: the copies the creator carried belong to the
+    // same per-pair stream as the frames on the direct lane and are accounted with them.
+    CHECK(b1.stream_missing == b0.stream_missing);
     // The creator's own copy of each is its usual plain hub copy; none for B (its copies are the chair's).
     CHECK(a1.hub_copies - a0.hub_copies == 20);
     CHECK(a1.sent_relay == a0.sent_relay);

@@ -1205,8 +1205,8 @@ TEST_CASE("Hub: a stranded guest pair is granted a consenting relay with collect
     for (std::size_t i = 0; i < consent.size(); ++i) {
         const bool on = which == Case::EndpointConsents
                             ? i == 0
-                            : i == 2 && which != Case::NoConsent && which != Case::LateSnapshot &&
-                                  which != Case::NeverDirectNoConsent;
+                            : i == 2 && which != Case::NoConsent && which != Case::NoConsentRouting &&
+                                  which != Case::LateSnapshot && which != Case::NeverDirectNoConsent;
         consent[i] = std::make_shared<std::atomic<bool>>(on);
     }
 

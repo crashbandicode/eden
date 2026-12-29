@@ -105,6 +105,9 @@ struct SessionOptions {
     /// Tests only (participant relay, E-R3), with allow_loopback: while it returns true, the coordinator tells no
     /// consent snapshot (as when it cannot be sent yet). Empty: none held.
     std::function<bool()> test_hold_relay_consent;
+    /// Tests only (0.3.2), with allow_loopback: this member does not offer in-room routing (capability bit 2), as an
+    /// older peer in a routing build. False: as built.
+    bool test_without_room_routing = false;
     /// Tests only (R828 item 6), with allow_loopback, built with EDEN_P2P_PLANNED_FIXTURES: while it returns true,
     /// the coordinator's last reachability collection counts as a steady window (60 s) old, so a fixture need not
     /// wait for it in real time. Only that age: a re-collection still needs a collection before, fresh carried data

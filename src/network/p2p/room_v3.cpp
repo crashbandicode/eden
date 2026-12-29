@@ -400,7 +400,9 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
 #ifdef EDEN_P2P_ROOM_ROUTING
     // 0.3.2 (R1224): offer in-room routing (handshake capability bit 2, agreed by AND). An older peer never agrees,
     // and its pairs keep today's rules; a refusal here only leaves this room on today's rules too.
-    if (const auto routing = eden_room_enable_room_routing(raw); routing != EDEN_DHT_OK) {
+    if (options.allow_loopback && options.test_without_room_routing) {
+        strace("room routing not offered (test: an older member)");
+    } else if (const auto routing = eden_room_enable_room_routing(raw); routing != EDEN_DHT_OK) {
         strace("room routing not enabled rc=" + std::to_string(routing));
     }
 #endif

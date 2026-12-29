@@ -89,9 +89,12 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 141caa17951ba946c7b3632ad477d67422f64196 (0.3.2 candidate core; p23/core-0.3.2-slots, bundle
-# release-0.3.2/pin-core-0.3.2-141caa1.bundle sha256 5020b730..., adapter tree 4aa8977b; headers, FFI and crates
-# unchanged since c2e2f57): 4ff5a48 + each lease ack sealed afresh on its hop (c5e1d88) and the volunteer cases
+# Core 1f9ad8c811d1e9beef4051904f18e667f5e67749 (0.3.2 candidate core; p23/core-0.3.2-slots, bundle
+# release-0.3.2/pin-core-0.3.2-1f9ad8c.bundle sha256 9c8d871a..., adapter tree 72fa7e9d; headers, FFI and crates
+# unchanged since c2e2f57): 141caa1 + the last free seat taken through a volunteer, a completing visit held past a full
+# room and unreached members handed to one new visit (b9c223f, 1f9ad8c).
+# Before it: 141caa17951ba946c7b3632ad477d67422f64196 (bundle release-0.3.2/pin-core-0.3.2-141caa1.bundle sha256
+# 5020b730..., adapter tree 4aa8977b): 4ff5a48 + each lease ack sealed afresh on its hop (c5e1d88) and the volunteer cases
 # (5a56c0a, 8ce0243, d468e41, e09a611); ef7e028's outside-stage place change taken back out (141caa1, Ruling 1362).
 # Before it: 4ff5a487cdbeabd59cd73ecc3910e1abd6c78e37 (bundle release-0.3.2/pin-core-0.3.2-4ff5a48.bundle sha256
 # ececb9fb..., adapter tree 5f36ec42): c2e2f57 + R37 (Ruling 1358: every named member gets its try inside the join

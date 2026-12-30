@@ -946,15 +946,15 @@ public:
             if (!self) {
                 return 0;
             }
-            const auto [use, control, generation] = self->ResumeScope();
+            const auto [use, scope_control, generation] = self->ResumeScope();
             std::uint32_t step = 0;
-            if (use && control != nullptr) {
+            if (use && scope_control != nullptr) {
                 use([&](eden_room_v3_handle* handle) {
                     // Tick first: a volunteer's cookie the tunnel ingested is taken by the handle's tick.
                     eden_room_v3_poll polled{};
                     (void)eden_room_v3_tick(handle, RoomAbi::UtcSeconds(), now, &polled);
                     // A carried seat keeps (rebinds) its own endpoint; a direct one gets the lane's (F3, the tunnel's).
-                    if (eden_room_m3c_volunteer_resume(handle, seat, endpoint, control, generation, now, &step,
+                    if (eden_room_m3c_volunteer_resume(handle, seat, endpoint, scope_control, generation, now, &step,
                                                        fresh) != EDEN_DHT_OK) {
                         step = 0;
                     }
@@ -1029,8 +1029,8 @@ public:
             if (!self) {
                 return {nullptr, 0};
             }
-            const auto [use, control, generation] = self->ResumeScope();
-            return {control, generation};
+            const auto [use, scope_control, generation] = self->ResumeScope();
+            return {scope_control, generation};
         };
         return resume;
     }

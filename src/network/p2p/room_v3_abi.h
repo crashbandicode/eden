@@ -227,13 +227,17 @@ inline std::string OfferRoomRouting(eden_room_v3_handle* handle, const SessionOp
     }
 #endif
 #ifdef EDEN_P2P_MEMBER_ADMISSION
-    // FFI-CHANGES-paths.md row 1 (batch 2, not final): enable_session_paths(bool) joins this list, beside member
-    // admission, with the same counted refusal.
     // 0.3.2: admission through a room member (capability bit 4), only where the caller asks for it.
     if (options.member_admission) {
         if (const auto enabled = eden_room_m3b_member_admission_enable(handle, 1); enabled != EDEN_DHT_OK) {
             CountRefusedEnable(RefusedEnable::MemberAdmission); // Ruling 1288: counted, never silent
             return "member admission not enabled rc=" + std::to_string(enabled);
+        }
+        // FFI-CHANGES-paths.md row 1: session paths (a seat's own path, held seats and their resume) beside it, with
+        // the same counted refusal.
+        if (const auto enabled = eden_room_m3c_session_paths_enable(handle, 1); enabled != EDEN_DHT_OK) {
+            CountRefusedEnable(RefusedEnable::SessionPaths); // Ruling 1288: counted, never silent
+            return "session paths not enabled rc=" + std::to_string(enabled);
         }
     }
 #endif

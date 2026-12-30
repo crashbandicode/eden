@@ -742,6 +742,23 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 }
             }
             enet_host_flush(client);
+            if (tunnel && server != nullptr && IsConnected()) {
+                // FFI-CHANGES-paths R3/R8: the seat's pass gets the age of the oldest reliable data the room has not
+                // acknowledged (its one-way loss signal); a resume onto a new lane resends that data at once.
+                const auto now_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                    std::chrono::steady_clock::now().time_since_epoch())
+                                                                    .count());
+                std::uint64_t unacked_since = 0;
+                if (!enet_list_empty(&server->sentReliableCommands)) {
+                    const auto* oldest =
+                        static_cast<const ENetOutgoingCommand*>(enet_list_front(&server->sentReliableCommands));
+                    const std::uint64_t age = ENET_TIME_DIFFERENCE(client->serviceTime, oldest->sentTime);
+                    unacked_since = now_ms > age ? now_ms - age : 1;
+                }
+                if (tunnel->ServicePass(now_ms, unacked_since)) {
+                    enet_peer_resend_now(server);
+                }
+            }
             if (goodbye_pending.load() && server != nullptr && enet_list_empty(&server->sentReliableCommands) &&
                 enet_list_empty(&server->outgoingCommands) &&
                 enet_list_empty(&server->outgoingSendReliableCommands)) {

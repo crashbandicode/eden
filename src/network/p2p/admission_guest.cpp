@@ -8,6 +8,7 @@
 #ifdef EDEN_P2P_MEMBER_ADMISSION
 
 #include <array>
+#include <utility>
 #include <cstring>
 
 #ifdef _WIN32
@@ -71,8 +72,92 @@ AdmissionGuest::AdmissionGuest(eden_room_m3b_admission_endpoint* endpoint_, cons
 
 AdmissionGuest::~AdmissionGuest() {
     std::lock_guard lock{mutex};
+    EndLanes();
+    eden_room_m3c_seat_stop(seat);
+    seat = nullptr;
     eden_room_m3b_admission_endpoint_stop(endpoint);
     endpoint = nullptr;
+}
+
+void AdmissionGuest::SetSeat(eden_room_m3c_seat* seat_, Resume resume_) {
+    std::lock_guard lock{mutex};
+    eden_room_m3c_seat_stop(seat);
+    seat = seat_;
+    resume = std::move(resume_);
+}
+
+void AdmissionGuest::EndLanes() {
+    for (auto* lane : lanes) {
+        eden_room_m3c_member_resume_stop(lane);
+    }
+    lanes.clear();
+}
+
+bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since) noexcept {
+    std::lock_guard lock{mutex};
+    if (seat == nullptr || endpoint == nullptr || !attached) {
+        return false;
+    }
+    // R3: one pass call: the transport's unacknowledged time in; a proof step to resend and resume_due out.
+    std::array<std::uint8_t, EDEN_ROOM_M3C_LANE_WIRE_MAX> out{};
+    eden_room_m3c_seat_pass pass{};
+    if (eden_room_m3c_seat_pass(seat, now, unacked_since != 0 ? &unacked_since : nullptr, out.data(), out.size(),
+                                &pass) != EDEN_DHT_OK) {
+        return false;
+    }
+    if (pass.send_len != 0 && native_socket) {
+        (void)SendOn(*native_socket, FromAbi(pass.send_to), out.data(), static_cast<std::size_t>(pass.send_len));
+    }
+    bool resend = std::exchange(moved, false);
+    if (pass.resume_due == 0) {
+        if (resuming) {
+            resuming = false;
+            lanes_started = false;
+            EndLanes();
+            if (resume.volunteer_end) {
+                resume.volunteer_end();
+            }
+            Trace("the seat's path is back");
+        }
+        return resend;
+    }
+    if (!resuming) {
+        resuming = true;
+        Trace("the seat's path is lost: resuming through the room's lanes");
+    }
+    // §4a: the creator's volunteer lanes (from its roster frame), one flight at a time.
+    if (resume.volunteer && resume.volunteer(seat, endpoint, now) == 2) {
+        Trace("resumed through a volunteer's lane");
+        resend = true;
+    }
+    // §12: one lane through each other member, once per resume; each pass repeats a step when due.
+    if (!lanes_started && resume.members && resume.start_lane && native_socket) {
+        lanes_started = true;
+        for (const auto& member : resume.members()) {
+            std::size_t written = 0;
+            if (auto* lane = resume.start_lane(member, now, out.data(), out.size(), &written); lane != nullptr) {
+                lanes.push_back(lane);
+                (void)SendOn(*native_socket, member, out.data(), written);
+            }
+        }
+    }
+    for (auto it = lanes.begin(); it != lanes.end();) {
+        eden_dht_endpoint to{};
+        std::size_t written = 0;
+        std::uint32_t given_up = 0;
+        if (eden_room_m3c_member_resume_pass(*it, now, out.data(), out.size(), &to, &written, &given_up) !=
+                EDEN_DHT_OK ||
+            given_up != 0) {
+            eden_room_m3c_member_resume_stop(*it);
+            it = lanes.erase(it);
+            continue;
+        }
+        if (written != 0 && native_socket) {
+            (void)SendOn(*native_socket, FromAbi(to), out.data(), written);
+        }
+        ++it;
+    }
+    return resend;
 }
 
 int AdmissionGuest::Send(std::uintptr_t native, const std::uint8_t* data, std::size_t size) noexcept {
@@ -129,6 +214,37 @@ int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint
     }
     std::lock_guard lock{mutex};
     counts.received_bytes += size;
+    if (resuming && seat != nullptr) {
+        // §12/§4a: while the seat resumes, a member lane's answer, or a volunteer's cookie for the room handle.
+        const Endpoint from{ip, port};
+        if (!lanes.empty() && resume.control) {
+            const auto [control, generation] = resume.control();
+            std::array<std::uint8_t, EDEN_ROOM_M3C_LANE_WIRE_MAX> reply{};
+            for (auto* lane : lanes) {
+                std::size_t reply_len = 0;
+                std::uint32_t step = 0;
+                eden_room_m3b_admission_endpoint* fresh = nullptr;
+                if (eden_room_m3c_member_resume_receive(lane, seat, endpoint, control, generation, ToAbi(from),
+                                                        SteadyMs(), data, size, reply.data(), reply.size(),
+                                                        &reply_len, &step, &fresh) != EDEN_DHT_OK) {
+                    continue;
+                }
+                eden_room_m3b_admission_endpoint_stop(fresh); // a carried seat keeps (rebinds) its own endpoint
+                if (step == 4 && native_socket) {
+                    (void)SendOn(*native_socket, from, reply.data(), reply_len);
+                } else if (step == 2) {
+                    moved = true;
+                    EndLanes();
+                    Trace("resumed through a member's lane");
+                }
+                return 0;
+            }
+        }
+        // A volunteer's cookie: EDRA header and tail only (kind 2).
+        if (size == 64 && data[5] == 2 && resume.ingest && resume.ingest(from, data, size)) {
+            return 0;
+        }
+    }
 #ifdef EDEN_P2P_VOLUNTEER
     // 0.3.2: an outside route's lease acknowledgement is typed control, never ENet's (consumed here either way when
     // it opens; one that does not open goes on to the ordinary open, which drops it if it is nothing of the tunnel's).

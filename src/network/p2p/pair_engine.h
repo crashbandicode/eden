@@ -67,6 +67,8 @@
 #include "network/raw_intercept.h"
 #include "network/standby_leg.h"
 
+struct eden_room_m3c_seat; // eden_room_v3.h (the adapter's): the seat's session (0.3.2 one path system)
+
 namespace Network::P2P {
 
 class AdmissionGuest; // admission_guest.h (0.3.2)
@@ -250,6 +252,11 @@ public:
     /// MakeIntercept: the intercept then opens the tunnel's datagrams for ENet. Null for everyone else.
     virtual void SetAdmission(std::shared_ptr<AdmissionGuest> admission) {
         (void)admission;
+    }
+    /// FFI-CHANGES-paths R3: the seat's session from the join (eden_room_m3c_seat_take), owned from here: the tunnel
+    /// resumes the seat through the room's lanes when its path is lost. A direct seat's is stopped (no tunnel yet).
+    virtual void InstallSeat(eden_room_m3c_seat* seat) {
+        (void)seat; // only a guest's engine takes one (room_v3.cpp gives it to that engine alone)
     }
     /// The tunnel the room member's next Join runs in (AttachCodeRoomPairs stages it), or null.
     virtual std::shared_ptr<Network::AdmissionTunnel> Tunnel() const {

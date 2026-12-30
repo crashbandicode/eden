@@ -31,6 +31,9 @@
 
 #ifdef EDEN_P2P_MEMBER_ADMISSION
 struct eden_room_m3b_admission_endpoint; // eden_room_v3.h (the adapter's, network_p2p only)
+struct eden_room_m3c_seat;
+struct eden_room_m3c_member_resume;
+struct eden_room_m2_control;
 
 namespace Network::P2P {
 
@@ -65,6 +68,32 @@ public:
     ~AdmissionGuest() override;
     AdmissionGuest(const AdmissionGuest&) = delete;
     AdmissionGuest& operator=(const AdmissionGuest&) = delete;
+
+    /// FFI-CHANGES-paths R3/R7, §4a/§12: what the seat's resume needs from the guest's engine. All called on the
+    /// member's servicing thread, under this tunnel's lock.
+    struct Resume {
+        /// One volunteer-resume step with this tunnel's endpoint (the engine ticks its room handle first, so the
+        /// volunteer's cookie it ingested is taken): the step (eden_room_m3c_volunteer_resume), or 0.
+        std::function<std::uint32_t(eden_room_m3c_seat*, eden_room_m3b_admission_endpoint*, std::uint64_t now)>
+            volunteer;
+        /// End the volunteer resume (the seat's path is back).
+        std::function<void()> volunteer_end;
+        /// A datagram for the room handle (a volunteer's cookie): true when it took it.
+        std::function<bool(const Endpoint& from, const std::uint8_t* data, std::size_t size)> ingest;
+        /// The room's other members' tuples a member lane may go through.
+        std::function<std::vector<Endpoint>()> members;
+        /// A new member lane (eden_room_m3c_member_resume_start on the room handle); null when refused.
+        std::function<eden_room_m3c_member_resume*(const Endpoint& member, std::uint64_t now, std::uint8_t* out,
+                                                   std::size_t capacity, std::size_t* written)>
+            start_lane;
+        /// The seat's member control and its last roster generation.
+        std::function<std::pair<const eden_room_m2_control*, std::uint64_t>()> control;
+    };
+
+    /// R3: the seat's session (eden_room_m3c_seat_take), owned from here, and the engine's resume calls.
+    void SetSeat(eden_room_m3c_seat* seat, Resume resume);
+
+    bool ServicePass(std::uint64_t now_ms, std::uint64_t unacked_since_ms) noexcept override;
 
     /// FFI-CHANGES-paths R6: the creator's room endpoints from the record of the room this guest joined (record
     /// order, at most four; empty = none). Its pair with the creator takes them as direct candidates.
@@ -112,6 +141,13 @@ private:
     eden_room_m3b_admission_endpoint* endpoint = nullptr;
     const Endpoint room;
     std::vector<Endpoint> creator_room; ///< R6: set once, before the pair engine adopts its pairs.
+    eden_room_m3c_seat* seat = nullptr; ///< R3: the seat's session (stopped with the tunnel).
+    Resume resume;
+    bool resuming = false;              ///< The seat's resume is due (its path is lost).
+    bool lanes_started = false;         ///< This resume's member lanes went out.
+    bool moved = false;                 ///< A member lane's grant moved the seat: resend at the next pass.
+    std::vector<eden_room_m3c_member_resume*> lanes;
+    void EndLanes();
     std::function<void(const std::string&)> trace;
     Counts counts;
     bool attached = false;

@@ -691,6 +691,19 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             tunnel_endpoint = nullptr; // owned by the tunnel from here
 #ifdef EDEN_P2P_ROOM_M2
             connection.pairs->SetAdmission(connection.admission);
+            // FFI-CHANGES-paths R3: the seat's session, once: the tunnel resumes the seat through the room's lanes.
+            eden_room_m3c_seat* seat_session = nullptr;
+            bool seat_taken = false;
+            {
+                std::lock_guard lock{holder->mutex};
+                seat_taken = holder->handle != nullptr &&
+                             eden_room_m3c_seat_take(holder->handle, &seat_session) == EDEN_DHT_OK;
+            }
+            if (seat_taken) {
+                connection.pairs->InstallSeat(seat_session);
+            } else {
+                strace("no seat session (the core kept no seat key)");
+            }
 #endif
             strace("handoff guest through a member's tunnel");
         }

@@ -46,6 +46,16 @@ public:
         (void)bytes;
         return true;
     }
+
+    /// 0.3.2 one path system (FFI-CHANGES-paths R3): once per servicing pass. `unacked_since_ms` is the steady time
+    /// of the oldest reliable data the room has not acknowledged (0: everything acknowledged). True: the seat's room
+    /// connection moved to a new lane (a resume); the member then resends its pending reliable data at once. On the
+    /// member's servicing thread; never calls into ENet.
+    virtual bool ServicePass(std::uint64_t now_ms, std::uint64_t unacked_since_ms) noexcept {
+        (void)now_ms;
+        (void)unacked_since_ms;
+        return false;
+    }
 };
 
 } // namespace Network

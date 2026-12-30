@@ -80,14 +80,25 @@ Global& G() {
 namespace {
 std::atomic<std::uint64_t> g_member_enable_refused{0};
 std::atomic<std::uint64_t> g_outside_enable_refused{0};
+std::atomic<std::uint64_t> g_session_enable_refused{0};
 } // namespace
 
 void CountRefusedEnable(RefusedEnable which) {
-    (which == RefusedEnable::MemberAdmission ? g_member_enable_refused : g_outside_enable_refused).fetch_add(1);
+    switch (which) {
+    case RefusedEnable::MemberAdmission:
+        g_member_enable_refused.fetch_add(1);
+        break;
+    case RefusedEnable::OutsideAdmission:
+        g_outside_enable_refused.fetch_add(1);
+        break;
+    case RefusedEnable::SessionPaths:
+        g_session_enable_refused.fetch_add(1);
+        break;
+    }
 }
 
 RefusedEnableCounts RefusedEnables() {
-    return {g_member_enable_refused.load(), g_outside_enable_refused.load()};
+    return {g_member_enable_refused.load(), g_outside_enable_refused.load(), g_session_enable_refused.load()};
 }
 
 void SetVolunteerShare(const std::shared_ptr<CodeRoomPairs>& pairs) {

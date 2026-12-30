@@ -529,7 +529,14 @@ if (_p2p_lib OR _p2p_inc)
                                                              eden_room_m3b_next_carried_attachment
                                                              eden_room_m3b_open_carried
                                                              eden_room_m3b_admission_member_receive
-                                                             eden_room_m3b_admission_route_step)
+                                                             eden_room_m3b_admission_route_step
+                                                             # 0.3.2 one path system (FFI-CHANGES-paths R6-R8)
+                                                             eden_room_m3b_take_guest_with_admission_v2
+                                                             eden_room_m2_reseal_lanes
+                                                             eden_room_m3c_session_paths_enable
+                                                             eden_room_m3c_seat_pass
+                                                             eden_room_m3c_volunteer_resume
+                                                             eden_room_m3c_member_resume_receive)
                                                         string(FIND "${_p2p_v3_header}" "${_p2p_ad_call}" _p2p_ad_at)
                                                         if (_p2p_ad_at EQUAL -1)
                                                             set(_p2p_admission_ok OFF)

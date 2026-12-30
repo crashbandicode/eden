@@ -926,6 +926,114 @@ public:
         return admission;
     }
 
+    /// FFI-CHANGES-paths R3/R7, §4a/§12: the seat's resume calls on this engine's room handle, member control and
+    /// pairs. Called by the tunnel on the servicing thread; each copies what it needs under the engine lock.
+    /// R3: the seat's session from the join (eden_room_m3c_seat_take): the tunnel owns it and resumes through it.
+    void InstallSeat(eden_room_m3c_seat* seat) override {
+        if (admission) {
+            admission->SetSeat(seat, SeatResume());
+        } else {
+            eden_room_m3c_seat_stop(seat); // a direct seat: no tunnel to resume (not yet)
+        }
+    }
+
+    AdmissionGuest::Resume SeatResume() {
+        std::weak_ptr<GuestPairs> weak = weak_from_this();
+        AdmissionGuest::Resume resume;
+        resume.volunteer = [weak](eden_room_m3c_seat* seat, eden_room_m3b_admission_endpoint* endpoint,
+                                  std::uint64_t now) -> std::uint32_t {
+            const auto self = weak.lock();
+            if (!self) {
+                return 0;
+            }
+            const auto [use, control, generation] = self->ResumeScope();
+            std::uint32_t step = 0;
+            if (use && control != nullptr) {
+                use([&](eden_room_v3_handle* handle) {
+                    // Tick first: a volunteer's cookie the tunnel ingested is taken by the handle's tick.
+                    eden_room_v3_poll polled{};
+                    (void)eden_room_v3_tick(handle, RoomAbi::UtcSeconds(), now, &polled);
+                    eden_room_m3b_admission_endpoint* fresh = nullptr;
+                    if (eden_room_m3c_volunteer_resume(handle, seat, endpoint, control, generation, now, &step,
+                                                       &fresh) != EDEN_DHT_OK) {
+                        step = 0;
+                    }
+                    eden_room_m3b_admission_endpoint_stop(fresh); // a carried seat keeps (rebinds) its own endpoint
+                });
+            }
+            return step;
+        };
+        resume.volunteer_end = [weak] {
+            if (const auto self = weak.lock()) {
+                if (const auto use = std::get<0>(self->ResumeScope())) {
+                    use([](eden_room_v3_handle* handle) { (void)eden_room_m3c_volunteer_resume_end(handle); });
+                }
+            }
+        };
+        resume.ingest = [weak](const Endpoint& from, const std::uint8_t* data, std::size_t size) {
+            const auto self = weak.lock();
+            const auto use = self ? std::get<0>(self->ResumeScope()) : WithGuestWorker{};
+            bool consumed = false;
+            if (use) {
+                use([&](eden_room_v3_handle* handle) {
+                    std::uint32_t disposition = EDEN_ROOM_M1_NOT_MINE;
+                    consumed = eden_room_m1_ingest(handle, ToAbi(from), data, size, &disposition) == EDEN_DHT_OK &&
+                               disposition != EDEN_ROOM_M1_NOT_MINE;
+                });
+            }
+            return consumed;
+        };
+        resume.members = [weak] {
+            std::vector<Endpoint> out;
+            if (const auto self = weak.lock()) {
+                std::lock_guard lock{self->mutex};
+                for (const auto& [id, pair] : self->pairs) {
+                    const bool creator = std::equal(id.begin(), id.end(), std::begin(self->roster.coordinator));
+                    if (creator || pair.ended) {
+                        continue;
+                    }
+                    for (const auto& candidate : pair.candidates) {
+                        if (const auto member = FromAbi(candidate); member.ip != 0 && member.port != 0) {
+                            out.push_back(member); // the member's own tuple (its pair's first candidate)
+                            break;
+                        }
+                    }
+                }
+            }
+            return out;
+        };
+        resume.start_lane = [weak](const Endpoint& member, std::uint64_t now, std::uint8_t* out, std::size_t capacity,
+                                   std::size_t* written) -> eden_room_m3c_member_resume* {
+            const auto self = weak.lock();
+            const auto use = self ? std::get<0>(self->ResumeScope()) : WithGuestWorker{};
+            eden_room_m3c_member_resume* lane = nullptr;
+            if (use) {
+                use([&](eden_room_v3_handle* handle) {
+                    if (eden_room_m3c_member_resume_start(handle, ToAbi(member), now, out, capacity, written, &lane) !=
+                        EDEN_DHT_OK) {
+                        lane = nullptr;
+                    }
+                });
+            }
+            return lane;
+        };
+        resume.control = [weak]() -> std::pair<const eden_room_m2_control*, std::uint64_t> {
+            const auto self = weak.lock();
+            if (!self) {
+                return {nullptr, 0};
+            }
+            const auto [use, control, generation] = self->ResumeScope();
+            return {control, generation};
+        };
+        return resume;
+    }
+
+    /// The room handle's worker, the member control and the last roster generation, under the engine lock.
+    std::tuple<WithGuestWorker, const eden_room_m2_control*, std::uint64_t> ResumeScope() {
+        std::lock_guard lock{mutex};
+        return {worker, control, roster.generation};
+    }
+
     /// The receive intercept's tunnel step: before anything else, on the member's servicing thread.
     static int OnTunnel(void* context, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
                         std::size_t size, std::uint8_t* out, std::size_t capacity, std::size_t* written,

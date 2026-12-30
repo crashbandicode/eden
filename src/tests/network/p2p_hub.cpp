@@ -5371,7 +5371,7 @@ TEST_CASE("Admission: the tunnel carries 1,024 B datagrams, fragments larger mes
     CHECK(after.seal_refused == before.seal_refused + 1);
     enet_socket_destroy(socket);
     // An ordinary member keeps ENet's own 1,392 B: its room connection never went through a tunnel.
-    CHECK(r.tunnels[0] == nullptr);
+    CHECK((r.tunnels[0] == nullptr || !r.tunnels[0]->Carried())); // a direct guest: not carried (F3: a plain path)
 }
 
 // A carrier whose control queue refuses the joiner's handshake flight (EDMI 23): that carried join fails with no
@@ -5556,7 +5556,7 @@ TEST_CASE("Admission: a carried guest plays 30 s with its carrier, a third guest
         INFO(r.Dump());
         REQUIRE(r.Join(r.Admitting(), third)); // directly: the room drops only the newcomer's tuple
     }
-    REQUIRE(r.tunnels[2] == nullptr);
+    REQUIRE((r.tunnels[2] == nullptr || !r.tunnels[2]->Carried())); // a direct guest: not carried (F3: a plain path)
     REQUIRE(WaitFor([&] { return r.creator->GetMemberCount() == 4; }, std::chrono::seconds(5)));
 
     // Players: 0 carrier, 1 carried newcomer, 2 third guest, 3 creator. Each broadcasts {sender, seq} every 16 ms.
@@ -6167,7 +6167,7 @@ TEST_CASE("Volunteering: a healthy direct join uses no volunteer (0.3.2, row B)"
     Failure failure = Failure::None;
     INFO(r.Dump());
     REQUIRE(r.Join(r.Admitting(), failure));
-    CHECK(r.tunnels[0] == nullptr);
+    CHECK((r.tunnels[0] == nullptr || !r.tunnels[0]->Carried())); // a direct guest: not carried (F3: a plain path)
     std::this_thread::sleep_for(std::chrono::seconds(8)); // past the 6 s trigger
     CHECK(r.hub->MemberAdmission().outside_attachments == 0);
     CHECK(VolunteerCount().forwarded == before.forwarded);

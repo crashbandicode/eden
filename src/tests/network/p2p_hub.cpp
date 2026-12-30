@@ -6428,12 +6428,21 @@ TEST_CASE("Admission: a direct seat that loses its path resumes through a member
     REQUIRE(WaitFor([&] { return r.hub->Seats().members == 3; }, std::chrono::seconds(5)));
     CHECK(r.Exchange(1, 5)); // on its own direct path
     r.drop->store(true);     // the direct path dies
-    REQUIRE(WaitFor(
+    const bool moved = WaitFor(
         [&] {
             const auto path = r.tunnels[1]->Count();
             return path.sealed > 0 && path.opened > 0;
         },
-        std::chrono::seconds(15)));
+        std::chrono::seconds(15));
+    if (!moved) {
+        const auto path = r.tunnels[1]->Count();
+        const auto hub = r.hub->MemberAdmission();
+        FAIL("the direct seat did not resume: sealed=" << path.sealed << " seal_refused=" << path.seal_refused
+                                                       << " opened=" << path.opened << " open_dropped="
+                                                       << path.open_dropped << " hub sealed=" << hub.sealed
+                                                       << " opened=" << hub.opened << "\n"
+                                                       << r.Dump());
+    }
     CHECK(r.Exchange(1, 10)); // both ways through the member's lane
     CHECK(r.hub->Seats().members == 3); // the same seat, no second one
     CHECK(r.hub->MemberAdmission().sealed > 0);

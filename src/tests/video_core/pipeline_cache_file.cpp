@@ -11,6 +11,12 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 #include <catch2/catch_test_macros.hpp>
 
 #include "shader_recompiler/environment.h"
@@ -203,7 +209,59 @@ TEST_CASE("PipelineCacheFile: a failed write leaves no file", "[video_core][pipe
     CHECK(dir.Entries() == 1);
 }
 
-// vulkan.bin, Eden's own pipeline list, is appended to in place. Its reader checks every read.
+TEST_CASE("PipelineCacheFile: large driver cache round trip", "[video_core][pipeline-cache]") {
+    const TempDir dir;
+    const auto path = dir.path / "vulkan_pipelines.bin";
+    const auto data = Payload(60 * 1024 * 1024 + 7);
+    REQUIRE(Vulkan::WritePipelineCacheFile(path, MAGIC, VERSION, data));
+    const auto loaded = Read(path);
+    REQUIRE(loaded);
+    CHECK(*loaded == data);
+}
+
+#ifndef _WIN32
+TEST_CASE("PipelineCacheFile: another writer owns the pending replacement",
+          "[video_core][pipeline-cache]") {
+    const TempDir dir;
+    const auto path = dir.path / "vulkan_static_pipelines.bin";
+    const auto temporary = dir.path / "vulkan_static_pipelines.bin.tmp";
+    const auto previous = Payload(65);
+    REQUIRE(Vulkan::WritePipelineCacheFile(path, MAGIC, VERSION, previous));
+    const int fd = ::open(dir.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(fd >= 0);
+    REQUIRE(::flock(fd, LOCK_EX | LOCK_NB) == 0);
+    const auto partial = Payload(123);
+    Store(temporary, partial, partial.size());
+    CHECK(Read(path) == previous);
+    CHECK(fs::exists(temporary));
+    CHECK_FALSE(Vulkan::WritePipelineCacheFile(path, MAGIC, VERSION, Payload(128)));
+    CHECK(Load(temporary) == partial);
+    CHECK(Read(path) == previous);
+    REQUIRE(::close(fd) == 0);
+    CHECK(Read(path) == previous);
+    CHECK_FALSE(fs::exists(temporary));
+}
+#endif
+
+TEST_CASE("LoadPipelines: zeroed record never dispatches an empty environment list",
+          "[video_core][pipeline-cache]") {
+    const TempDir dir;
+    const auto path = dir.path / "vulkan.bin";
+    Bytes list;
+    Append(list, std::array<char, 8>{'y', 'u', 'z', 'u', 'c', 'a', 'c', 'h'});
+    Append(list, VERSION);
+    Append(list, std::array<char, 32>{});
+    Store(path, list, list.size());
+    REQUIRE(Load(path) == list);
+    size_t loaded{};
+    REQUIRE_NOTHROW(VideoCommon::LoadPipelines(
+        std::stop_token{}, path, VERSION,
+        [&](std::ifstream&, VideoCommon::FileEnvironment) { ++loaded; },
+        [&](std::ifstream&, std::vector<VideoCommon::FileEnvironment>) { ++loaded; }));
+    CHECK(loaded == 0);
+    CHECK_FALSE(fs::exists(path));
+}
+
 TEST_CASE("LoadPipelines: a cut-off list ends the load without an exception", "[video_core][pipeline-cache]") {
     constexpr size_t KEY_SIZE = 24;
     Bytes record;

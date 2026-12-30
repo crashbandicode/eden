@@ -4697,6 +4697,17 @@ int CodeRoomHub::OnTunnel(void* context, std::uint32_t ip, std::uint16_t port, c
                           std::uint32_t* from_ip, std::uint16_t* from_port) noexcept {
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     auto* self = static_cast<CodeRoomHub*>(context);
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    // Test builds: a dropped peer reaches nothing in the room, this tunnel step included (OnDatagram has the same
+    // check, but runs after it). Without it the dead tuple's seat-path frames (the seat's own direct proof and its
+    // resends) still reached the core, which then counted the seat as heard and turned its resume proofs away.
+    if (auto& impl = *self->impl; impl.options.allow_loopback && impl.options.test_drop_peer &&
+                                  impl.options.test_drop_peer(Endpoint{ip, port})) {
+        impl.Trace("test drop: the room's tunnel step received " + std::to_string(size) + " B " +
+                   Impl::Head(data, size));
+        return 0;
+    }
+#endif
     return self->impl->CarriedOpen(ip, port, data, size, out, out_capacity, written, from_ip, from_port);
 #else
     (void)context, (void)ip, (void)port, (void)data, (void)size, (void)out, (void)out_capacity, (void)written;

@@ -6400,11 +6400,12 @@ TEST_CASE("Volunteering: program exit stops the worker and nothing starts after 
 // member's lane in the same session. The creator seals its room traffic for that lane instead of the dead tuple, and the
 // seat's datagrams through it reach the room as its own: both directions, the same seat. Red before F3: a direct seat
 // had no session (InstallSeat stopped it) and nothing moved it.
-// Disabled ("[.]", coordinator 2026-12-30): in this fixture the carrier never answers the seat's member lane (no trace
-// at the carrier; lanes start "1 of 1" on d37b74c6ab and d15264cbcb alike), while the product's lane exchange works on
-// the network (rig row co15: 6 of 6 lanes, resumed). Proof of the feature: co15 + co9 on the rig. Fixture defect noted.
+// Enabled again: the carrier did answer the seat's member lane and carried its proof; the creator turned the proof
+// away because it still heard the seat. The fixture dropped the dead tuple only in the room's datagram step, not in
+// the tunnel step before it, so the seat's own direct-proof frames kept reaching the core (hub.cpp OnTunnel now has
+// the same test-only drop). The rig rows co15 and co9 prove the feature on a network.
 TEST_CASE("Admission: a direct seat that loses its path resumes through a member, both ways (0.3.2, F3)",
-          "[.][network][p2p][hub][admission]") {
+          "[network][p2p][hub][admission]") {
     if (!HubAvailable() || !PairsAvailable()) {
         SUCCEED("built without the pair calls");
         return;

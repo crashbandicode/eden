@@ -17,15 +17,28 @@ Players in a room automatically help carry each other's gameplay when that gives
 | Topic | What to know | Watch |
 | --- | --- | --- |
 | When it is used | Only when the route through another player in the same room is clearly faster than the direct one. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/34ca134f94871a9d92aeb93d9f9f7b109fd0ad43" autoplay muted loop playsinline controls></video><br>[0.3.0 and 0.3.1 side by side](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/src/branch/main/docs/media/eden-031-faster-route.mp4)<br>Watch: the ping above each side (simulated network). |
-| Who needs 0.3.1 | The room's creator, both players of a pair and the one in between. Otherwise that pair plays as before. | |
+| Who needs 0.3.1 or later | The room's creator, both players of a pair and the one in between. Otherwise that pair plays as before. | |
 | After a hand-over | Faster routes stay off for the players who stay, until the room is made again. Blocked connections still work as in 0.3.0. | |
 | Wrong timing reports | A player's program that reports wrong timing on purpose can make up to two pairs' connections slower. It cannot read or redirect them. | |
+
+## Joining through another player
+
+If you can't reach the room's creator directly, another player in the room or a volunteer passes your request on and carries your connection. The creator still decides who gets in.
+
+| Topic | What to know |
+| --- | --- |
+| Who needs 0.3.2 | The new player, the creator and the player in between. |
+| Router of the player in between | Must accept connections from new addresses (open or full-cone NAT). With a stricter router they can't help. |
+| If the carrier leaves | Another player or volunteer takes over and your match goes on. If nobody else can reach you, you join again. |
+| How many | One player can help up to four others at once, within its data cap. |
+| After a hand-over | Joining through a player stays off until the room is made again. |
+| Volunteering | A box in the Direct Connection (P2P) window, off by default. Volunteering lets you carry another room's connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it. |
 
 ## Why can't we connect?
 
 | Situation | What happens | What to do |
 | --- | --- | --- |
-| One side has symmetric NAT and the other has symmetric or port-restricted NAT | Joining the creator fails. | Let someone else create the room, or use a [room server](MultiplayerServerRooms.md). |
+| One side has symmetric NAT and the other has symmetric or port-restricted NAT | Joining the creator fails, unless a player in the room or a volunteer can reach both (0.3.2). | Let someone else create the room, or use a [room server](MultiplayerServerRooms.md). |
 | A network or VPN blocks the public lookup | You cannot create a room by code. You can still join one in the same house. | Turn the VPN off, or let a friend create the room. |
 | Players in one house use a VPN | They find each other by room code, unless the VPN blocks the home network. | Turn the VPN off if they do not. |
 
@@ -61,9 +74,9 @@ If the host leaves a local room in Smash, the others can see an error window (20
 
 ## Compatibility
 
-Everyone in a room needs 0.3.0 or 0.3.1: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. The two versions can share a room; the faster routes of 0.3.1 need 0.3.1 on the room's creator and on the players who use or carry them. An SSC creator's room holds four players, an Eden creator's room holds eight. Matches of four with Eden and SSC players have been played in both.
+Everyone in a room needs 0.3.0, 0.3.1 or 0.3.2: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. The versions can share a room; the faster routes of 0.3.1 need 0.3.1 or later on the room's creator and on the players who use or carry them, and joining through another player or a volunteer needs 0.3.2 on the new player, the creator and the player in between. An SSC creator's room holds four players, an Eden creator's room holds eight. Matches of four with Eden and SSC players have been played in both.
 
-Older builds cannot share a room with 0.3.0 or 0.3.1. If a 0.3.0 player tries an older room, the message is usually **Update required**. Eden 2026.12.26 trying a 0.3.0 room says the other player's Eden uses an incompatible direct-connection version. SSC 0.2.8 says **Could not connect. Check code, version and network.**
+Older builds cannot share a room with 0.3.0 or later. If a 0.3.0 player tries an older room, the message is usually **Update required**. Eden 2026.12.26 trying a 0.3.0 room says the other player's Eden uses an incompatible direct-connection version. SSC 0.2.8 says **Could not connect. Check code, version and network.**
 
 ## Room addresses (known limitation)
 

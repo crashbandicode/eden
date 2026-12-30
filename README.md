@@ -92,7 +92,7 @@ And everyone who continues or had contributed to the project! <3
 
 ## Topologies covered
 
-This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through another player in the room. Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. See [how players connect](./docs/user/MultiplayerDetails.md#how-players-connect).
+This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through another player in the room. Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. See [how players connect](./docs/user/MultiplayerDetails.md#how-players-connect). Since 0.3.2, a player who can't reach the room's creator directly can join through another player in the room or a volunteer ([joining through another player](./docs/user/MultiplayerDetails.md#joining-through-another-player)).
 
 
 These network layouts were tested for the 2026-12-23 release, with two players per room. Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.
@@ -107,6 +107,20 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | Switch ↔ phone | The phone on mobile data hosts and the Switch joins: 1 row. The Switch hosts and a second phone joins: 1 row†. These two checks are separate from the seven above | 2 of 2 connected |
 | Simulated symmetric NAT | One side gets a new source port for every destination (simulated in network namespaces on one Linux machine). The other side uses endpoint-independent mapping, with open filtering and with address-restricted filtering; 2 rows for each filter and hosting direction. Every row showed the real port differing from the advertised one, and the other side learning, authenticating and using it, with no relay (that release had none) | 8 of 8 connected |
 | One live contact | Every default bootstrap server and all but one remembered contact muted, both roles, 5 rows each, over the internet path | 10 of 10 connected |
+
+**0.3.2** (December 30, 2026)
+
+| What was run | Result |
+| --- | --- |
+| A Nintendo Switch (Smash Switch Connect 0.3.2) creates a room; a player in Eden joins, loses their connection for two seconds during the match, and leaves afterwards | The match went to Results; nobody was disconnected |
+| Players on the published Eden 0.3.1 and Smash Switch Connect 0.3.1 join a Switch room made with 0.3.2 | They joined and left; the room stayed |
+| Eden creates a room; the Switch and a second Eden player join; the creator loses its connection for two seconds during the match | All three reached Results |
+| A new player who cannot reach the creator joins through another player, through the room's volunteers, or through a volunteer it finds itself, in rooms of up to eight, with an open router in front of the helper (simulated network) | Joined each time, also when the room was busy |
+| The player or volunteer who carries someone leaves; another player or volunteer takes over (simulated network) | The connection went on; nobody lost their seat |
+| A player's direct path to the creator breaks during play (simulated network) | Went on through another player |
+| Two players lose their connection for three seconds and come back on new ports (simulated network) | Both kept their seats; one round of messages to the creator was lost |
+
+Joining through another player or a volunteer was tested on a simulated network, not yet on a Switch.
 
 **0.3.1** (December 29, 2026)
 

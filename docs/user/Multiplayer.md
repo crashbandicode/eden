@@ -28,6 +28,10 @@ Play over the internet: one player creates a room and reads out a short code, th
 
 While you are in a room, you automatically help carry other players' gameplay when that gives them a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. [More](MultiplayerDetails.md#faster-routes)
 
+If you can't reach the room's creator directly, another player in the room or a volunteer passes your request on and carries your connection. This works if their router lets you reach them. The creator still decides who gets in. This needs 0.3.2 on the new player, the creator and the player in between. [More](MultiplayerDetails.md#joining-through-another-player)
+
+**Volunteering** (a box in the same window, off by default): Volunteering lets you carry another room's connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it.
+
 ## Switch, Pando and OpenSmash
 
 **Nintendo Switch:** a modded Switch with the Smash Switch Connect plugin joins the same rooms by code. [Install](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/src/branch/main/docs/INSTALL.md) · [Rooms](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/src/branch/main/docs/ROOMS.md)
@@ -66,7 +70,7 @@ An Eden creator can press **Hand over room**, or just leave: another player take
 
 | You have | Plays with |
 | --- | --- |
-| This fork or Smash Switch Connect, 0.3.1 or 0.3.0 | Each other. |
-| Anything older | Not with 0.3.1 or 0.3.0. Update. |
+| This fork or Smash Switch Connect, 0.3.2, 0.3.1 or 0.3.0 | Each other. Joining through another player or a volunteer needs 0.3.2. |
+| Anything older | Not with 0.3.0 or later. Update. |
 
 [More about versions](MultiplayerDetails.md#compatibility)

@@ -123,9 +123,21 @@ void AdmissionGuest::EndLanes() {
     lanes.clear();
 }
 
+void AdmissionGuest::EndResume() noexcept {
+    // The resume calls hand out the engine's member control as a plain pointer, used after the engine's lock is
+    // released (the pass and the tunnel step, both under this lock). Taking this lock waits for one under way; after
+    // it no call is left that could use a control the engine then stops.
+    std::lock_guard lock{mutex};
+    EndLanes();
+    resume = {};
+    resuming = false;
+    lanes_started = false;
+    resume_ended = true;
+}
+
 bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since) noexcept {
     std::lock_guard lock{mutex};
-    if (seat == nullptr || (endpoint == nullptr && !plain) || !attached) {
+    if (seat == nullptr || resume_ended || (endpoint == nullptr && !plain) || !attached) {
         return false;
     }
     // R3: one pass call: the transport's unacknowledged time in; a proof step to resend and resume_due out.

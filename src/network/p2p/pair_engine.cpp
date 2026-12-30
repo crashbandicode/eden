@@ -544,6 +544,15 @@ public:
     }
 
     bool PrepareReturn() override {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        // The seat's resume (the tunnel's pass, on the member's servicing thread) uses this engine's member control
+        // after ResumeScope released the engine lock. That control stops below, on this thread: end the resume first,
+        // which waits for a pass under way. Before the engine lock, never under it (the resume calls take this lock
+        // inside the tunnel's own). The seat belonged to the old creator's room; the successor's is a new one.
+        if (admission) {
+            admission->EndResume();
+        }
+#endif
         std::lock_guard lock{mutex};
 #ifdef EDEN_P2P_ROOM_PLANNED
         if (PlannedFenced() && !PlannedSuccession()) {

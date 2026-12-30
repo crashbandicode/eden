@@ -99,6 +99,12 @@ public:
     /// R3: the seat's session (eden_room_m3c_seat_take), owned from here, and the engine's resume calls.
     void SetSeat(eden_room_m3c_seat* seat, Resume resume);
 
+    /// The engine's member control is about to stop (its return to a successor, or its end): the seat's resume ends
+    /// here. Waits for a pass or tunnel step under way, then drops the lanes and the engine's calls, so nothing uses
+    /// that control afterwards. Call it WITHOUT the engine's lock held (the resume calls take that lock inside this
+    /// tunnel's own).
+    void EndResume() noexcept;
+
     bool ServicePass(std::uint64_t now_ms, std::uint64_t unacked_since_ms) noexcept override;
 
 
@@ -162,6 +168,7 @@ private:
     Resume resume;
     bool resuming = false;              ///< The seat's resume is due (its path is lost).
     bool lanes_started = false;         ///< This resume's member lanes went out.
+    bool resume_ended = false;          ///< EndResume: the engine's control is gone; no pass resumes any more.
     bool moved = false;                 ///< A member lane's grant moved the seat: resend at the next pass.
     std::optional<Endpoint> direct;     ///< R5: the creator's tuple the room connection rides after its proof.
     std::vector<eden_room_m3c_member_resume*> lanes;

@@ -5804,6 +5804,7 @@ private:
             }
 #endif
             pair.direct = true;
+            NoteCreatorDirect(pair);
             pair.progress_ms = now;
             pair.stall_seen = false;
             ++counters.direct;
@@ -6105,6 +6106,15 @@ private:
         // cutover is not delivery evidence and must preserve its copies and deadline.
         ++counters.recovered;
         Trace("recovery returned to direct");
+        NoteCreatorDirect(pair);
+    }
+
+    /// R5 (co11): this guest's pair with the creator went direct: its seat proves that tuple for the room connection
+    /// on its next pass (the tunnel then carries nothing more for it). Under the engine lock.
+    void NoteCreatorDirect(const Pair& pair) {
+        if (!creator_role && pair.creator_link && pair.route) {
+            direct_to_prove = pair.route;
+        }
     }
 
     /// The idle pass, after the pairs' own sends: offers a pair still owes, then one recovery poll in a fair order

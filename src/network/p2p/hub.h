@@ -220,6 +220,7 @@ public:
                                                       std::size_t report_size) override;
     bool Commit(std::uint64_t seat) override;
     void Release(std::uint64_t seat) override;
+    void TransportEnded(std::uint64_t seat) override;
     bool Departing(std::uint64_t seat) override;
     void CreatorBound(const Network::CodeRoomTuple& tuple) override;
     // M2 (room service thread): each member's control channel, rosters with their address maps, introductions of

@@ -170,8 +170,9 @@ public:
     /// Code rooms: a new connection. The creator's loopback tuple goes on to the password Join; any other
     /// tuple must hold an attaching or active seat and receives a fresh challenge for its Join proof.
     void OpenCodeConnection(ENetPeer* peer);
-    /// Code rooms: the connection is gone or refused. Releases its seat, if it had one, exactly once.
-    void CloseCodeConnection(ENetPeer* peer);
+    /// Code rooms: the connection is gone or refused. Releases its seat, if it had one, exactly once; when the
+    /// transport ended it (ENet DISCONNECT or timeout) the gate's TransportEnded decides when.
+    void CloseCodeConnection(ENetPeer* peer, bool transport_ended = false);
     /// Code rooms: disconnects connections that have not joined yet and whose seat the gate has dropped
     /// (an attach that ran past its deadline).
     void SweepCodeConnections();
@@ -390,6 +391,7 @@ public:
     std::optional<std::array<u8, 4>> CreatorAddress() override;
     void Retire(u64 seat) override;
     void ForwardCreatorGoodbye() override;
+    void ResendNow(u64 seat) override;
     /// The room address of this peer's member, if it is in the room.
     std::optional<std::array<u8, 4>> MemberAddress(const ENetPeer* peer) const;
 
@@ -417,7 +419,7 @@ public:
      * Removes the client from the members list if it was in it and announces the change
      * to all other clients.
      */
-    void HandleClientDisconnection(ENetPeer* client);
+    void HandleClientDisconnection(ENetPeer* client, bool transport_ended = false);
 };
 
 namespace {
@@ -533,11 +535,10 @@ void Room::RoomImpl::StartLoop() {
                     }
                     enet_packet_destroy(event.packet);
                     break;
-                // FFI-CHANGES-paths.md (batch 2, not final): row 3, the seat's transport ended -> the core's
-                // seat_transport_ended(seat, now); row 8, on the core's take_path_restored(seat) call
-                // enet_peer_resend_now (.patch/enet 0004) for that seat's peer (room_member.cpp likewise for the server).
+                // FFI-CHANGES-paths row 3: the transport ended this connection; a code room's gate may hold its seat
+                // (TransportEnded). Row 8 (path restored -> ResendNow) comes from the gate's pass.
                 case ENET_EVENT_TYPE_DISCONNECT:
-                    HandleClientDisconnection(event.peer);
+                    HandleClientDisconnection(event.peer, true);
                     break;
                 case ENET_EVENT_TYPE_CONNECT:
                     if (code_gate) {
@@ -654,7 +655,7 @@ void Room::RoomImpl::OpenCodeConnection(ENetPeer* peer) {
     enet_host_flush(server);
 }
 
-void Room::RoomImpl::CloseCodeConnection(ENetPeer* peer) {
+void Room::RoomImpl::CloseCodeConnection(ENetPeer* peer, bool transport_ended) {
     // By slot, not by connect ID: ENet resets the peer (connectID 0) before it returns the DISCONNECT event, and
     // a slot has at most one live connection, so every entry on it belongs to a connection that is ending or gone.
     std::vector<u64> seats;
@@ -668,7 +669,11 @@ void Room::RoomImpl::CloseCodeConnection(ENetPeer* peer) {
         return true;
     });
     for (const u64 seat : seats) {
-        code_gate->Release(seat);
+        if (transport_ended) {
+            code_gate->TransportEnded(seat);
+        } else {
+            code_gate->Release(seat);
+        }
     }
 }
 
@@ -1555,6 +1560,12 @@ void Room::RoomImpl::Retire(u64 seat) {
     }
 }
 
+void Room::RoomImpl::ResendNow(u64 seat) {
+    if (const auto* connection = SeatConnection(seat)) {
+        enet_peer_resend_now(connection->peer); // .patch/enet 0004
+    }
+}
+
 std::optional<std::array<u8, 4>> Room::RoomImpl::CreatorAddress() {
     if (!code_creator) {
         return std::nullopt;
@@ -1958,13 +1969,13 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
     BroadcastRoomInformation();
 }
 
-void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
+void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client, bool transport_ended) {
     // Remove the client from the members list (a vote carrier left it already).
     std::string nickname, ip;
     RemoveMember(client, nickname, ip);
 
     if (code_gate) {
-        CloseCodeConnection(client); // frees the seat for a replacement
+        CloseCodeConnection(client, transport_ended); // frees the seat for a replacement
     }
 
     // Announce the change to all clients.

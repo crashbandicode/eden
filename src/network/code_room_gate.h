@@ -106,6 +106,11 @@ public:
     /// A committed hand-over: the local creator's own native LDN goodbye (RunLdnGoodbyes, in this process) goes out
     /// as that member's LDN packets, routed by this room now, ahead of anything queued after it. Never waits.
     virtual void ForwardCreatorGoodbye() {}
+    /// 0.3.2 (FFI-CHANGES-paths row 8): this seat's path came back; its member's pending reliable data goes out at
+    /// once (enet_peer_resend_now), with no loss counted. Nothing when the seat has no live connection.
+    virtual void ResendNow(std::uint64_t seat) {
+        (void)seat;
+    }
 };
 
 class CodeRoomGate {
@@ -136,6 +141,11 @@ public:
     /// The seat's member left, was removed, or failed after VerifyJoin. For a departure carrier (see Departing) it
     /// ends the carrier: its connection closed, or its time ran out.
     virtual void Release(std::uint64_t seat) = 0;
+    /// 0.3.2 (FFI-CHANGES-paths row 3): the seat's connection ended at the transport (ENet DISCONNECT or timeout),
+    /// not by a leave notice or the room's own removal. The gate may hold the seat and Release it later.
+    virtual void TransportEnded(std::uint64_t seat) {
+        Release(seat);
+    }
     /// A committed member's own leave notice (CodeRoomLeaveNotice on channel 1). True: the gate has already freed
     /// the seat and keeps that member's old control only to carry its departure vote, for at most
     /// DepartureCarrierMs. The room then removes the member at once and keeps its connection for control frames of

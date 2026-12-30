@@ -104,6 +104,7 @@ bool CodeRoomHub::Commit(std::uint64_t) {
     return false;
 }
 void CodeRoomHub::Release(std::uint64_t) {}
+void CodeRoomHub::TransportEnded(std::uint64_t) {}
 void CodeRoomHub::Linked(Network::CodeRoomLink*) {}
 void CodeRoomHub::Joined(std::uint64_t) {}
 std::optional<std::uint64_t> CodeRoomHub::RelayTarget(std::uint64_t, std::span<const std::uint8_t, 16>,
@@ -674,6 +675,10 @@ struct CodeRoomHub::Impl {
     /// R25 (Ruling 1333): each carried or outside seat's down direction of its carrier's window, as this room sends
     /// into it (tunnel_budget.h). Room service thread, as CarriedSend and the room's proxy forwarding.
     std::map<std::uint64_t, Network::TunnelBudget> down_windows;
+
+    /// FFI-CHANGES-paths row 3: seats whose transport ended while the core holds them (NO_RESULT). Each pass asks
+    /// the core again; the seat is released once it ends. Room service thread.
+    std::set<std::uint64_t> held_seats;
 
     /// R25: a game copy for the member at this ENet address. Only a carried or outside seat is asked; every other
     /// member's copy is never looked at.
@@ -4734,6 +4739,25 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
     }
 #endif
     impl.ResealLanes(); // R7: the volunteer lanes' change reaches the seated members (no roster change needed)
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    // FFI-CHANGES-paths row 3: a held seat is released once the core ends it (any status but NO_RESULT).
+    for (auto it = impl.held_seats.begin(); it != impl.held_seats.end();) {
+        const std::uint64_t seat = *it;
+        if (eden_room_m3c_seat_transport_ended(impl.handle, seat, impl.clock()) == EDEN_ROOM_V3_NO_RESULT) {
+            ++it;
+            continue;
+        }
+        it = impl.held_seats.erase(it);
+        self->Release(seat);
+    }
+    // Row 8: a seat whose path came back resends its pending reliable data at once.
+    if (impl.options.member_admission && impl.link != nullptr) {
+        std::uint64_t restored = 0;
+        while (eden_room_m3c_take_path_restored(impl.handle, &restored) == EDEN_DHT_OK) {
+            impl.link->ResendNow(restored);
+        }
+    }
+#endif
     // A grant whose attach deadline passed is gone; the room then disconnects its connection.
     for (auto it = impl.seats.begin(); it != impl.seats.end();) {
         if (!it->second.member && eden_room_m1_seat(impl.handle, it->first, SeatCheck, now) != EDEN_DHT_OK) {
@@ -5023,6 +5047,7 @@ void CodeRoomHub::Release(std::uint64_t seat) {
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     impl->ForgetCarried(seat);
     impl->ForgetNomination(seat);
+    impl->held_seats.erase(seat);
 #endif
 #ifdef EDEN_P2P_ROOM_M2
     // The adapter has committed the release: the remaining guests get the new roster, which revokes their pairs
@@ -5052,6 +5077,25 @@ void CodeRoomHub::Release(std::uint64_t seat) {
         impl->SendRosters();
     }
 #endif
+}
+
+void CodeRoomHub::TransportEnded(std::uint64_t seat) {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    // FFI-CHANGES-paths row 3: a seat the room still holds goes to the core first (a departure carrier's seat was
+    // freed at its notice). OK ends it now; NO_RESULT holds it until a later pass; any other status ends it as before.
+    if (impl->options.member_admission && impl->seats.contains(seat)) {
+        const auto rc = eden_room_m3c_seat_transport_ended(impl->handle, seat, impl->clock());
+        if (rc == EDEN_ROOM_V3_NO_RESULT) {
+            impl->held_seats.insert(seat);
+            impl->Trace("seat held after its transport ended");
+            return;
+        }
+        if (rc != EDEN_DHT_OK) {
+            impl->Trace("seat transport ended rc=" + std::to_string(rc));
+        }
+    }
+#endif
+    Release(seat);
 }
 
 void CodeRoomHub::Linked(Network::CodeRoomLink* link) {

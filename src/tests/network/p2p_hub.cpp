@@ -4862,7 +4862,8 @@ struct AdmissionRoom {
     std::shared_ptr<WireSlot> slot = std::make_shared<WireSlot>();
     std::shared_ptr<std::map<std::uint16_t, Endpoint>> by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
     std::shared_ptr<std::mutex> by_port_mutex = std::make_shared<std::mutex>();
-    const std::array<Endpoint, 3> guest_ends{Endpoint{0x0A4E0001u, 42001}, Endpoint{0x0A4E0002u, 42002},
+    /// A case may set an end before Open (F3: the carrier's real loopback tuple, so a member lane reaches its socket).
+    std::array<Endpoint, 3> guest_ends{Endpoint{0x0A4E0001u, 42001}, Endpoint{0x0A4E0002u, 42002},
                                              Endpoint{0x0A4E0003u, 42003}};
     /// Each joined guest's real room-socket port, by wire end (a carried newcomer's room peer is its carrier's).
     std::vector<std::uint16_t> real_ports;
@@ -6405,9 +6406,19 @@ TEST_CASE("Admission: a direct seat that loses its path resumes through a member
         return;
     }
     AdmissionRoom r;
+    // The seat's member lane goes to the member's own tuple (its pair candidate), as in the product: the carrier's
+    // wire end is its real loopback tuple here, so its pair traffic stays on the wire and the lane reaches its socket.
+    const auto carrier_port = FreeLoopbackPort(static_cast<std::uint16_t>(20000 + std::random_device{}() % 40000));
+    REQUIRE(carrier_port != 0);
+    r.guest_ends[0] = Endpoint{0x7F000001u, carrier_port};
     r.Open();
-    r.JoinCarrier();
+    REQUIRE(r.newcomer_port != carrier_port);
     Failure failure = Failure::None;
+    auto carrier = r.Admitting();
+    carrier.local_port = carrier_port;
+    REQUIRE(r.Join(carrier, failure));
+    REQUIRE(WaitFor([&] { return r.hub->MemberAdmission().nominations >= 1; }, std::chrono::seconds(20)));
+    REQUIRE(WaitFor([&] { return r.engines[0]->Count().carrier_controls >= 1; }, std::chrono::seconds(10)));
     auto options = r.Admitting();
     options.local_port = r.newcomer_port; // the tuple the room drops once the direct path dies
     INFO(r.Dump());

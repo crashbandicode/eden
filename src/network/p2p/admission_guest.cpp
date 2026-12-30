@@ -360,10 +360,11 @@ int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint
     }
     std::lock_guard lock{mutex};
     counts.received_bytes += size;
-    if (resuming && seat != nullptr) {
-        // §12/§4a: while the seat resumes, a member lane's answer, or a volunteer's cookie for the room handle.
+    if (seat != nullptr) {
+        // §12/§4a: while the seat resumes, a member lane's answer; while seated (Ruling 1407: its spare is kept warm
+        // outside a resume too), a volunteer's cookie for the room handle.
         const Endpoint from{ip, port};
-        if (!lanes.empty() && resume.control) {
+        if (resuming && !lanes.empty() && resume.control) {
             const auto [control, generation] = resume.control();
             std::array<std::uint8_t, EDEN_ROOM_M3C_LANE_WIRE_MAX> reply{};
             for (auto* lane : lanes) {

@@ -555,6 +555,7 @@ public:
         // inside the tunnel's own). The seat belonged to the old creator's room; the successor's is a new one.
         if (admission) {
             admission->EndResume();
+            seat_volunteer.store(false);
         }
 #endif
         std::lock_guard lock{mutex};
@@ -902,10 +903,20 @@ public:
         ++counters.carrier_ticks;
     }
 
-    /// A datagram from an unknown node for the worker (its DHT replies), only while a nomination is live.
+    /// A datagram from an unknown node for the worker (its DHT replies): while a nomination is live, and (Ruling 1407)
+    /// while this member holds a seat, whose own volunteer and spare are looked up on this handle every pass.
     bool IngestForWorker(const Endpoint& from, const std::uint8_t* data, std::size_t size) {
-        if (!carrier_begun || !nomination_live || !worker) {
+        if (!worker) {
             return false;
+        }
+        if (!(carrier_begun && nomination_live)) {
+            // A seat only: its DHT replies (KRPC, a bencoded dictionary) and a volunteer's Knock (EDVT); never a pair's
+            // gameplay datagram, which keeps its path without a call into the worker.
+            const bool dht_reply = size > 0 && data[0] == 'd';
+            const bool knock = size >= 4 && std::memcmp(data, "EDVT", 4) == 0;
+            if (!seat_volunteer.load() || !(dht_reply || knock)) {
+                return false;
+            }
         }
         bool consumed = false;
         worker([&](eden_room_v3_handle* handle) {
@@ -945,6 +956,7 @@ public:
     void InstallSeat(eden_room_m3c_seat* seat) override {
         if (admission) {
             admission->SetSeat(seat, SeatResume()); // F3: a direct by-code seat too (its plain path)
+            seat_volunteer.store(true);             // Ruling 1407: its volunteer lookups' replies reach the worker
         } else {
             eden_room_m3c_seat_stop(seat); // no path object (a room without member admission)
         }
@@ -6638,6 +6650,7 @@ private:
     std::optional<Endpoint> direct_to_prove; ///< R5: the creator pair's new direct tuple, for the seat's proof.
     bool carrier_begun = false;    ///< The core took this member's forwarder as a possible carrier.
     bool nomination_live = false;  ///< The worker publishes a nomination now (eden_room_m3b_admission_publishing).
+    std::atomic<bool> seat_volunteer{false}; ///< Ruling 1407: a seat looks up its own volunteer on the worker.
     bool carrier_sync_traced = false; ///< R1311 A: the first sync's answer is on the trace (once).
 #endif
     /// The creator's own routes it gave up (far member, dead), for the hub to free (TakeOwnReleases).

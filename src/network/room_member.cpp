@@ -752,7 +752,9 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                 if (!enet_list_empty(&server->sentReliableCommands)) {
                     const auto* oldest =
                         static_cast<const ENetOutgoingCommand*>(enet_list_front(&server->sentReliableCommands));
-                    const std::uint64_t age = ENET_TIME_DIFFERENCE(client->serviceTime, oldest->sentTime);
+                    // ENet's 32-bit millisecond clock: the unsigned difference holds across its wrap.
+                    const std::uint32_t elapsed = client->serviceTime - oldest->sentTime;
+                    const std::uint64_t age = elapsed < 0x80000000u ? elapsed : 0;
                     unacked_since = now_ms > age ? now_ms - age : 1;
                 }
                 if (tunnel->ServicePass(now_ms, unacked_since)) {

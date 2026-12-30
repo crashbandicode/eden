@@ -11,10 +11,22 @@
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <cerrno>
+#include <sys/syscall.h>
 #endif
 
 #include <catch2/catch_test_macros.hpp>
@@ -83,7 +95,52 @@ void Append(Bytes& out, const T& value) {
     const auto* const data = reinterpret_cast<const char*>(&value);
     out.insert(out.end(), data, data + sizeof(value));
 }
+
+// Locks the replacement of a cache file the way another Eden instance does.
+class OtherInstance {
+public:
+    explicit OtherInstance(const fs::path& path) {
+#ifdef _WIN32
+        lock = ::CreateFileW((path.wstring() + L".lock").c_str(), DELETE, 0, nullptr, OPEN_ALWAYS,
+                             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        REQUIRE(lock != INVALID_HANDLE_VALUE);
+#else
+        lock = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        REQUIRE(lock >= 0);
+        REQUIRE(::flock(lock, LOCK_EX | LOCK_NB) == 0);
+#endif
+    }
+    void Leave() {
+#ifdef _WIN32
+        REQUIRE(::CloseHandle(lock));
+#else
+        REQUIRE(::close(lock) == 0);
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE lock;
+#else
+    int lock;
+#endif
+};
+
+#ifdef __linux__
+int flock_error{};
+#endif
 } // Anonymous namespace
+
+#ifdef __linux__
+// Stands in for the C library's function in this program: a storage that cannot lock.
+extern "C" int flock(int fd, int operation) noexcept {
+    if (flock_error != 0) {
+        errno = flock_error;
+        return -1;
+    }
+    return static_cast<int>(::syscall(SYS_flock, fd, operation));
+}
+#endif
 
 TEST_CASE("PipelineCacheFile: a complete file is returned and replaced", "[video_core][pipeline-cache]") {
     const TempDir dir;
@@ -219,7 +276,6 @@ TEST_CASE("PipelineCacheFile: large driver cache round trip", "[video_core][pipe
     CHECK(*loaded == data);
 }
 
-#ifndef _WIN32
 TEST_CASE("PipelineCacheFile: another writer owns the pending replacement",
           "[video_core][pipeline-cache]") {
     const TempDir dir;
@@ -227,9 +283,7 @@ TEST_CASE("PipelineCacheFile: another writer owns the pending replacement",
     const auto temporary = dir.path / "vulkan_static_pipelines.bin.tmp";
     const auto previous = Payload(65);
     REQUIRE(Vulkan::WritePipelineCacheFile(path, MAGIC, VERSION, previous));
-    const int fd = ::open(dir.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    REQUIRE(fd >= 0);
-    REQUIRE(::flock(fd, LOCK_EX | LOCK_NB) == 0);
+    OtherInstance other{path};
     const auto partial = Payload(123);
     Store(temporary, partial, partial.size());
     CHECK(Read(path) == previous);
@@ -237,11 +291,45 @@ TEST_CASE("PipelineCacheFile: another writer owns the pending replacement",
     CHECK_FALSE(Vulkan::WritePipelineCacheFile(path, MAGIC, VERSION, Payload(128)));
     CHECK(Load(temporary) == partial);
     CHECK(Read(path) == previous);
-    REQUIRE(::close(fd) == 0);
+    other.Leave();
     CHECK(Read(path) == previous);
     CHECK_FALSE(fs::exists(temporary));
 }
+
+TEST_CASE("PipelineCacheFile: a storage without locks still saves and cleans up",
+          "[video_core][pipeline-cache]") {
+    const TempDir dir;
+    const auto path = dir.path / "cache.bin";
+    const auto temporary = dir.path / "cache.bin.tmp";
+#ifdef _WIN32
+    // The lock cannot be opened, but nobody holds it.
+    fs::create_directories(dir.path / "cache.bin.lock");
+#else
+    SECTION("the folder cannot be opened") {
+        fs::permissions(dir.path, fs::perms::owner_write | fs::perms::owner_exec);
+    }
+#ifdef __linux__
+    SECTION("the lock is not supported") {
+        flock_error = EOPNOTSUPP;
+    }
+    SECTION("the system has no locks left") {
+        flock_error = ENOLCK;
+    }
 #endif
+#endif
+    CHECK(Vulkan::WritePipelineCacheFile(path, MAGIC, VERSION, Payload(300)));
+    CHECK(Read(path) == Payload(300));
+    Store(temporary, Payload(50), 50);
+    CHECK(Read(path) == Payload(300));
+    CHECK_FALSE(fs::exists(temporary));
+    Store(path, Payload(100), 100);
+    CHECK_FALSE(Read(path));
+    CHECK_FALSE(fs::exists(path));
+#ifdef __linux__
+    flock_error = 0;
+#endif
+    fs::permissions(dir.path, fs::perms::owner_all);
+}
 
 TEST_CASE("LoadPipelines: zeroed record never dispatches an empty environment list",
           "[video_core][pipeline-cache]") {
@@ -258,6 +346,44 @@ TEST_CASE("LoadPipelines: zeroed record never dispatches an empty environment li
         std::stop_token{}, path, VERSION,
         [&](std::ifstream&, VideoCommon::FileEnvironment) { ++loaded; },
         [&](std::ifstream&, std::vector<VideoCommon::FileEnvironment>) { ++loaded; }));
+    CHECK(loaded == 0);
+    CHECK_FALSE(fs::exists(path));
+}
+
+// Two instances that append to the same list can mix their records.
+TEST_CASE("LoadPipelines: a record with impossible sizes is discarded",
+          "[video_core][pipeline-cache]") {
+    Bytes list;
+    Append(list, std::array<char, 8>{'y', 'u', 'z', 'u', 'c', 'a', 'c', 'h'});
+    Append(list, VERSION);
+    SECTION("environments") {
+        Append(list, ~u32{0});
+    }
+    SECTION("more environments than shader programs") {
+        Append(list, u32{7});
+        for (int i = 0; i < 7; ++i) {
+            Append(list, std::array<u64, 5>{});
+            Append(list, std::array<u32, 6>{});
+            Append(list, Shader::Stage::VertexB);
+            Append(list, Shader::ProgramHeader{});
+        }
+    }
+    SECTION("code") {
+        Append(list, u32{1});
+        Append(list, ~u64{0} / 2);
+        Append(list, std::array<char, 128>{});
+    }
+    const TempDir dir;
+    const auto path = dir.path / "vulkan.bin";
+    Store(path, list, list.size());
+    size_t loaded{};
+    const auto load = [&] {
+        VideoCommon::LoadPipelines(
+            std::stop_token{}, path, VERSION,
+            [&](std::ifstream&, VideoCommon::FileEnvironment) { ++loaded; },
+            [&](std::ifstream&, std::vector<VideoCommon::FileEnvironment>) { ++loaded; });
+    };
+    CHECK_NOTHROW(load());
     CHECK(loaded == 0);
     CHECK_FALSE(fs::exists(path));
 }

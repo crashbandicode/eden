@@ -5966,10 +5966,11 @@ TEST_CASE("Admission: a carried guest stays seated through 30 s of game overload
     }
 }
 
-// R1284 1: the carried guest's creator pair has no direct leg and no candidate on either engine: after the carried
-// join nothing goes between the newcomer and the room's own tuple (the room drops and counts it), and nothing is ever
-// addressed to a synthetic 198.18.0.0/15 address (the room swallows and counts that).
-TEST_CASE("Admission: the carried guest's creator pair probes nobody on either side (0.3.2)",
+// FFI-CHANGES-paths R6 (was R1284 1): the carried guest's creator pair gets direct candidates on both engines (the
+// creator's room endpoints from the join's record; the tuple the carrier observed), so it probes for a direct leg on the
+// pair wire. Nothing of it reaches the room's own tuple outside the handshake, and nothing is ever addressed to a
+// synthetic 198.18.0.0/15 address (the room swallows and counts that).
+TEST_CASE("Admission: the carried guest's creator pair probes its direct candidates, never a synthetic address (0.3.2, R6)",
           "[network][p2p][hub][admission]") {
     if (!HubAvailable() || !PairsAvailable()) {
         SUCCEED("built without the pair calls");
@@ -5989,7 +5990,7 @@ TEST_CASE("Admission: the carried guest's creator pair probes nobody on either s
     // R1284 1: no creator-pair probe to or from the room's own tuple. The room core's own join handshake (EDP3, its
     // Ready retries toward the newcomer's tuple) is the rendezvous, not the pair, and is not counted here.
     CHECK(r.NonHandshakeDrops() == direct);
-    CHECK(r.creator_newcomer->load() == 0);                   // and no creator-pair datagram on the pair wire
+    CHECK(r.creator_newcomer->load() > 0);                    // R6: the creator pair tries its direct candidates
     CHECK(r.hub->MemberAdmission().synthetic_swallowed == 0); // nobody even tried a synthetic address
     CHECK(Admitted(*r.guests[1]));
 }

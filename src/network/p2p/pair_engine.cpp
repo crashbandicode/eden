@@ -1006,6 +1006,10 @@ public:
                     if (creator) {
                         continue;
                     }
+                    if (pair.route) { // the tuple the member answered from (a fallback keeps it): same home included
+                        out.push_back(*pair.route);
+                        continue;
+                    }
                     for (const auto& candidate : pair.candidates) {
                         if (const auto member = FromAbi(candidate); member.ip != 0 && member.port != 0) {
                             out.push_back(member); // the member's own tuple (its pair's first candidate)

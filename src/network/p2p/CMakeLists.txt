@@ -90,7 +90,10 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 0563820a91f4e808cdd5e2cbdddd71915b621872 (0.3.2, the FINAL core, p23/core-0.3.2-paths, bundle release-0.3.2/core-0.3.2-paths-0563820.bundle sha256
+# Core 96fa4decaf5297864cfc2efe346ec5ee36d6e90d (0.3.2, the FINAL core, p23/core-0.3.2-update, adapter tree b32d47d9; no FFI or
+# header change but the co11 entry): 0563820 + the seat-path frames through the carried C entry (8143c65 red, ad1ebbe, co11)
+# + a newcomer that reaches no creator-picked volunteer asks its own (c721e6f red, 0eb17a8, f804cc6, 96fa4de; Ruling 1385).
+# Before it: # Core 0563820a91f4e808cdd5e2cbdddd71915b621872 (0.3.2, the earlier final core, p23/core-0.3.2-paths, bundle release-0.3.2/core-0.3.2-paths-0563820.bundle sha256
 # 58250e55..., adapter tree 26a17b44; header as in f3d2d96): 4e9051b + two idle volunteer lanes on different volunteers
 # (af4c686, co14) + a recovered pair's sends back on its direct path (370ca80, R797).
 # Before it: # Core 4e9051b8201ca35ce79f26e65171cc7dfe587d96 (0.3.2, the last core build, p23/core-0.3.2-paths, adapter tree

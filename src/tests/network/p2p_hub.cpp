@@ -6407,11 +6407,11 @@ TEST_CASE("Admission: a direct seat that loses its path resumes through a member
         return;
     }
     AdmissionRoom r;
-    // The seat's member lane goes to the member's own tuple (its pair candidate), as in the product: the carrier's
-    // wire end is its real loopback tuple here, so its pair traffic stays on the wire and the lane reaches its socket.
+    // The seat's member lane goes to the member's proved pair tuple, as in the product. Here that tuple is the
+    // carrier's end on the fixture's pair wire, while the lane goes out on the real socket: the seat's engine maps
+    // that wire end to the carrier's real loopback tuple (test builds only).
     const auto carrier_port = FreeLoopbackPort(static_cast<std::uint16_t>(20000 + std::random_device{}() % 40000));
     REQUIRE(carrier_port != 0);
-    r.guest_ends[0] = Endpoint{0x7F000001u, carrier_port};
     r.Open();
     REQUIRE(r.newcomer_port != carrier_port);
     Failure failure = Failure::None;
@@ -6426,6 +6426,8 @@ TEST_CASE("Admission: a direct seat that loses its path resumes through a member
     REQUIRE(r.Join(options, failure)); // directly: nothing is dropped yet
     REQUIRE(r.tunnels[1] != nullptr);
     CHECK(!r.tunnels[1]->Carried());
+    REQUIRE(r.engines.size() >= 2);
+    r.engines[1]->SetMemberTupleForTest(r.guest_ends[0], Endpoint{0x7F000001u, carrier_port});
     REQUIRE(WaitFor([&] { return r.hub->Seats().members == 3; }, std::chrono::seconds(5)));
     CHECK(r.Exchange(1, 5)); // on its own direct path
     r.drop->store(true);     // the direct path dies

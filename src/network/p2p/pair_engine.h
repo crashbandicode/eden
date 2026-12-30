@@ -291,6 +291,12 @@ public:
     virtual void SetRelayRefusalForTest(std::function<bool()> refuse) {
         (void)refuse;
     }
+    /// Test builds only (EDEN_P2P_PLANNED_FIXTURES): a member whose pair tuple is `wire_end` (the fixture's pair wire)
+    /// is reached at `real` (its real socket) by this seat's member lanes. Ignored by every other build.
+    virtual void SetMemberTupleForTest(const Endpoint& wire_end, const Endpoint& real) {
+        (void)wire_end;
+        (void)real;
+    }
     /// Players this member currently relays for (its forwarder's grant, E-R5). Any thread.
     virtual std::uint32_t RelayingFor() const {
         return 0;

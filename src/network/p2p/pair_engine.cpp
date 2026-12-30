@@ -340,6 +340,10 @@ public:
         std::lock_guard lock{mutex};
         refuse_for_test = std::move(refuse);
     }
+    void SetMemberTupleForTest(const Endpoint& wire_end, const Endpoint& real) override {
+        std::lock_guard lock{mutex};
+        member_tuple_for_test.emplace_back(wire_end, real);
+    }
 #endif
 
     void SetRelayConsentSource(std::function<bool()> source) override {
@@ -1007,6 +1011,15 @@ public:
                         }
                     }
                 }
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+                for (auto& member : out) {
+                    for (const auto& [wire_end, real] : self->member_tuple_for_test) {
+                        if (member == wire_end) {
+                            member = real; // the fixture's pair wire end: the member's real socket
+                        }
+                    }
+                }
+#endif
             }
             return out;
         };
@@ -6749,6 +6762,7 @@ private:
     eden_room_m3b_relay_forwarder* forwarder = nullptr;      ///< E-R5: the core's one forwarder for this seat.
 #ifdef EDEN_P2P_PLANNED_FIXTURES
     std::function<bool()> refuse_for_test; ///< SetRelayRefusalForTest; test builds only.
+    std::vector<std::pair<Endpoint, Endpoint>> member_tuple_for_test; ///< SetMemberTupleForTest; test builds only.
 #endif
     std::shared_ptr<const std::array<MemberId, 2>> forwarding;      ///< Its current grant's members, in the grant's order.
     std::uint64_t forward_pending = 0;  ///< Frames the core queued for forwarding and not yet dispatched (a count).

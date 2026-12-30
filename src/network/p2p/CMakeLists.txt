@@ -90,7 +90,10 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 234bd032470a19e6e71a16fff2d9b42c7532a3bb (0.3.2, p23/core-0.3.2-update, adapter tree 3b539a73; no FFI or header change
+# Core 2743687d9721710492b9d0ef2858f2f1ac3c88c3 (0.3.2, the FINAL core, p23/core-0.3.2-update, adapter tree 9b057e12; no FFI
+# or header change since 96fa4de): 234bd03 + the readiness lookup starts once the room is seen and is done once it named a
+# volunteer, the directory follows at once, the readiness lookup keeps the volunteer stage (df60ee8 red, b7fd06c, 2743687; co14n).
+# Before it: # Core 234bd032470a19e6e71a16fff2d9b42c7532a3bb (0.3.2, p23/core-0.3.2-update, adapter tree 3b539a73; no FFI or header change
 # since 96fa4de): 96fa4de + the newcomer's volunteer directory lookup after the join's own lookups and the readiness
 # lookup's volunteers kept (77c6791/a8fe261 red, 1edc623, a1dfed7, 0057258, 7a90f16, 234bd03; rig co14n).
 # Before it: # Core 96fa4decaf5297864cfc2efe346ec5ee36d6e90d (0.3.2, the earlier core, p23/core-0.3.2-update, adapter tree b32d47d9; no FFI or

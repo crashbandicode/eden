@@ -114,7 +114,7 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
     }
     // R3: one pass call: the transport's unacknowledged time in; a proof step to resend and resume_due out.
     std::array<std::uint8_t, EDEN_ROOM_M3C_LANE_WIRE_MAX> out{};
-    eden_room_m3c_seat_pass pass{};
+    eden_room_m3c_seat_pass_result pass{};
     if (eden_room_m3c_seat_pass(seat, now, unacked_since != 0 ? &unacked_since : nullptr, out.data(), out.size(),
                                 &pass) != EDEN_DHT_OK) {
         return false;

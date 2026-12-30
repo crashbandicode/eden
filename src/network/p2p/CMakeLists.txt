@@ -90,7 +90,12 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 8a91604852ac0db04d63a6be6424abf02bebe443 (0.3.2, one path system batch 1; p23/core-0.3.2-paths, bundle
+# Core f3d2d960c521ad8b3aa07fac6ab88913e45f9d8b (0.3.2, the last core build: 44a435c, p23/core-0.3.2-paths, bundle
+# release-0.3.2/core-0.3.2-paths-44a435c.bundle sha256 76a280fc..., adapter tree 199050ab, + the header's seat pass
+# result named apart from its call): the one path system batch 2: session paths, held seats and their resume through volunteer and member lanes, the seat handle and the
+# eden_room_m3c C interface (FFI-CHANGES-paths rows 1-8, R1-R8), the lane list in the roster frame (R7) and the
+# carried guest's creator candidates (R6).
+# Before it: 8a91604852ac0db04d63a6be6424abf02bebe443 (0.3.2, one path system batch 1; p23/core-0.3.2-paths, bundle
 # release-0.3.2/core-0.3.2-paths-8a91604.bundle sha256 41b4da7a..., adapter tree e48ea31b): 1f9ad8c + the batch-1 FFI
 # (release-0.3.2/FFI-CHANGES-batch1.md rows 1-3c): route reports take the member's forwarder, own room first over an
 # outside route, the application's pair and tunnel peaks, the unrouted-copy counter, the start-loss fix (1221f1a), and

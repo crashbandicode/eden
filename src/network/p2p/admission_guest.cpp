@@ -193,13 +193,19 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
     }
     // §12: one lane through each other member, once per resume; each pass repeats a step when due.
     if (!lanes_started && resume.members && resume.start_lane && native_socket) {
-        lanes_started = true;
-        for (const auto& member : resume.members()) {
+        const auto members = resume.members();
+        for (const auto& member : members) {
             std::size_t written = 0;
             if (auto* lane = resume.start_lane(member, now, out.data(), out.size(), &written); lane != nullptr) {
                 lanes.push_back(lane);
                 (void)SendOn(*native_socket, member, out.data(), written);
             }
+        }
+        // Started once a lane went out: a stall right after the join (no member pair known yet) tries again on the
+        // next pass instead of leaving this stall without any member lane.
+        lanes_started = !lanes.empty();
+        if (lanes_started) {
+            Trace("member lanes started: " + std::to_string(lanes.size()) + " of " + std::to_string(members.size()));
         }
     }
     for (auto it = lanes.begin(); it != lanes.end();) {

@@ -13,6 +13,12 @@
 
 namespace Network {
 
+/// The seat hold (0.3.2 one path system, as SSC's model::SEAT_HOLD_MS, commit 318da21): a by-code room connection's
+/// ENet timeout, minimum and maximum, on both ends. A seat that loses its path resumes while its ENet peer still
+/// exists; ENet ending the peer ends the seat at once. By-IP rooms keep ENet's stock values.
+inline constexpr std::uint32_t SeatHoldMinimumMs = 10'000;
+inline constexpr std::uint32_t SeatHoldMaximumMs = 30'000;
+
 /// A remote transport tuple: IPv4 address in host byte order and UDP port.
 struct CodeRoomTuple {
     std::uint32_t ipv4 = 0;
@@ -141,11 +147,6 @@ public:
     /// The seat's member left, was removed, or failed after VerifyJoin. For a departure carrier (see Departing) it
     /// ends the carrier: its connection closed, or its time ran out.
     virtual void Release(std::uint64_t seat) = 0;
-    /// 0.3.2 (FFI-CHANGES-paths row 3): the seat's connection ended at the transport (ENet DISCONNECT or timeout),
-    /// not by a leave notice or the room's own removal. The gate may hold the seat and Release it later.
-    virtual void TransportEnded(std::uint64_t seat) {
-        Release(seat);
-    }
     /// A committed member's own leave notice (CodeRoomLeaveNotice on channel 1). True: the gate has already freed
     /// the seat and keeps that member's old control only to carry its departure vote, for at most
     /// DepartureCarrierMs. The room then removes the member at once and keeps its connection for control frames of

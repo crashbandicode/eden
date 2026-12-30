@@ -1678,6 +1678,9 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     room_member_impl->server =
         enet_host_connect(room_member_impl->client, &address, NumChannels, 0);
     room_member_impl->client->mtu = ENET_HOST_DEFAULT_MTU;
+    if (room_member_impl->server != nullptr && next_prover) {
+        enet_peer_timeout(room_member_impl->server, 0, SeatHoldMinimumMs, SeatHoldMaximumMs); // the seat hold
+    }
 
     if (!room_member_impl->server) {
         RawInterceptRegistry::Remove(room_member_impl->client);

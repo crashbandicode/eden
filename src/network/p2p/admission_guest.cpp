@@ -331,6 +331,7 @@ int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint
         }
         if (kind == 3 && !direct) {
             direct = from;
+            moved = true; // co9: as after a lane's resume, ENet resends its pending reliable data at once
             Trace("the room connection rides its own path to the creator");
         }
         *written = len;

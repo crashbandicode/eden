@@ -4998,14 +4998,23 @@ private:
             creator_role || std::equal(other.begin(), other.end(), std::begin(roster.coordinator));
         if (creator_link && !creator_role) {
             info.candidates[0] = ToAbi(room);
+            std::size_t given = 1;
 #ifdef EDEN_P2P_MEMBER_ADMISSION
             if (admission) {
-                // R1284 1: this guest reached the room only through a member: its creator pair has no direct leg and
-                // no candidate at all; it starts blocked and leaves the tunnel only for a proved member route.
-                info.candidates[0] = {};
+                // FFI-CHANGES-paths R6 (row 7 for the guest): this guest reached the room through a member or a
+                // volunteer. Its creator pair's direct candidates are the creator's room endpoints from the record of
+                // the room it joined, never `room` (its carrier's tuple). The existing offer/accept/acknowledge proves
+                // one; none answering leaves the pair on the hub as before. None known: no candidate (today).
+                given = 0;
+                for (const auto& endpoint : admission->CreatorRoom()) {
+                    if (given == std::size(info.candidates)) {
+                        break;
+                    }
+                    info.candidates[given++] = ToAbi(endpoint);
+                }
             }
 #endif
-            for (std::size_t i = 1; i < std::size(info.candidates); ++i) {
+            for (std::size_t i = given; i < std::size(info.candidates); ++i) {
                 info.candidates[i] = {};
             }
         }

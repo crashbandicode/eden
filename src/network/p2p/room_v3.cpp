@@ -596,12 +596,22 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         // 0.3.2: with member admission offered the guest takes its socket with the admission call; the guest whose
         // handshake went through a member gets that tunnel's endpoint too. R1267 rule 2: outputs only on OK.
         eden_room_m3b_admission_endpoint* tunnel_endpoint = nullptr;
+        // FFI-CHANGES-paths R6: a carried guest's creator pair gets the creator's room endpoints (from the record of
+        // the room it joined) as its direct candidates, never `peer` (that is its carrier's tuple).
+        std::vector<Endpoint> creator_room;
         if (member_admission) {
-            eden_room_m1_guest taken{};
+            eden_room_m3b_guest_v2 taken{};
             std::uintptr_t taken_native = Network::AdoptedSocket::Invalid;
-            rc = eden_room_m3b_take_guest_with_admission(handle, &taken, &taken_native);
+            rc = eden_room_m3b_take_guest_with_admission_v2(handle, &taken, &taken_native);
             if (rc == EDEN_DHT_OK) {
-                guest = taken;
+                guest.binding = taken.binding;
+                guest.peer = taken.peer;
+                guest.capacity = taken.capacity;
+                for (const auto& endpoint : taken.creator_room) {
+                    if (const auto candidate = FromAbi(endpoint); candidate.ip != 0 && candidate.port != 0) {
+                        creator_room.push_back(candidate);
+                    }
+                }
                 native = taken_native;
                 if (eden_room_m3b_guest_admission_take(handle, &tunnel_endpoint) != EDEN_DHT_OK) {
                     tunnel_endpoint = nullptr; // a direct guest: no tunnel
@@ -677,6 +687,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
 #ifdef EDEN_P2P_MEMBER_ADMISSION
         if (tunnel_endpoint != nullptr) {
             connection.admission = std::make_shared<AdmissionGuest>(tunnel_endpoint, connection.peer, options.trace);
+            connection.admission->SetCreatorRoom(std::move(creator_room)); // R6
             tunnel_endpoint = nullptr; // owned by the tunnel from here
 #ifdef EDEN_P2P_ROOM_M2
             connection.pairs->SetAdmission(connection.admission);

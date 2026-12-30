@@ -23,6 +23,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "network/admission_tunnel.h"
 #include "network/p2p/session.h"
@@ -65,6 +66,15 @@ public:
     AdmissionGuest(const AdmissionGuest&) = delete;
     AdmissionGuest& operator=(const AdmissionGuest&) = delete;
 
+    /// FFI-CHANGES-paths R6: the creator's room endpoints from the record of the room this guest joined (record
+    /// order, at most four; empty = none). Its pair with the creator takes them as direct candidates.
+    void SetCreatorRoom(std::vector<Endpoint> endpoints) {
+        creator_room = std::move(endpoints);
+    }
+    const std::vector<Endpoint>& CreatorRoom() const {
+        return creator_room;
+    }
+
     std::uint32_t PeerIp() const override {
         return room.ip;
     }
@@ -101,6 +111,7 @@ private:
     mutable std::mutex mutex;
     eden_room_m3b_admission_endpoint* endpoint = nullptr;
     const Endpoint room;
+    std::vector<Endpoint> creator_room; ///< R6: set once, before the pair engine adopts its pairs.
     std::function<void(const std::string&)> trace;
     Counts counts;
     bool attached = false;

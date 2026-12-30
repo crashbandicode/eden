@@ -1282,6 +1282,22 @@ struct CodeRoomHub::Impl {
         return entries.size();
     }
 
+    /// FFI-CHANGES-paths.md R7 (Ruling b'): once per pass, after this pass's roster sends. The core writes the roster
+    /// frame again only when the room's volunteer lanes changed and the roster did not (0: nothing), so the seated
+    /// members always hold the lanes they may resume through. No timer and no new frame.
+    void ResealLanes() {
+        if (link == nullptr) {
+            return;
+        }
+        std::uint8_t frame[512];
+        for (auto& [seat, member] : controls) {
+            const auto n = eden_room_m2_reseal_lanes(member.control, frame, sizeof(frame));
+            if (n != 0 && !Send(seat, frame, n)) {
+                Trace("lane list not sent");
+            }
+        }
+    }
+
     void SendRosters() {
         if (link == nullptr || controls.empty()) {
             return;
@@ -1436,11 +1452,13 @@ struct CodeRoomHub::Impl {
         if (const auto s = seats.find(seat); s != seats.end()) {
             Endpoint room_address = s->second.peer; // the exact tuple of its room connection, whatever its scope
 #ifdef EDEN_P2P_MEMBER_ADMISSION
-            // FFI-CHANGES-paths.md row 7 (batch 2, not final): this exclusion goes; carried seats' creator pairs get probes.
+            // FFI-CHANGES-paths.md row 7 / R6: a carried seat's creator pair gets a direct leg. Its synthetic address is
+            // never on the wire; its candidate is the tuple its carrier observed (the core's filtered hint, never
+            // 198.18/15), which is where the guest's offers to the creator's room endpoints come from. The existing
+            // offer/accept/acknowledge proves it; no hint, or no answer, keeps the pair on the member route as before.
             if (carried.contains(seat)) {
-                // R1284 1: a carried seat's creator pair has no direct leg: no candidate (its synthetic address is never
-                // on the wire, the carrier's hint is for the other members only); it may only take a member route.
-                room_address = Endpoint{};
+                const auto hint = carried_hint.find(seat);
+                room_address = hint != carried_hint.end() ? hint->second : Endpoint{};
             }
 #endif
             if (options.allow_loopback && options.test_pair_candidate && room_address.ip == LoopbackIpv4) {
@@ -4715,6 +4733,7 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
 #endif
     }
 #endif
+    impl.ResealLanes(); // R7: the volunteer lanes' change reaches the seated members (no roster change needed)
     // A grant whose attach deadline passed is gone; the room then disconnects its connection.
     for (auto it = impl.seats.begin(); it != impl.seats.end();) {
         if (!it->second.member && eden_room_m1_seat(impl.handle, it->first, SeatCheck, now) != EDEN_DHT_OK) {

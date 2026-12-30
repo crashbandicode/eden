@@ -5121,7 +5121,7 @@ struct AdmissionRoom {
         Failure failure = Failure::None;
         INFO(Dump());
         REQUIRE(Join(Admitting(), failure, rebind));
-        CHECK(tunnels[0] == nullptr); // a direct guest has no tunnel
+        CHECK((tunnels[0] == nullptr || !tunnels[0]->Carried())); // a direct guest: no tunnel (F3: a plain path)
         REQUIRE(WaitFor([&] { return hub->MemberAdmission().nominations >= 1; }, std::chrono::seconds(20)));
         REQUIRE(WaitFor([&] { return engines[0]->Count().carrier_controls >= 1; }, std::chrono::seconds(10)));
     }
@@ -6393,3 +6393,39 @@ TEST_CASE("Volunteering: program exit stops the worker and nothing starts after 
 }
 #endif
 #endif
+
+// F3 (§12 any path to any path, as SSC): a direct by-code seat whose direct path to the room dies resumes through a
+// member's lane in the same session. The creator seals its room traffic for that lane instead of the dead tuple, and the
+// seat's datagrams through it reach the room as its own: both directions, the same seat. Red before F3: a direct seat
+// had no session (InstallSeat stopped it) and nothing moved it.
+TEST_CASE("Admission: a direct seat that loses its path resumes through a member, both ways (0.3.2, F3)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    auto options = r.Admitting();
+    options.local_port = r.newcomer_port; // the tuple the room drops once the direct path dies
+    INFO(r.Dump());
+    REQUIRE(r.Join(options, failure)); // directly: nothing is dropped yet
+    REQUIRE(r.tunnels[1] != nullptr);
+    CHECK(!r.tunnels[1]->Carried());
+    REQUIRE(WaitFor([&] { return r.hub->Seats().members == 3; }, std::chrono::seconds(5)));
+    CHECK(r.Exchange(1, 5)); // on its own direct path
+    r.drop->store(true);     // the direct path dies
+    REQUIRE(WaitFor(
+        [&] {
+            const auto path = r.tunnels[1]->Count();
+            return path.sealed > 0 && path.opened > 0;
+        },
+        std::chrono::seconds(15)));
+    CHECK(r.Exchange(1, 10)); // both ways through the member's lane
+    CHECK(r.hub->Seats().members == 3); // the same seat, no second one
+    CHECK(r.hub->MemberAdmission().sealed > 0);
+    CHECK(r.hub->MemberAdmission().opened > 0);
+    CHECK(Admitted(*r.guests[1]));
+}

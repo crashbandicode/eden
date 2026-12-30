@@ -1001,7 +1001,9 @@ public:
                 std::lock_guard lock{self->mutex};
                 for (const auto& [id, pair] : self->pairs) {
                     const bool creator = std::equal(id.begin(), id.end(), std::begin(self->roster.coordinator));
-                    if (creator || pair.ended) {
+                    // co9: a fallen-back pair still names its member's tuple. A seat whose own address moved loses
+                    // every pair before its own stall, so skipping those left it without any member lane.
+                    if (creator) {
                         continue;
                     }
                     for (const auto& candidate : pair.candidates) {

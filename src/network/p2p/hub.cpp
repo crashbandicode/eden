@@ -1000,6 +1000,7 @@ struct CodeRoomHub::Impl {
             if (eden_room_m3b_open_carried(handle, ToAbi(Endpoint{ip, port}), clock(), data, size, out, out_capacity,
                                            &seat, &opened) == EDEN_DHT_OK &&
                 opened != 0 && opened <= out_capacity && SeatPeer(seat)) {
+                outside.erase(seat); // §12: on its own path now, no volunteer's lease
                 const auto address = *SeatPeer(seat); // F3: a direct seat keeps its first tuple for ENet
                 *written = opened;
                 *from_ip = address.ip;
@@ -1026,6 +1027,9 @@ struct CodeRoomHub::Impl {
                 // §12: any seat this room carries, also one that resumed onto a volunteer's lane from a member's.
                 opened != 0 && opened <= out_capacity && SeatPeer(seat)) {
                 ++admission_counts.outside_opened;
+                // §12 (co6): a seat that resumed onto a volunteer's lane rides it as an outside seat does from its
+                // join: the creator keeps that lane's lease (the renewal loop) for it.
+                outside.insert(seat);
                 admission_counts.received_bytes += size;
                 const auto address = *SeatPeer(seat);
                 *written = opened;
@@ -1052,6 +1056,7 @@ struct CodeRoomHub::Impl {
         }
         ++admission_counts.opened;
         admission_counts.received_bytes += size;
+        outside.erase(seat); // §12: on a member's tunnel now, no volunteer's lease
         const auto address = *SeatPeer(seat);
         *written = opened;
         *from_ip = address.ip;

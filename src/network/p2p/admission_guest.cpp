@@ -182,14 +182,15 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
     if (!resuming) {
         resuming = true;
         Trace("the seat's path is lost: resuming through the room's lanes");
-        // §12 direct first (as SSC): one proof of the creator's own tuple per stall, no helper's bytes. A direct seat
-        // proves the room's tuple it joined by (a new address of its own moves the path); a carried one the
-        // creator's room endpoints from its join's record (R6). The pass resends its steps.
-        if (!carried) {
-            StartDirectProof(room);
-        } else if (!creator_room.empty()) {
-            StartDirectProof(creator_room.front());
-        }
+    }
+    // §12 direct first (as SSC): a proof of the creator's own tuple, no helper's bytes. A direct seat proves the room's
+    // tuple it joined by (a new address of its own moves the path); a carried one the creator's room endpoints from its
+    // join's record (R6). The pass resends its steps; co9: asked on every pass while the resume is due, the core
+    // refuses while one is under way and takes a fresh one after its give-up (1 s).
+    if (!carried) {
+        StartDirectProof(room);
+    } else if (!creator_room.empty()) {
+        StartDirectProof(creator_room.front());
     }
     // §4a: the creator's volunteer lanes (from its roster frame), one flight at a time.
     if (resume.volunteer) {
@@ -201,7 +202,7 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
             resend = true;
         }
     }
-    // §12: one lane through each other member, once per resume; each pass repeats a step when due.
+    // §12: one lane through each other member per round; each pass repeats a step when due.
     if (!lanes_started && resume.members && resume.start_lane && native_socket) {
         const auto members = resume.members();
         for (const auto& member : members) {
@@ -233,6 +234,9 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
             SendSeatPath(FromAbi(to), out.data(), written);
         }
         ++it;
+    }
+    if (lanes.empty()) {
+        lanes_started = false; // co9: every lane gave up (1 s): the next pass asks the members again, fresh routes
     }
     return resend;
 }

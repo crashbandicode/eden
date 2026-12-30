@@ -893,17 +893,28 @@ struct CodeRoomHub::Impl {
         constexpr bool outside_seat = false;
 #endif
         std::uint32_t sealed = EDEN_DHT_INVALID;
+        // §12: the core picks the seat's path. A seat that resumed onto the other kind of lane (a volunteer's seat
+        // onto a member, a member's seat onto a volunteer) or onto its own path (R2) is sealed there, whatever
+        // carried it in: the lane it joined through is only the first one tried.
 #ifdef EDEN_P2P_VOLUNTEER
         if (outside_seat) {
             // An outside volunteer's tunnel: the same record and sizes, under the outside hop scope.
             sealed = eden_room_m3b_seal_outside(handle, *seat, clock(), data, size, wire.data(), wire.size(), &target,
                                                 &written);
-        } else
+        }
 #endif
-        {
+        if (sealed != EDEN_DHT_OK || written == 0) {
+            written = 0;
             sealed = eden_room_m3b_seal_carried(handle, *seat, clock(), data, size, wire.data(), wire.size(), &target,
                                                 &written);
         }
+#ifdef EDEN_P2P_VOLUNTEER
+        if (!outside_seat && (sealed != EDEN_DHT_OK || written == 0)) {
+            written = 0;
+            sealed = eden_room_m3b_seal_outside(handle, *seat, clock(), data, size, wire.data(), wire.size(), &target,
+                                                &written);
+        }
+#endif
         if (sealed != EDEN_DHT_OK || written == 0 || written > wire.size()) {
             ++(outside_seat ? admission_counts.outside_seal_refused : admission_counts.seal_refused);
             return 0; // not sent: ENet treats it as lost
@@ -934,11 +945,29 @@ struct CodeRoomHub::Impl {
     int CarriedOpen(std::uint32_t ip, std::uint16_t port, const std::uint8_t* data, std::size_t size,
                     std::uint8_t* out, std::size_t out_capacity, std::size_t* written, std::uint32_t* from_ip,
                     std::uint16_t* from_port) {
+        std::uint64_t seat = 0;
+        std::size_t opened = 0;
+        if (!carried.empty() && size >= 4 &&
+            (std::memcmp(data, "SEA1", 4) == 0 || std::memcmp(data, "SEC1", 4) == 0 ||
+             std::memcmp(data, "SEH1", 4) == 0)) {
+            // FFI-CHANGES-paths R1/R5: a seat's own path to the creator. The core answers a new tuple itself on the
+            // room socket (cookie, then challenge, each no larger than the request), moves the path on the sealed
+            // echo, and opens payload only from the seat's proven tuple: delivered as that seat's ENet datagram,
+            // never anything for the room's ingress.
+            if (eden_room_m3b_open_carried(handle, ToAbi(Endpoint{ip, port}), clock(), data, size, out, out_capacity,
+                                           &seat, &opened) == EDEN_DHT_OK &&
+                opened != 0 && opened <= out_capacity && carried.contains(seat)) {
+                const auto address = carried.at(seat);
+                *written = opened;
+                *from_ip = address.ip;
+                *from_port = address.port;
+                return 1;
+            }
+            return 0;
+        }
         if (carried.empty() || size < 5 || std::memcmp(data, "EDRA\x01", 5) != 0) {
             return -1;
         }
-        std::uint64_t seat = 0;
-        std::size_t opened = 0;
 #ifdef EDEN_P2P_VOLUNTEER
         if (!outside.empty()) {
             // An outside route's lease acknowledgement: typed control, consumed here, never ENet's.
@@ -950,7 +979,8 @@ struct CodeRoomHub::Impl {
             }
             if (eden_room_m3b_open_outside(handle, ToAbi(Endpoint{ip, port}), clock(), data, size, out, out_capacity,
                                            &seat, &opened) == EDEN_DHT_OK &&
-                opened != 0 && opened <= out_capacity && outside.contains(seat)) {
+                // §12: any seat this room carries, also one that resumed onto a volunteer's lane from a member's.
+                opened != 0 && opened <= out_capacity && carried.contains(seat)) {
                 ++admission_counts.outside_opened;
                 admission_counts.received_bytes += size;
                 const auto address = carried.at(seat);

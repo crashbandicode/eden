@@ -6452,3 +6452,46 @@ TEST_CASE("Admission: a direct seat that loses its path resumes through a member
     CHECK(r.hub->MemberAdmission().opened > 0);
     CHECK(Admitted(*r.guests[1]));
 }
+
+// co9 (Wi-Fi gone for three seconds): the direct seat's own link is silent for 3 s while its old tuple stays dead at
+// the room, then its link is back. The seat's proof and lanes of the first second went nowhere; it must ask again on
+// its own (a new round after each give-up) and move its room connection to its own proven path within the hold.
+TEST_CASE("Admission: a direct seat whose own link was silent for 3 s asks again and moves (0.3.2, co9)",
+          "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the pair calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    Failure failure = Failure::None;
+    auto carrier = r.Admitting();
+    REQUIRE(r.Join(carrier, failure));
+    auto options = r.Admitting();
+    options.local_port = r.newcomer_port;
+    INFO(r.Dump());
+    REQUIRE(r.Join(options, failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    CHECK(!r.tunnels[1]->Carried());
+    REQUIRE(WaitFor([&] { return r.hub->Seats().members == 3; }, std::chrono::seconds(5)));
+    CHECK(r.Exchange(1, 5)); // on its own direct path
+    r.tunnels[1]->SetSilentForTest(true); // the seat's own link is gone
+    r.drop->store(true);                  // and its old tuple stays dead at the room
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    r.tunnels[1]->SetSilentForTest(false); // the link is back
+    const bool moved = WaitFor(
+        [&] {
+            const auto path = r.tunnels[1]->Count();
+            return path.sealed > 0 && path.opened > 0;
+        },
+        std::chrono::seconds(6));
+    if (!moved) {
+        const auto path = r.tunnels[1]->Count();
+        FAIL("the seat did not ask again after its silence: sealed=" << path.sealed << " opened=" << path.opened
+                                                                     << "\n"
+                                                                     << r.Dump());
+    }
+    CHECK(r.Exchange(1, 10)); // both ways on its own proven path
+    CHECK(r.hub->Seats().members == 3); // the same seat, no second one
+    CHECK(Admitted(*r.guests[1]));
+}

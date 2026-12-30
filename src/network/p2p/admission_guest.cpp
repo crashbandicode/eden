@@ -111,9 +111,19 @@ void AdmissionGuest::StartDirectProof(const Endpoint& to) noexcept {
     std::size_t written = 0;
     if (eden_room_m3c_seat_start_direct_proof(seat, ToAbi(to), SteadyMs(), out.data(), out.size(), &written) ==
         EDEN_DHT_OK) {
-        (void)SendOn(*native_socket, to, out.data(), written);
+        SendSeatPath(to, out.data(), written);
         Trace("proving the creator pair's direct tuple for the room connection");
     }
+}
+
+void AdmissionGuest::SendSeatPath(const Endpoint& to, const std::uint8_t* data, std::size_t size) {
+    // Under the tunnel's lock, with native_socket set.
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    if (silent_for_test.load()) {
+        return;
+    }
+#endif
+    (void)SendOn(*native_socket, to, data, size);
 }
 
 void AdmissionGuest::EndLanes() {
@@ -148,7 +158,7 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
         return false;
     }
     if (pass.send_len != 0 && native_socket) {
-        (void)SendOn(*native_socket, FromAbi(pass.send_to), out.data(), static_cast<std::size_t>(pass.send_len));
+        SendSeatPath(FromAbi(pass.send_to), out.data(), static_cast<std::size_t>(pass.send_len));
     }
     bool resend = std::exchange(moved, false);
     // R5: the creator pair went direct: prove that tuple for the room connection.
@@ -198,7 +208,7 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
             std::size_t written = 0;
             if (auto* lane = resume.start_lane(member, now, out.data(), out.size(), &written); lane != nullptr) {
                 lanes.push_back(lane);
-                (void)SendOn(*native_socket, member, out.data(), written);
+                SendSeatPath(member, out.data(), written);
             }
         }
         // Started once a lane went out: a stall right after the join (no member pair known yet) tries again on the
@@ -220,7 +230,7 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
             continue;
         }
         if (written != 0 && native_socket) {
-            (void)SendOn(*native_socket, FromAbi(to), out.data(), written);
+            SendSeatPath(FromAbi(to), out.data(), written);
         }
         ++it;
     }
@@ -311,7 +321,7 @@ int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint
         }
         if (kind == 1) {
             if (native_socket) {
-                (void)SendOn(*native_socket, from, out, len);
+                SendSeatPath(from, out, len);
             }
             return 0;
         }
@@ -346,7 +356,7 @@ int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint
                 }
                 Adopt(fresh); // a carried seat keeps (rebinds) its own endpoint; a direct one takes the lane's
                 if (step == 4 && native_socket) {
-                    (void)SendOn(*native_socket, from, reply.data(), reply_len);
+                    SendSeatPath(from, reply.data(), reply_len);
                 } else if (step == 2 || step == 3) {
                     moved = true;
                     EndLanes();

@@ -149,7 +149,16 @@ public:
 
     Counts Count() const;
 
+    /// Test builds only (EDEN_P2P_PLANNED_FIXTURES): while true, the seat's own link is silent: its proofs and member
+    /// lanes go nowhere (as on a dead Wi-Fi), the core's state advancing as if they were sent and lost.
+    void SetSilentForTest(bool silent) noexcept {
+        silent_for_test.store(silent);
+    }
+
 private:
+    /// The seat's own sends (its proof and member lanes), unless the test silenced them.
+    void SendSeatPath(const Endpoint& to, const std::uint8_t* data, std::size_t size);
+    std::atomic<bool> silent_for_test{false};
     void Trace(const std::string& line) const {
         if (trace) {
             trace("admission tunnel: " + line);

@@ -90,7 +90,10 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 4e9051b8201ca35ce79f26e65171cc7dfe587d96 (0.3.2, the last core build, p23/core-0.3.2-paths, adapter tree
+# Core 0563820a91f4e808cdd5e2cbdddd71915b621872 (0.3.2, the FINAL core, p23/core-0.3.2-paths, bundle release-0.3.2/core-0.3.2-paths-0563820.bundle sha256
+# 58250e55..., adapter tree 26a17b44; header as in f3d2d96): 4e9051b + two idle volunteer lanes on different volunteers
+# (af4c686, co14) + a recovered pair's sends back on its direct path (370ca80, R797).
+# Before it: # Core 4e9051b8201ca35ce79f26e65171cc7dfe587d96 (0.3.2, the last core build, p23/core-0.3.2-paths, adapter tree
 # 99414dd3; product code = 888ffa8): f3d2d96 (44a435c + the header's seat pass result named apart from its call) + a
 # direct seat heard by the creator on its plain path (c22521e) and the held rule's rows: the one path system batch 2: session paths, held seats and their resume through volunteer and member lanes, the seat handle and the
 # eden_room_m3c C interface (FFI-CHANGES-paths rows 1-8, R1-R8), the lane list in the roster frame (R7) and the

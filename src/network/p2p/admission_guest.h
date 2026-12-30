@@ -86,6 +86,8 @@ public:
         std::function<eden_room_m3c_member_resume*(const Endpoint& member, std::uint64_t now, std::uint8_t* out,
                                                    std::size_t capacity, std::size_t* written)>
             start_lane;
+        /// R5: the creator pair's newly proven direct tuple, once (taken), or none.
+        std::function<std::optional<Endpoint>()> take_direct;
         /// The seat's member control and its last roster generation.
         std::function<std::pair<const eden_room_m2_control*, std::uint64_t>()> control;
     };
@@ -94,6 +96,7 @@ public:
     void SetSeat(eden_room_m3c_seat* seat, Resume resume);
 
     bool ServicePass(std::uint64_t now_ms, std::uint64_t unacked_since_ms) noexcept override;
+
 
     /// FFI-CHANGES-paths R6: the creator's room endpoints from the record of the room this guest joined (record
     /// order, at most four; empty = none). Its pair with the creator takes them as direct candidates.
@@ -146,8 +149,11 @@ private:
     bool resuming = false;              ///< The seat's resume is due (its path is lost).
     bool lanes_started = false;         ///< This resume's member lanes went out.
     bool moved = false;                 ///< A member lane's grant moved the seat: resend at the next pass.
+    std::optional<Endpoint> direct;     ///< R5: the creator's tuple the room connection rides after its proof.
     std::vector<eden_room_m3c_member_resume*> lanes;
     void EndLanes();
+    /// R5: prove `to` for the room connection (one proof; the core refuses another while one is under way).
+    void StartDirectProof(const Endpoint& to) noexcept;
     std::function<void(const std::string&)> trace;
     Counts counts;
     bool attached = false;

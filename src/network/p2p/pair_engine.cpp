@@ -1017,6 +1017,14 @@ public:
             }
             return lane;
         };
+        resume.take_direct = [weak]() -> std::optional<Endpoint> {
+            const auto self = weak.lock();
+            if (!self) {
+                return std::nullopt;
+            }
+            std::lock_guard lock{self->mutex};
+            return std::exchange(self->direct_to_prove, std::nullopt);
+        };
         resume.control = [weak]() -> std::pair<const eden_room_m2_control*, std::uint64_t> {
             const auto self = weak.lock();
             if (!self) {
@@ -5997,6 +6005,9 @@ private:
             if (result.kind == 1 && !pair.route) {
                 pair.route = FromAbi(result.endpoint);
                 pair.proved_direct = true;
+                if (!creator_role && std::equal(id.begin(), id.end(), std::begin(roster.coordinator))) {
+                    direct_to_prove = pair.route; // R5: the seat proves it for its room connection on its next pass
+                }
                 ++counters.proved;
                 if (result.bytes != 0) {
                     pair.offer_deferred = true; // our Confirmed is the peer's last proof flight
@@ -6570,6 +6581,7 @@ private:
     /// The current room connection runs in that tunnel (set by MakeIntercept, under the lock): no raw room tuple.
     bool room_in_tunnel = false;
     WithGuestWorker worker;        ///< The guest's own room handle (its DHT worker), or empty.
+    std::optional<Endpoint> direct_to_prove; ///< R5: the creator pair's new direct tuple, for the seat's proof.
     bool carrier_begun = false;    ///< The core took this member's forwarder as a possible carrier.
     bool nomination_live = false;  ///< The worker publishes a nomination now (eden_room_m3b_admission_publishing).
     bool carrier_sync_traced = false; ///< R1311 A: the first sync's answer is on the trace (once).

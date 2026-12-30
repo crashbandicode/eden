@@ -86,6 +86,20 @@ void AdmissionGuest::SetSeat(eden_room_m3c_seat* seat_, Resume resume_) {
     resume = std::move(resume_);
 }
 
+void AdmissionGuest::StartDirectProof(const Endpoint& to) noexcept {
+    // Under the tunnel's lock (ServicePass).
+    if (seat == nullptr || !native_socket || direct == to) {
+        return;
+    }
+    std::array<std::uint8_t, EDEN_ROOM_M3C_SEAT_REPLY_MAX> out{};
+    std::size_t written = 0;
+    if (eden_room_m3c_seat_start_direct_proof(seat, ToAbi(to), SteadyMs(), out.data(), out.size(), &written) ==
+        EDEN_DHT_OK) {
+        (void)SendOn(*native_socket, to, out.data(), written);
+        Trace("proving the creator pair's direct tuple for the room connection");
+    }
+}
+
 void AdmissionGuest::EndLanes() {
     for (auto* lane : lanes) {
         eden_room_m3c_member_resume_stop(lane);
@@ -109,6 +123,12 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
         (void)SendOn(*native_socket, FromAbi(pass.send_to), out.data(), static_cast<std::size_t>(pass.send_len));
     }
     bool resend = std::exchange(moved, false);
+    // R5: the creator pair went direct: prove that tuple for the room connection.
+    if (resume.take_direct) {
+        if (const auto to = resume.take_direct()) {
+            StartDirectProof(*to);
+        }
+    }
     if (pass.resume_due == 0) {
         if (resuming) {
             resuming = false;
@@ -167,6 +187,16 @@ int AdmissionGuest::Send(std::uintptr_t native, const std::uint8_t* data, std::s
     {
         std::lock_guard lock{mutex};
         native_socket = native;
+        if (direct && seat != nullptr) {
+            // R5: the room connection rides the seat's own proven path to the creator.
+            if (eden_room_m3c_seat_seal(seat, SteadyMs(), data, size, wire.data(), wire.size(), &written) !=
+                    EDEN_DHT_OK ||
+                written == 0) {
+                ++counts.seal_refused;
+                return 0;
+            }
+            target = ToAbi(*direct);
+        } else
         // The core refuses anything above its 1,024 B datagram limit before copying it.
         if (endpoint == nullptr ||
             eden_room_m3b_admission_endpoint_seal(endpoint, SteadyMs(), data, size, wire.data(), wire.size(), &target,
@@ -209,6 +239,35 @@ void AdmissionGuest::Attached() noexcept {
 int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint8_t* data, std::size_t size,
                            std::uint8_t* out, std::size_t capacity, std::size_t* written, std::uint32_t* from_ip,
                            std::uint16_t* from_port) noexcept {
+    if (size >= 4 && (std::memcmp(data, "SEA1", 4) == 0 || std::memcmp(data, "SEC1", 4) == 0 ||
+                      std::memcmp(data, "SEH1", 4) == 0)) {
+        // R5: the seat's own path to the creator: a proof step (answered here) or the creator's sealed room traffic.
+        std::lock_guard lock{mutex};
+        if (seat == nullptr) {
+            return 0;
+        }
+        std::uint32_t kind = 0;
+        std::size_t len = 0;
+        const Endpoint from{ip, port};
+        if (eden_room_m3c_seat_inbound(seat, ToAbi(from), SteadyMs(), data, size, out, capacity, &kind, &len) !=
+            EDEN_DHT_OK) {
+            return 0;
+        }
+        if (kind == 1) {
+            if (native_socket) {
+                (void)SendOn(*native_socket, from, out, len);
+            }
+            return 0;
+        }
+        if (kind == 3 && !direct) {
+            direct = from;
+            Trace("the room connection rides its own path to the creator");
+        }
+        *written = len;
+        *from_ip = room.ip;
+        *from_port = room.port;
+        return 1;
+    }
     if (!IsTunnelFrame(data, size)) {
         return -1;
     }

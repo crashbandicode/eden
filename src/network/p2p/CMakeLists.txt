@@ -534,6 +534,8 @@ if (_p2p_lib OR _p2p_inc)
                                                              eden_room_m3b_take_guest_with_admission_v2
                                                              eden_room_m2_reseal_lanes
                                                              eden_room_m3c_session_paths_enable
+                                                             eden_room_m3c_seat_transport_ended
+                                                             eden_room_m3c_take_path_restored
                                                              eden_room_m3c_seat_pass
                                                              eden_room_m3c_volunteer_resume
                                                              eden_room_m3c_member_resume_receive)

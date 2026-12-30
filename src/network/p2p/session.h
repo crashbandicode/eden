@@ -206,6 +206,9 @@ enum class Phase : std::uint8_t {
     DetectingNat,
     WaitingForPeer,
     Punching,
+    /// 0.3.2 (Ruling 1407): direct and members failed after the room was found; the join's own volunteer search
+    /// runs (the core's window, 30 s). Same text in SSC.
+    LookingForVolunteer,
     Connected,
     Failed,
 };

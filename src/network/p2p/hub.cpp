@@ -1366,22 +1366,6 @@ struct CodeRoomHub::Impl {
         return entries.size();
     }
 
-    /// FFI-CHANGES-paths.md R7 (Ruling b'): once per pass, after this pass's roster sends. The core writes the roster
-    /// frame again only when the room's volunteer lanes changed and the roster did not (0: nothing), so the seated
-    /// members always hold the lanes they may resume through. No timer and no new frame.
-    void ResealLanes() {
-        if (link == nullptr) {
-            return;
-        }
-        std::uint8_t frame[512];
-        for (auto& [seat, member] : controls) {
-            const auto n = eden_room_m2_reseal_lanes(member.control, frame, sizeof(frame));
-            if (n != 0 && !Send(seat, frame, n)) {
-                Trace("lane list not sent");
-            }
-        }
-    }
-
     void SendRosters() {
         if (link == nullptr || controls.empty()) {
             return;
@@ -4828,7 +4812,6 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
 #endif
     }
 #endif
-    impl.ResealLanes(); // R7: the volunteer lanes' change reaches the seated members (no roster change needed)
 #ifdef EDEN_P2P_MEMBER_ADMISSION
     // Row 8: a seat whose path came back resends its pending reliable data at once.
     if (impl.options.member_admission && impl.link != nullptr) {

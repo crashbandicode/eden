@@ -311,6 +311,8 @@ const char* Describe(Phase phase) {
         return "Waiting for the other player";
     case Phase::Punching:
         return "Connecting directly";
+    case Phase::LookingForVolunteer:
+        return "Looking for a volunteer\xE2\x80\xA6";
     case Phase::Connected:
         return "Direct path verified. Joining the room...";
     case Phase::Failed:

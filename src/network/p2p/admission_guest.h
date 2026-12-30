@@ -182,6 +182,7 @@ private:
     std::optional<Endpoint> direct;     ///< R5: the creator's tuple the room connection rides after its proof.
     std::vector<eden_room_m3c_member_resume*> lanes;
     void EndLanes();
+    void EndVolunteer() noexcept; ///< Ruling 1407: the seat's spare volunteer goes, only when the seat ends.
     /// R5: prove `to` for the room connection (one proof; the core refuses another while one is under way).
     void StartDirectProof(const Endpoint& to) noexcept;
     std::function<void(const std::string&)> trace;

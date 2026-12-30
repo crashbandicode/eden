@@ -23,13 +23,13 @@ Players in a room automatically help carry each other's gameplay when that gives
 
 ## Joining through another player
 
-If you can't reach the room's creator directly, another player in the room or a volunteer passes your request on and carries your connection. The creator still decides who gets in.
+If you can't reach the room's creator directly, another player in the room or a volunteer passes your request on and carries your connection. The creator still decides who gets in. Looking for a volunteer can take up to 30 seconds.
 
 | Topic | What to know |
 | --- | --- |
 | Who needs 0.3.2 | The new player, the creator and the player in between. |
-| Router of the player in between | Must accept connections from new addresses (open or full-cone NAT). With a stricter router they can't help. |
-| If the carrier leaves | Another player or volunteer takes over and your match goes on. If nobody else can reach you, you join again. |
+| Router of the player in between | As for a direct join: joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT. |
+| If the carrier leaves | If a player in the room carries you, another player takes over and your match goes on; if nobody else can reach you, you join again. If the volunteer who carries you leaves, your connection ends. Join again with the room code. |
 | How many | One player can help up to four others at once, within its data cap. |
 | After a hand-over | Joining through a player stays off until the room is made again. |
 | Volunteering | A box in the Direct Connection (P2P) window, off by default. Volunteering lets you carry another room's connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it. |

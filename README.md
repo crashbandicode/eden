@@ -115,8 +115,8 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | A Nintendo Switch (Smash Switch Connect 0.3.2) creates a room; a player in Eden joins, loses their connection for two seconds during the match, and leaves afterwards | The match went to Results; nobody was disconnected |
 | Players on the published Eden 0.3.1 and Smash Switch Connect 0.3.1 join a Switch room made with 0.3.2 | They joined and left; the room stayed |
 | Eden creates a room; the Switch and a second Eden player join; the creator loses its connection for two seconds during the match | All three reached Results |
-| A new player who cannot reach the creator joins through another player, through the room's volunteers, or through a volunteer it finds itself, in rooms of up to eight, with an open router in front of the helper (simulated network) | Joined each time, also when the room was busy |
-| The player or volunteer who carries someone leaves; another player or volunteer takes over (simulated network) | The connection went on; nobody lost their seat |
+| A new player who cannot reach the creator joins through another player, or through a volunteer, in rooms of up to eight (simulated network) | Joined each time, also when the room was busy |
+| The player who carries someone leaves; another player takes over (simulated network) | The connection went on; nobody lost their seat |
 | A player's direct path to the creator breaks during play (simulated network) | Went on through another player |
 | Two players lose their connection for three seconds and come back on new ports (simulated network) | Both kept their seats; one round of messages to the creator was lost |
 

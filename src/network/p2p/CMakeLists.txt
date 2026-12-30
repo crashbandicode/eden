@@ -90,7 +90,13 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 2743687d9721710492b9d0ef2858f2f1ac3c88c3 (0.3.2, the FINAL core, p23/core-0.3.2-update, adapter tree 9b057e12; no FFI
+# Core 875226c5d280e34a5038e7256b746966b065f330 (0.3.2, the FINAL core, p23/core-0.3.2-player-pick, adapter tree 5e247d76;
+# header: EDEN_ROOM_V3_VOLUNTEER_SEARCH added): the player who cannot reach the creator picks its own volunteer (30 s
+# search, "Looking for a volunteer...") and the creator keeps no volunteers ready (Ruling 1407); members and volunteers
+# send first, so helpers behind ordinary home routers carry a blocked join (Ruling 1405).
+# Before it: # Core 78470f400f162ecd3a2b0073931b70344452aa13 (0.3.2, the earlier core, p23/core-0.3.2-helper-punch, helpers send
+# first).
+# Before it: # Core 2743687d9721710492b9d0ef2858f2f1ac3c88c3 (0.3.2, the earlier final core, p23/core-0.3.2-update, adapter tree 9b057e12; no FFI
 # or header change since 96fa4de): 234bd03 + the readiness lookup starts once the room is seen and is done once it named a
 # volunteer, the directory follows at once, the readiness lookup keeps the volunteer stage (df60ee8 red, b7fd06c, 2743687; co14n).
 # Before it: # Core 234bd032470a19e6e71a16fff2d9b42c7532a3bb (0.3.2, p23/core-0.3.2-update, adapter tree 3b539a73; no FFI or header change
@@ -557,7 +563,6 @@ if (_p2p_lib OR _p2p_inc)
                                                              eden_room_m3b_admission_route_step
                                                              # 0.3.2 one path system (FFI-CHANGES-paths R6-R8)
                                                              eden_room_m3b_take_guest_with_admission_v2
-                                                             eden_room_m2_reseal_lanes
                                                              eden_room_m3c_session_paths_enable
                                                              eden_room_m3c_take_path_restored
                                                              eden_room_m3c_seat_pass

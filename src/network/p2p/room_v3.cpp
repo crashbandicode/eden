@@ -532,6 +532,11 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             evidence.Observe(false, false, true, 0);
             set_phase(Phase::Punching);
         }
+        // 0.3.2 (Ruling 1407): the core's own volunteer search runs (direct and members failed, room found). The
+        // window is the core's (30 s); this loop has no deadline of its own and Cancel still ends it on the next pass.
+        if (!host && (flags & EDEN_ROOM_V3_VOLUNTEER_SEARCH) != 0 && progress.phase != Phase::LookingForVolunteer) {
+            set_phase(Phase::LookingForVolunteer);
+        }
 #ifdef EDEN_P2P_ROOM_M1
         if (!host && (flags & EDEN_ROOM_M1_GUEST_FULL) != 0) {
             strace("room full");

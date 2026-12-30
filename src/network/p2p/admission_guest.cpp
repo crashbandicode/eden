@@ -89,6 +89,7 @@ void AdmissionGuest::Adopt(eden_room_m3b_admission_endpoint* fresh) {
 AdmissionGuest::~AdmissionGuest() {
     std::lock_guard lock{mutex};
     EndLanes();
+    EndVolunteer();
     eden_room_m3c_seat_stop(seat);
     seat = nullptr;
     eden_room_m3b_admission_endpoint_stop(endpoint);
@@ -97,6 +98,9 @@ AdmissionGuest::~AdmissionGuest() {
 
 void AdmissionGuest::SetSeat(eden_room_m3c_seat* seat_, Resume resume_) {
     std::lock_guard lock{mutex};
+    if (seat != nullptr) {
+        EndVolunteer(); // the old seat ends: its spare volunteer goes with it
+    }
     eden_room_m3c_seat_stop(seat);
     seat = seat_;
     resume = std::move(resume_);
@@ -133,12 +137,20 @@ void AdmissionGuest::EndLanes() {
     lanes.clear();
 }
 
+/// Ruling 1407: only when the seat ends (never when its path comes back): the core drops the seat's spare volunteer.
+void AdmissionGuest::EndVolunteer() noexcept {
+    if (resume.volunteer_end) {
+        resume.volunteer_end();
+    }
+}
+
 void AdmissionGuest::EndResume() noexcept {
     // The resume calls hand out the engine's member control as a plain pointer, used after the engine's lock is
     // released (the pass and the tunnel step, both under this lock). Taking this lock waits for one under way; after
     // it no call is left that could use a control the engine then stops.
     std::lock_guard lock{mutex};
     EndLanes();
+    EndVolunteer();
     resume = {};
     resuming = false;
     lanes_started = false;
@@ -167,16 +179,28 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
             StartDirectProof(*to);
         }
     }
+    // Ruling 1407: the seat's own volunteer, on EVERY pass while seated. Outside a due resume the core keeps one spare
+    // volunteer warm and never moves the seat; once the resume is due it takes that spare at once.
+    const auto volunteer_pass = [&] {
+        if (!resume.volunteer) {
+            return;
+        }
+        eden_room_m3b_admission_endpoint* fresh = nullptr;
+        const auto step = resume.volunteer(seat, endpoint, now, &fresh);
+        Adopt(fresh);
+        if (step == 2 || step == 3) {
+            Trace("resumed through a volunteer's lane");
+            resend = true;
+        }
+    };
     if (pass.resume_due == 0) {
         if (resuming) {
             resuming = false;
             lanes_started = false;
-            EndLanes();
-            if (resume.volunteer_end) {
-                resume.volunteer_end();
-            }
+            EndLanes(); // the spare volunteer stays (Ruling 1407): resume_end only when the seat ends
             Trace("the seat's path is back");
         }
+        volunteer_pass();
         return resend;
     }
     if (!resuming) {
@@ -192,16 +216,8 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
     } else if (!creator_room.empty()) {
         StartDirectProof(creator_room.front());
     }
-    // §4a: the creator's volunteer lanes (from its roster frame), one flight at a time.
-    if (resume.volunteer) {
-        eden_room_m3b_admission_endpoint* fresh = nullptr;
-        const auto step = resume.volunteer(seat, endpoint, now, &fresh);
-        Adopt(fresh);
-        if (step == 2 || step == 3) {
-            Trace("resumed through a volunteer's lane");
-            resend = true;
-        }
-    }
+    // §4a: the seat's own volunteer (its warm spare first), one flight at a time.
+    volunteer_pass();
     // §12: one lane through each other member per round; each pass repeats a step when due.
     if (!lanes_started && resume.members && resume.start_lane && native_socket) {
         const auto members = resume.members();

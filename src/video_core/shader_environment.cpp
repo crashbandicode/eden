@@ -662,7 +662,7 @@ void LoadPipelines(
         }
         u32 num_envs{};
         file.read(reinterpret_cast<char*>(&num_envs), sizeof(num_envs));
-        if (num_envs == 0) {
+        if (num_envs == 0 || num_envs > Tegra::Engines::Maxwell3D::Regs::MaxShaderProgram) {
             file.setstate(std::ios::failbit);
         }
         std::vector<FileEnvironment> envs(num_envs);
@@ -676,7 +676,8 @@ void LoadPipelines(
         }
     }
 
-} catch (const std::ios_base::failure& e) {
+} catch (const std::exception& e) {
+    // Besides a short read, a damaged code size fails to allocate.
     LOG_ERROR(Common_Filesystem, "{}", e.what());
     if (!Common::FS::RemoveFile(filename)) {
         LOG_ERROR(Common_Filesystem, "Failed to delete pipeline cache file {}",

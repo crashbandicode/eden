@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cerrno>
 #include <fstream>
 #include <system_error>
 #include <type_traits>
@@ -40,6 +41,8 @@ static_assert(sizeof(Header) == 32 && std::has_unique_object_representations_v<H
 
 // Another Eden instance can be using the same temporary name. Only its owner may
 // replace or discard files, and a killed process must leave no lock behind.
+// Only a lock that another instance holds keeps files as they are: a storage without locks
+// (network drives, some Android folders) must still save its caches.
 class ReplacementGuard {
 public:
     ReplacementGuard(const ReplacementGuard&) = delete;
@@ -49,39 +52,37 @@ public:
         path += ".lock";
         handle = ::CreateFileW(path.c_str(), DELETE, 0, nullptr, OPEN_ALWAYS,
                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        locked_by_other =
+            handle == INVALID_HANDLE_VALUE && ::GetLastError() == ERROR_SHARING_VIOLATION;
     }
     ~ReplacementGuard() {
-        if (*this) {
+        if (handle != INVALID_HANDLE_VALUE) {
             ::CloseHandle(handle);
         }
     }
-    explicit operator bool() const {
-        return handle != INVALID_HANDLE_VALUE;
-    }
-
-private:
-    HANDLE handle;
 #else
     explicit ReplacementGuard(const std::filesystem::path& path) {
         const auto dir = path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."};
         fd = ::open(dir.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
-        if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
-            ::close(fd);
-            fd = -1;
-        }
+        locked_by_other = fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
     }
     ~ReplacementGuard() {
-        if (*this) {
+        if (fd >= 0) {
             ::close(fd);
         }
     }
+#endif
     explicit operator bool() const {
-        return fd >= 0;
+        return !locked_by_other;
     }
 
 private:
+#ifdef _WIN32
+    HANDLE handle;
+#else
     int fd;
 #endif
+    bool locked_by_other;
 };
 
 std::filesystem::path TemporaryName(std::filesystem::path filename) {

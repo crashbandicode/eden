@@ -931,9 +931,9 @@ public:
     /// R3: the seat's session from the join (eden_room_m3c_seat_take): the tunnel owns it and resumes through it.
     void InstallSeat(eden_room_m3c_seat* seat) override {
         if (admission) {
-            admission->SetSeat(seat, SeatResume());
+            admission->SetSeat(seat, SeatResume()); // F3: a direct by-code seat too (its plain path)
         } else {
-            eden_room_m3c_seat_stop(seat); // a direct seat: no tunnel to resume (not yet)
+            eden_room_m3c_seat_stop(seat); // no path object (a room without member admission)
         }
     }
 
@@ -941,7 +941,7 @@ public:
         std::weak_ptr<GuestPairs> weak = weak_from_this();
         AdmissionGuest::Resume resume;
         resume.volunteer = [weak](eden_room_m3c_seat* seat, eden_room_m3b_admission_endpoint* endpoint,
-                                  std::uint64_t now) -> std::uint32_t {
+                                  std::uint64_t now, eden_room_m3b_admission_endpoint** fresh) -> std::uint32_t {
             const auto self = weak.lock();
             if (!self) {
                 return 0;
@@ -953,12 +953,11 @@ public:
                     // Tick first: a volunteer's cookie the tunnel ingested is taken by the handle's tick.
                     eden_room_v3_poll polled{};
                     (void)eden_room_v3_tick(handle, RoomAbi::UtcSeconds(), now, &polled);
-                    eden_room_m3b_admission_endpoint* fresh = nullptr;
+                    // A carried seat keeps (rebinds) its own endpoint; a direct one gets the lane's (F3, the tunnel's).
                     if (eden_room_m3c_volunteer_resume(handle, seat, endpoint, control, generation, now, &step,
-                                                       &fresh) != EDEN_DHT_OK) {
+                                                       fresh) != EDEN_DHT_OK) {
                         step = 0;
                     }
-                    eden_room_m3b_admission_endpoint_stop(fresh); // a carried seat keeps (rebinds) its own endpoint
                 });
             }
             return step;
@@ -1061,7 +1060,7 @@ public:
             // The tunnel carries the room connection this guest joined with, and only that one. The attach of a
             // return to a successor (hand_over_swap.h, after PrepareReturn) is a new connection on the raw socket at
             // the successor's proved tuple: its ENet datagrams come from `room` again, as for any guest.
-            room_in_tunnel = admission != nullptr;
+            room_in_tunnel = admission != nullptr && admission->Carried(); // F3: a direct seat's room is plain
 #ifdef EDEN_P2P_ROOM_M3
             if (returning) {
                 room_in_tunnel = false;
@@ -5116,7 +5115,7 @@ private:
             info.candidates[0] = ToAbi(room);
             std::size_t given = 1;
 #ifdef EDEN_P2P_MEMBER_ADMISSION
-            if (admission) {
+            if (admission && admission->Carried()) {
                 // FFI-CHANGES-paths R6 (row 7 for the guest): this guest reached the room through a member or a
                 // volunteer. Its creator pair's direct candidates are the creator's room endpoints from the record of
                 // the room it joined, never `room` (its carrier's tuple). The existing offer/accept/acknowledge proves

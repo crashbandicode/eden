@@ -662,6 +662,28 @@ struct CodeRoomHub::Impl {
         return it == carried_at.end() ? std::nullopt : std::optional{it->second};
     }
 
+    /// §12 (F3): a direct seat at this ENet address (its own first tuple). Its room path may move (to its own new
+    /// tuple, a member's or a volunteer's lane); the core then seals for it, and ENet keeps this one address.
+    std::optional<std::uint64_t> DirectSeatAt(std::uint32_t ip, std::uint16_t port) const {
+        for (const auto& [seat, entry] : seats) {
+            if (entry.peer.ip == ip && entry.peer.port == port && !carried.contains(seat)) {
+                return seat;
+            }
+        }
+        return std::nullopt;
+    }
+
+    /// The address ENet knows a seat by: a carried seat's synthetic one, a direct seat's first tuple.
+    std::optional<Endpoint> SeatPeer(std::uint64_t seat) const {
+        if (const auto it = carried.find(seat); it != carried.end()) {
+            return it->second;
+        }
+        if (const auto it = seats.find(seat); it != seats.end()) {
+            return it->second.peer;
+        }
+        return std::nullopt;
+    }
+
     void ForgetCarried(std::uint64_t seat) {
         if (const auto it = carried.find(seat); it != carried.end()) {
             carried_at.erase((std::uint64_t{it->second.ip} << 16) | it->second.port);
@@ -876,7 +898,10 @@ struct CodeRoomHub::Impl {
     /// The room's ENet datagram to a carried seat, sealed for its tunnel and sent on the room socket.
     int CarriedSend(std::uintptr_t socket_native, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
                     std::size_t size) {
-        const auto seat = CarriedSeatAt(ip, port);
+        auto seat = CarriedSeatAt(ip, port);
+        // F3: a direct seat whose path moved (to its own new tuple, a member's or a volunteer's lane) is sealed there
+        // by the core; one still on its first tuple goes plain, as always (the core seals nothing for it).
+        const bool direct_seat = !seat && !SyntheticCarried(Endpoint{ip, port}) && (seat = DirectSeatAt(ip, port));
         if (!seat) {
             if (SyntheticCarried(Endpoint{ip, port})) {
                 ++admission_counts.synthetic_swallowed; // R1284 2: a forgotten seat's ENet (its DISCONNECT): dropped
@@ -887,6 +912,24 @@ struct CodeRoomHub::Impl {
         std::array<std::uint8_t, EDEN_ROOM_M3B_ADMISSION_WIRE_MAX> wire;
         eden_dht_endpoint target{};
         std::size_t written = 0;
+        if (direct_seat) {
+            if (eden_room_m3b_seal_carried(handle, *seat, clock(), data, size, wire.data(), wire.size(), &target,
+                                           &written) != EDEN_DHT_OK ||
+                written == 0) {
+                written = 0;
+#ifdef EDEN_P2P_VOLUNTEER
+                if (eden_room_m3b_seal_outside(handle, *seat, clock(), data, size, wire.data(), wire.size(), &target,
+                                               &written) != EDEN_DHT_OK) {
+                    written = 0;
+                }
+#endif
+            }
+            if (written == 0 || written > wire.size()) {
+                return -2; // not moved: its first, plain path
+            }
+            ++admission_counts.sealed;
+            return SendSealed(socket_native, *seat, FromAbi(target), wire.data(), written, size);
+        }
 #ifdef EDEN_P2P_VOLUNTEER
         const bool outside_seat = outside.contains(*seat);
 #else
@@ -920,21 +963,26 @@ struct CodeRoomHub::Impl {
             return 0; // not sent: ENet treats it as lost
         }
         ++(outside_seat ? admission_counts.outside_sealed : admission_counts.sealed);
-        const auto to = FromAbi(target);
+        return SendSealed(socket_native, *seat, FromAbi(target), wire.data(), written, size);
+    }
+
+    /// A seat's sealed datagram on the room socket; ENet's own `size` when it went out whole.
+    int SendSealed(std::uintptr_t socket_native, std::uint64_t seat, const Endpoint& to, const std::uint8_t* wire,
+                   std::size_t written, std::size_t size) {
         sockaddr_in sin{};
         sin.sin_family = AF_INET;
         sin.sin_addr.s_addr = htonl(to.ip);
         sin.sin_port = htons(to.port);
 #ifdef _WIN32
-        const int sent = sendto(static_cast<SOCKET>(socket_native), reinterpret_cast<const char*>(wire.data()),
+        const int sent = sendto(static_cast<SOCKET>(socket_native), reinterpret_cast<const char*>(wire),
                                 static_cast<int>(written), 0, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
 #else
-        const auto sent = sendto(static_cast<int>(socket_native), wire.data(), written, 0,
+        const auto sent = sendto(static_cast<int>(socket_native), wire, written, 0,
                                  reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
 #endif
         if (sent >= 0 && static_cast<std::size_t>(sent) == written) {
             admission_counts.sent_bytes += written;
-            down_windows[*seat].Sent(written); // the carrier charges it to this seat's down window
+            down_windows[seat].Sent(written); // the carrier charges it to this seat's down window
             return static_cast<int>(size);
         }
         return sent < 0 && !WouldBlock() ? -1 : 0;
@@ -947,7 +995,7 @@ struct CodeRoomHub::Impl {
                     std::uint16_t* from_port) {
         std::uint64_t seat = 0;
         std::size_t opened = 0;
-        if (!carried.empty() && size >= 4 &&
+        if (!seats.empty() && size >= 4 &&
             (std::memcmp(data, "SEA1", 4) == 0 || std::memcmp(data, "SEC1", 4) == 0 ||
              std::memcmp(data, "SEH1", 4) == 0)) {
             // FFI-CHANGES-paths R1/R5: a seat's own path to the creator. The core answers a new tuple itself on the
@@ -956,8 +1004,8 @@ struct CodeRoomHub::Impl {
             // never anything for the room's ingress.
             if (eden_room_m3b_open_carried(handle, ToAbi(Endpoint{ip, port}), clock(), data, size, out, out_capacity,
                                            &seat, &opened) == EDEN_DHT_OK &&
-                opened != 0 && opened <= out_capacity && carried.contains(seat)) {
-                const auto address = carried.at(seat);
+                opened != 0 && opened <= out_capacity && SeatPeer(seat)) {
+                const auto address = *SeatPeer(seat); // F3: a direct seat keeps its first tuple for ENet
                 *written = opened;
                 *from_ip = address.ip;
                 *from_port = address.port;
@@ -965,11 +1013,12 @@ struct CodeRoomHub::Impl {
             }
             return 0;
         }
-        if (carried.empty() || size < 5 || std::memcmp(data, "EDRA\x01", 5) != 0) {
+        if (seats.empty() || size < 5 || std::memcmp(data, "EDRA\x01", 5) != 0) {
             return -1;
         }
 #ifdef EDEN_P2P_VOLUNTEER
-        if (!outside.empty()) {
+        {
+            // F3/§12: also a seat that resumed onto a volunteer's lane (none of them joined outside).
             // An outside route's lease acknowledgement: typed control, consumed here, never ENet's.
             if (size == EDEN_ROOM_M3B_VOLUNTEER_RENEWAL_WIRE &&
                 eden_room_m3b_open_outside_renewal(handle, ToAbi(Endpoint{ip, port}), clock(), data, size) ==
@@ -980,10 +1029,10 @@ struct CodeRoomHub::Impl {
             if (eden_room_m3b_open_outside(handle, ToAbi(Endpoint{ip, port}), clock(), data, size, out, out_capacity,
                                            &seat, &opened) == EDEN_DHT_OK &&
                 // §12: any seat this room carries, also one that resumed onto a volunteer's lane from a member's.
-                opened != 0 && opened <= out_capacity && carried.contains(seat)) {
+                opened != 0 && opened <= out_capacity && SeatPeer(seat)) {
                 ++admission_counts.outside_opened;
                 admission_counts.received_bytes += size;
-                const auto address = carried.at(seat);
+                const auto address = *SeatPeer(seat);
                 *written = opened;
                 *from_ip = address.ip;
                 *from_port = address.port;
@@ -996,7 +1045,7 @@ struct CodeRoomHub::Impl {
 #endif
         if (eden_room_m3b_open_carried(handle, ToAbi(Endpoint{ip, port}), clock(), data, size, out, out_capacity,
                                        &seat, &opened) != EDEN_DHT_OK ||
-            opened == 0 || opened > out_capacity || !carried.contains(seat)) {
+            opened == 0 || opened > out_capacity || !SeatPeer(seat)) {
             ++admission_counts.open_unmatched;
             if (FindRoute(Endpoint{ip, port}) != nullptr) {
                 // R1284 5: on a carrier's route (a seated member's own tuple) a frame that does not open is consumed
@@ -1008,7 +1057,7 @@ struct CodeRoomHub::Impl {
         }
         ++admission_counts.opened;
         admission_counts.received_bytes += size;
-        const auto address = carried.at(seat);
+        const auto address = *SeatPeer(seat);
         *written = opened;
         *from_ip = address.ip;
         *from_port = address.port;

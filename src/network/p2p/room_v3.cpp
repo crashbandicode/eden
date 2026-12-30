@@ -685,7 +685,9 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         );
 #endif
 #ifdef EDEN_P2P_MEMBER_ADMISSION
-        if (tunnel_endpoint != nullptr) {
+        // F3 (§12 any path to any path): a direct by-code guest gets the same path object, plain until its seat moves,
+        // so its seat's session resumes it as a carried one's does. Rooms without member admission are unchanged.
+        if (tunnel_endpoint != nullptr || member_admission) {
             connection.admission = std::make_shared<AdmissionGuest>(tunnel_endpoint, connection.peer, options.trace);
             connection.admission->SetCreatorRoom(std::move(creator_room)); // R6
             tunnel_endpoint = nullptr; // owned by the tunnel from here
@@ -705,7 +707,8 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
                 strace("no seat session (the core kept no seat key)");
             }
 #endif
-            strace("handoff guest through a member's tunnel");
+            strace(connection.admission->Carried() ? "handoff guest through a member's tunnel"
+                                                   : "handoff guest direct, its path plain until it moves");
         }
 #endif
         strace("handoff guest capacity=" + std::to_string(guest.capacity) +

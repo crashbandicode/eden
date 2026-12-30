@@ -66,8 +66,24 @@ int SendOn(std::uintptr_t native, const Endpoint& to, const std::uint8_t* data, 
 
 AdmissionGuest::AdmissionGuest(eden_room_m3b_admission_endpoint* endpoint_, const Endpoint& room_,
                                std::function<void(const std::string&)> trace_)
-    : endpoint{endpoint_}, room{room_}, trace{std::move(trace_)} {
-    Trace("the room connection runs in a member's tunnel");
+    : endpoint{endpoint_}, carried{endpoint_ != nullptr}, room{room_}, trace{std::move(trace_)} {
+    plain = endpoint_ == nullptr;
+    Trace(carried ? "the room connection runs in a member's tunnel"
+                  : "a direct seat's path: plain until it moves (F3)");
+}
+
+void AdmissionGuest::Adopt(eden_room_m3b_admission_endpoint* fresh) {
+    // Under the tunnel's lock. A carried seat keeps (rebinds) its own endpoint; only a seat that had none takes one.
+    if (fresh == nullptr) {
+        return;
+    }
+    if (endpoint != nullptr) {
+        eden_room_m3b_admission_endpoint_stop(fresh);
+        return;
+    }
+    endpoint = fresh;
+    plain = false;
+    Trace("the direct seat's room connection rides a lane now");
 }
 
 AdmissionGuest::~AdmissionGuest() {
@@ -109,7 +125,7 @@ void AdmissionGuest::EndLanes() {
 
 bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since) noexcept {
     std::lock_guard lock{mutex};
-    if (seat == nullptr || endpoint == nullptr || !attached) {
+    if (seat == nullptr || (endpoint == nullptr && !plain) || !attached) {
         return false;
     }
     // R3: one pass call: the transport's unacknowledged time in; a proof step to resend and resume_due out.
@@ -144,11 +160,24 @@ bool AdmissionGuest::ServicePass(std::uint64_t now, std::uint64_t unacked_since)
     if (!resuming) {
         resuming = true;
         Trace("the seat's path is lost: resuming through the room's lanes");
+        // §12 direct first (as SSC): one proof of the creator's own tuple per stall, no helper's bytes. A direct seat
+        // proves the room's tuple it joined by (a new address of its own moves the path); a carried one the
+        // creator's room endpoints from its join's record (R6). The pass resends its steps.
+        if (!carried) {
+            StartDirectProof(room);
+        } else if (!creator_room.empty()) {
+            StartDirectProof(creator_room.front());
+        }
     }
     // §4a: the creator's volunteer lanes (from its roster frame), one flight at a time.
-    if (resume.volunteer && resume.volunteer(seat, endpoint, now) == 2) {
-        Trace("resumed through a volunteer's lane");
-        resend = true;
+    if (resume.volunteer) {
+        eden_room_m3b_admission_endpoint* fresh = nullptr;
+        const auto step = resume.volunteer(seat, endpoint, now, &fresh);
+        Adopt(fresh);
+        if (step == 2 || step == 3) {
+            Trace("resumed through a volunteer's lane");
+            resend = true;
+        }
     }
     // §12: one lane through each other member, once per resume; each pass repeats a step when due.
     if (!lanes_started && resume.members && resume.start_lane && native_socket) {
@@ -187,6 +216,11 @@ int AdmissionGuest::Send(std::uintptr_t native, const std::uint8_t* data, std::s
     {
         std::lock_guard lock{mutex};
         native_socket = native;
+        if (plain && !direct) {
+            // F3: a direct seat on its own first path: ENet's datagram goes as it always did.
+            native_socket = native;
+            return SendOn(native, room, data, size);
+        }
         if (direct && seat != nullptr) {
             // R5: the room connection rides the seat's own proven path to the creator.
             if (eden_room_m3c_seat_seal(seat, SteadyMs(), data, size, wire.data(), wire.size(), &written) !=
@@ -227,8 +261,12 @@ int AdmissionGuest::Send(std::uintptr_t native, const std::uint8_t* data, std::s
 
 void AdmissionGuest::Attached() noexcept {
     std::lock_guard lock{mutex};
-    if (attached || endpoint == nullptr) {
+    if (attached) {
         return; // the one-time transition (R1267 rule 3)
+    }
+    if (endpoint == nullptr) {
+        attached = plain; // F3: a direct seat's path has no endpoint to attach
+        return;
     }
     attached = true;
     const auto rc = eden_room_m3b_admission_endpoint_attached(endpoint, SteadyMs());
@@ -288,10 +326,10 @@ int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint
                                                         &reply_len, &step, &fresh) != EDEN_DHT_OK) {
                     continue;
                 }
-                eden_room_m3b_admission_endpoint_stop(fresh); // a carried seat keeps (rebinds) its own endpoint
+                Adopt(fresh); // a carried seat keeps (rebinds) its own endpoint; a direct one takes the lane's
                 if (step == 4 && native_socket) {
                     (void)SendOn(*native_socket, from, reply.data(), reply_len);
-                } else if (step == 2) {
+                } else if (step == 2 || step == 3) {
                     moved = true;
                     EndLanes();
                     Trace("resumed through a member's lane");
@@ -303,6 +341,12 @@ int AdmissionGuest::Tunnel(std::uint32_t ip, std::uint16_t port, const std::uint
         if (size == 64 && data[5] == 2 && resume.ingest && resume.ingest(from, data, size)) {
             return 0;
         }
+    }
+    if (endpoint == nullptr) {
+        // F3: a direct seat on its plain path has no tunnel: any other EDRA (e.g. a newcomer's Hello to this member as
+        // a carrier) is not this path's and goes on as before.
+        counts.received_bytes -= size;
+        return -1;
     }
 #ifdef EDEN_P2P_VOLUNTEER
     // 0.3.2: an outside route's lease acknowledgement is typed control, never ENet's (consumed here either way when

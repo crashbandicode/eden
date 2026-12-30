@@ -6,7 +6,8 @@
 // core's tunnel endpoint (eden_room_m3b_guest_admission_take) and is the room member's AdmissionTunnel: ENet's
 // datagrams to the room are sealed for the tunnel (endpoint_seal) and sent to the member the core names; the
 // member's datagrams are opened (endpoint_open) in the member's receive intercept and handled by ENet as the room's.
-// A direct guest has no endpoint and no tunnel.
+// A direct by-code guest has no endpoint: its path stays plain (ENet's own datagrams, unchanged) until its seat moves to a
+// lane (F3, §12 any path to any path); the lane's endpoint then carries it like a carried guest's.
 //
 // R1267 rules: an open that gives no result is also a forged, repeated or foreign datagram, so it is dropped and
 // never ends the connection (a dead tunnel shows at the next seal or as silence); `Attached` is the one-time
@@ -62,7 +63,8 @@ public:
         std::uint64_t window_peak = 0;        ///< Highest window sum of this direction's sends (bytes, with IPv4/UDP).
     };
 
-    /// `endpoint` is owned from here. `room` is the room's address as this member's ENet connects to it.
+    /// `endpoint` is owned from here (null: a direct guest, plain until its seat moves). `room` is the room's address
+    /// as this member's ENet connects to it.
     AdmissionGuest(eden_room_m3b_admission_endpoint* endpoint, const Endpoint& room,
                    std::function<void(const std::string&)> trace);
     ~AdmissionGuest() override;
@@ -73,8 +75,10 @@ public:
     /// member's servicing thread, under this tunnel's lock.
     struct Resume {
         /// One volunteer-resume step with this tunnel's endpoint (the engine ticks its room handle first, so the
-        /// volunteer's cookie it ingested is taken): the step (eden_room_m3c_volunteer_resume), or 0.
-        std::function<std::uint32_t(eden_room_m3c_seat*, eden_room_m3b_admission_endpoint*, std::uint64_t now)>
+        /// volunteer's cookie it ingested is taken): the step (eden_room_m3c_volunteer_resume), or 0. A seat with no
+        /// endpoint (a direct one) gets the lane's new endpoint in `fresh` (owned by the caller from there).
+        std::function<std::uint32_t(eden_room_m3c_seat*, eden_room_m3b_admission_endpoint*, std::uint64_t now,
+                                    eden_room_m3b_admission_endpoint** fresh)>
             volunteer;
         /// End the volunteer resume (the seat's path is back).
         std::function<void()> volunteer_end;
@@ -116,7 +120,13 @@ public:
     int Send(std::uintptr_t native, const std::uint8_t* data, std::size_t size) noexcept override;
     void Attached() noexcept override;
     bool AdmitGameCopy(std::size_t bytes) noexcept override {
-        return budget.AdmitGame(bytes);
+        return plain.load() || budget.AdmitGame(bytes); // a direct seat on its own path spends no helper's window
+    }
+
+    /// Whether this guest came in through a member or a volunteer (its `room` is that helper's tuple). A direct
+    /// guest's room is the creator's own tuple, also after its seat moved to a lane.
+    bool Carried() const {
+        return carried;
     }
 
     /// The receive intercept's tunnel step (RawIntercept::on_tunnel): -1 not the tunnel's (no EDRA framing), 0
@@ -142,6 +152,10 @@ private:
 
     mutable std::mutex mutex;
     eden_room_m3b_admission_endpoint* endpoint = nullptr;
+    const bool carried;              ///< Came in through a helper (an endpoint from the start).
+    std::atomic<bool> plain{false};  ///< F3: a direct seat still on its own first path (no endpoint, no direct proof).
+    /// F3: a lane's new endpoint for a seat that had none (a direct one): adopted, and the path is no longer plain.
+    void Adopt(eden_room_m3b_admission_endpoint* fresh);
     const Endpoint room;
     std::vector<Endpoint> creator_room; ///< R6: set once, before the pair engine adopts its pairs.
     eden_room_m3c_seat* seat = nullptr; ///< R3: the seat's session (stopped with the tunnel).

@@ -319,9 +319,12 @@ inline bool LeaveKeepsRoom([[maybe_unused]] CreatorHandOver result) {
     return false;
 }
 
-/// The creator's hand-over texts while it leaves (the same close workers).
+/// The creator's hand-over texts while it leaves (the same close workers): nobody could take the room, so it closes;
+/// "try again in a moment" is for the hand-over control only.
 inline HandOverStatus LeaveStatus(HandOverStatus status) {
-    return status;
+    return [show = std::move(status)](HandOverText text) {
+        show(text == HandOverText::NotReady ? HandOverText::NotFinished : text);
+    };
 }
 
 /// Which hand-over HandOverRoom asks for. Production uses the planned flow (R837 2(c)); the M3a leased flow, which

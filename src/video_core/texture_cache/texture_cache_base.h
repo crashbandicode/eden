@@ -266,6 +266,8 @@ public:
     std::recursive_mutex mutex;
 
 private:
+    friend struct TextureCacheTestAccess;
+
     /// Iterate over all page indices in a range
     template <typename Func>
     static void ForEachCPUPage(DAddr addr, size_t size, Func&& func) {

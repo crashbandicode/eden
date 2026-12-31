@@ -1900,7 +1900,7 @@ struct CodeRoomHub::Impl {
         std::array<std::uint8_t, 16> room{};
         std::copy(std::begin(info->room), std::end(info->room), room.begin());
         auto* pool = eden_room_m3b_relay_pool_new(&roster, room.data(), info->coordinator_generation,
-                                                  static_cast<std::uint8_t>(HubCapacity));
+                                                  static_cast<std::uint8_t>(info->capacity));
         if (pool == nullptr) {
             Trace("relay pool not opened");
             return;
@@ -5436,7 +5436,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     config.common.entropy_context = nullptr;
     (void)RoomAbi::ConfigureLan(config.common, options, true); // the socket is bound already: its port stays
     config.common.bind = ToAbi(*bound);
-    config.capacity = HubCapacity;
+    config.capacity = seed.capacity;
     config.send = &Impl::Send;
     config.send_context = impl.get();
     // Lent: the adapter sends on the guest's socket; the room adopts it later and closes it with the room.
@@ -5511,7 +5511,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
         std::copy(std::begin(route.member), std::end(route.member), member.info.member);
         member.info.coordinator_generation = seed.term;
         member.info.roster_generation = generation;
-        member.info.capacity = HubCapacity;
+        member.info.capacity = seed.capacity;
         std::copy(std::begin(route.virtual_ip), std::end(route.virtual_ip), member.address.begin());
         member.peer = FromAbi(route.peer);
         if (options.allow_loopback && options.test_room_tuple) {
@@ -5558,7 +5558,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
 
     std::shared_ptr<CodeRoomHub> hub{new CodeRoomHub(std::move(impl))};
     hub->creator_password = std::move(*password);
-    hub->capacity = HubCapacity;
+    hub->capacity = seed.capacity;
     hub->local_port = bound->port;
     // The leased flow's successor (tests only) admits returning members only (Ruling 710). A planned successor is an
     // ordinary coordinator once activated (Ruling 851): its admission opens with the service pass's availability.
@@ -5572,7 +5572,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     {
         std::lock_guard lock{hub->snapshot_mutex};
         hub->display.state = CodeDisplay::State::Inactive;
-        hub->seats.capacity = HubCapacity;
+        hub->seats.capacity = seed.capacity;
     }
     return hub;
 #else

@@ -52,6 +52,9 @@ struct SuccessorSeed {
     const eden_room_m3_roster* roster = nullptr; ///< The cohort without the old creator.
     eden_room_m3_lease** lease = nullptr;
     std::uint64_t term = 0;
+    /// The room's own size, from the creator's authenticated Grant: four for a room made on a Switch. It stays with the
+    /// room; the core refuses any other.
+    std::uint32_t capacity = 0;
     std::vector<eden_room_m2_pair*> pairs; ///< This guest's pair with each staying guest.
     std::array<std::uint8_t, 16> room{};
     std::array<std::uint8_t, 16> self{};          ///< This guest's member ID: the new coordinator.

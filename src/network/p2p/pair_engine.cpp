@@ -476,6 +476,7 @@ public:
         seed.roster = RemovalTo();
         seed.lease = &successor_lease;
         seed.term = next_term;
+        seed.capacity = grant.capacity;
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
         if (planned_removal) {
             // Part 5: the staged successor opens on its confirmed legs, one per follower.

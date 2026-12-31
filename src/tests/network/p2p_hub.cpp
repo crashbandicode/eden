@@ -3244,6 +3244,8 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     // FourSwitches, FiveSwitches, FiveOneEden (0.3.4, HandOverPasses): every pair linked. Guests that do not say they
     //   can host eight (a Switch) take a room of four; five of them keep nobody, so the Leave cancels; with one Eden
     //   among the five, that one takes it. Star has the only qualifier without the bit: Eden first, then it.
+    // RoomOfFour (0.3.4): the room was made for four, as on a Switch. Eden takes it over and it stays a room of four: a
+    //   fourth player gets in, a fifth does not. The other cases that transfer are rooms of eight and stay so.
     enum class Case {
         Idle,
         Chain4,
@@ -3261,12 +3263,13 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         ProductionStopped,
         FourSwitches,
         FiveSwitches,
-        FiveOneEden
+        FiveOneEden,
+        RoomOfFour
     };
     const Case which = GENERATE(Case::Idle, Case::Chain4, Case::Ring5, Case::Star, Case::Witnessed, Case::AllFell,
                                 Case::StaleLeg, Case::Production, Case::ProductionCancelled, Case::LeaseByHub,
                                 Case::Carried, Case::OneWay, Case::ProductionWindow, Case::ProductionStopped,
-                                Case::FourSwitches, Case::FiveSwitches, Case::FiveOneEden);
+                                Case::FourSwitches, Case::FiveSwitches, Case::FiveOneEden, Case::RoomOfFour);
     INFO("case " << static_cast<int>(which));
     const std::size_t n = which == Case::Idle || which == Case::OneWay ? 2
                           : which == Case::Chain4 || which == Case::FourSwitches ? 4
@@ -3396,6 +3399,9 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             std::swap_ranges(body.begin() + 25, body.begin() + 57, body.end() - 32);
         };
     }
+    if (which == Case::RoomOfFour) {
+        host_options.test_room_capacity = 4;
+    }
     Outcome host_done;
     auto host = Session::Host(host_options, nullptr, host_done.Fn());
     REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
@@ -3404,6 +3410,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     REQUIRE(opened.has_value());
     const auto hub = opened->hub;
     REQUIRE(hub != nullptr);
+    REQUIRE(opened->capacity == (which == Case::RoomOfFour ? 4 : HubCapacity));
     REQUIRE(opened->capacity > n);
     Network::Room room;
     REQUIRE(room.SetCodeRoomGate(hub));
@@ -3799,6 +3806,7 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         break;
     }
     case Case::Production:
+    case Case::RoomOfFour:
     case Case::Carried:
     case Case::ProductionCancelled:
     case Case::ProductionWindow:
@@ -4211,6 +4219,10 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             }
         }
         CHECK(next_hub->Admission() == HubAdmission::Open);
+        CHECK(next_hub->Capacity() == opened->capacity);
+        CHECK(WaitFor([&] { return next_hub->Seats().members == n; }, std::chrono::seconds(5)));
+        CHECK(next_hub->Seats().capacity == opened->capacity);
+        const std::string next_code = next_hub->Display().code;
         Outcome joined_done;
         sessions.push_back(Session::Join(next_hub->Display().code, Offline(dht), nullptr, joined_done.Fn()));
         REQUIRE(joined_done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
@@ -4229,6 +4241,17 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         }
         CHECK(WaitFor([&] { return guests[*successor]->GetMemberCount() == n + 1; }, std::chrono::seconds(5)));
         CHECK(hub_log->Count("successor: join refused") == 0);
+        if (which == Case::RoomOfFour) {
+            CHECK(WaitFor([&] { return next_hub->Seats().members == 4; }, std::chrono::seconds(5)));
+            Outcome fifth_done;
+            sessions.push_back(Session::Join(next_code, Offline(dht), nullptr, fifth_done.Fn()));
+            REQUIRE(fifth_done.future.wait_for(std::chrono::seconds(60)) == std::future_status::ready);
+            const auto [fifth, fifth_failure] = fifth_done.future.get();
+            CHECK_FALSE(fifth.has_value());
+            CHECK(fifth_failure == Failure::RoomFull);
+            CHECK(next_hub->Seats().members == 4);
+            CHECK(guests[*successor]->GetMemberCount() == 4);
+        }
         break;
     }
     }

@@ -4483,7 +4483,13 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
     config.common.entropy = &RoomAbi::OsEntropy;
     config.common.entropy_context = nullptr;
     const std::uint16_t preferred = RoomAbi::ConfigureLan(config.common, options, true);
-    config.capacity = HubCapacity;
+    std::uint32_t room_capacity = HubCapacity;
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+    if (options.test_room_capacity != 0) {
+        room_capacity = options.test_room_capacity; // test builds only
+    }
+#endif
+    config.capacity = room_capacity;
     config.send = &Impl::Send;
     config.send_context = impl.get();
 
@@ -4539,7 +4545,7 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
     timeline->MarkAt(std::string{"port_"} + port_class, impl->open_offset, "caller");
     impl->DrainMarks();
     impl->routing.Begin(impl->handle, UtcSeconds()); // before the first tick
-    impl->Trace(std::string{"open capacity="} + std::to_string(HubCapacity) +
+    impl->Trace(std::string{"open capacity="} + std::to_string(room_capacity) +
                 " lan=" + std::to_string(config.common.use_lan) + " port=" + port_class);
 #ifdef EDEN_P2P_ROOM_M3
     impl->CertifyGenesis(); // before the room can reserve its first seat
@@ -4547,12 +4553,12 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
 
     std::shared_ptr<CodeRoomHub> hub{new CodeRoomHub(std::move(impl))};
     hub->creator_password = std::move(*password);
-    hub->capacity = HubCapacity;
+    hub->capacity = room_capacity;
     hub->local_port = bound;
     {
         std::lock_guard lock{hub->snapshot_mutex};
         hub->display.state = CodeDisplay::State::Refreshing;
-        hub->seats.capacity = HubCapacity;
+        hub->seats.capacity = room_capacity;
     }
     Opened opened;
     opened.hub = std::move(hub);

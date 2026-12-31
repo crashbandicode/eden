@@ -115,6 +115,9 @@ struct SessionOptions {
     /// Tests only (0.3.4), also without allow_loopback: this guest does not say that it can host eight, as a Switch or an
     /// older Eden. Builds with EDEN_P2P_PLANNED_FIXTURES only.
     bool test_without_hosts_eight = false;
+    /// Tests only (0.3.4), also without allow_loopback: the creator's room holds this many, as one made on a Switch holds
+    /// four. 0: as built (HubCapacity). Builds with EDEN_P2P_PLANNED_FIXTURES only.
+    std::uint32_t test_room_capacity = 0;
     /// Tests only (Ruling 1263 B), also without allow_loopback: the creator's hub traces each route step whose inputs or
     /// result changed ("route step ..."). Builds with EDEN_P2P_PLANNED_FIXTURES only.
     bool test_route_trace = false;

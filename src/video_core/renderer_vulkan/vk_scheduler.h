@@ -14,6 +14,7 @@
 #include <utility>
 #include <queue>
 
+#include "video_core/renderer_vulkan/vk_deferred_clear.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -38,6 +39,10 @@ struct QueryCacheParams;
 
 /// The scheduler abstracts command buffer and fence management with an interface that's able to do
 /// OpenGL-like operations on Vulkan command buffers.
+///
+/// It has no lock: recording and submitting belong to the GPU thread. Code that also runs on other
+/// threads, like the texture cache when the guest unmaps memory, must not record, whatever lock it
+/// holds.
 class Scheduler {
 public:
     explicit Scheduler(const Device& device, StateTracker& state_tracker);
@@ -64,9 +69,6 @@ public:
 
     /// Defers a full depth/stencil clear so it becomes the next render pass.
     bool DeferDepthStencilClear(const Framebuffer* framebuffer, const VkClearValue& value);
-
-    /// Realizes any pending deferred clear before its framebuffer can be moved or freed.
-    void FlushDeferredClear();
 
     /// Requests the current execution context to be able to execute operations only allowed outside
     /// of a renderpass.
@@ -271,20 +273,18 @@ private:
         bool descriptor_buffer_bound = false;
     };
 
-    struct DeferredClear {
-        const Framebuffer* framebuffer = nullptr;
-        u32 color_clear_mask = 0;
-        std::array<VkClearValue, 8> color_values{};
-        bool depth_stencil = false;
-        VkClearValue depth_stencil_value{};
-    };
-
-    /// Begins a render pass for the given framebuffer, optionally with clear values.
-    void BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
+    /// Begins a render pass on the given target, optionally with clear values.
+    void BeginRenderPassImpl(const RenderPassTarget& target, VkRenderPass renderpass,
                              const VkClearValue* clear_values, u32 clear_value_count);
 
-    /// If a deferred clear is pending.
+    /// Begins the render pass of the deferred clear, if one is pending.
     void RealizeDeferredClear();
+
+    /// Makes the framebuffer the target of the deferred clear, realizing one for another target.
+    void PrepareDeferredClear(const Framebuffer& framebuffer);
+
+    /// Selects the render pass that clears everything deferred so far.
+    void UpdateDeferredClearPass(const Framebuffer& framebuffer);
 
     void WorkerThread(std::stop_token stop_token);
 

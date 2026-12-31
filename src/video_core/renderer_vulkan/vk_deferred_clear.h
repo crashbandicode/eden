@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <array>
+#include <utility>
+
+#include "video_core/vulkan_common/vulkan_wrapper.h"
+
+import common.types;
+
+namespace Vulkan {
+
+class TextureCacheRuntime;
+
+/// What a render pass needs from its framebuffer, by value
+struct RenderPassTarget {
+    VkFramebuffer framebuffer{};
+    VkExtent2D render_area{};
+    u32 color_slots = 0; ///< Bit per render target slot that has an attachment
+    bool has_depth_stencil = false;
+    u32 num_images = 0;
+    std::array<VkImage, 9> images{};
+    std::array<VkImageSubresourceRange, 9> image_ranges{};
+    TextureCacheRuntime* runtime = nullptr;
+    u32 num_resolve_shadows = 0;
+    std::array<VkImage, 9> resolve_shadow_images{};
+};
+
+/// A full clear that waits to become the load operation of the next render pass.
+///
+/// It holds no pointer to the Framebuffer: the guest can unmap the render target from a service
+/// thread while the clear waits, which moves the Framebuffer out of its slot, and a new one can
+/// take the same address. The Vulkan objects themselves stay alive in the texture cache's
+/// destruction rings for several frames, and every submission realizes the clear before that.
+struct DeferredClear {
+    [[nodiscard]] bool IsPending() const noexcept {
+        return target.framebuffer != VK_NULL_HANDLE;
+    }
+
+    [[nodiscard]] bool IsPendingFor(VkFramebuffer framebuffer) const noexcept {
+        return IsPending() && target.framebuffer == framebuffer;
+    }
+
+    /// Clear values in attachment order: the used color slots, then depth/stencil
+    [[nodiscard]] std::pair<std::array<VkClearValue, 9>, u32> ClearValues() const noexcept {
+        std::array<VkClearValue, 9> values{};
+        u32 count = 0;
+        for (u32 slot = 0; slot < color_values.size(); ++slot) {
+            if ((target.color_slots >> slot) & 1) {
+                values[count++] = color_values[slot];
+            }
+        }
+        if (target.has_depth_stencil) {
+            values[count++] = depth_stencil_value;
+        }
+        return {values, count};
+    }
+
+    RenderPassTarget target{};
+    VkRenderPass renderpass{}; ///< The variant that clears what was deferred so far
+    u32 color_clear_mask = 0;
+    std::array<VkClearValue, 8> color_values{};
+    bool depth_stencil = false;
+    VkClearValue depth_stencil_value{};
+};
+
+} // namespace Vulkan

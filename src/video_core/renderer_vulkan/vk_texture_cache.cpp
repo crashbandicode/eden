@@ -1892,10 +1892,6 @@ bool TextureCacheRuntime::CanReportMemoryUsage() const {
     return device.CanReportMemoryUsage();
 }
 
-void TextureCacheRuntime::FlushDeferredClear() {
-    scheduler.FlushDeferredClear();
-}
-
 VkImage TextureCacheRuntime::AcquireMsaaScratchImage(const VkImageCreateInfo& image_ci) {
     const MsaaScratchKey key{
         .format = image_ci.format,
@@ -3265,13 +3261,25 @@ void Framebuffer::CreateVkFramebuffer(TextureCacheRuntime& runtime,
     });
 }
 
-void Framebuffer::MarkResolveShadowsUpToDate() const {
-    if (runtime_ptr == nullptr) {
-        return;
+RenderPassTarget Framebuffer::Target() const noexcept {
+    u32 color_slots = 0;
+    for (u32 slot = 0; slot < render_pass_key.color_formats.size(); ++slot) {
+        if (render_pass_key.color_formats[slot] != PixelFormat::Invalid) {
+            color_slots |= 1u << slot;
+        }
     }
-    for (u32 index = 0; index < num_resolve_shadows; ++index) {
-        runtime_ptr->MarkResolveShadowUpToDate(resolve_shadow_images[index]);
-    }
+    return RenderPassTarget{
+        .framebuffer = *framebuffer,
+        .render_area = render_area,
+        .color_slots = color_slots,
+        .has_depth_stencil = render_pass_key.depth_format != PixelFormat::Invalid,
+        .num_images = num_images,
+        .images = images,
+        .image_ranges = image_ranges,
+        .runtime = runtime_ptr,
+        .num_resolve_shadows = runtime_ptr != nullptr ? num_resolve_shadows : 0,
+        .resolve_shadow_images = resolve_shadow_images,
+    };
 }
 
 VkRenderPass Framebuffer::RenderPassVariant(u32 color_clear_mask, bool depth_stencil_clear,

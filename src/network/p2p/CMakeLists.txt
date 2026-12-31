@@ -90,7 +90,7 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 30f767da0b1c02ddde0aa0b788a11484bcfb2bee (0.3.4, review/core-034-rv, adapter tree 010d77b4;
+# Core 75be94ba00ee8b15bfa4fe1e7aae5c1ccf67e3cb (0.3.4, p23/core-034-volunteer, adapter tree 81f31270;
 # header: eden_room_m3c_hosts_eight_enable/_mask added): a carried player keeps a second volunteer ready, a player says in
 # its join that it can host eight, and a carried seat's tunnel stays up through a planned hand-over's transfer window.
 # Before it: # Core 875226c5d280e34a5038e7256b746966b065f330 (0.3.2, the FINAL core, p23/core-0.3.2-player-pick, adapter tree 5e247d76;

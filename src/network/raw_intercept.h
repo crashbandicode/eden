@@ -101,8 +101,8 @@ inline std::shared_ptr<DatagramInbox> FindDivert(ENetHost* host) {
 }
 
 inline int ENET_CALLBACK Trampoline(ENetHost* host, ENetEvent* event) noexcept try {
-    if (const auto divert = FindDivert(host);
-        divert && ENET_NET_TO_HOST_32(host->receivedAddress.host) == divert->FromIp() &&
+    const auto divert = FindDivert(host);
+    if (divert && !divert->TunnelOnly() && ENET_NET_TO_HOST_32(host->receivedAddress.host) == divert->FromIp() &&
         host->receivedAddress.port == divert->FromPort()) {
         (void)divert->Push(host->receivedData, host->receivedDataLength); // a drop is counted there
         if (event != nullptr) {
@@ -126,7 +126,9 @@ inline int ENET_CALLBACK Trampoline(ENetHost* host, ENetEvent* event) noexcept t
                                             host->receivedDataLength, opened.data(), opened.size(), &written,
                                             &from_ip, &from_port);
         if (tunneled >= 0) {
-            if (tunneled > 0 && written != 0 && written <= opened.size()) {
+            if (tunneled > 0 && divert && from_ip == divert->FromIp() && from_port == divert->FromPort()) {
+                (void)divert->Push(opened.data(), written); // the old room's, never the new connection's
+            } else if (tunneled > 0 && written != 0 && written <= opened.size()) {
                 ENetAddress from{};
                 from.host = ENET_HOST_TO_NET_32(from_ip);
                 from.port = from_port;

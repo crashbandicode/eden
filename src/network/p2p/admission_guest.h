@@ -131,7 +131,7 @@ public:
 
     /// Whether this guest came in through a member or a volunteer (its `room` is that helper's tuple). A direct
     /// guest's room is the creator's own tuple, also after its seat moved to a lane.
-    bool Carried() const {
+    bool Carried() const override {
         return carried;
     }
 

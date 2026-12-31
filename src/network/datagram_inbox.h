@@ -28,9 +28,15 @@ public:
     static constexpr std::size_t Capacity = 64;
     static constexpr std::size_t SlotBytes = 1500;
 
-    /// The sender every datagram in this inbox came from (host order), fixed for the inbox's life.
-    DatagramInbox(std::uint32_t from_ip, std::uint16_t from_port)
-        : ip{from_ip}, port{from_port}, slots{std::make_unique<Slots>()} {}
+    /// The sender every datagram in this inbox came from (host order), fixed for the inbox's life. `tunnel_only`: the
+    /// old connection runs in a member's tunnel, so only what the tunnel opened is its; raw datagrams from that address
+    /// belong to the new connection (the member that carried it can be the new host).
+    DatagramInbox(std::uint32_t from_ip, std::uint16_t from_port, bool tunnel_only = false)
+        : ip{from_ip}, port{from_port}, tunneled{tunnel_only}, slots{std::make_unique<Slots>()} {}
+
+    bool TunnelOnly() const {
+        return tunneled;
+    }
 
     std::uint32_t FromIp() const {
         return ip;
@@ -122,6 +128,7 @@ private:
 
     const std::uint32_t ip;
     const std::uint16_t port;
+    const bool tunneled;
     std::atomic<bool> closed{false};
     mutable std::mutex mutex;
     std::condition_variable ready;

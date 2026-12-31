@@ -2233,8 +2233,11 @@ std::shared_ptr<DatagramInbox> RoomMember::YieldReads() {
         return nullptr;
     }
     impl.inbox_from = impl.server->address;
+    const bool carried = impl.tunnel && impl.tunnel->Carried() &&
+                         impl.tunnel->PeerIp() == ENET_NET_TO_HOST_32(impl.server->address.host) &&
+                         impl.tunnel->PeerPort() == impl.server->address.port;
     impl.inbox = std::make_shared<DatagramInbox>(ENET_NET_TO_HOST_32(impl.server->address.host),
-                                                 impl.server->address.port);
+                                                 impl.server->address.port, carried);
     impl.client->noReceive = 1;
     return impl.inbox;
 }

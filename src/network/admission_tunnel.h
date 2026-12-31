@@ -29,6 +29,12 @@ public:
     virtual std::uint32_t PeerIp() const = 0;
     virtual std::uint16_t PeerPort() const = 0;
 
+    /// The room connection never runs on the raw socket: raw datagrams from the peer's address are not the room's but
+    /// the carrier's own (false for a direct seat, whose peer is the room itself).
+    virtual bool Carried() const {
+        return true;
+    }
+
     /// One outgoing ENet datagram to the peer: sealed and sent on the member's socket (`native`), to the destination
     /// the tunnel names. Returns as enet_socket_send does: the bytes sent, 0 when nothing was sent (ENet treats it
     /// as lost and resends reliable data), negative for a socket error. On the member's servicing thread; never

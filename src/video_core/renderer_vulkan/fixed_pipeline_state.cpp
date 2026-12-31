@@ -316,6 +316,27 @@ void FixedPipelineState::BlendingAttachment::Refresh(const Maxwell& regs, size_t
     setup_blend(regs.blend_per_target[index]);
 }
 
+bool FixedPipelineState::PrepareStored(const DynamicFeatures& features) noexcept {
+    if ((extended_dynamic_state != 0) != features.has_extended_dynamic_state ||
+        (extended_dynamic_state_2 != 0) != features.has_extended_dynamic_state_2 ||
+        (extended_dynamic_state_2_logic_op != 0) !=
+            features.has_extended_dynamic_state_2_logic_op ||
+        (extended_dynamic_state_3_blend != 0) != features.has_extended_dynamic_state_3_blend ||
+        (extended_dynamic_state_3_enables != 0) != features.has_extended_dynamic_state_3_enables ||
+        (color_write_enable_dynamic != 0) != features.has_color_write_enable ||
+        (dynamic_vertex_input != 0) != features.has_dynamic_vertex_input) {
+        return false;
+    }
+    if (provoking_vertex_last != 0 &&
+        (!features.has_provoking_vertex_last_mode ||
+         (xfb_enabled != 0 && !features.has_provoking_vertex_tf_preserve))) {
+        return false;
+    }
+    driver_id = features.driver_id;
+    driver_version = features.driver_version;
+    return true;
+}
+
 void FixedPipelineState::DynamicState::Refresh(const Maxwell& regs) {
     u32 packed_front_face = PackFrontFace(regs.gl_front_face);
     if (regs.window_origin.flip_y != 0) {

@@ -5,10 +5,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
 #include <vector>
@@ -29,6 +31,7 @@
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
+#include "video_core/renderer_vulkan/stored_pipelines.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -71,6 +74,8 @@ constexpr u32 CACHE_VERSION = 19;
 constexpr u32 VULKAN_CACHE_VERSION = (1U << 16) | CACHE_VERSION;
 constexpr size_t VULKAN_CACHE_FLUSH_PIPELINES = 128;
 constexpr size_t VULKAN_CACHE_FLUSH_MIN_SECONDS = 30;
+constexpr std::chrono::milliseconds LOAD_REPORT_INTERVAL{50};
+constexpr std::chrono::seconds LOAD_SAVE_INTERVAL{15};
 constexpr PipelineCacheMagic VULKAN_CACHE_MAGIC_NUMBER{'y', 'u', 'z', 'u', 'v', 'k', 'c', 'h'};
 
 template <typename Container>
@@ -308,9 +313,14 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
     return info;
 }
 
+/// Every core but one. For the loading screen, where no game runs yet.
+size_t GetLoadPipelineWorkers() {
+    return std::max<size_t>(static_cast<size_t>(std::thread::hardware_concurrency()), 2ULL) - 1ULL;
+}
+
+/// For pipelines built while a game runs
 size_t GetTotalPipelineWorkers() {
-    const size_t max_core_threads =
-        std::max<size_t>(static_cast<size_t>(std::thread::hardware_concurrency()), 2ULL) - 1ULL;
+    const size_t max_core_threads = GetLoadPipelineWorkers();
 #ifdef __ANDROID__
     const int configured = AndroidSettings::values.pipeline_worker_count.GetValue();
     const int clamped = std::clamp(configured, 2, 8);
@@ -644,27 +654,57 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         size_t total{};
         size_t built{};
         bool has_loaded{};
+        std::chrono::steady_clock::time_point last_report{};
+        std::chrono::steady_clock::time_point last_save{std::chrono::steady_clock::now()};
         std::unique_ptr<PipelineStatistics> statistics;
     } state;
 
     if (device.IsKhrPipelineExecutablePropertiesEnabled()) {
         state.statistics = std::make_unique<PipelineStatistics>(device);
     }
+    // One call per pipeline kept a phone's user interface busy for a third of the loading time, with
+    // the lock held. The last one is always sent.
+    const auto report_built{[this, &state, &callback] {
+        ++state.built;
+        const auto now{std::chrono::steady_clock::now()};
+        // Building without the driver's cache takes minutes on a phone. What is done must not be lost
+        // when the app is closed or killed meanwhile.
+        if (use_vulkan_pipeline_cache && now - state.last_save >= LOAD_SAVE_INTERVAL) {
+            state.last_save = now;
+            SaveVulkanPipelineCacheInBackground();
+        }
+        if (state.has_loaded &&
+            (state.built == state.total || now - state.last_report >= LOAD_REPORT_INTERVAL)) {
+            state.last_report = now;
+            callback(VideoCore::LoadCallbackStage::Build, state.built, state.total);
+        }
+    }};
+    const auto load_start{std::chrono::steady_clock::now()};
+    const size_t num_load_workers{device.HasBrokenParallelShaderCompiling() ? 1
+                                                                            : GetLoadPipelineWorkers()};
+    // Declared after everything its tasks use
+#ifdef __ANDROID__
+    constexpr auto load_placement{Common::ThreadPlacement::Default};
+#else
+    constexpr auto load_placement{Common::ThreadPlacement::Background};
+#endif
+    StoredPipelines stored_graphics{graphics_cache, state.mutex};
+    std::optional<Common::StatefulThreadWorker<ShaderPools>> load_workers;
+    load_workers.emplace(num_load_workers, "VkPipelineLoad", [] { return ShaderPools{}; },
+                         load_placement);
     const auto load_compute{[&](std::ifstream& file, FileEnvironment env) {
         ComputePipelineCacheKey key;
         file.read(reinterpret_cast<char*>(&key), sizeof(key));
 
-        workers.QueueWork([this, key, env_ = std::move(env), &state, &callback]() mutable {
-            ShaderPools pools;
-            auto pipeline{CreateComputePipeline(pools, key, env_, state.statistics.get(), false)};
+        load_workers->QueueWork([this, key, env_ = std::move(env), &state,
+                                 &report_built](ShaderPools* pools) mutable {
+            auto pipeline{CreateComputePipeline(*pools, key, env_, state.statistics.get(), false)};
+            pools->ReleaseContents();
             std::scoped_lock lock{state.mutex};
             if (pipeline) {
                 compute_cache.emplace(key, std::move(pipeline));
             }
-            ++state.built;
-            if (state.has_loaded) {
-                callback(VideoCore::LoadCallbackStage::Build, state.built, state.total);
-            }
+            report_built();
         });
         ++state.total;
     }};
@@ -672,51 +712,24 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         GraphicsPipelineCacheKey key;
         file.read(reinterpret_cast<char*>(&key), sizeof(key));
 
-        if ((key.state.extended_dynamic_state != 0) !=
-                dynamic_features.has_extended_dynamic_state ||
-            (key.state.extended_dynamic_state_2 != 0) !=
-                dynamic_features.has_extended_dynamic_state_2 ||
-            (key.state.extended_dynamic_state_2_logic_op != 0) !=
-                dynamic_features.has_extended_dynamic_state_2_logic_op ||
-            (key.state.extended_dynamic_state_3_blend != 0) !=
-                dynamic_features.has_extended_dynamic_state_3_blend ||
-            (key.state.extended_dynamic_state_3_enables != 0) !=
-                dynamic_features.has_extended_dynamic_state_3_enables ||
-            (key.state.color_write_enable_dynamic != 0) !=
-                dynamic_features.has_color_write_enable ||
-            (key.state.dynamic_vertex_input != 0) !=
-                dynamic_features.has_dynamic_vertex_input) {
+        if (!key.state.PrepareStored(dynamic_features)) {
             return;
         }
 
-        const bool key_requests_provoking_last = key.state.provoking_vertex_last != 0;
-        if (key_requests_provoking_last && !dynamic_features.has_provoking_vertex_last_mode) {
-            return;
-        }
-
-        const bool key_uses_transform_feedback = key.state.xfb_enabled != 0;
-        if (key_uses_transform_feedback && key_requests_provoking_last &&
-            !dynamic_features.has_provoking_vertex_tf_preserve) {
-            return;
-        }
-
-        workers.QueueWork([this, key, envs_ = std::move(envs), &state, &callback]() mutable {
-            ShaderPools pools;
+        load_workers->QueueWork([this, key, envs_ = std::move(envs), &state, &stored_graphics,
+                                 &report_built](ShaderPools* pools) mutable {
             boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram> env_ptrs;
             for (auto& env : envs_) {
                 env_ptrs.push_back(&env);
             }
-            auto pipeline{CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs),
-                                                 state.statistics.get(), false)};
+            stored_graphics.Build(key, [&] {
+                return CreateGraphicsPipeline(*pools, key, MakeSpan(env_ptrs),
+                                              state.statistics.get(), false);
+            });
+            pools->ReleaseContents();
 
             std::scoped_lock lock{state.mutex};
-            if (pipeline) {
-                graphics_cache.emplace(key, std::move(pipeline));
-            }
-            ++state.built;
-            if (state.has_loaded) {
-                callback(VideoCore::LoadCallbackStage::Build, state.built, state.total);
-            }
+            report_built();
         });
         ++state.total;
     }};
@@ -730,9 +743,19 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     state.has_loaded = true;
     lock.unlock();
 
-    workers.WaitForRequests(stop_loading);
+    load_workers->WaitForRequests(stop_loading);
+    load_workers.reset();
+
+    LOG_INFO(Render_Vulkan, "Pipelines loaded: {} of {} in {} ms with {} threads", state.built,
+             state.total,
+             std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - load_start)
+                 .count(),
+             num_load_workers);
 
     if (use_vulkan_pipeline_cache) {
+        // A save queued above writes the same file
+        serialization_thread.WaitForRequests();
         SerializeVulkanPipelineCache(vulkan_pipeline_cache_filename, vulkan_pipeline_cache,
                                      VULKAN_CACHE_VERSION);
         size_t size = 0;
@@ -760,11 +783,17 @@ void PipelineCache::QueueVulkanPipelineCacheFlush() {
     if (last_flush.time_since_epoch().count() != 0 && now - last_flush < interval) {
         return;
     }
-    if (flush_in_flight.exchange(true, std::memory_order_acq_rel)) {
+    if (!SaveVulkanPipelineCacheInBackground()) {
         return;
     }
     pipelines_since_flush = 0;
     last_flush = now;
+}
+
+bool PipelineCache::SaveVulkanPipelineCacheInBackground() {
+    if (flush_in_flight.exchange(true, std::memory_order_acq_rel)) {
+        return false;
+    }
     serialization_thread.QueueWork([this] {
         SerializeVulkanPipelineCache(vulkan_pipeline_cache_filename, vulkan_pipeline_cache,
                                      VULKAN_CACHE_VERSION);
@@ -773,6 +802,7 @@ void PipelineCache::QueueVulkanPipelineCacheFlush() {
         last_cache_size.store(size, std::memory_order_relaxed);
         flush_in_flight.store(false, std::memory_order_release);
     });
+    return true;
 }
 
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
@@ -1070,15 +1100,13 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
 void PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& filename,
                                                  const vk::PipelineCache& pipeline_cache,
                                                  u32 cache_version) {
-    size_t cache_size = 0;
-    std::vector<char> cache_data;
-    if (pipeline_cache) {
-        pipeline_cache.Read(&cache_size, nullptr);
-        cache_data.resize(cache_size);
-        pipeline_cache.Read(&cache_size, cache_data.data());
+    const std::vector<char> cache_data{pipeline_cache ? pipeline_cache.Data()
+                                                      : std::vector<char>{}};
+    if (cache_data.empty()) {
+        // Nothing to store: keep the file of an earlier session
+        return;
     }
-    if (WritePipelineCacheFile(filename, VULKAN_CACHE_MAGIC_NUMBER, cache_version,
-                               std::span(cache_data.data(), cache_size))) {
+    if (WritePipelineCacheFile(filename, VULKAN_CACHE_MAGIC_NUMBER, cache_version, cache_data)) {
         LOG_INFO(Render_Vulkan, "Vulkan driver pipelines cached at: {}",
                  Common::FS::PathToUTF8String(filename));
     }

@@ -998,6 +998,9 @@ public:
     VkResult Read(size_t* size, void* data) const noexcept {
         return dld->vkGetPipelineCacheData(owner, handle, size, data);
     }
+
+    /// Returns what the driver holds now, for storing it. Empty when the driver fails.
+    [[nodiscard]] std::vector<char> Data() const;
 };
 
 class Semaphore : public Handle<VkSemaphore, VkDevice, DeviceDispatch> {

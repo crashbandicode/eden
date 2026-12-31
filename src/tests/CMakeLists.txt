@@ -26,6 +26,7 @@ add_executable(tests
     video_core/memory_tracker.cpp
     video_core/nv01_timer.cpp
     video_core/pipeline_cache_file.cpp
+    video_core/pipeline_stored_state.cpp
     video_core/texture_cache_unmap.cpp
     input_common/calibration_configuration_job.cpp
     input/virtual_gamepad.cpp

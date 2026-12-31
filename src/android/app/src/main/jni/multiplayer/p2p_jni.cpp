@@ -142,7 +142,8 @@ void ShowHandOverText(P2P::HandOverText text) {
     std::scoped_lock lock{g_hand_over_mutex};
     g_hand_over_text = P2P::HandOverTextOf(text);
     g_hand_over_until.reset();
-    if (text == P2P::HandOverText::NotReady || text == P2P::HandOverText::NewHost) {
+    if (text == P2P::HandOverText::NotReady || text == P2P::HandOverText::NewHost ||
+        text == P2P::HandOverText::NobodyFits) {
         g_hand_over_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     }
 }

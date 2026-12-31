@@ -3487,6 +3487,7 @@ struct CodeRoomHub::Impl {
 #endif
         const auto passes = HandOverPasses(eligible, hosts_eight, controls.size());
         if (eligible != 0 && passes[0] == 0 && passes[1] == 0) {
+            hub.nobody_fits.store(true); // before the stage: its readers ask once they see Cancelled
             CancelPlanned(hub, now, "nobody who stays can host a room of this size");
             return;
         }
@@ -5593,6 +5594,7 @@ bool CodeRoomHub::BeginHandOver(bool planned) {
     planned_deadline_ms.store(0);
     planned_requested.store(planned); // read by the service thread only after the exchange below
     cancel_requested.store(false);
+    nobody_fits.store(false);
     return hand_over.compare_exchange_strong(stage, HubHandOver::Checking);
 #else
     (void)planned;

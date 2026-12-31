@@ -293,6 +293,11 @@ public:
     HubHandOver HandOver() const {
         return hand_over.load();
     }
+    /// Any thread: the last cancelled hand-over ended because nobody who stays can host a room of this size
+    /// (HandOverPasses), so asking again does not help.
+    bool NobodyFits() const {
+        return nobody_fits.load();
+    }
     // M3, a successor's room (room service thread): returning members are greeted, report, then join.
     std::vector<std::vector<std::uint8_t>> Greeting(const Network::CodeRoomTuple& tuple) override;
     std::optional<std::array<std::uint8_t, 4>> RestoredCreatorAddress() const override;
@@ -415,6 +420,7 @@ private:
     std::atomic<std::uint64_t> planned_deadline_ms{0};
     std::atomic<bool> planned_requested{false};
     std::atomic<bool> cancel_requested{false};
+    std::atomic<bool> nobody_fits{false};
     std::atomic<std::size_t> returning{0};
     struct {
         std::atomic<std::uint64_t> intents{0}, intents_refused{0}, consents_sent{0}, reports{0}, reports_refused{0},

@@ -75,14 +75,15 @@ void HandOverLogLine(const std::string& line) {
     LOG_INFO(Network, "{}", line);
 }
 
-/// Shows a hand-over text: the creator's in the room window's status line, every text in the status bar. Texts 4 and
-/// 6 give way to the usual line after three seconds. Any thread.
+/// Shows a hand-over text: the creator's in the room window's status line, every text in the status bar. Texts 4, 6
+/// and NobodyFits give way to the usual line after three seconds. Any thread.
 void ShowHandOverText(QPointer<QWidget> owner, P2P::HandOverText text) {
     QMetaObject::invokeMethod(
         QCoreApplication::instance(),
         [owner, text] {
             const auto line = QString::fromUtf8(P2P::HandOverTextOf(text));
-            const bool brief = text == P2P::HandOverText::NotReady || text == P2P::HandOverText::NewHost;
+            const bool brief = text == P2P::HandOverText::NotReady || text == P2P::HandOverText::NewHost ||
+                               text == P2P::HandOverText::NobodyFits;
             if (text != P2P::HandOverText::YouHost && text != P2P::HandOverText::NewHost) {
                 g_hand_over_text = line;
                 if (brief) {

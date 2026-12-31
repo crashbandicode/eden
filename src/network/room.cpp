@@ -1302,9 +1302,50 @@ void Room::RoomImpl::SendModBanListResponse(ENetPeer* client) {
     enet_host_flush(server);
 }
 
+namespace {
+/// A room by code: how long its host stays for members that have not acknowledged the room-closed notice.
+constexpr auto CloseNoticeWait = std::chrono::milliseconds(1000);
+
+void ENET_CALLBACK CloseNoticeDone(ENetPacket* packet) {
+    *static_cast<bool*>(packet->userData) = true;
+}
+} // namespace
+
 void Room::RoomImpl::SendCloseMessage() {
     Packet packet;
     packet.Write(static_cast<u8>(IdCloseRoom));
+    if (code_gate) {
+        // 0.3.4: sent once and never again, a lost notice, or an earlier packet lost before it, left the member in the
+        // dead room until its own timeout. ENet frees the packet once every member acknowledged it or is gone.
+        ENetPacket* notice = enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
+        if (notice == nullptr) {
+            return;
+        }
+        bool done = false;
+        notice->userData = &done;
+        notice->freeCallback = &CloseNoticeDone;
+        {
+            std::lock_guard lock(member_mutex);
+            for (auto& member : members) {
+                enet_peer_send(member.peer, 0, notice);
+            }
+        }
+        if (notice->referenceCount == 0) {
+            enet_packet_destroy(notice); // nobody to tell
+            return;
+        }
+        const auto until = std::chrono::steady_clock::now() + CloseNoticeWait;
+        while (!done && std::chrono::steady_clock::now() < until) {
+            ENetEvent event{};
+            if (enet_host_service(server, &event, 10) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+                enet_packet_destroy(event.packet); // the room is closed: nothing is handled any more
+            }
+        }
+        if (!done) {
+            notice->freeCallback = nullptr; // freed with the host, after this call
+        }
+        return;
+    }
     std::lock_guard lock(member_mutex);
     if (!members.empty()) {
         ENetPacket* enet_packet =

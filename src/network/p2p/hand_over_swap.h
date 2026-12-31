@@ -383,7 +383,7 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
         }
         if (stage == HubHandOver::Cancelled) {
             // Before Retire: the hub lifted the freeze and restored admission; the creator keeps hosting.
-            status(HandOverText::NotReady);
+            status(hub->NobodyFits() ? HandOverText::NobodyFits : HandOverText::NotReady);
             log((now - begun >= HandOverWindow ? "p2p handover state=cancelled at=window ms="
                                               : "p2p handover state=cancelled ms=") + ms());
             return CreatorHandOver::Cancelled;

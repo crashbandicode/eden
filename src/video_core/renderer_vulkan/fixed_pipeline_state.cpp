@@ -332,6 +332,8 @@ bool FixedPipelineState::PrepareStored(const DynamicFeatures& features) noexcept
          (xfb_enabled != 0 && !features.has_provoking_vertex_tf_preserve))) {
         return false;
     }
+    driver_id = features.driver_id;
+    driver_version = features.driver_version;
     return true;
 }
 

@@ -11,6 +11,7 @@
 #include <memory>
 #include <span>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 #include <bit>
 #include <numeric>
@@ -668,11 +669,16 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         });
         ++state.total;
     }};
+    std::unordered_set<size_t> queued_keys;
     const auto load_graphics{[&](std::ifstream& file, std::vector<FileEnvironment> envs) {
         GraphicsPipelineCacheKey key;
         file.read(reinterpret_cast<char*>(&key), sizeof(key));
 
         if (!key.state.PrepareStored(dynamic_features)) {
+            return;
+        }
+        // After a driver update the list can hold the same pipeline once per driver version
+        if (!queued_keys.insert(key.Hash()).second) {
             return;
         }
 

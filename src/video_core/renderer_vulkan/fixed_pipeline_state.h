@@ -273,6 +273,8 @@ struct FixedPipelineState {
 
     /// Prepares a state read from the disk for the device in use. Returns false when the device can
     /// never ask for this state: other dynamic states or provoking vertex modes.
+    /// A state seen with another driver version gets the version in use, else no draw would find it.
+    /// The pipeline itself is always built from the guest's shaders with the driver in use.
     [[nodiscard]] bool PrepareStored(const DynamicFeatures& features) noexcept;
 
     size_t Hash() const noexcept;

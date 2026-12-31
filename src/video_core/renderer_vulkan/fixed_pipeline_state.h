@@ -271,6 +271,10 @@ struct FixedPipelineState {
 
     void Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features);
 
+    /// Prepares a state read from the disk for the device in use. Returns false when the device can
+    /// never ask for this state: other dynamic states or provoking vertex modes.
+    [[nodiscard]] bool PrepareStored(const DynamicFeatures& features) noexcept;
+
     size_t Hash() const noexcept;
 
     bool operator==(const FixedPipelineState& rhs) const noexcept;

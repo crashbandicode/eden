@@ -125,9 +125,9 @@ public:
         bool up_to_date = false;
     };
 
-    [[nodiscard]] VkImageView GetOrCreateResolveShadow(VkImage msaa_image, VkFormat format,
-                                                       VkExtent2D extent, u32 layers,
-                                                       VkImageAspectFlags aspect_mask);
+    [[nodiscard]] const ResolveShadow& GetOrCreateResolveShadow(VkImage msaa_image, VkFormat format,
+                                                                VkExtent2D extent, u32 layers,
+                                                                VkImageAspectFlags aspect_mask);
 
     [[nodiscard]] const ResolveShadow* GetValidResolveShadow(VkImage msaa_image) const;
 
@@ -137,8 +137,6 @@ public:
                                                          VkSampleCountFlagBits samples);
 
     void InvalidateResolveShadow(VkImage msaa_image);
-
-    void MarkResolveShadowUpToDate(VkImage msaa_image);
 
     void EraseResolveShadow(VkImage msaa_image);
 
@@ -317,8 +315,8 @@ private:
     bool has_depth{};
     bool has_stencil{};
     bool is_rescaled{};
-    std::array<VkImage, 9> resolve_shadow_images{};
-    u32 num_resolve_shadows = 0;
+    std::array<ResolveTarget, 9> resolves{};
+    u32 num_resolves = 0;
     TextureCacheRuntime* runtime_ptr{nullptr};
     RenderPassKey render_pass_key{};
     RenderPassCache* render_pass_cache{nullptr};

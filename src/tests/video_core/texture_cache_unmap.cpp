@@ -7,8 +7,10 @@
 // had just handed its command chunk to the Vulkan worker.
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
+#include <unordered_map>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -192,4 +194,52 @@ TEST_CASE("A deferred clear keeps its target without the framebuffer", "[video_c
     CHECK(values[0].color.uint32[0] == 7);
     CHECK(values[1].color.uint32[0] == 9);
     CHECK(values[2].depthStencil.stencil == 11);
+}
+
+TEST_CASE("A deferred clear survives a new resolve shadow of its image",
+          "[video_core][texture-cache-unmap]") {
+    // On tiled GPUs a pass resolves a multisampled image into a single-sampled shadow, which copies
+    // then read. A framebuffer with another size, format or layer count replaces the shadow.
+    struct Shadow {
+        std::optional<VkImage> image;
+        bool up_to_date = false;
+    };
+    const auto image = reinterpret_cast<VkImage>(0x10);
+    const auto old_shadow = reinterpret_cast<VkImage>(0x20);
+    const auto new_shadow = reinterpret_cast<VkImage>(0x30);
+    const auto discarding = reinterpret_cast<VkRenderPass>(0x40);
+    const auto storing = reinterpret_cast<VkRenderPass>(0x50);
+    const auto target = [&](VkImage shadow) {
+        Vulkan::RenderPassTarget result;
+        result.num_resolves = 1;
+        result.resolves[0] = {image, shadow};
+        return result;
+    };
+    std::unordered_map<VkImage, Shadow> shadows;
+    shadows[image].image = old_shadow;
+    Vulkan::DeferredClear clear;
+    clear.target = target(old_shadow);
+    clear.renderpass = discarding;
+    clear.storing_renderpass = storing;
+
+    SECTION("The shadow is still in use and carries the clear") {
+        CHECK(clear.SelectRenderPass(shadows) == discarding);
+        clear.target.MarkShadows(shadows);
+        CHECK(shadows[image].up_to_date);
+    }
+    SECTION("A new framebuffer replaced the shadow while the clear waited") {
+        shadows[image].image = new_shadow;
+        // Only the multisampled image itself can still carry the clear
+        CHECK(clear.SelectRenderPass(shadows) == storing);
+        clear.target.MarkShadows(shadows);
+        CHECK_FALSE(shadows[image].up_to_date);
+        // The pass of the new framebuffer fills the new shadow
+        target(new_shadow).MarkShadows(shadows);
+        CHECK(shadows[image].up_to_date);
+    }
+    SECTION("A pass that writes a replaced shadow makes the new one stale") {
+        shadows[image] = {new_shadow, true};
+        clear.target.MarkShadows(shadows);
+        CHECK_FALSE(shadows[image].up_to_date);
+    }
 }

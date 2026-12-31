@@ -1050,14 +1050,14 @@ VkBuffer TextureCacheRuntime::GetTemporaryBuffer(size_t needed_size) {
     return *buffers[level];
 }
 
-VkImageView TextureCacheRuntime::GetOrCreateResolveShadow(VkImage msaa_image, VkFormat format,
-                                                          VkExtent2D extent, u32 layers,
-                                                          VkImageAspectFlags aspect_mask) {
+const TextureCacheRuntime::ResolveShadow& TextureCacheRuntime::GetOrCreateResolveShadow(
+    VkImage msaa_image, VkFormat format, VkExtent2D extent, u32 layers,
+    VkImageAspectFlags aspect_mask) {
     ResolveShadow& shadow = resolve_shadows[msaa_image];
     if (shadow.image && shadow.format == format && shadow.extent.width == extent.width &&
         shadow.extent.height == extent.height && shadow.layers == layers &&
         shadow.aspect_mask == aspect_mask) {
-        return *shadow.view;
+        return shadow;
     }
     VkImageUsageFlags shadow_usage =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -1107,7 +1107,7 @@ VkImageView TextureCacheRuntime::GetOrCreateResolveShadow(VkImage msaa_image, Vk
     shadow.layers = layers;
     shadow.aspect_mask = aspect_mask;
     shadow.up_to_date = false;
-    return *shadow.view;
+    return shadow;
 }
 
 VkImageView TextureCacheRuntime::GetOrCreateTirColorScratch(VkImage color_image, VkFormat format,
@@ -1169,13 +1169,6 @@ const TextureCacheRuntime::ResolveShadow* TextureCacheRuntime::GetValidResolveSh
         return nullptr;
     }
     return &it->second;
-}
-
-void TextureCacheRuntime::MarkResolveShadowUpToDate(VkImage msaa_image) {
-    const auto it = resolve_shadows.find(msaa_image);
-    if (it != resolve_shadows.end()) {
-        it->second.up_to_date = true;
-    }
 }
 
 void TextureCacheRuntime::InvalidateResolveShadow(VkImage msaa_image) {
@@ -3183,9 +3176,10 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
             const VkFormat vk_format =
                 MaxwellToVK::SurfaceFormat(runtime.device, FormatType::Optimal, true, format).format;
             const VkImage msaa_image = images[rt_map[index]];
-            attachments.push_back(runtime.GetOrCreateResolveShadow(
-                msaa_image, vk_format, render_area, layers, VK_IMAGE_ASPECT_COLOR_BIT));
-            resolve_shadow_images[num_resolve_shadows++] = msaa_image;
+            const auto& shadow = runtime.GetOrCreateResolveShadow(
+                msaa_image, vk_format, render_area, layers, VK_IMAGE_ASPECT_COLOR_BIT);
+            attachments.push_back(*shadow.view);
+            resolves[num_resolves++] = {msaa_image, *shadow.image};
         }
     }
 
@@ -3195,9 +3189,10 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
             MaxwellToVK::SurfaceFormat(runtime.device, FormatType::Optimal, true,
                                        renderpass_key.depth_format)
                 .format;
-        attachments.push_back(runtime.GetOrCreateResolveShadow(depth_image, vk_format, render_area,
-                                                               layers, depth_aspect_mask));
-        resolve_shadow_images[num_resolve_shadows++] = depth_image;
+        const auto& shadow = runtime.GetOrCreateResolveShadow(depth_image, vk_format, render_area,
+                                                              layers, depth_aspect_mask);
+        attachments.push_back(*shadow.view);
+        resolves[num_resolves++] = {depth_image, *shadow.image};
     }
 
     num_color_buffers = static_cast<u32>(num_colors);
@@ -3277,8 +3272,8 @@ RenderPassTarget Framebuffer::Target() const noexcept {
         .images = images,
         .image_ranges = image_ranges,
         .runtime = runtime_ptr,
-        .num_resolve_shadows = runtime_ptr != nullptr ? num_resolve_shadows : 0,
-        .resolve_shadow_images = resolve_shadow_images,
+        .num_resolves = runtime_ptr != nullptr ? num_resolves : 0,
+        .resolves = resolves,
     };
 }
 

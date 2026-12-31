@@ -124,6 +124,13 @@ enum class HubHandOver : std::uint8_t {
     PlannedRetired,
 };
 
+/// 0.3.4: who may take a room over, in the order they are tried (bit i: roster place i): `listed` are the guests who
+/// stay, `hosts_eight` those who said in their join that they can host eight.
+constexpr std::array<std::uint8_t, 2> HandOverPasses(std::uint8_t listed, [[maybe_unused]] std::uint8_t hosts_eight,
+                                                     [[maybe_unused]] std::size_t staying) {
+    return {listed, 0};
+}
+
 /// 0.3.2 host change (Rulings 1285 4 B, 1289 C6), the creator's side: once a transfer has started (any stage but
 /// None, Refused or Cancelled) the creator nominates no member as a carrier.
 constexpr bool NominatesDuring(HubHandOver stage) {

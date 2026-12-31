@@ -3198,6 +3198,19 @@ TEST_CASE("Hub: a planned M3b Leave with members that follow drains, stages, rep
 // to every other survivor, on the exact Leave roster and a fresh collection, less any edge whose fallback the hub
 // carried since. Otherwise it cancels before the Prepare: the room, the creator, every guest and admission stay.
 
+TEST_CASE("Hub: who may take a room over: Eden first, a Switch only when four or fewer stay (0.3.4)",
+          "[network][p2p][hub][m3b3b]") {
+    using Passes = std::array<std::uint8_t, 2>;
+    // Places 1-4 stay (the creator is place 0); places 2 and 4 are Eden.
+    CHECK(HandOverPasses(0b11110, 0b10100, 4) == Passes{0b10100, 0b01010});
+    CHECK(HandOverPasses(0b11110, 0, 4) == Passes{0, 0b11110});
+    // Five stay: only those that can host eight, and nobody when there is none.
+    CHECK(HandOverPasses(0b111110, 0b10100, 5) == Passes{0b10100, 0});
+    CHECK(HandOverPasses(0b111110, 0, 5) == Passes{0, 0});
+    // A claim from somebody who does not stay counts for nothing.
+    CHECK(HandOverPasses(0b00110, 0b11000, 2) == Passes{0, 0b00110});
+}
+
 TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches directly, or cancels before the "
           "Prepare and keeps the room (E-P1, R842)",
           "[network][p2p][hub][m3b3b]") {
@@ -3228,6 +3241,9 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     //   incarnation carry on through Retire, the commit, the return and the successor's activation; messages
     //   arrive across it; a delayed old-term frame is refused; a removed member's pairs end and its tuple gets
     //   nothing. The skip of the successor's introduction (R856 d) waits for the inventory pin: pending.
+    // FourSwitches, FiveSwitches, FiveOneEden (0.3.4, HandOverPasses): every pair linked. Guests that do not say they
+    //   can host eight (a Switch) take a room of four; five of them keep nobody, so the Leave cancels; with one Eden
+    //   among the five, that one takes it. Star has the only qualifier without the bit: Eden first, then it.
     enum class Case {
         Idle,
         Chain4,
@@ -3242,16 +3258,20 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         Carried,
         OneWay,
         ProductionWindow,
-        ProductionStopped
+        ProductionStopped,
+        FourSwitches,
+        FiveSwitches,
+        FiveOneEden
     };
     const Case which = GENERATE(Case::Idle, Case::Chain4, Case::Ring5, Case::Star, Case::Witnessed, Case::AllFell,
                                 Case::StaleLeg, Case::Production, Case::ProductionCancelled, Case::LeaseByHub,
-                                Case::Carried, Case::OneWay, Case::ProductionWindow, Case::ProductionStopped);
+                                Case::Carried, Case::OneWay, Case::ProductionWindow, Case::ProductionStopped,
+                                Case::FourSwitches, Case::FiveSwitches, Case::FiveOneEden);
     INFO("case " << static_cast<int>(which));
     const std::size_t n = which == Case::Idle || which == Case::OneWay ? 2
-                          : which == Case::Chain4 ? 4
-                          : which == Case::Ring5  ? 5
-                                                  : 3;
+                          : which == Case::Chain4 || which == Case::FourSwitches ? 4
+                          : which == Case::Ring5 || which == Case::FiveSwitches || which == Case::FiveOneEden ? 5
+                                                                                                              : 3;
     // The direct edges the wire lets prove; every other pair never proves and stays on the hub.
     const auto linked = [which, n](std::size_t a, std::size_t b) {
         const auto lo = std::min(a, b);
@@ -3431,6 +3451,8 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     for (std::size_t i = 0; i < n; ++i) {
         const auto installed = hub_log->Count("certification installed");
         auto options = Offline(dht);
+        options.test_without_hosts_eight = which == Case::FourSwitches || which == Case::FiveSwitches ||
+                                           (which == Case::FiveOneEden && i != 4) || (which == Case::Star && i == 2);
         options.trace = [&log = logs[i]](const std::string& line) {
             std::lock_guard lock{log.mutex};
             log.traces.emplace_back(line, std::chrono::steady_clock::now());
@@ -3651,6 +3673,20 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     case Case::Ring5:
         Exchange(guests, received);
         leave_cancels("no direct Leave qualifier");
+        break;
+    case Case::FourSwitches:
+        Exchange(guests, received);
+        REQUIRE(hub->BeginHandOver(true));
+        transfers(std::nullopt);
+        break;
+    case Case::FiveSwitches:
+        Exchange(guests, received);
+        leave_cancels("nobody who stays can host a room of this size");
+        break;
+    case Case::FiveOneEden:
+        Exchange(guests, received);
+        REQUIRE(hub->BeginHandOver(true));
+        transfers(4);
         break;
     case Case::Star:
         Exchange(guests, received);

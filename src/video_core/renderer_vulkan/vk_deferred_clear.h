@@ -33,13 +33,26 @@ struct RenderPassTarget {
     u32 num_resolves = 0;
     std::array<ResolveTarget, 9> resolves{};
 
-    /// Records in the shadows, by multisampled image, what they hold once this pass ends
+    /// Whether each shadow that this pass writes is still the one in use for its image
+    template <typename Shadows>
+    [[nodiscard]] bool WritesCurrentShadows(const Shadows& shadows) const {
+        for (u32 index = 0; index < num_resolves; ++index) {
+            const auto it = shadows.find(resolves[index].msaa_image);
+            if (it == shadows.end() || *it->second.image != resolves[index].shadow) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Records in the shadows, by multisampled image, what they hold once this pass ends. A shadow
+    /// that replaced the one this pass writes does not hold the new contents of the image.
     template <typename Shadows>
     void MarkShadows(Shadows& shadows) const {
         for (u32 index = 0; index < num_resolves; ++index) {
             const auto it = shadows.find(resolves[index].msaa_image);
             if (it != shadows.end()) {
-                it->second.up_to_date = true;
+                it->second.up_to_date = *it->second.image == resolves[index].shadow;
             }
         }
     }
@@ -75,10 +88,11 @@ struct DeferredClear {
         return {values, count};
     }
 
-    /// The render pass that realizes the clear
+    /// The render pass that realizes the clear. It can leave the clear in the resolve shadows alone,
+    /// unless a new framebuffer replaced one of them while the clear waited.
     template <typename Shadows>
-    [[nodiscard]] VkRenderPass SelectRenderPass(const Shadows&) const {
-        return renderpass;
+    [[nodiscard]] VkRenderPass SelectRenderPass(const Shadows& shadows) const {
+        return target.WritesCurrentShadows(shadows) ? renderpass : storing_renderpass;
     }
 
     RenderPassTarget target{};

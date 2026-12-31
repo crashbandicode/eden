@@ -167,6 +167,8 @@ void Scheduler::UpdateDeferredClearPass(const Framebuffer& framebuffer) {
         dc.color_clear_mask, dc.depth_stencil,
         framebuffer.DiscardsMsaaColor() ? dc.color_clear_mask : 0u,
         dc.depth_stencil && framebuffer.DiscardsMsaaDepthStencil());
+    dc.storing_renderpass =
+        framebuffer.RenderPassVariant(dc.color_clear_mask, dc.depth_stencil, 0, false);
 }
 
 bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,

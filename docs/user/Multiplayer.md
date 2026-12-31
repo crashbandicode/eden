@@ -28,7 +28,7 @@ Play over the internet: one player creates a room and reads out a short code, th
 
 While you are in a room, you automatically help carry other players' gameplay when that gives them a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. [More](MultiplayerDetails.md#faster-routes)
 
-If you can't reach the room's creator directly, another player in the room or a volunteer passes your request on and carries your connection. The creator still decides who gets in. This needs 0.3.2 on the new player, the creator and the player in between. [More](MultiplayerDetails.md#joining-through-another-player)
+If you can't reach the room's creator directly, another player in the room or a volunteer passes your request on and carries your connection. The creator still decides who gets in. This needs 0.3.2 or later on the new player, the creator and the player in between. If the volunteer who carries you leaves, a second one takes over (0.3.4). [More](MultiplayerDetails.md#joining-through-another-player)
 
 **Volunteering** (a box in the same window, off by default): Volunteering lets you carry another room's connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it.
 
@@ -64,13 +64,22 @@ If you can't reach the room's creator directly, another player in the room or a 
 
 ## Leaving and handing over
 
-An Eden creator can press **Hand over room**, or just leave: another player takes the room over and the others stay. This works once per room, and not during a match. A room made on a Switch closes when its creator leaves. [Hand-over messages](MultiplayerDetails.md#handing-the-room-over)
+When the host leaves, another player takes the room over and the others stay. In Eden, press **Hand over room** or just leave. On a Switch, leave the lobby in Smash (0.3.4).
+
+| Good to know | |
+| --- | --- |
+| How often? | Once per room. When the new host leaves, the room closes. |
+| During a match? | The match ends. The room goes on. |
+| Who takes it? | An Eden player first. A Switch only if four or fewer players stay. |
+| When does the room close instead? | If five or more stay and only a Switch could take it, if nobody can reach all the others directly, or if the host's game crashes. |
+
+[Hand-over messages](MultiplayerDetails.md#handing-the-room-over)
 
 ## What works together
 
 | You have | Plays with |
 | --- | --- |
-| This fork or Smash Switch Connect, 0.3.2, 0.3.1 or 0.3.0 | Each other. Joining through another player or a volunteer needs 0.3.2. |
+| This fork or Smash Switch Connect, any version from 0.3.0 to 0.3.4 | Each other. Joining through another player or a volunteer needs 0.3.2. A second volunteer needs 0.3.4 on you and the creator. |
 | Anything older | Not with 0.3.0 or later. Update. |
 
 [More about versions](MultiplayerDetails.md#compatibility)

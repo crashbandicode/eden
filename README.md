@@ -92,7 +92,7 @@ And everyone who continues or had contributed to the project! <3
 
 ## Topologies covered
 
-This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through another player in the room. Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. See [how players connect](./docs/user/MultiplayerDetails.md#how-players-connect). Since 0.3.2, a player who can't reach the room's creator directly can join through another player in the room or a volunteer ([joining through another player](./docs/user/MultiplayerDetails.md#joining-through-another-player)).
+This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through another player in the room. Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. See [how players connect](./docs/user/MultiplayerDetails.md#how-players-connect). Since 0.3.2, a player who can't reach the room's creator directly can join through another player in the room or a volunteer ([joining through another player](./docs/user/MultiplayerDetails.md#joining-through-another-player)). Since 0.3.4, a player carried by a volunteer moves to a second one if the first leaves, and a room can go on with a new host when its host leaves.
 
 
 These network layouts were tested for the 2026-12-23 release, with two players per room. Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.
@@ -107,6 +107,15 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | Switch ↔ phone | The phone on mobile data hosts and the Switch joins: 1 row. The Switch hosts and a second phone joins: 1 row†. These two checks are separate from the seven above | 2 of 2 connected |
 | Simulated symmetric NAT | One side gets a new source port for every destination (simulated in network namespaces on one Linux machine). The other side uses endpoint-independent mapping, with open filtering and with address-restricted filtering; 2 rows for each filter and hosting direction. Every row showed the real port differing from the advertised one, and the other side learning, authenticating and using it, with no relay (that release had none) | 8 of 8 connected |
 | One live contact | Every default bootstrap server and all but one remembered contact muted, both roles, 5 rows each, over the internet path | 10 of 10 connected |
+
+**0.3.4**
+
+| What was run | Result |
+| --- | --- |
+| The volunteer who carries a player disappears during play; a second volunteer is ready (simulated network) | The player stayed; the longest pause was under one second |
+| The same, with no second volunteer in reach (simulated network) | That player's connection ended; nobody else lost anything |
+| The host leaves a room of four, all on Eden (simulated network) | Another player took the room over in about two seconds |
+| The host leaves a room of six, and nobody who stays can host more than four (simulated network) | The room closed for everyone; each player was told |
 
 **0.3.2** (December 30, 2026)
 

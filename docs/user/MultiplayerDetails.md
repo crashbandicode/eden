@@ -27,9 +27,11 @@ If you can't reach the room's creator directly, another player in the room or a 
 
 | Topic | What to know |
 | --- | --- |
-| Who needs 0.3.2 | The new player, the creator and the player in between. |
+| Who needs 0.3.2 or later | The new player, the creator and the player in between. |
 | Router of the player in between | As for a direct join: joining fails if one side has symmetric NAT and the other has symmetric or port-restricted NAT. |
-| If the carrier leaves | If a player in the room carries you, another player takes over and your match goes on; if nobody else can reach you, you join again. If the volunteer who carries you leaves, your connection ends. Join again with the room code. |
+| If the carrier leaves | If a player in the room carries you, another player takes over and your match goes on; if nobody else can reach you, you join again. If a volunteer carries you, your Eden looks for a second one while you play, and it takes over if the first leaves. The match pauses for up to about two seconds. With no second volunteer your connection ends; join again with the room code. |
+| Who needs 0.3.4 for the second volunteer | You and the creator. The volunteers need 0.3.2 or later. |
+| When the creator is on a Switch | One replacement per match. The next one is prepared after it. |
 | How many | One player can help up to four others at once, within its data cap. |
 | After a hand-over | Joining through a player stays off until the room is made again. |
 | Volunteering | A box in the Direct Connection (P2P) window, off by default. Volunteering lets you carry another room's connection. Your device can see both network addresses and the timing and sizes of packets. It cannot read the room code or gameplay or access the keys that protect it. |
@@ -55,7 +57,13 @@ If you can't reach the room's creator directly, another player in the room or a 
 
 A creator using Eden can leave without ending the room for the others: press **Hand over room** in the room window, or just leave or close the room. The button appears once at least one guest is in the room. The room pauses for about a second.
 
-A creator using Smash Switch Connect cannot hand a room over: its room closes for everyone when the creator leaves.
+A creator using Smash Switch Connect 0.3.4 hands the room over by leaving its lobby in Smash. With an older version its room closes for everyone.
+
+| Who can take the room over | |
+| --- | --- |
+| First | An Eden player on 0.3.4 with a direct connection to every other player who stays. |
+| Otherwise | A Switch, or an Eden from before 0.3.4, with such connections, if four or fewer players stay. A Switch then holds four, even if the room held eight before. |
+| Nobody | The room closes for everyone. This also happens when five or more stay and only such players could take it. |
 
 One of the guests takes the room over and the others follow. Each keeps its place and room address. The creator stays until the hand-over is done, for at most 20 seconds, and then leaves. The new host's room keeps taking new players.
 
@@ -63,18 +71,18 @@ One of the guests takes the room over and the others follow. Each keeps its plac
 | --- | --- | --- |
 | **Handing the room over… stay in the room** | Creator | The hand-over is running. |
 | **Room handed over · you can leave** | Creator | A guest has set up the room as its new host. The others join it there. |
-| **Hand-over did not finish · the room closes when you leave** | Creator | No guest could take the room in time, or a player left meanwhile. |
+| **Hand-over did not finish · the room closes when you leave** | Creator | No guest can take the room, or none could in time, or a player left meanwhile. |
 | **Not ready to hand over · try again in a moment** | Creator | A player has just joined and is not set up yet. |
 | **You host this room now** | The guest that took the room | The players who return stay, and new players can join. |
 | **Room has a new host** | The other guests | Shown for three seconds. |
 
-A room can be handed over once: the new host cannot hand it over again. A match is not carried over: it ends with the old host.
+A room can be handed over once: when the new host leaves, the room closes. A match is not carried over: it ends with the old host. If the host's game crashes, the room closes.
 
-If the host leaves a local room in Smash, the others can see an error window (2054-2618). OK returns them to the main menu.
+If the host leaves a local room in Smash, the others can see an error window (2054-2618). OK returns them to the main menu. The room by code goes on: open **Local Wireless** again, on a Switch within 60 seconds, and one player opens a new room in Smash.
 
 ## Compatibility
 
-Everyone in a room needs 0.3.0, 0.3.1 or 0.3.2: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. The versions can share a room; the faster routes of 0.3.1 need 0.3.1 or later on the room's creator and on the players who use or carry them, and joining through another player or a volunteer needs 0.3.2 on the new player, the creator and the player in between. An SSC creator's room holds four players, an Eden creator's room holds eight. Matches of four with Eden and SSC players have been played in both.
+Everyone in a room needs a version from 0.3.0 to 0.3.4: this Eden fork, or the Smash Switch Connect (SSC) plugin, so Eden and SSC players can join each other. The versions can share a room; the faster routes of 0.3.1 need 0.3.1 or later on the room's creator and on the players who use or carry them, and joining through another player or a volunteer needs 0.3.2 or later on the new player, the creator and the player in between. A second volunteer needs 0.3.4 on the player and the creator. An SSC creator's room holds four players, an Eden creator's room holds eight. Matches of four with Eden and SSC players have been played in both.
 
 Older builds cannot share a room with 0.3.0 or later. If a 0.3.0 player tries an older room, the message is usually **Update required**. Eden 2026.12.26 trying a 0.3.0 room says the other player's Eden uses an incompatible direct-connection version. SSC 0.2.8 says **Could not connect. Check code, version and network.**
 

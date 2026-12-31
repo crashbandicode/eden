@@ -654,11 +654,25 @@ void ShaderModule::SetObjectNameEXT(const char* name) const {
 }
 
 std::vector<char> PipelineCache::Data() const {
-    size_t size = 0;
-    Read(&size, nullptr);
-    std::vector<char> data(size);
-    Read(&size, data.data());
-    data.resize(size);
+    std::vector<char> data;
+    // Other threads can be building pipelines, so the cache grows between the two calls. The driver
+    // then stores only what fits. That is valid but incomplete: leave some room and try twice.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        size_t size = 0;
+        if (Read(&size, nullptr) != VK_SUCCESS || size == 0) {
+            return {};
+        }
+        size += size / 8 + 0x10000;
+        data.resize(size);
+        const VkResult result = Read(&size, data.data());
+        if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+            return {};
+        }
+        data.resize(size);
+        if (result == VK_SUCCESS) {
+            break;
+        }
+    }
     return data;
 }
 

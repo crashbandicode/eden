@@ -4,7 +4,6 @@
 #pragma once
 
 #include <mutex>
-#include <unordered_set>
 #include <utility>
 
 namespace Vulkan {
@@ -15,12 +14,13 @@ class StoredPipelines {
 public:
     explicit StoredPipelines(Cache& cache_, std::mutex& mutex_) : cache{cache_}, mutex{mutex_} {}
 
-    /// The list can hold a key more than once
+    /// The list can hold a key more than once: per driver version, or again after a build failed.
+    /// The first entry that can be built is used, so a failed one never hides a good one.
     template <typename Func>
     void Build(const typename Cache::key_type& key, Func&& build) {
         {
             std::scoped_lock lock{mutex};
-            if (!taken.insert(key.Hash()).second) {
+            if (cache.contains(key)) {
                 return;
             }
         }
@@ -34,7 +34,6 @@ public:
 private:
     Cache& cache;
     std::mutex& mutex;
-    std::unordered_set<size_t> taken;
 };
 
 } // namespace Vulkan

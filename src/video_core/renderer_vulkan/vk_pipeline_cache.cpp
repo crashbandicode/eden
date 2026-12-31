@@ -1102,6 +1102,10 @@ void PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& fi
                                                  u32 cache_version) {
     const std::vector<char> cache_data{pipeline_cache ? pipeline_cache.Data()
                                                       : std::vector<char>{}};
+    if (cache_data.empty()) {
+        // Nothing to store: keep the file of an earlier session
+        return;
+    }
     if (WritePipelineCacheFile(filename, VULKAN_CACHE_MAGIC_NUMBER, cache_version, cache_data)) {
         LOG_INFO(Render_Vulkan, "Vulkan driver pipelines cached at: {}",
                  Common::FS::PathToUTF8String(filename));

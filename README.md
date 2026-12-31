@@ -92,7 +92,7 @@ And everyone who continues or had contributed to the project! <3
 
 ## Topologies covered
 
-This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through another player in the room. Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. See [how players connect](./docs/user/MultiplayerDetails.md#how-players-connect). Since 0.3.2, a player who can't reach the room's creator directly can join through another player in the room or a volunteer ([joining through another player](./docs/user/MultiplayerDetails.md#joining-through-another-player)). Since 0.3.4, a player carried by a volunteer moves to a second one if the first leaves, and a room can go on with a new host when its host leaves.
+This fork adds room-by-code multiplayer (**Multiplayer → Direct Connection (P2P)**, see the [how-to](./docs/user/Multiplayer.md#direct-connection-p2p-with-a-room-code)). A room holds up to eight players. Gameplay goes straight between players who can connect directly; others are reached through the room creator or through another player in the room. Players in a room automatically help carry each other's gameplay when that gives a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. See [how players connect](./docs/user/MultiplayerDetails.md#how-players-connect). Since 0.3.2, a player who can't reach the room's creator directly can join through another player in the room or a volunteer ([joining through another player](./docs/user/MultiplayerDetails.md#joining-through-another-player)). Since 0.3.4, a player carried by a volunteer moves to a second one if the first leaves, and a room can go on with a new host when its host leaves. 0.3.4 also fixes a graphics error that could crash Eden in the middle of a game.
 
 
 These network layouts were tested for the 2026-12-23 release, with two players per room. Counts refer to connection attempts, not gameplay sessions. Rows marked † ran on `e4e61be`, the parent of the release commit `72a001b`, which updates messages and handles blank entries separately. "SSC" is the Smash Switch Connect plugin, which uses the same room codes inside the game on a Switch or in Eden.
@@ -116,6 +116,13 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | The same, with no second volunteer in reach (simulated network) | That player's connection ended; nobody else lost anything |
 | The host leaves a room of four, all on Eden (simulated network) | Another player took the room over in about two seconds |
 | The host leaves a room of six, and nobody who stays can host more than four (simulated network) | The room closed for everyone; each player was told |
+| A Smash Switch Connect player creates a room of three and leaves after the first match; an Eden player takes the room over | The other player followed; the two played a second match to Results |
+| The Eden creator of a room of three leaves during a match; a Smash Switch Connect player takes the room over | The other player followed, the one who left joined again with the new code, and the three played a match to Results |
+| One player's game is stopped by force, then the Eden creator leaves at once | The hand-over gave up after three seconds and the room closed; a new room could be made right away |
+| Windows: Smash starts to the main menu, Eden creates a room, a player on Linux joins and leaves | Worked |
+| Android (Galaxy S21): Smash starts to the main menu; the phone joins a room made on Windows and leaves | Worked; no picture errors in the opening film and the menus. No match was played on the phone |
+
+In the rows with Smash Switch Connect, the plugin ran in Eden on Linux PCs, not on a Switch. The first of these rows and the two start tests ran on the Eden files of this release; the other two ran on earlier 0.3.4 test builds.
 
 **0.3.2** (December 30, 2026)
 

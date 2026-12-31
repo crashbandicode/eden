@@ -70,7 +70,7 @@ When the host leaves, another player takes the room over and the others stay. In
 | --- | --- |
 | How often? | Once per room. When the new host leaves, the room closes. |
 | During a match? | The match ends. The room goes on. |
-| Who takes it? | An Eden player first. A Switch only if four or fewer players stay. |
+| Who takes it? | An Eden player first. A Switch only if four or fewer players stay. For a room made with Smash Switch Connect, the Eden player needs 0.3.4. |
 | When does the room close instead? | If five or more stay and only a Switch could take it, if nobody can reach all the others directly, or if the host's game crashes. |
 
 [Hand-over messages](MultiplayerDetails.md#handing-the-room-over)

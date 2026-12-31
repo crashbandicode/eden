@@ -762,6 +762,7 @@ u128 HashTranslator(const TranslationDevice& device, std::span<const char> versi
     Writer writer;
     Count(writer, version.size(), version.size());
     writer.Bytes(version.data(), version.size());
+    Visit(writer, described);
     return Hash(writer.out);
 }
 
@@ -775,11 +776,12 @@ TranslationKey MakeTranslationKey(const u128& translator, const TranslationSetti
     static_assert(std::has_unique_object_representations_v<TranslationSettings>);
     Writer input;
     input.Bytes(&translator, sizeof(translator));
+    input.Bytes(&settings, sizeof(settings));
     Count(input, pipeline_key.size(), pipeline_key.size());
     input.Bytes(pipeline_key.data(), pipeline_key.size());
     Count(input, envs.size(), envs.size());
     for (const auto& env : envs) {
-        static_cast<void>(env); // Not written yet
+        env.Describe(input.out);
     }
     return {
         .hash = Hash(input.out),

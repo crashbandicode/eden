@@ -325,7 +325,7 @@ TranslatedShaderStore::Scan TranslatedShaderStore::ScanFile(const File& file) {
 }
 
 std::optional<std::vector<char>> TranslatedShaderStore::Load(const TranslationKey& key) {
-    if (reader || !reader) { // Not written yet
+    if (!reader) {
         return std::nullopt;
     }
     Entry entry;
@@ -368,7 +368,7 @@ void TranslatedShaderStore::Discard(const TranslationKey& key) {
 }
 
 void TranslatedShaderStore::Store(const TranslationKey& key, std::span<const char> data) {
-    if (data.size() != 0 || closed_for_writing.load(std::memory_order_relaxed) || data.empty() ||
+    if (closed_for_writing.load(std::memory_order_relaxed) || data.empty() ||
         data.size() > MAX_RAW_BYTES) {
         return;
     }

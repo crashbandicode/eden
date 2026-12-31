@@ -25,6 +25,7 @@ module;
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 #include <format>
 
 #include "common/logging.h"
@@ -1306,57 +1307,45 @@ namespace {
 /// A room by code: how long its host stays for members that have not acknowledged the room-closed notice.
 constexpr auto CloseNoticeWait = std::chrono::milliseconds(1000);
 
-void ENET_CALLBACK CloseNoticeDone(ENetPacket* packet) {
-    *static_cast<bool*>(packet->userData) = true;
+/// ENet holds nothing for this peer that it has not acknowledged, or the peer is gone.
+bool HasEverything(const ENetPeer* peer) {
+    return peer->state != ENET_PEER_STATE_CONNECTED ||
+           (enet_list_empty(&peer->sentReliableCommands) && enet_list_empty(&peer->outgoingCommands) &&
+            enet_list_empty(&peer->outgoingSendReliableCommands));
 }
 } // namespace
 
 void Room::RoomImpl::SendCloseMessage() {
     Packet packet;
     packet.Write(static_cast<u8>(IdCloseRoom));
-    if (code_gate) {
-        // 0.3.4: sent once and never again, a lost notice, or an earlier packet lost before it, left the member in the
-        // dead room until its own timeout. ENet frees the packet once every member acknowledged it or is gone.
-        ENetPacket* notice = enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-        if (notice == nullptr) {
-            return;
-        }
-        bool done = false;
-        notice->userData = &done;
-        notice->freeCallback = &CloseNoticeDone;
-        {
-            std::lock_guard lock(member_mutex);
+    std::vector<ENetPeer*> told;
+    {
+        std::lock_guard lock(member_mutex);
+        if (!members.empty()) {
+            ENetPacket* enet_packet =
+                enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
             for (auto& member : members) {
-                enet_peer_send(member.peer, 0, notice);
+                enet_peer_send(member.peer, 0, enet_packet);
+                told.push_back(member.peer);
             }
         }
-        if (notice->referenceCount == 0) {
-            enet_packet_destroy(notice); // nobody to tell
+        enet_host_flush(server);
+        if (!code_gate) {
+            for (auto& member : members) {
+                enet_peer_disconnect(member.peer, 0);
+            }
             return;
         }
-        const auto until = std::chrono::steady_clock::now() + CloseNoticeWait;
-        while (!done && std::chrono::steady_clock::now() < until) {
-            ENetEvent event{};
-            if (enet_host_service(server, &event, 10) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
-                enet_packet_destroy(event.packet); // the room is closed: nothing is handled any more
-            }
-        }
-        if (!done) {
-            notice->freeCallback = nullptr; // freed with the host, after this call
-        }
-        return;
     }
-    std::lock_guard lock(member_mutex);
-    if (!members.empty()) {
-        ENetPacket* enet_packet =
-            enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-        for (auto& member : members) {
-            enet_peer_send(member.peer, 0, enet_packet);
+    // 0.3.4, a room by code: sent once, a lost notice left the member in the dead room until its own timeout. So did a
+    // lost packet before it: ENet acknowledges the notice, but hands it over only after what was sent earlier. The host
+    // stays until every member has everything.
+    const auto until = std::chrono::steady_clock::now() + CloseNoticeWait;
+    while (!std::all_of(told.begin(), told.end(), HasEverything) && std::chrono::steady_clock::now() < until) {
+        ENetEvent event{};
+        if (enet_host_service(server, &event, 10) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet); // the room is closed: nothing is handled any more
         }
-    }
-    enet_host_flush(server);
-    for (auto& member : members) {
-        enet_peer_disconnect(member.peer, 0);
     }
 }
 

@@ -12,7 +12,8 @@ add_library(frontend_common STATIC
     firmware_manager.cpp
     data_manager.h data_manager.cpp
     settings_generator.h settings_generator.cpp
-    mod_manager.h mod_manager.cpp)
+    mod_manager.h mod_manager.cpp
+    shader_files.h shader_files.cpp)
 
 if (ENABLE_UPDATE_CHECKER)
     target_sources(frontend_common PRIVATE

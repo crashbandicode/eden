@@ -46,6 +46,7 @@
 #include "frontend_common/control/control_settings.h"
 #include "frontend_common/control/control_trace.h"
 #include "frontend_common/control/macro_engine.h"
+#include "frontend_common/shader_files.h"
 #include "jni/control/android_control.h"
 
 // Eden headers with module imports, after every standard header.
@@ -60,6 +61,7 @@
 #include "video_core/recording/session.h"
 #include "video_core/recording/session_target.h"
 #include "video_core/renderer_base.h"
+#include "video_core/renderer_vulkan/translated_shader_counts.h"
 import common.android;
 import common.scm;
 import common.settings;
@@ -774,6 +776,46 @@ private:
                     {"lan_online", Settings::values.lan_online.GetValue()}};
     }
 
+    /// The desktop's shaders.status and shaders.clear
+    Json Shaders(const std::string& method, const Json& params) {
+        namespace ShaderFiles = FrontendCommon::ShaderFiles;
+        const bool clears = method == "shaders.clear";
+        const auto text = [&params](const char* name, const char* fallback) -> std::string {
+            const auto it = params.find(name);
+            return it == params.end() ? fallback : it->is_string() ? it->get<std::string>() : "?";
+        };
+        const auto id_text = text("program_id", "");
+        const auto program_id = ShaderFiles::ParseProgramId(id_text);
+        const auto kind = ShaderFiles::ParseKind(text("kind", "vulkan"));
+        if ((!program_id && (clears || !id_text.empty())) || (clears && !kind)) {
+            return Control::Error("invalid_params",
+                                  "program_id must be hexadecimal; kind must be translated, driver, vulkan or all");
+        }
+        if (clears) {
+            if (EmulationSession::GetInstance().System().IsPoweredOn()) {
+                return Control::Error("emulation_running", "Stop emulation before clearing shaders");
+            }
+            if (!ShaderFiles::Clear(*program_id, *kind)) {
+                return Control::Error("clear_failed", "A shader file could not be deleted");
+            }
+        }
+        Json files = Json::array();
+        if (program_id) {
+            for (const auto& file : ShaderFiles::List(*program_id)) {
+                files.push_back({{"name", file.name}, {"bytes", file.bytes}});
+            }
+        }
+        const auto& counts = Vulkan::GetTranslatedShaderCounts();
+        return Control::Success({{"files", std::move(files)},
+                                 {"active", counts.active.load()},
+                                 {"loaded", counts.loaded.load()},
+                                 {"translated", counts.translated.load()},
+                                 {"stored", counts.stored.load()},
+                                 {"damaged", counts.damaged.load()},
+                                 {"compared", counts.compared.load()},
+                                 {"different", counts.different.load()}});
+    }
+
     /// ldn.* as the desktop adapter answers them (UI-free core calls).
     Json Ldn(const std::string& method, const Json& params) {
         auto& system = EmulationSession::GetInstance().System();
@@ -966,6 +1008,9 @@ private:
         if (method.starts_with("settings.") || method == "log.filter") {
             return settings->Handle(method, params);
         }
+        if (method == "shaders.status" || method == "shaders.clear") {
+            return Shaders(method, params);
+        }
         if (method.starts_with("ldn.")) {
             return Ldn(method, params);
         }
@@ -983,6 +1028,7 @@ private:
                                          "input.trigger", "input.ring", "input.reset", "recording.start",
                                          "recording.stop", "recording.status", "settings.list",
                                          "settings.get", "settings.set", "settings.save", "log.filter",
+                                         "shaders.status", "shaders.clear",
                                          "ldn.configure", "ldn.start", "ldn.stop", "ldn.status",
                                          "renderer.screenshot", "macro.list", "macro.inspect", "macro.record",
                                          "macro.record_from", "macro.marker", "macro.play", "macro.stop",
@@ -1009,6 +1055,8 @@ private:
             {"settings.get", "{key: core.<name> from settings.list} -> the setting; values are strings, tokens and passwords redacted"},
             {"settings.set", "{key, value} validated like the desktop; mute with core.volume 0; settings.save persists"},
             {"log.filter", "{filter: nonempty string <= 4096} -> sets the global log filter"},
+            {"shaders.status", "{program_id?:hex} -> files[name,bytes] of that game and, for the last started game, active,loaded,translated,stored,damaged,compared,different: Vulkan shaders taken from the disk, translated, written, refused; the last two with core.verify_translated_shader_cache"},
+            {"shaders.clear", "{program_id:hex, kind?:translated|driver|vulkan|all=vulkan}; no game running; deletes the shader files of a game, -> as shaders.status"},
             {"ldn.configure", "{backend:room|ldn_mitm,interface?:string}; stopped emulation only, validates all parameters before applying, stops old listeners when configuration changes; settings.save persists; does not change airplane_mode or lan_online"},
             {"ldn.start", "{} -> LDN status; starts selected ldn_mitm listeners on the selected real IPv4 interface, UDP/TCP 11452; idempotent; no game or frontend room needed"},
             {"ldn.stop", "{} -> LDN status; closes owned ldn_mitm listeners/peers; idempotent; does not stop Eden or LAN Online"},

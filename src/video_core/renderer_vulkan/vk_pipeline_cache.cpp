@@ -18,11 +18,8 @@
 #include <bit>
 #include <numeric>
 
-#include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
-#include "shader_recompiler/frontend/maxwell/translate_program.h"
-#include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/program_header.h"
 
 #include "video_core/engines/kepler_compute.h"
@@ -59,11 +56,6 @@ import common;
 namespace Vulkan {
 
 namespace {
-using Shader::Backend::SPIRV::EmitSPIRV;
-using Shader::Maxwell::ConvertLegacyToGeneric;
-using Shader::Maxwell::GenerateGeometryPassthrough;
-using Shader::Maxwell::MergeDualVertexPrograms;
-using Shader::Maxwell::TranslateProgram;
 using VideoCommon::ComputeEnvironment;
 using VideoCommon::FileEnvironment;
 using VideoCommon::GenericEnvironment;
@@ -78,239 +70,15 @@ constexpr std::chrono::milliseconds LOAD_REPORT_INTERVAL{50};
 constexpr std::chrono::seconds LOAD_SAVE_INTERVAL{15};
 constexpr PipelineCacheMagic VULKAN_CACHE_MAGIC_NUMBER{'y', 'u', 'z', 'u', 'v', 'k', 'c', 'h'};
 
+template <typename Key>
+std::span<const char> KeyBytes(const Key& key) {
+    static_assert(std::has_unique_object_representations_v<Key>);
+    return {reinterpret_cast<const char*>(&key), sizeof(key)};
+}
+
 template <typename Container>
 auto MakeSpan(Container& container) {
     return std::span(container.data(), container.size());
-}
-
-Shader::OutputTopology MaxwellToOutputTopology(Maxwell::PrimitiveTopology topology) {
-    switch (topology) {
-    case Maxwell::PrimitiveTopology::Points:
-        return Shader::OutputTopology::PointList;
-    case Maxwell::PrimitiveTopology::LineStrip:
-        return Shader::OutputTopology::LineStrip;
-    default:
-        return Shader::OutputTopology::TriangleStrip;
-    }
-}
-
-Shader::CompareFunction MaxwellToCompareFunction(Maxwell::ComparisonOp comparison) {
-    switch (comparison) {
-    case Maxwell::ComparisonOp::Never_D3D:
-    case Maxwell::ComparisonOp::Never_GL:
-        return Shader::CompareFunction::Never;
-    case Maxwell::ComparisonOp::Less_D3D:
-    case Maxwell::ComparisonOp::Less_GL:
-        return Shader::CompareFunction::Less;
-    case Maxwell::ComparisonOp::Equal_D3D:
-    case Maxwell::ComparisonOp::Equal_GL:
-        return Shader::CompareFunction::Equal;
-    case Maxwell::ComparisonOp::LessEqual_D3D:
-    case Maxwell::ComparisonOp::LessEqual_GL:
-        return Shader::CompareFunction::LessThanEqual;
-    case Maxwell::ComparisonOp::Greater_D3D:
-    case Maxwell::ComparisonOp::Greater_GL:
-        return Shader::CompareFunction::Greater;
-    case Maxwell::ComparisonOp::NotEqual_D3D:
-    case Maxwell::ComparisonOp::NotEqual_GL:
-        return Shader::CompareFunction::NotEqual;
-    case Maxwell::ComparisonOp::GreaterEqual_D3D:
-    case Maxwell::ComparisonOp::GreaterEqual_GL:
-        return Shader::CompareFunction::GreaterThanEqual;
-    case Maxwell::ComparisonOp::Always_D3D:
-    case Maxwell::ComparisonOp::Always_GL:
-        return Shader::CompareFunction::Always;
-    }
-    UNIMPLEMENTED_MSG("Unimplemented comparison op={}", comparison);
-    return {};
-}
-
-Shader::AttributeType CastAttributeType(const FixedPipelineState::VertexAttribute& attr) {
-    if (attr.enabled == 0) {
-        return Shader::AttributeType::Disabled;
-    }
-    switch (attr.Type()) {
-    case Maxwell::VertexAttribute::Type::UnusedEnumDoNotUseBecauseItWillGoAway:
-        ASSERT_MSG(false, "Invalid vertex attribute type!");
-        return Shader::AttributeType::Disabled;
-    case Maxwell::VertexAttribute::Type::SNorm:
-    case Maxwell::VertexAttribute::Type::UNorm:
-    case Maxwell::VertexAttribute::Type::Float:
-        return Shader::AttributeType::Float;
-    case Maxwell::VertexAttribute::Type::SInt:
-        return Shader::AttributeType::SignedInt;
-    case Maxwell::VertexAttribute::Type::UInt:
-        return Shader::AttributeType::UnsignedInt;
-    case Maxwell::VertexAttribute::Type::UScaled:
-        return Shader::AttributeType::UnsignedScaled;
-    case Maxwell::VertexAttribute::Type::SScaled:
-        return Shader::AttributeType::SignedScaled;
-    }
-    return Shader::AttributeType::Float;
-}
-
-Shader::AttributeType AttributeType(const FixedPipelineState& state, size_t index) {
-    switch (state.DynamicAttributeType(index)) {
-    case 0:
-        return Shader::AttributeType::Disabled;
-    case 1:
-        return Shader::AttributeType::Float;
-    case 2:
-        return Shader::AttributeType::SignedInt;
-    case 3:
-        return Shader::AttributeType::UnsignedInt;
-    }
-    return Shader::AttributeType::Disabled;
-}
-
-Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> programs,
-                                    const GraphicsPipelineCacheKey& key,
-                                    const Shader::IR::Program& program,
-                                    const Shader::IR::Program* previous_program,
-                                    const Vulkan::Device& device) {
-    Shader::RuntimeInfo info;
-    if (previous_program) {
-        info.previous_stage_stores = previous_program->info.stores;
-        info.previous_stage_legacy_stores_mapping = previous_program->info.legacy_stores_mapping;
-        if (previous_program->is_geometry_passthrough) {
-            info.previous_stage_stores.mask |= previous_program->info.passthrough.mask;
-        }
-    } else {
-        info.previous_stage_stores.mask.set();
-    }
-    const Shader::Stage stage{program.stage};
-    const bool has_geometry{key.unique_hashes[4] != 0 && !programs[4].is_geometry_passthrough};
-    const bool gl_ndc{key.state.ndc_minus_one_to_one != 0};
-    const float point_size{std::bit_cast<float>(key.state.point_size)};
-    switch (stage) {
-    case Shader::Stage::VertexB:
-        if (!has_geometry) {
-            if (key.state.topology == Maxwell::PrimitiveTopology::Points) {
-                info.fixed_state_point_size = point_size;
-            }
-            if (key.state.xfb_enabled) {
-                if (device.IsExtTransformFeedbackSupported()) {
-                    auto [varyings, count] =
-                        VideoCommon::MakeTransformFeedbackVaryings(key.state.xfb_state);
-                    info.xfb_varyings = varyings;
-                    info.xfb_count = count;
-                } else {
-                    LOG_WARNING(Render_Vulkan, "XFB requested in pipeline key but device lacks VK_EXT_transform_feedback; ignoring XFB decorations");
-                }
-            }
-            info.convert_depth_mode = gl_ndc;
-        }
-        if (key.state.dynamic_vertex_input) {
-            for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
-                info.generic_input_types[index] = AttributeType(key.state, index);
-            }
-        } else {
-            std::ranges::transform(key.state.attributes, info.generic_input_types.begin(),
-                                   &CastAttributeType);
-        }
-        break;
-    case Shader::Stage::TessellationEval:
-        info.tess_clockwise = key.state.tessellation_clockwise != 0;
-        info.tess_primitive = [&key] {
-            const u32 raw{key.state.tessellation_primitive.Value()};
-            switch (static_cast<Maxwell::Tessellation::DomainType>(raw)) {
-            case Maxwell::Tessellation::DomainType::Isolines:
-                return Shader::TessPrimitive::Isolines;
-            case Maxwell::Tessellation::DomainType::Triangles:
-                return Shader::TessPrimitive::Triangles;
-            case Maxwell::Tessellation::DomainType::Quads:
-                return Shader::TessPrimitive::Quads;
-            }
-            ASSERT(false);
-            return Shader::TessPrimitive::Triangles;
-        }();
-        info.tess_spacing = [&] {
-            const u32 raw{key.state.tessellation_spacing};
-            switch (static_cast<Maxwell::Tessellation::Spacing>(raw)) {
-            case Maxwell::Tessellation::Spacing::Integer:
-                return Shader::TessSpacing::Equal;
-            case Maxwell::Tessellation::Spacing::FractionalOdd:
-                return Shader::TessSpacing::FractionalOdd;
-            case Maxwell::Tessellation::Spacing::FractionalEven:
-                return Shader::TessSpacing::FractionalEven;
-            }
-            ASSERT(false);
-            return Shader::TessSpacing::Equal;
-        }();
-        break;
-    case Shader::Stage::Geometry:
-        if (program.output_topology == Shader::OutputTopology::PointList) {
-            info.fixed_state_point_size = point_size;
-        }
-        if (key.state.xfb_enabled != 0) {
-            if (device.IsExtTransformFeedbackSupported()) {
-                auto [varyings, count] =
-                    VideoCommon::MakeTransformFeedbackVaryings(key.state.xfb_state);
-                info.xfb_varyings = varyings;
-                info.xfb_count = count;
-            } else {
-                LOG_WARNING(Render_Vulkan, "XFB requested in pipeline key but device lacks VK_EXT_transform_feedback; ignoring XFB decorations");
-            }
-        }
-        info.convert_depth_mode = gl_ndc;
-        break;
-    case Shader::Stage::Fragment: {
-        info.alpha_test_func = MaxwellToCompareFunction(
-            key.state.UnpackComparisonOp(key.state.alpha_test_func.Value()));
-        info.alpha_test_reference = std::bit_cast<float>(key.state.alpha_test_ref);
-
-        info.dual_source_blend = key.state.attachment0_dual_source_blend != 0;
-
-        if (device.IsMoltenVK()) {
-            for (size_t i = 0; i < 8; ++i) {
-                const auto format = static_cast<Tegra::RenderTargetFormat>(key.state.color_formats[i]);
-                const auto pixel_format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(format);
-                if (VideoCore::Surface::IsPixelFormatInteger(pixel_format)) {
-                    if (VideoCore::Surface::IsPixelFormatSignedInteger(pixel_format)) {
-                        info.color_output_types[i] = Shader::AttributeType::SignedInt;
-                    } else {
-                        info.color_output_types[i] = Shader::AttributeType::UnsignedInt;
-                    }
-                } else {
-                    info.color_output_types[i] = Shader::AttributeType::Float;
-                }
-            }
-        }
-        break;
-    }
-    default:
-        break;
-    }
-    switch (key.state.topology) {
-    case Maxwell::PrimitiveTopology::Points:
-        info.input_topology = Shader::InputTopology::Points;
-        break;
-    case Maxwell::PrimitiveTopology::Lines:
-    case Maxwell::PrimitiveTopology::LineLoop:
-    case Maxwell::PrimitiveTopology::LineStrip:
-        info.input_topology = Shader::InputTopology::Lines;
-        break;
-    case Maxwell::PrimitiveTopology::Triangles:
-    case Maxwell::PrimitiveTopology::TriangleStrip:
-    case Maxwell::PrimitiveTopology::TriangleFan:
-    case Maxwell::PrimitiveTopology::Quads:
-    case Maxwell::PrimitiveTopology::QuadStrip:
-    case Maxwell::PrimitiveTopology::Polygon:
-    case Maxwell::PrimitiveTopology::Patches:
-        info.input_topology = Shader::InputTopology::Triangles;
-        break;
-    case Maxwell::PrimitiveTopology::LinesAdjacency:
-    case Maxwell::PrimitiveTopology::LineStripAdjacency:
-        info.input_topology = Shader::InputTopology::LinesAdjacency;
-        break;
-    case Maxwell::PrimitiveTopology::TrianglesAdjacency:
-    case Maxwell::PrimitiveTopology::TriangleStripAdjacency:
-        info.input_topology = Shader::InputTopology::TrianglesAdjacency;
-        break;
-    }
-    info.force_early_z = key.state.early_z != 0;
-    info.y_negate = key.state.y_negate != 0;
-    return info;
 }
 
 /// Every core but one. For the loading screen, where no game runs yet.
@@ -391,7 +159,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     if (driver_id == VK_DRIVER_ID_MESA_TURNIP) {
         supported_subgroup_stages &= ~(1u << static_cast<u32>(Shader::Stage::Geometry));
     }
-    profile = Shader::Profile{
+    translation_device.profile = Shader::Profile{
         .supported_spirv = device.SupportedSpirvVersion(),
         .unified_descriptor_binding = true,
         .support_descriptor_aliasing = device.IsDescriptorAliasingSupported(),
@@ -484,7 +252,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .max_user_clip_distances = device.GetMaxUserClipDistances()
     };
 
-    host_info = Shader::HostTranslateInfo{
+    translation_device.host_info = Shader::HostTranslateInfo{
         .min_ssbo_alignment = device.GetStorageBufferAlignment(),
         .max_per_stage_descriptor_sampled_images = device.GetMaxPerStageDescriptorSampledImages(),
         .max_per_stage_resources = device.GetMaxPerStageResources(),
@@ -507,10 +275,20 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .support_viewport_mask = device.IsNvViewportArray2Supported(),
         .support_geometry_shader_passthrough = device.IsNvGeometryShaderPassthroughSupported(),
         .support_conditional_barrier = device.SupportsConditionalBarriers(),
-        .single_lane_geometry_subgroups = !profile.SupportsSubgroupStage(Shader::Stage::Geometry),
+        .single_lane_geometry_subgroups = !translation_device.profile.SupportsSubgroupStage(Shader::Stage::Geometry),
         .support_attribute_texture_handle = true,
     };
-    host_info.ApplyDescriptorLimitPolicy();
+    translation_device.host_info.ApplyDescriptorLimitPolicy();
+    translation_device.driver_id = driver_id;
+    translation_device.driver_version = device.GetDriverVersion();
+    translation_device.api_version = device.ApiVersion();
+    translation_device.has_transform_feedback = device.IsExtTransformFeedbackSupported();
+    translation_device.is_molten_vk = device.IsMoltenVK();
+    translation_device.refuse_broken_patterns = driver_id != VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+    if (driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || driver_id == VK_DRIVER_ID_ARM_PROPRIETARY) {
+        translation_device.max_shared_memory = device.GetMaxComputeSharedMemorySize();
+    }
+    translator_hash = HashTranslator(translation_device);
 
     if (device.GetMaxVertexInputAttributes() < Maxwell::NumVertexAttributes) {
         LOG_WARNING(Render_Vulkan, "maxVertexInputAttributes is too low: {} < {}",
@@ -649,6 +427,15 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             LoadVulkanPipelineCache(vulkan_pipeline_cache_filename, VULKAN_CACHE_VERSION);
     }
 
+    auto& counts{GetTranslatedShaderCounts()};
+    counts.Reset();
+    shader_store.reset();
+    verify_stored_shaders = Settings::values.verify_translated_shader_cache.GetValue();
+    if (Settings::values.use_translated_shader_cache.GetValue()) {
+        shader_store = std::make_unique<TranslatedShaderStore>(base_dir / "vulkan_shaders.bin");
+        counts.active = true;
+    }
+
     struct {
         std::mutex mutex;
         size_t total{};
@@ -697,7 +484,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
 
         load_workers->QueueWork([this, key, env_ = std::move(env), &state,
                                  &report_built](ShaderPools* pools) mutable {
-            auto pipeline{CreateComputePipeline(*pools, key, env_, state.statistics.get(), false)};
+            auto pipeline{CreateComputePipeline(*pools, key, env_, state.statistics.get(), false, true)};
             pools->ReleaseContents();
             std::scoped_lock lock{state.mutex};
             if (pipeline) {
@@ -727,7 +514,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
                 env_ptrs.push_back(&env);
             }
             auto pipeline{CreateGraphicsPipeline(*pools, key, MakeSpan(env_ptrs),
-                                                 state.statistics.get(), false)};
+                                                 state.statistics.get(), false, envs_)};
             pools->ReleaseContents();
 
             std::scoped_lock lock{state.mutex};
@@ -767,6 +554,18 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         vulkan_pipeline_cache.Read(&size, nullptr);
         last_cache_size.store(size, std::memory_order_relaxed);
         last_flush = std::chrono::steady_clock::now();
+    }
+    if (shader_store) {
+        const bool complete{!stop_loading.stop_requested()};
+        serialization_thread.QueueWork([this, complete] { shader_store->FinishLoad(complete); });
+        LOG_INFO(Render_Vulkan,
+                 "Translated shaders: {} from the disk ({} MB), {} translated, {} damaged",
+                 counts.loaded.load(), shader_store->FileBytes() >> 20, counts.translated.load(),
+                 counts.damaged.load());
+        if (verify_stored_shaders) {
+            LOG_INFO(Render_Vulkan, "Translated shaders: {} compared with a new translation, {} different",
+                     counts.compared.load(), counts.different.load());
+        }
     }
 
     if (state.statistics) {
@@ -867,104 +666,28 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) const
 std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     ShaderPools& pools, const GraphicsPipelineCacheKey& key,
     std::span<Shader::Environment* const> envs, PipelineStatistics* statistics,
-    bool build_in_parallel) try {
+    bool build_in_parallel, std::span<const VideoCommon::FileEnvironment> stored_envs) try {
     auto hash = key.Hash();
     LOG_DEBUG(Render_Vulkan, "{:#016x}", hash);
-    size_t env_index{0};
-    std::array<Shader::IR::Program, Maxwell::MaxShaderProgram> programs;
-    const bool uses_vertex_a{key.unique_hashes[0] != 0};
-    const bool uses_vertex_b{key.unique_hashes[1] != 0};
-
-    // Layer passthrough generation for devices without VK_EXT_shader_viewport_index_layer
-    Shader::IR::Program* layer_source_program{};
-
-    for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
-        const bool is_emulated_stage = layer_source_program != nullptr &&
-                                       index == static_cast<u32>(Maxwell::ShaderType::Geometry);
-        if (key.unique_hashes[index] == 0 && is_emulated_stage) {
-            auto topology = MaxwellToOutputTopology(key.state.topology);
-            programs[index] = GenerateGeometryPassthrough(pools.inst, pools.block, host_info,
-                                                          *layer_source_program, topology);
-            continue;
-        }
-        if (key.unique_hashes[index] == 0) {
-            continue;
-        }
-        Shader::Environment& env{*envs[env_index]};
-        ++env_index;
-
-        const u32 cfg_offset{static_cast<u32>(env.StartAddress() + sizeof(Shader::ProgramHeader))};
-        Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
-        if (!uses_vertex_a || index != 1) {
-            // Normal path
-            programs[index] = TranslateProgram(pools.inst, pools.block, env, cfg, host_info);
-        } else {
-            // VertexB path when VertexA is present.
-            auto& program_va{programs[0]};
-            auto program_vb{TranslateProgram(pools.inst, pools.block, env, cfg, host_info)};
-            programs[index] = MergeDualVertexPrograms(program_va, program_vb, env);
-        }
-
-        if (device.GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY && Shader::Optimization::HasBrokenPattern(programs[index])) {
-            LOG_WARNING(Render_Vulkan, "0x{:016x}: Skipping shader with known issues", key.unique_hashes[index]);
-            return nullptr;
-        }
-
-        if (Settings::values.dump_guest_shaders) {
-            env.Dump(hash, key.unique_hashes[index]);
-        }
-
-        if (programs[index].info.requires_layer_emulation) {
-            layer_source_program = &programs[index];
-        }
+    const auto translate{
+        [&] { return TranslateGraphics(pools, translation_device, key, envs); }};
+    const auto shaders{stored_envs.empty() ? translate()
+                                           : LoadOrTranslate(KeyBytes(key), stored_envs, translate)};
+    if (!shaders) {
+        return nullptr;
     }
     std::array<const Shader::Info*, Maxwell::MaxShaderStage> infos{};
     std::array<vk::ShaderModule, Maxwell::MaxShaderStage> modules;
-
-    const Shader::IR::Program* previous_stage{};
-    Shader::Backend::Bindings binding;
-    for (size_t index = uses_vertex_a && uses_vertex_b ? 1 : 0; index < Maxwell::MaxShaderProgram;
-         ++index) {
-        const bool is_emulated_stage = layer_source_program != nullptr &&
-                                       index == static_cast<u32>(Maxwell::ShaderType::Geometry);
-        if (key.unique_hashes[index] == 0 && !is_emulated_stage) {
+    for (size_t stage = 0; stage < Maxwell::MaxShaderStage; ++stage) {
+        static constexpr std::array stage_names{"vertex", "tess_control", "tess_eval", "geometry",
+                                                "fragment"};
+        const auto& translated{(*shaders)[stage]};
+        if (translated.code.empty()) {
             continue;
         }
-        UNIMPLEMENTED_IF(index == 0);
-
-        Shader::IR::Program& program{programs[index]};
-        const size_t stage_index{index - 1};
-        infos[stage_index] = &program.info;
-
-        const auto runtime_info{MakeRuntimeInfo(programs, key, program, previous_stage, device)};
-        ConvertLegacyToGeneric(program, runtime_info);
-        const std::vector<u32> code{EmitSPIRV(profile, runtime_info, program, binding)};
-        device.SaveShader(code);
-        modules[stage_index] = BuildShader(device, code);
-
-        // Text log + .spv dump. Text log is gated by gpu_log_level != Off; .spv dump
-        // is independent and gated only by gpu_log_shader_dumps.
-        const bool should_log = GPU::Logging::IsActive();
-        const bool should_dump = Settings::values.gpu_log_shader_dumps.GetValue();
-        if (should_log || should_dump) {
-            static constexpr std::array stage_names{"vertex", "tess_control", "tess_eval", "geometry", "fragment"};
-            const std::string shader_name = std::format("shader_{:016x}_{}", key.unique_hashes[index], stage_names[stage_index]);
-            if (should_log) {
-                const std::string shader_info = std::format("SPIR-V size: {} bytes, hash: {:016x}",
-                    code.size() * sizeof(u32), key.unique_hashes[index]);
-                GPU::Logging::GPULogger::GetInstance().LogShaderCompilation(shader_name, shader_info);
-            }
-            if (should_dump) {
-                GPU::Logging::DumpSpirvShader(key.unique_hashes[index],
-                                              std::span<const u32>(code.data(), code.size()));
-            }
-        }
-
-        if (device.HasDebuggingToolAttached()) {
-            const std::string name{std::format("Shader {:016x}", key.unique_hashes[index])};
-            modules[stage_index].SetObjectNameEXT(name.c_str());
-        }
-        previous_stage = &program;
+        infos[stage] = &translated.info;
+        modules[stage] =
+            BuildStage(translated.code, key.unique_hashes[stage + 1], stage_names[stage]);
     }
     Common::ThreadWorker* const thread_worker{build_in_parallel ? &workers : nullptr};
     return std::make_unique<GraphicsPipeline>(
@@ -1009,6 +732,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline() {
             }
         }
         SerializePipeline(key, env_ptrs, pipeline_cache_filename, CACHE_VERSION);
+        KeepTranslation(key, MakeSpan(env_ptrs));
     });
     QueueVulkanPipelineCacheFlush();
     return pipeline;
@@ -1027,8 +751,9 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
         return pipeline;
     }
     serialization_thread.QueueWork([this, key, env_ = std::move(env)] {
-        SerializePipeline(key, std::array<const GenericEnvironment*, 1>{&env_},
-                          pipeline_cache_filename, CACHE_VERSION);
+        const std::array<const GenericEnvironment*, 1> env_ptrs{&env_};
+        SerializePipeline(key, env_ptrs, pipeline_cache_filename, CACHE_VERSION);
+        KeepTranslation(key, env_ptrs);
     });
     QueueVulkanPipelineCacheFlush();
     return pipeline;
@@ -1036,7 +761,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
 
 std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     ShaderPools& pools, const ComputePipelineCacheKey& key, Shader::Environment& env,
-    PipelineStatistics* statistics, bool build_in_parallel) try {
+    PipelineStatistics* statistics, bool build_in_parallel, bool is_stored) try {
     auto hash = key.Hash();
     if (device.HasBrokenCompute()) {
         LOG_ERROR(Render_Vulkan, "Skipping {:#016x}", hash);
@@ -1045,61 +770,132 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
 
     LOG_DEBUG(Render_Vulkan, "{:#016x}", hash);
 
-    Shader::Maxwell::Flow::CFG cfg{env, pools.flow_block, env.StartAddress()};
-
-    // Dump it before error.
-    if (Settings::values.dump_guest_shaders) {
-        env.Dump(hash, key.unique_hash);
-    }
-
-    auto program{TranslateProgram(pools.inst, pools.block, env, cfg, host_info)};
-    const VkDriverIdKHR driver_id = device.GetDriverID();
-    const bool needs_shared_mem_clamp =
-        driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ||
-        driver_id == VK_DRIVER_ID_ARM_PROPRIETARY;
-    const u32 max_shared_memory = device.GetMaxComputeSharedMemorySize();
-    if (needs_shared_mem_clamp && program.shared_memory_size > max_shared_memory) {
-        LOG_WARNING(Render_Vulkan,
-                    "Compute shader {:#016x} requests {}KB shared memory but device max is {}KB - clamping",
-                    key.unique_hash,
-                    program.shared_memory_size / 1024,
-                    max_shared_memory / 1024);
-        program.shared_memory_size = max_shared_memory;
-    }
-    const std::vector<u32> code{EmitSPIRV(profile, program)};
-    device.SaveShader(code);
-    vk::ShaderModule spv_module{BuildShader(device, code)};
-
-    // Text log + .spv dump. Same split as the graphics path.
-    const bool should_log = GPU::Logging::IsActive();
-    const bool should_dump = Settings::values.gpu_log_shader_dumps.GetValue();
-    if (should_log || should_dump) {
-        const std::string shader_name = std::format("shader_{:016x}_compute", key.unique_hash);
-        if (should_log) {
-            const std::string shader_info = std::format("SPIR-V size: {} bytes, hash: {:016x}",
-                code.size() * sizeof(u32), key.unique_hash);
-            GPU::Logging::GPULogger::GetInstance().LogShaderCompilation(shader_name, shader_info);
-        }
-        if (should_dump) {
-            GPU::Logging::DumpSpirvShader(key.unique_hash,
-                                          std::span<const u32>(code.data(), code.size()));
-        }
-    }
-
-    if (device.HasDebuggingToolAttached()) {
-        const auto name{std::format("Shader {:016x}", key.unique_hash)};
-        spv_module.SetObjectNameEXT(name.c_str());
-    }
+    const auto translate{[&]() -> std::optional<TranslatedShaders> {
+        return TranslateCompute(pools, translation_device, key.unique_hash, hash, env);
+    }};
+    // Only the list on the disk brings environments that can be named
+    const auto shaders{
+        is_stored ? LoadOrTranslate(KeyBytes(key),
+                                    std::span(static_cast<const FileEnvironment*>(&env), 1), translate)
+                  : translate()};
+    const auto& translated{shaders->front()};
+    vk::ShaderModule spv_module{BuildStage(translated.code, key.unique_hash, "compute")};
     Common::ThreadWorker* const thread_worker{build_in_parallel ? &workers : nullptr};
     return std::make_unique<ComputePipeline>(device, scheduler, vulkan_pipeline_cache, descriptor_pool,
                                              guest_descriptor_queue, descriptor_buffer_ring,
                                              thread_worker, statistics,
-                                             &shader_notify, program.info, std::move(spv_module),
+                                             &shader_notify, translated.info, std::move(spv_module),
                                              key.unique_hash);
 
 } catch (const Shader::Exception& exception) {
     LOG_ERROR(Render_Vulkan, "{}", exception.what());
     return nullptr;
+}
+
+vk::ShaderModule PipelineCache::BuildStage(std::span<const u32> code, u64 unique_hash,
+                                           std::string_view stage) {
+    device.SaveShader(code);
+    vk::ShaderModule built{BuildShader(device, code)};
+
+    // Text log + .spv dump. Text log is gated by gpu_log_level != Off; .spv dump
+    // is independent and gated only by gpu_log_shader_dumps.
+    if (GPU::Logging::IsActive()) {
+        GPU::Logging::GPULogger::GetInstance().LogShaderCompilation(
+            std::format("shader_{:016x}_{}", unique_hash, stage),
+            std::format("SPIR-V size: {} bytes, hash: {:016x}", code.size_bytes(), unique_hash));
+    }
+    if (Settings::values.gpu_log_shader_dumps.GetValue()) {
+        GPU::Logging::DumpSpirvShader(unique_hash, code);
+    }
+    if (device.HasDebuggingToolAttached()) {
+        built.SetObjectNameEXT(std::format("Shader {:016x}", unique_hash).c_str());
+    }
+    return built;
+}
+
+template <typename Func>
+std::optional<TranslatedShaders> PipelineCache::LoadOrTranslate(
+    std::span<const char> pipeline_key, std::span<const FileEnvironment> envs, Func&& translate) {
+    // A dump of the guest's shaders and the checks of the graphics debugging are part of a translation
+    if (!shader_store || Settings::values.dump_guest_shaders.GetValue() ||
+        Settings::values.renderer_debug.GetValue()) {
+        return translate();
+    }
+    auto& counts{GetTranslatedShaderCounts()};
+    const auto settings{TranslationSettings::Current()};
+    const auto name{MakeTranslationKey(translator_hash, settings, pipeline_key, envs)};
+    const auto stored{shader_store->Load(name)};
+    if (stored) {
+        auto shaders{DecodeTranslation(*stored)};
+        if (shaders && !verify_stored_shaders) {
+            counts.loaded.fetch_add(1, std::memory_order_relaxed);
+            return shaders;
+        }
+        if (!shaders) {
+            counts.damaged.fetch_add(1, std::memory_order_relaxed);
+            shader_store->Discard(name);
+        }
+    }
+    auto shaders{translate()};
+    if (!shaders || settings != TranslationSettings::Current()) {
+        return shaders;
+    }
+    const auto encoded{EncodeTranslation(*shaders)};
+    if (stored && verify_stored_shaders) {
+        counts.compared.fetch_add(1, std::memory_order_relaxed);
+        if (*stored == encoded) {
+            counts.loaded.fetch_add(1, std::memory_order_relaxed);
+            return shaders;
+        }
+        LOG_ERROR(Render_Vulkan, "Stored shaders {:016x}{:016x} differ from a new translation",
+                  name.hash[1], name.hash[0]);
+        counts.different.fetch_add(1, std::memory_order_relaxed);
+        shader_store->Discard(name);
+    }
+    counts.translated.fetch_add(1, std::memory_order_relaxed);
+    shader_store->Store(name, encoded);
+    return shaders;
+}
+
+void PipelineCache::KeepTranslation(const GraphicsPipelineCacheKey& key,
+                                    std::span<const GenericEnvironment* const> envs) try {
+    if (!shader_store) {
+        return;
+    }
+    auto recorded{VideoCommon::RecordEnvironments(envs)};
+    if (!recorded) {
+        return;
+    }
+    boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram> env_ptrs;
+    for (auto& env : *recorded) {
+        env_ptrs.push_back(&env);
+    }
+    ShaderPools pools;
+    void(LoadOrTranslate(KeyBytes(key), *recorded, [&] {
+        return TranslateGraphics(pools, translation_device, key, MakeSpan(env_ptrs));
+    }));
+    shader_store->Flush();
+} catch (const Shader::Exception& exception) {
+    LOG_DEBUG(Render_Vulkan, "Translation not kept: {}", exception.what());
+}
+
+void PipelineCache::KeepTranslation(const ComputePipelineCacheKey& key,
+                                    std::span<const GenericEnvironment* const> envs) try {
+    if (!shader_store) {
+        return;
+    }
+    auto recorded{VideoCommon::RecordEnvironments(envs)};
+    if (!recorded) {
+        return;
+    }
+    ShaderPools pools;
+    void(LoadOrTranslate(KeyBytes(key), *recorded, [&]() -> std::optional<TranslatedShaders> {
+        return TranslateCompute(pools, translation_device, key.unique_hash, key.Hash(),
+                                recorded->front());
+    }));
+    shader_store->Flush();
+} catch (const Shader::Exception& exception) {
+    LOG_DEBUG(Render_Vulkan, "Translation not kept: {}", exception.what());
 }
 
 void PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& filename,

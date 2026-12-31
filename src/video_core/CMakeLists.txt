@@ -206,6 +206,11 @@ add_library(video_core STATIC
     renderer_vulkan/vk_scheduler.h
     renderer_vulkan/vk_shader_util.cpp
     renderer_vulkan/vk_shader_util.h
+    renderer_vulkan/shader_translation.cpp
+    renderer_vulkan/shader_translation.h
+    renderer_vulkan/translated_shader_counts.h
+    renderer_vulkan/translated_shader_store.cpp
+    renderer_vulkan/translated_shader_store.h
     renderer_vulkan/vk_staging_buffer_pool.cpp
     renderer_vulkan/vk_staging_buffer_pool.h
     renderer_vulkan/vk_state_tracker.cpp
@@ -322,6 +327,59 @@ if (ENABLE_LSFG)
     )
     target_compile_definitions(video_core PUBLIC HAS_LSFG)
 endif()
+
+# The version of the shader translator, for the translations kept on the disk. From the sources, never by
+# hand: everything that takes part in a translation has to be listed. A file too many costs one slower start,
+# a file too few a wrong shader.
+file(GLOB_RECURSE TRANSLATOR_SOURCES CONFIGURE_DEPENDS
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/*.cpp
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/*.h
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/*.inc
+    ${CMAKE_SOURCE_DIR}/src/shader_recompiler/CMakeLists.txt
+    ${CMAKE_SOURCE_DIR}/src/common/bit/*
+    ${CMAKE_SOURCE_DIR}/src/common/container/*
+    ${CMAKE_SOURCE_DIR}/src/common/hash/*
+    ${CMAKE_SOURCE_DIR}/src/common/types/*
+    ${CMAKE_SOURCE_DIR}/src/common/compression/zstd*)
+list(APPEND TRANSLATOR_SOURCES
+    ${CMAKE_SOURCE_DIR}/cpmfile.json # versions of sirit, the SPIR-V headers and Boost
+    ${CMAKE_SOURCE_DIR}/src/common/alignment.ixx
+    ${CMAKE_SOURCE_DIR}/src/common/common_funcs.h
+    ${CMAKE_SOURCE_DIR}/src/common/div_ceil.ixx
+    ${CMAKE_CURRENT_SOURCE_DIR}/engines/maxwell_3d.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/shader_environment.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shader_environment.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/surface.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/surface.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/transform_feedback.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/transform_feedback.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/renderer_vulkan/fixed_pipeline_state.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/renderer_vulkan/fixed_pipeline_state.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/renderer_vulkan/shader_translation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/renderer_vulkan/shader_translation.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/renderer_vulkan/vk_graphics_pipeline.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/renderer_vulkan/vk_pipeline_cache.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/renderer_vulkan/vk_pipeline_cache.h)
+set(TRANSLATOR_LIST ${CMAKE_CURRENT_BINARY_DIR}/translator_sources.txt)
+set(TRANSLATOR_BUILD ${CMAKE_CURRENT_BINARY_DIR}/translator_build.txt)
+set(TRANSLATOR_HEADER ${CMAKE_CURRENT_BINARY_DIR}/translator_version.h)
+string(REPLACE ";" "\n" TRANSLATOR_LINES "${TRANSLATOR_SOURCES}")
+file(CONFIGURE OUTPUT ${TRANSLATOR_LIST} CONTENT "${TRANSLATOR_LINES}\n" @ONLY)
+file(CONFIGURE OUTPUT ${TRANSLATOR_BUILD} CONTENT
+"${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR} ${CMAKE_ANDROID_ARCH_ABI}
+${CMAKE_BUILD_TYPE} ${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${CMAKE_BUILD_TYPE}}
+sirit ${YUZU_USE_BUNDLED_SIRIT} ${sirit_VERSION} ${SPIRV-Headers_VERSION} boost ${Boost_VERSION}
+" @ONLY)
+add_custom_command(
+    OUTPUT ${TRANSLATOR_HEADER}
+    COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR} -DLIST=${TRANSLATOR_LIST}
+        -DBUILD=${TRANSLATOR_BUILD} -DOUT=${TRANSLATOR_HEADER}
+        -P ${CMAKE_SOURCE_DIR}/CMakeModules/HashTranslatorSources.cmake
+    DEPENDS ${TRANSLATOR_SOURCES} ${TRANSLATOR_LIST} ${TRANSLATOR_BUILD}
+        ${CMAKE_SOURCE_DIR}/CMakeModules/HashTranslatorSources.cmake
+    VERBATIM)
+target_sources(video_core PRIVATE ${TRANSLATOR_HEADER})
+target_include_directories(video_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 if (ENABLE_RESHADE)
     set(BUNDLED_FX_DIR ${CMAKE_SOURCE_DIR}/dist/post_shaders)

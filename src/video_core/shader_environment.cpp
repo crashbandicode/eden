@@ -9,7 +9,10 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "common/assert.h"
 #include "common/logging.h"
@@ -197,7 +200,7 @@ void GenericEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
     DumpImpl(pipeline_hash, shader_hash, code, read_highest, read_lowest, initial_offset, stage);
 }
 
-void GenericEnvironment::Serialize(std::ofstream& file) const {
+void GenericEnvironment::Serialize(std::ostream& file) const {
     const u64 code_size{static_cast<u64>(CachedSizeBytes())};
     const u64 num_texture_types{static_cast<u64>(texture_types.size())};
     const u64 num_texture_pixel_formats{static_cast<u64>(texture_pixel_formats.size())};
@@ -458,7 +461,7 @@ u32 ComputeEnvironment::ReadViewportTransformState() {
     return viewport_transform_state;
 }
 
-void FileEnvironment::Deserialize(std::ifstream& file) {
+void FileEnvironment::Deserialize(std::istream& file) {
     u64 code_size{};
     u64 num_texture_types{};
     u64 num_texture_pixel_formats{};
@@ -520,6 +523,50 @@ void FileEnvironment::Deserialize(std::ifstream& file) {
         }
     }
     is_proprietary_driver = texture_bound == 2;
+}
+
+void FileEnvironment::Describe(std::vector<char>& out) const {
+    const auto add_bytes{[&out](const void* data, size_t size) {
+        const char* const bytes{static_cast<const char*>(data)};
+        out.insert(out.end(), bytes, bytes + size);
+    }};
+    const auto add{[&add_bytes](const auto& value) {
+        static_assert(std::has_unique_object_representations_v<std::remove_cvref_t<decltype(value)>>);
+        add_bytes(&value, sizeof(value));
+    }};
+    const auto add_map{[&add](const auto& map) {
+        std::vector<std::pair<u64, u64>> entries;
+        entries.reserve(map.size());
+        for (const auto& [key, value] : map) {
+            entries.emplace_back(static_cast<u64>(key), static_cast<u64>(value));
+        }
+        std::ranges::sort(entries);
+        add(static_cast<u64>(entries.size()));
+        for (const auto& [key, value] : entries) {
+            add(key);
+            add(value);
+        }
+    }};
+    add(static_cast<u64>(code.size()));
+    add_bytes(code.data(), code.size() * sizeof(u64));
+    add_map(texture_types);
+    add_map(texture_pixel_formats);
+    add_map(cbuf_values);
+    add_map(cbuf_replacements);
+    add(workgroup_size);
+    add(local_memory_size);
+    add(shared_memory_size);
+    add(texture_bound);
+    add(read_lowest);
+    add(read_highest);
+    add(initial_offset);
+    add(viewport_transform_state);
+    add(start_address);
+    add(static_cast<u32>(stage));
+    add(gp_passthrough_mask);
+    add(static_cast<u32>(is_proprietary_driver));
+    static_assert(std::is_trivially_copyable_v<Shader::ProgramHeader>);
+    add_bytes(&sph, sizeof(sph));
 }
 
 void FileEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
@@ -590,6 +637,23 @@ std::optional<Shader::ReplaceConstant> FileEnvironment::GetReplaceConstBuffer(u3
         return std::nullopt;
     }
     return it->second;
+}
+
+std::optional<std::vector<FileEnvironment>> RecordEnvironments(
+    std::span<const GenericEnvironment* const> envs) {
+    if (!std::ranges::all_of(envs, &GenericEnvironment::CanBeSerialized)) {
+        return std::nullopt;
+    }
+    std::vector<FileEnvironment> recorded(envs.size());
+    for (size_t index = 0; index < envs.size(); ++index) {
+        std::stringstream record(std::ios::in | std::ios::out | std::ios::binary);
+        envs[index]->Serialize(record);
+        recorded[index].Deserialize(record);
+        if (!record) {
+            return std::nullopt;
+        }
+    }
+    return recorded;
 }
 
 void SerializePipeline(std::span<const char> key, std::span<const GenericEnvironment* const> envs,

@@ -735,6 +735,13 @@ abstract class SettingsItem(
             )
             put(
                 SwitchSetting(
+                    BooleanSetting.RENDERER_USE_TRANSLATED_SHADER_CACHE,
+                    titleId = R.string.use_translated_shader_cache,
+                    descriptionId = R.string.use_translated_shader_cache_description
+                )
+            )
+            put(
+                SwitchSetting(
                     BooleanSetting.RENDERER_FORCE_MAX_CLOCK,
                     titleId = R.string.renderer_force_max_clock,
                     descriptionId = R.string.renderer_force_max_clock_description

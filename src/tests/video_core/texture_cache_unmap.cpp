@@ -151,7 +151,7 @@ struct Fixture {
 using Access = VideoCommon::TextureCacheTestAccess;
 constexpr GPUVAddr GPU_ADDR = 0x1000000;
 constexpr DAddr CPU_ADDR = 0x2000000;
-constexpr size_t SIZE = 0x10000;
+constexpr size_t UNMAP_SIZE = 0x10000;
 
 } // namespace
 
@@ -165,7 +165,7 @@ TEST_CASE("Unmapping a render target from a service thread records no commands",
 
     std::jthread{[&] {
         std::scoped_lock lock{cache.mutex};
-        cache.UnmapMemory(CPU_ADDR, SIZE);
+        cache.UnmapMemory(CPU_ADDR, UNMAP_SIZE);
     }}.join();
 
     CHECK(Access::Images(cache) == 0);

@@ -418,6 +418,18 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
 #endif
     }
 #endif
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+    if (!host) {
+        // 0.3.4: Eden can host a room of eight; the creator reads this when it hands the room over (HandOverPasses).
+        bool eight = true;
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        eight = !options.test_without_hosts_eight; // test builds only
+#endif
+        if (const auto rc = eden_room_m3c_hosts_eight_enable(raw, eight ? 1 : 0); rc != EDEN_DHT_OK) {
+            strace("hosts eight not offered rc=" + std::to_string(rc));
+        }
+    }
+#endif
     eden_room_v3_handle* const handle = raw;
 #ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
     std::optional<InterfaceInfo> local_pair_interface;

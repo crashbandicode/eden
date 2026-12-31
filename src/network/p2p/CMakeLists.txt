@@ -90,7 +90,10 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 875226c5d280e34a5038e7256b746966b065f330 (0.3.2, the FINAL core, p23/core-0.3.2-player-pick, adapter tree 5e247d76;
+# Core 2faa5a9e65ad6ff73f5cddc67340c3c1cdf5a28f (0.3.4, p23/core-034-volunteer, adapter tree 23681c3c;
+# header: eden_room_m3c_hosts_eight_enable/_mask added): a carried player keeps a second volunteer ready, a player says in
+# its join that it can host eight, and a carried seat's tunnel stays up through a planned hand-over's transfer window.
+# Before it: # Core 875226c5d280e34a5038e7256b746966b065f330 (0.3.2, the FINAL core, p23/core-0.3.2-player-pick, adapter tree 5e247d76;
 # header: EDEN_ROOM_V3_VOLUNTEER_SEARCH added): the player who cannot reach the creator picks its own volunteer (30 s
 # search, "Looking for a volunteer...") and the creator keeps no volunteers ready (Ruling 1407); members and volunteers
 # send first, so helpers behind ordinary home routers carry a blocked join (Ruling 1405).
@@ -567,6 +570,9 @@ if (_p2p_lib OR _p2p_inc)
                                                              eden_room_m3c_take_path_restored
                                                              eden_room_m3c_seat_pass
                                                              eden_room_m3c_volunteer_resume
+                                                             # 0.3.4: who can take over a room of eight
+                                                             eden_room_m3c_hosts_eight_enable
+                                                             eden_room_m3c_hosts_eight_mask
                                                              eden_room_m3c_member_resume_receive)
                                                         string(FIND "${_p2p_v3_header}" "${_p2p_ad_call}" _p2p_ad_at)
                                                         if (_p2p_ad_at EQUAL -1)

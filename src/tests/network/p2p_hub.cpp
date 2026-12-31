@@ -4879,13 +4879,13 @@ struct AdmissionRoom {
     bool created = false;
     std::shared_ptr<Network::RoomMember> creator = std::make_shared<Network::RoomMember>();
     std::string code;
+    /// The guests' standby legs, for a case that hands the room over (set before the joins; outlives the engines).
+    std::unique_ptr<StandbyRig> standby;
     std::vector<std::unique_ptr<Session>> sessions;
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<AdmissionGuest>> tunnels;
     std::vector<std::shared_ptr<StepTimeline>> timelines;
-    /// The guests' standby legs, for a case that hands the room over (set before the joins).
-    std::unique_ptr<StandbyRig> standby;
     /// 0.3.2 volunteering: rooms and joins also offer outside admission (set before Open).
     bool outside = false;
     /// The room's own port (the creator's socket), for diagnostics.

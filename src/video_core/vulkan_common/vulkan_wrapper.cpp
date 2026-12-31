@@ -653,6 +653,15 @@ void ShaderModule::SetObjectNameEXT(const char* name) const {
     SetObjectName(dld, owner, handle, VK_OBJECT_TYPE_SHADER_MODULE, name);
 }
 
+std::vector<char> PipelineCache::Data() const {
+    size_t size = 0;
+    Read(&size, nullptr);
+    std::vector<char> data(size);
+    Read(&size, data.data());
+    data.resize(size);
+    return data;
+}
+
 void PipelineCache::SetObjectNameEXT(const char* name) const {
     SetObjectName(dld, owner, handle, VK_OBJECT_TYPE_PIPELINE_CACHE, name);
 }

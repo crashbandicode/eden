@@ -64,6 +64,7 @@ A creator using Smash Switch Connect 0.3.4 hands the room over by leaving its lo
 | First | An Eden player on 0.3.4 with a direct connection to every other player who stays. |
 | Otherwise | A Switch, or an Eden from before 0.3.4, with such connections, if four or fewer players stay. A Switch then holds four, even if the room held eight before. |
 | Nobody | The room closes for everyone. This also happens when five or more stay and only such players could take it. |
+| Room made with Smash Switch Connect | An Eden from before 0.3.4 cannot take it over. If it is the one chosen, the room closes for everyone. Update Eden to 0.3.4. |
 
 One of the guests takes the room over and the others follow. Each keeps its place and room address. The creator stays until the hand-over is done, for at most 20 seconds, and then leaves. The new host's room keeps taking new players.
 

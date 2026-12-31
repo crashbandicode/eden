@@ -3840,6 +3840,14 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             CHECK_FALSE(LeaveKeepsRoom(result));
             CHECK_FALSE(LeaveKeepsRoom(CreatorHandOver::NotReady));
             CHECK_FALSE(LeaveKeepsRoom(CreatorHandOver::Done));
+            // 0.3.4: that creator reads that the room closes, never "try again in a moment"; the rest is unchanged.
+            std::vector<HandOverText> on_leave;
+            const auto leave_status = LeaveStatus([&](HandOverText text) { on_leave.push_back(text); });
+            for (const auto text : {HandOverText::Running, HandOverText::NotReady, HandOverText::Done}) {
+                leave_status(text);
+            }
+            CHECK(on_leave == std::vector<HandOverText>{HandOverText::Running, HandOverText::NotFinished,
+                                                        HandOverText::Done});
             // The creator stays in the room and in its game's native session: no goodbye ran or reached anyone.
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             stop_goodbye();
@@ -3854,6 +3862,35 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
             kept("no direct Leave qualifier");
             CHECK(creator.GetMemberCount() == n + 1);
             Exchange(guests, received);
+            // 0.3.4: the frontends' close after that Leave (P2PRoomWindow::HandOverOnClose, NetPlayLeaveRoom): every
+            // guest gets the normal room-closed notice, and the same room and member host a new room by code at once.
+            if (!LeaveKeepsRoom(result)) {
+                creator.SendLdnGoodbye();
+                creator.Leave();
+                room.Destroy();
+            }
+            for (const auto& guest : guests) {
+                REQUIRE(WaitFor([&] { return !guest->IsConnected(); }, std::chrono::seconds(5)));
+                CHECK(guest->GetLastError() == Network::RoomMember::Error::RoomClosed);
+            }
+            CHECK(hub->Admission() == HubAdmission::Stopped);
+            Outcome again_done;
+            const auto again = Session::Host(Offline(dht), nullptr, again_done.Fn());
+            REQUIRE(again_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+            auto [reopened, again_failure] = again_done.future.get();
+            REQUIRE(again_failure == Failure::None);
+            REQUIRE(reopened.has_value());
+            const auto new_hub = reopened->hub;
+            REQUIRE(new_hub != nullptr);
+            REQUIRE(room.SetCodeRoomGate(new_hub));
+            REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+            room.SetRawIntercept(new_hub->MakeIntercept());
+            REQUIRE(room.Create("Room by code", "", "", reopened->local_port, reopened->room_password,
+                                reopened->capacity, "Host", {}, {}, std::move(reopened->socket)));
+            creator.Join("Host", "127.0.0.1", reopened->local_port, 0, Network::NoPreferredIP, reopened->room_password,
+                         "", {}, [new_hub](std::uint16_t port) { return new_hub->BindCreator(port); });
+            REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+            CHECK(WaitFor([&] { return new_hub->Display().HasCode(); }, std::chrono::seconds(20)));
             break;
         }
         if (which == Case::ProductionStopped) {
@@ -4846,6 +4883,9 @@ struct AdmissionRoom {
     std::vector<std::shared_ptr<CodeRoomPairs>> engines;
     std::vector<std::shared_ptr<Network::RoomMember>> guests;
     std::vector<std::shared_ptr<AdmissionGuest>> tunnels;
+    std::vector<std::shared_ptr<StepTimeline>> timelines;
+    /// The guests' standby legs, for a case that hands the room over (set before the joins).
+    std::unique_ptr<StandbyRig> standby;
     /// 0.3.2 volunteering: rooms and joins also offer outside admission (set before Open).
     bool outside = false;
     /// The room's own port (the creator's socket), for diagnostics.
@@ -4897,8 +4937,11 @@ struct AdmissionRoom {
     /// `end`; EDRA datagrams (a carrier's forwarding, the carried join) keep the member's real socket.
     static void AttachSplit(const std::shared_ptr<Network::RoomMember>& member,
                             const std::shared_ptr<CodeRoomPairs>& pairs, const Endpoint& room,
-                            const std::shared_ptr<PairWire>& wire, std::size_t end) {
+                            const std::shared_ptr<PairWire>& wire, std::size_t end, StandbyRig* standby = nullptr) {
         auto sink = MemberSink(member);
+        if (standby != nullptr) {
+            sink.standby = standby->Factory(end); // a planned hand-over's legs, on the rig's own sockets
+        }
         sink.datagram = [real = sink.datagram, weak = std::weak_ptr<PairWire>{wire},
                          end](const Endpoint& to, std::vector<std::uint8_t> bytes, std::function<void()> failed,
                               std::function<bool()> allow) {
@@ -5107,7 +5150,7 @@ struct AdmissionRoom {
             }
         }
         real_ports.push_back(joined->local_port);
-        AttachSplit(guest, joined->pairs, pair_room, slot->Get(), end);
+        AttachSplit(guest, joined->pairs, pair_room, slot->Get(), end, standby.get());
         if (rebind) {
             rebind(guest, joined->pairs);
         }
@@ -5119,6 +5162,7 @@ struct AdmissionRoom {
         engines.push_back(joined->pairs);
         guests.push_back(guest);
         tunnels.push_back(joined->admission);
+        timelines.push_back(joined->timeline);
         return WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10));
     }
 
@@ -6030,6 +6074,114 @@ TEST_CASE("Admission: a restored successor offers no member admission (0.3.2 hos
     CHECK_FALSE(successor.outside_admission);
     CHECK(successor.allow_loopback);
     CHECK(successor.local_port == 41234);
+}
+
+// 0.3.4: a player carried by a member follows a planned hand-over. Only its carrier reaches everybody who stays, so the
+// carrier takes the room; the carried guest's new room connection goes to the very tuple its old tunnel ran to, now on
+// the raw socket. The production entry points alone drive it (HandOverRoom, FollowHandOver).
+TEST_CASE("Admission: a carried guest follows a hand-over to its carrier (0.3.4)", "[network][p2p][hub][admission]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable() || !PlannedAvailable() ||
+        !PlannedVerifyAvailable()) {
+        SUCCEED("built without the planned verify calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.standby = std::make_unique<StandbyRig>(std::vector<Endpoint>(r.guest_ends.begin(), r.guest_ends.end()));
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    REQUIRE(r.tunnels[1]->Carried());
+    r.isolate_third->store(true); // the carried guest and the third one never reach each other
+    REQUIRE(r.Join(r.Admitting(), failure));
+    std::array<std::unique_ptr<Network::Room>, 3> successor_rooms;
+    for (auto& next : successor_rooms) {
+        next = std::make_unique<Network::Room>();
+    }
+    struct Teardown {
+        std::function<void()> run;
+        ~Teardown() {
+            run();
+        }
+    } teardown{[&] {
+        for (auto& guest : r.guests) {
+            guest->Leave();
+        }
+        r.creator->Leave();
+        for (auto& next : successor_rooms) {
+            next->Destroy();
+        }
+    }};
+    REQUIRE(WaitFor([&] { return r.creator->GetMemberCount() == 4 && r.hub->VoterKeys() == 3; },
+                    std::chrono::seconds(10)));
+    // The carrier's two pairs are proved, so it alone reaches every other guest.
+    if (!WaitFor(
+            [&] {
+                return r.engines[0]->Count().proved >= 2 && r.engines[1]->Count().proved >= 1 &&
+                       r.engines[2]->Count().proved >= 1;
+            },
+            std::chrono::seconds(20))) {
+        FAIL("pairs not proved\n" << r.Dump());
+    }
+    std::vector<std::shared_ptr<std::atomic<std::size_t>>> received;
+    for (const auto& guest : r.guests) {
+        received.push_back(CountReceived(*guest));
+    }
+    Exchange(r.guests, received);
+
+    auto options = r.Admitting();
+    options.trace = [log = r.hub_log](const std::string& line) { TraceInto(log, "next " + line); };
+    options.test_room_tuple = [&r](const Endpoint& proved) {
+        std::lock_guard lock{*r.by_port_mutex};
+        for (const auto& [port, end] : *r.by_port) {
+            if (end == proved) {
+                return Endpoint{0x7F000001u, port};
+            }
+        }
+        return proved;
+    };
+    std::mutex said_mutex;
+    std::array<std::vector<HandOverText>, 4> said; // each guest, then the creator
+    std::string lines;
+    const auto logger = [&](std::size_t who) {
+        return [&, who](const std::string& line) {
+            std::lock_guard lock{said_mutex};
+            lines += std::to_string(who) + " " + line + "\n";
+        };
+    };
+    const auto shower = [&](std::size_t who) {
+        return [&, who](HandOverText text) {
+            std::lock_guard lock{said_mutex};
+            said[who].push_back(text);
+        };
+    };
+    std::vector<std::thread> followers;
+    for (std::size_t i = 0; i < r.guests.size(); ++i) {
+        followers.emplace_back([&, i] {
+            FollowHandOver(*successor_rooms[i], r.guests[i], r.engines[i], options, r.timelines[i], "Guest", logger(i),
+                           shower(i));
+        });
+    }
+    const auto result = HandOverRoom(r.hub, r.creator, logger(3), shower(3));
+    if (result != CreatorHandOver::Done) {
+        for (auto& guest : r.guests) {
+            guest->Leave(); // the followers end with their visits
+        }
+    }
+    for (auto& thread : followers) {
+        thread.join();
+    }
+    INFO(lines << r.Dump());
+    REQUIRE(result == CreatorHandOver::Done);
+    CHECK(said[0] == std::vector<HandOverText>{HandOverText::YouHost});
+    CHECK(said[1] == std::vector<HandOverText>{HandOverText::NewHost});
+    CHECK(said[2] == std::vector<HandOverText>{HandOverText::NewHost});
+    for (const auto& guest : r.guests) {
+        REQUIRE(Admitted(*guest));
+    }
+    REQUIRE(WaitFor([&] { return r.guests[0]->GetMemberCount() == 3; }, std::chrono::seconds(5)));
+    Exchange(r.guests, received); // every message both ways under the new host
 }
 
 #ifdef EDEN_P2P_VOLUNTEER

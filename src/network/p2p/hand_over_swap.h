@@ -316,6 +316,11 @@ inline bool LeaveKeepsRoom(CreatorHandOver result) {
     return result == CreatorHandOver::Cancelled;
 }
 
+/// The creator's hand-over texts while it leaves (the same close workers).
+inline HandOverStatus LeaveStatus(HandOverStatus status) {
+    return status;
+}
+
 /// Which hand-over HandOverRoom asks for. Production uses the planned flow (R837 2(c)); the M3a leased flow, which
 /// ends a room when nobody qualifies, stays only for the tests that cover it.
 enum class HandOverFlow : std::uint8_t {

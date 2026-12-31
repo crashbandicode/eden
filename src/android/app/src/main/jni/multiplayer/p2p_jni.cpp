@@ -463,7 +463,8 @@ bool HandOverOnLeave(std::function<void()> close) {
         std::thread([hub, member, startable, joining, finish = std::move(close)] {
             bool kept = false;
             if (startable && !g_handing_over.exchange(true)) {
-                kept = P2P::LeaveKeepsRoom(P2P::HandOverRoom(hub, member, HandOverLogLine, ShowHandOverText));
+                kept = P2P::LeaveKeepsRoom(
+                    P2P::HandOverRoom(hub, member, HandOverLogLine, P2P::LeaveStatus(ShowHandOverText)));
                 g_hand_over_kept.store(kept);
                 g_handing_over.store(false);
             } else if (joining || startable || g_handing_over.load()) {

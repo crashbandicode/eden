@@ -497,7 +497,8 @@ bool P2PRoomWindow::HandOverOnClose(QWidget* state) {
             bool kept = false;
             if (startable && !g_handing_over.exchange(true)) {
                 const auto result = P2P::HandOverRoom(
-                    hub, member, HandOverLogLine, [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
+                    hub, member, HandOverLogLine,
+                    P2P::LeaveStatus([owner](P2P::HandOverText text) { ShowHandOverText(owner, text); }));
                 kept = P2P::LeaveKeepsRoom(result);
                 g_hand_over_kept.store(kept);
                 g_handing_over.store(false);

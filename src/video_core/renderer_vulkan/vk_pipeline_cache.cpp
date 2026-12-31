@@ -5,10 +5,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
 #include <unordered_set>
@@ -72,6 +74,7 @@ constexpr u32 CACHE_VERSION = 19;
 constexpr u32 VULKAN_CACHE_VERSION = (1U << 16) | CACHE_VERSION;
 constexpr size_t VULKAN_CACHE_FLUSH_PIPELINES = 128;
 constexpr size_t VULKAN_CACHE_FLUSH_MIN_SECONDS = 30;
+constexpr std::chrono::milliseconds LOAD_REPORT_INTERVAL{50};
 constexpr PipelineCacheMagic VULKAN_CACHE_MAGIC_NUMBER{'y', 'u', 'z', 'u', 'v', 'k', 'c', 'h'};
 
 template <typename Container>
@@ -309,9 +312,14 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
     return info;
 }
 
+/// Every core but one. For the loading screen, where no game runs yet.
+size_t GetLoadPipelineWorkers() {
+    return std::max<size_t>(static_cast<size_t>(std::thread::hardware_concurrency()), 2ULL) - 1ULL;
+}
+
+/// For pipelines built while a game runs
 size_t GetTotalPipelineWorkers() {
-    const size_t max_core_threads =
-        std::max<size_t>(static_cast<size_t>(std::thread::hardware_concurrency()), 2ULL) - 1ULL;
+    const size_t max_core_threads = GetLoadPipelineWorkers();
 #ifdef __ANDROID__
     const int configured = AndroidSettings::values.pipeline_worker_count.GetValue();
     const int clamped = std::clamp(configured, 2, 8);
@@ -645,27 +653,49 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         size_t total{};
         size_t built{};
         bool has_loaded{};
+        std::chrono::steady_clock::time_point last_report{};
         std::unique_ptr<PipelineStatistics> statistics;
     } state;
 
     if (device.IsKhrPipelineExecutablePropertiesEnabled()) {
         state.statistics = std::make_unique<PipelineStatistics>(device);
     }
+    // One call per pipeline kept a phone's user interface busy for a third of the loading time, with
+    // the lock held. The last one is always sent.
+    const auto report_built{[&state, &callback] {
+        ++state.built;
+        const auto now{std::chrono::steady_clock::now()};
+        if (state.has_loaded &&
+            (state.built == state.total || now - state.last_report >= LOAD_REPORT_INTERVAL)) {
+            state.last_report = now;
+            callback(VideoCore::LoadCallbackStage::Build, state.built, state.total);
+        }
+    }};
+    const auto load_start{std::chrono::steady_clock::now()};
+    const size_t num_load_workers{device.HasBrokenParallelShaderCompiling() ? 1
+                                                                            : GetLoadPipelineWorkers()};
+    // Declared after everything its tasks use
+#ifdef __ANDROID__
+    constexpr auto load_placement{Common::ThreadPlacement::Default};
+#else
+    constexpr auto load_placement{Common::ThreadPlacement::Background};
+#endif
+    std::optional<Common::StatefulThreadWorker<ShaderPools>> load_workers;
+    load_workers.emplace(num_load_workers, "VkPipelineLoad", [] { return ShaderPools{}; },
+                         load_placement);
     const auto load_compute{[&](std::ifstream& file, FileEnvironment env) {
         ComputePipelineCacheKey key;
         file.read(reinterpret_cast<char*>(&key), sizeof(key));
 
-        workers.QueueWork([this, key, env_ = std::move(env), &state, &callback]() mutable {
-            ShaderPools pools;
-            auto pipeline{CreateComputePipeline(pools, key, env_, state.statistics.get(), false)};
+        load_workers->QueueWork([this, key, env_ = std::move(env), &state,
+                                 &report_built](ShaderPools* pools) mutable {
+            auto pipeline{CreateComputePipeline(*pools, key, env_, state.statistics.get(), false)};
+            pools->ReleaseContents();
             std::scoped_lock lock{state.mutex};
             if (pipeline) {
                 compute_cache.emplace(key, std::move(pipeline));
             }
-            ++state.built;
-            if (state.has_loaded) {
-                callback(VideoCore::LoadCallbackStage::Build, state.built, state.total);
-            }
+            report_built();
         });
         ++state.total;
     }};
@@ -682,23 +712,21 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             return;
         }
 
-        workers.QueueWork([this, key, envs_ = std::move(envs), &state, &callback]() mutable {
-            ShaderPools pools;
+        load_workers->QueueWork([this, key, envs_ = std::move(envs), &state,
+                                 &report_built](ShaderPools* pools) mutable {
             boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram> env_ptrs;
             for (auto& env : envs_) {
                 env_ptrs.push_back(&env);
             }
-            auto pipeline{CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs),
+            auto pipeline{CreateGraphicsPipeline(*pools, key, MakeSpan(env_ptrs),
                                                  state.statistics.get(), false)};
+            pools->ReleaseContents();
 
             std::scoped_lock lock{state.mutex};
             if (pipeline) {
                 graphics_cache.emplace(key, std::move(pipeline));
             }
-            ++state.built;
-            if (state.has_loaded) {
-                callback(VideoCore::LoadCallbackStage::Build, state.built, state.total);
-            }
+            report_built();
         });
         ++state.total;
     }};
@@ -712,7 +740,15 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     state.has_loaded = true;
     lock.unlock();
 
-    workers.WaitForRequests(stop_loading);
+    load_workers->WaitForRequests(stop_loading);
+    load_workers.reset();
+
+    LOG_INFO(Render_Vulkan, "Pipelines loaded: {} of {} in {} ms with {} threads", state.built,
+             state.total,
+             std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - load_start)
+                 .count(),
+             num_load_workers);
 
     if (use_vulkan_pipeline_cache) {
         SerializeVulkanPipelineCache(vulkan_pipeline_cache_filename, vulkan_pipeline_cache,

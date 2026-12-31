@@ -147,6 +147,9 @@ private:
 
     void QueueVulkanPipelineCacheFlush();
 
+    /// Returns false while an earlier save is still queued or running
+    bool SaveVulkanPipelineCacheInBackground();
+
     const Device& device;
     Scheduler& scheduler;
     DescriptorPool& descriptor_pool;

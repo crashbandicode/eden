@@ -75,6 +75,7 @@ constexpr u32 VULKAN_CACHE_VERSION = (1U << 16) | CACHE_VERSION;
 constexpr size_t VULKAN_CACHE_FLUSH_PIPELINES = 128;
 constexpr size_t VULKAN_CACHE_FLUSH_MIN_SECONDS = 30;
 constexpr std::chrono::milliseconds LOAD_REPORT_INTERVAL{50};
+constexpr std::chrono::seconds LOAD_SAVE_INTERVAL{15};
 constexpr PipelineCacheMagic VULKAN_CACHE_MAGIC_NUMBER{'y', 'u', 'z', 'u', 'v', 'k', 'c', 'h'};
 
 template <typename Container>
@@ -654,6 +655,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         size_t built{};
         bool has_loaded{};
         std::chrono::steady_clock::time_point last_report{};
+        std::chrono::steady_clock::time_point last_save{std::chrono::steady_clock::now()};
         std::unique_ptr<PipelineStatistics> statistics;
     } state;
 
@@ -662,9 +664,15 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     }
     // One call per pipeline kept a phone's user interface busy for a third of the loading time, with
     // the lock held. The last one is always sent.
-    const auto report_built{[&state, &callback] {
+    const auto report_built{[this, &state, &callback] {
         ++state.built;
         const auto now{std::chrono::steady_clock::now()};
+        // Building without the driver's cache takes minutes on a phone. What is done must not be lost
+        // when the app is closed or killed meanwhile.
+        if (use_vulkan_pipeline_cache && now - state.last_save >= LOAD_SAVE_INTERVAL) {
+            state.last_save = now;
+            SaveVulkanPipelineCacheInBackground();
+        }
         if (state.has_loaded &&
             (state.built == state.total || now - state.last_report >= LOAD_REPORT_INTERVAL)) {
             state.last_report = now;
@@ -751,6 +759,8 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
              num_load_workers);
 
     if (use_vulkan_pipeline_cache) {
+        // A save queued above writes the same file
+        serialization_thread.WaitForRequests();
         SerializeVulkanPipelineCache(vulkan_pipeline_cache_filename, vulkan_pipeline_cache,
                                      VULKAN_CACHE_VERSION);
         size_t size = 0;
@@ -778,11 +788,17 @@ void PipelineCache::QueueVulkanPipelineCacheFlush() {
     if (last_flush.time_since_epoch().count() != 0 && now - last_flush < interval) {
         return;
     }
-    if (flush_in_flight.exchange(true, std::memory_order_acq_rel)) {
+    if (!SaveVulkanPipelineCacheInBackground()) {
         return;
     }
     pipelines_since_flush = 0;
     last_flush = now;
+}
+
+bool PipelineCache::SaveVulkanPipelineCacheInBackground() {
+    if (flush_in_flight.exchange(true, std::memory_order_acq_rel)) {
+        return false;
+    }
     serialization_thread.QueueWork([this] {
         SerializeVulkanPipelineCache(vulkan_pipeline_cache_filename, vulkan_pipeline_cache,
                                      VULKAN_CACHE_VERSION);
@@ -791,6 +807,7 @@ void PipelineCache::QueueVulkanPipelineCacheFlush() {
         last_cache_size.store(size, std::memory_order_relaxed);
         flush_in_flight.store(false, std::memory_order_release);
     });
+    return true;
 }
 
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {

@@ -95,10 +95,10 @@ void Scheduler::DispatchWork() {
     }
 }
 
-void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
+void Scheduler::BeginRenderPassImpl(const RenderPassTarget& target, VkRenderPass renderpass,
                                     const VkClearValue* clear_values, u32 clear_value_count) {
-    const VkFramebuffer framebuffer_handle = framebuffer->Handle();
-    const VkExtent2D render_area = framebuffer->RenderArea();
+    const VkFramebuffer framebuffer_handle = target.framebuffer;
+    const VkExtent2D render_area = target.render_area;
     state.renderpass = renderpass;
     state.framebuffer = framebuffer_handle;
     state.render_area = render_area;
@@ -106,7 +106,7 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
     if (GPU::Logging::IsActive() && Settings::values.gpu_log_vulkan_calls.GetValue()) {
         const std::string render_pass_info =
             std::format("renderArea={}x{}, numImages={}", render_area.width, render_area.height,
-                        framebuffer->NumImages());
+                        target.num_images);
         GPU::Logging::GPULogger::GetInstance().LogRenderPassBegin(render_pass_info);
     }
 
@@ -131,39 +131,42 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
         };
         cmdbuf.BeginRenderPass(renderpass_bi, VK_SUBPASS_CONTENTS_INLINE);
     });
-    num_renderpass_images = framebuffer->NumImages();
-    renderpass_images = framebuffer->Images();
-    renderpass_image_ranges = framebuffer->ImageRanges();
-    framebuffer->MarkResolveShadowsUpToDate();
+    num_renderpass_images = target.num_images;
+    renderpass_images = target.images;
+    renderpass_image_ranges = target.image_ranges;
+    // The resolve attachments hold valid contents once this pass ends
+    for (u32 index = 0; index < target.num_resolve_shadows; ++index) {
+        target.runtime->MarkResolveShadowUpToDate(target.resolve_shadow_images[index]);
+    }
 }
 
 void Scheduler::RealizeDeferredClear() {
-    if (deferred_clear.framebuffer == nullptr) {
+    if (!deferred_clear.IsPending()) {
         return;
     }
-    const DeferredClear dc = deferred_clear;
-    deferred_clear = {};
-
-    std::array<VkClearValue, 9> clear_values{};
-    u32 count = 0;
-    const RenderPassKey& base = dc.framebuffer->RenderPassKeyBase();
-    for (u32 slot = 0; slot < 8; ++slot) {
-        if (base.color_formats[slot] == VideoCore::Surface::PixelFormat::Invalid) {
-            continue;
-        }
-        clear_values[count++] = dc.color_values[slot];
-    }
-    if (base.depth_format != VideoCore::Surface::PixelFormat::Invalid) {
-        clear_values[count++] = dc.depth_stencil_value;
-    }
-    const u32 color_discard_mask =
-        dc.framebuffer->DiscardsMsaaColor() ? dc.color_clear_mask : 0u;
-    const bool depth_stencil_discard =
-        dc.depth_stencil && dc.framebuffer->DiscardsMsaaDepthStencil();
-    const VkRenderPass renderpass = dc.framebuffer->RenderPassVariant(
-        dc.color_clear_mask, dc.depth_stencil, color_discard_mask, depth_stencil_discard);
+    const DeferredClear dc = std::exchange(deferred_clear, {});
+    const auto [clear_values, count] = dc.ClearValues();
     EndRenderPass();
-    BeginRenderPassImpl(dc.framebuffer, renderpass, clear_values.data(), count);
+    BeginRenderPassImpl(dc.target, dc.renderpass, clear_values.data(), count);
+}
+
+void Scheduler::PrepareDeferredClear(const Framebuffer& framebuffer) {
+    if (deferred_clear.IsPendingFor(framebuffer.Handle())) {
+        return;
+    }
+    if (deferred_clear.IsPending()) {
+        RealizeDeferredClear();
+        EndRenderPass();
+    }
+    deferred_clear.target = framebuffer.Target();
+}
+
+void Scheduler::UpdateDeferredClearPass(const Framebuffer& framebuffer) {
+    DeferredClear& dc = deferred_clear;
+    dc.renderpass = framebuffer.RenderPassVariant(
+        dc.color_clear_mask, dc.depth_stencil,
+        framebuffer.DiscardsMsaaColor() ? dc.color_clear_mask : 0u,
+        dc.depth_stencil && framebuffer.DiscardsMsaaDepthStencil());
 }
 
 bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,
@@ -171,13 +174,10 @@ bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,
     if (IsRenderPassActive()) {
         return false;
     }
-    if (deferred_clear.framebuffer != nullptr && deferred_clear.framebuffer != framebuffer) {
-        RealizeDeferredClear();
-        EndRenderPass();
-    }
-    deferred_clear.framebuffer = framebuffer;
+    PrepareDeferredClear(*framebuffer);
     deferred_clear.color_clear_mask |= 1u << rt_slot;
     deferred_clear.color_values[rt_slot] = value;
+    UpdateDeferredClearPass(*framebuffer);
     return true;
 }
 
@@ -185,26 +185,15 @@ bool Scheduler::DeferDepthStencilClear(const Framebuffer* framebuffer, const VkC
     if (IsRenderPassActive()) {
         return false;
     }
-    if (deferred_clear.framebuffer != nullptr && deferred_clear.framebuffer != framebuffer) {
-        RealizeDeferredClear();
-        EndRenderPass();
-    }
-    deferred_clear.framebuffer = framebuffer;
+    PrepareDeferredClear(*framebuffer);
     deferred_clear.depth_stencil = true;
     deferred_clear.depth_stencil_value = value;
+    UpdateDeferredClearPass(*framebuffer);
     return true;
 }
 
-void Scheduler::FlushDeferredClear() {
-    if (deferred_clear.framebuffer == nullptr) {
-        return;
-    }
-    RealizeDeferredClear();
-    EndRenderPass();
-}
-
 void Scheduler::RequestRenderpass(const Framebuffer* framebuffer) {
-    if (deferred_clear.framebuffer == framebuffer) {
+    if (deferred_clear.IsPendingFor(framebuffer->Handle())) {
         RealizeDeferredClear();
         return;
     }
@@ -218,7 +207,7 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer) {
     }
     // Ends any active pass and realizes a deferred clear
     EndRenderPass();
-    BeginRenderPassImpl(framebuffer, renderpass, nullptr, 0);
+    BeginRenderPassImpl(framebuffer->Target(), renderpass, nullptr, 0);
 }
 
 void Scheduler::RequestOutsideRenderPassOperationContext() {

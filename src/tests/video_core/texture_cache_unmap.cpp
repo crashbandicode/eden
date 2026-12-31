@@ -18,6 +18,7 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
+#include "video_core/renderer_vulkan/vk_deferred_clear.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace {
@@ -168,4 +169,27 @@ TEST_CASE("Unmapping a render target from a service thread records no commands",
     CHECK(Access::Images(cache) == 0);
     CHECK(Access::Framebuffers(cache) == 0);
     CHECK(fixture->runtime.foreign_records == 0);
+}
+
+TEST_CASE("A deferred clear keeps its target without the framebuffer", "[video_core][texture-cache-unmap]") {
+    const auto removed = reinterpret_cast<VkFramebuffer>(0x10);
+    const auto next = reinterpret_cast<VkFramebuffer>(0x20);
+    Vulkan::DeferredClear clear;
+    CHECK_FALSE(clear.IsPending());
+    CHECK_FALSE(clear.IsPendingFor(VK_NULL_HANDLE));
+
+    // Color slots 0 and 2 and a depth buffer: attachments 0, 1 and 2
+    clear.target = {.framebuffer = removed, .color_slots = 0b101, .has_depth_stencil = true};
+    clear.color_values[0].color.uint32[0] = 7;
+    clear.color_values[2].color.uint32[0] = 9;
+    clear.depth_stencil_value.depthStencil.stencil = 11;
+
+    // A framebuffer made in the slot of the removed one is another target
+    CHECK(clear.IsPendingFor(removed));
+    CHECK_FALSE(clear.IsPendingFor(next));
+    const auto [values, count] = clear.ClearValues();
+    REQUIRE(count == 3);
+    CHECK(values[0].color.uint32[0] == 7);
+    CHECK(values[1].color.uint32[0] == 9);
+    CHECK(values[2].depthStencil.stencil == 11);
 }

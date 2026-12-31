@@ -12,6 +12,7 @@
 
 #include "shader_recompiler/shader_info.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
+#include "video_core/renderer_vulkan/vk_deferred_clear.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/image_view_base.h"
@@ -58,8 +59,6 @@ public:
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
     void TickFrame();
-
-    void FlushDeferredClear();
 
     u64 GetDeviceLocalMemory() const;
 
@@ -232,9 +231,8 @@ public:
         return renderpass;
     }
 
-    [[nodiscard]] const RenderPassKey& RenderPassKeyBase() const noexcept {
-        return render_pass_key;
-    }
+    /// Copies what a render pass on this framebuffer needs, for use after the framebuffer is gone.
+    [[nodiscard]] RenderPassTarget Target() const noexcept;
 
     [[nodiscard]] VkRenderPass RenderPassVariant(u32 color_clear_mask, bool depth_stencil_clear,
                                                  u32 color_discard_mask,
@@ -287,10 +285,6 @@ public:
     [[nodiscard]] bool DiscardsMsaaDepthStencil() const noexcept {
         return discard_msaa_depth_stencil;
     }
-
-    /// Records that a render pass has begun, so its resolve attachments will hold valid contents
-    /// once it ends.
-    void MarkResolveShadowsUpToDate() const;
 
 private:
     /// Builds a framebuffer for single-sampled color targets drawn with a multisampled depth

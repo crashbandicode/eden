@@ -134,9 +134,8 @@ void Scheduler::BeginRenderPassImpl(const RenderPassTarget& target, VkRenderPass
     num_renderpass_images = target.num_images;
     renderpass_images = target.images;
     renderpass_image_ranges = target.image_ranges;
-    // The resolve attachments hold valid contents once this pass ends
-    for (u32 index = 0; index < target.num_resolve_shadows; ++index) {
-        target.runtime->MarkResolveShadowUpToDate(target.resolve_shadow_images[index]);
+    if (target.num_resolves != 0) {
+        target.MarkShadows(target.runtime->resolve_shadows);
     }
 }
 
@@ -147,7 +146,8 @@ void Scheduler::RealizeDeferredClear() {
     const DeferredClear dc = std::exchange(deferred_clear, {});
     const auto [clear_values, count] = dc.ClearValues();
     EndRenderPass();
-    BeginRenderPassImpl(dc.target, dc.renderpass, clear_values.data(), count);
+    BeginRenderPassImpl(dc.target, dc.SelectRenderPass(dc.target.runtime->resolve_shadows),
+                        clear_values.data(), count);
 }
 
 void Scheduler::PrepareDeferredClear(const Framebuffer& framebuffer) {

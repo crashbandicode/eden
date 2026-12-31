@@ -14,6 +14,12 @@ namespace Vulkan {
 
 class TextureCacheRuntime;
 
+/// The single-sampled copy (resolve shadow) of a multisampled image that a render pass writes
+struct ResolveTarget {
+    VkImage msaa_image{};
+    VkImage shadow{};
+};
+
 /// What a render pass needs from its framebuffer, by value
 struct RenderPassTarget {
     VkFramebuffer framebuffer{};
@@ -24,8 +30,19 @@ struct RenderPassTarget {
     std::array<VkImage, 9> images{};
     std::array<VkImageSubresourceRange, 9> image_ranges{};
     TextureCacheRuntime* runtime = nullptr;
-    u32 num_resolve_shadows = 0;
-    std::array<VkImage, 9> resolve_shadow_images{};
+    u32 num_resolves = 0;
+    std::array<ResolveTarget, 9> resolves{};
+
+    /// Records in the shadows, by multisampled image, what they hold once this pass ends
+    template <typename Shadows>
+    void MarkShadows(Shadows& shadows) const {
+        for (u32 index = 0; index < num_resolves; ++index) {
+            const auto it = shadows.find(resolves[index].msaa_image);
+            if (it != shadows.end()) {
+                it->second.up_to_date = true;
+            }
+        }
+    }
 };
 
 /// A full clear that waits to become the load operation of the next render pass.
@@ -58,8 +75,15 @@ struct DeferredClear {
         return {values, count};
     }
 
+    /// The render pass that realizes the clear
+    template <typename Shadows>
+    [[nodiscard]] VkRenderPass SelectRenderPass(const Shadows&) const {
+        return renderpass;
+    }
+
     RenderPassTarget target{};
     VkRenderPass renderpass{}; ///< The variant that clears what was deferred so far
+    VkRenderPass storing_renderpass{}; ///< The same, but it always stores the multisampled images
     u32 color_clear_mask = 0;
     std::array<VkClearValue, 8> color_values{};
     bool depth_stencil = false;

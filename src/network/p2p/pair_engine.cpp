@@ -947,6 +947,14 @@ public:
     }
 
     std::shared_ptr<Network::AdmissionTunnel> Tunnel() const override {
+#ifdef EDEN_P2P_ROOM_M3
+        std::lock_guard lock{mutex};
+        if (returning) {
+            // The tunnel ran to the old creator. A successor that carried this guest has the tunnel's own peer tuple, so
+            // a tunnel staged for the return would seal its Join into the old room.
+            return nullptr;
+        }
+#endif
         return admission;
     }
 

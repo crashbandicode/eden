@@ -28,6 +28,7 @@
 
 #include "network/code_room_channels.h"
 #include "network/code_room_gate.h"
+#include "network/raw_intercept.h"
 
 import network;
 
@@ -420,6 +421,57 @@ TEST_CASE("Code room admits each proven member and commits its seat", "[network]
     CHECK(std::vector<std::uint8_t>(fields.begin(), fields.begin() + 8) ==
           std::vector<std::uint8_t>{0, 0, 0, 4, 'E', 'd', 'e', 'n'});
     CHECK(std::vector<std::uint8_t>(fields.begin() + 8, fields.end()) == expected_tail);
+}
+
+// 0.3.4 (rig row ho6): the room-closed notice is sent again until every member has it. One guest hears nothing at all for
+// the first 100 ms of the close; it is told as the others are. A guest that never hears anything holds the host up for
+// about a second at most.
+TEST_CASE("Code room tells every member that it closes, for at most a second", "[network][room][p2p][room-closed]") {
+    const bool forever = GENERATE(false, true);
+    CAPTURE(forever);
+    Fixture f;
+    REQUIRE(f.initialised);
+    const auto port = f.Create(4);
+    REQUIRE(port.has_value());
+    f.creator.Join("Eden", Loopback, *port, 0, Network::NoPreferredIP, CreatorPassword);
+    REQUIRE(WaitFor([&] { return Admitted(f.creator); }, std::chrono::seconds(5)));
+
+    struct Deaf {
+        std::atomic<std::int64_t> until_ms{0}; // steady clock
+        static std::int64_t Now() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        }
+    };
+    auto deaf = std::make_shared<Deaf>();
+    Network::RawIntercept hook;
+    hook.context = deaf;
+    hook.on_datagram = [](void* context, std::uint32_t, std::uint16_t, const std::uint8_t*, std::size_t,
+                          const std::uint8_t**, std::size_t*) noexcept {
+        return Deaf::Now() < static_cast<Deaf*>(context)->until_ms.load(); // true: this datagram is lost
+    };
+    f.guests[0].SetRawIntercept(std::move(hook));
+    for (std::size_t i = 0; i < Guests; ++i) {
+        f.JoinGuest(i, "Eden", ProverFor(f.gate->Grant(f.GuestPort(i))));
+    }
+    REQUIRE(WaitFor(
+        [&] {
+            return std::all_of(f.guests.begin(), f.guests.end(), [](auto& g) { return Admitted(g); }) &&
+                   f.creator.GetMemberCount() == 4;
+        },
+        std::chrono::seconds(5)));
+    f.creator.Leave();
+
+    const auto began = std::chrono::steady_clock::now();
+    deaf->until_ms = Deaf::Now() + (forever ? 60'000 : 100);
+    f.room.Destroy();
+    CHECK(std::chrono::steady_clock::now() - began < std::chrono::milliseconds(1500));
+    for (std::size_t i = forever ? 1 : 0; i < Guests; ++i) {
+        CAPTURE(i);
+        CHECK(WaitFor([&] { return !f.guests[i].IsConnected(); }, std::chrono::seconds(2)));
+        CHECK(f.guests[i].GetLastError() == Error::RoomClosed);
+    }
 }
 
 TEST_CASE("Code room refuses a tuple without a seat before any proof", "[network][room][p2p]") {

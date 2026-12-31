@@ -3682,6 +3682,19 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
     case Case::FiveSwitches:
         Exchange(guests, received);
         leave_cancels("nobody who stays can host a room of this size");
+        {
+            // The "Hand over room" button: trying again does not help here, so it never says so.
+            std::mutex texts_mutex;
+            std::vector<HandOverText> texts;
+            const std::shared_ptr<Network::RoomMember> creator_ref{std::shared_ptr<void>{}, &creator};
+            const auto result = HandOverRoom(hub, creator_ref, [](const std::string&) {}, [&](HandOverText text) {
+                std::lock_guard lock{texts_mutex};
+                texts.push_back(text);
+            });
+            CHECK(result == CreatorHandOver::Cancelled);
+            CHECK(texts == std::vector<HandOverText>{HandOverText::Running, HandOverText::NobodyFits});
+            CHECK(std::string{HandOverTextOf(HandOverText::NobodyFits)} == HandOverTextOf(HandOverText::NotFinished));
+        }
         break;
     case Case::FiveOneEden:
         Exchange(guests, received);

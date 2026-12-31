@@ -227,6 +227,7 @@ enum class HandOverText : std::uint8_t {
     NotReady,    ///< 4, creator
     YouHost,     ///< 5, the guest that took the room
     NewHost,     ///< 6, a follower, for three seconds
+    NobodyFits,  ///< 3's words, for three seconds: a kept room of a size nobody who stays can host (HandOverPasses)
 };
 
 inline const char* HandOverTextOf(HandOverText text) {
@@ -236,6 +237,7 @@ inline const char* HandOverTextOf(HandOverText text) {
     case HandOverText::Done:
         return "Room handed over \u00b7 you can leave";
     case HandOverText::NotFinished:
+    case HandOverText::NobodyFits:
         return "Hand-over did not finish \u00b7 the room closes when you leave";
     case HandOverText::NotReady:
         return "Not ready to hand over \u00b7 try again in a moment";

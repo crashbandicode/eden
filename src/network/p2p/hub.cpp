@@ -3477,15 +3477,34 @@ struct CodeRoomHub::Impl {
                 eligible = static_cast<std::uint8_t>(eligible | (1u << i));
             }
         }
+        // 0.3.4: Eden first, then a Switch while the room is small enough for it (HandOverPasses). The mask that found
+        // the candidate is the one the manifest is sealed with.
+        std::uint8_t hosts_eight = eligible;
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        if (eden_room_m3c_hosts_eight_mask(handle, &p.roster, &hosts_eight) != EDEN_DHT_OK) {
+            hosts_eight = 0;
+        }
+#endif
+        const auto passes = HandOverPasses(eligible, hosts_eight, controls.size());
+        if (eligible != 0 && passes[0] == 0 && passes[1] == 0) {
+            CancelPlanned(hub, now, "nobody who stays can host a room of this size");
+            return;
+        }
+        std::uint8_t next_pass = passes[1];
+        eligible = passes[0];
         // R838/R842: turn zero must have a proved direct edge to every other survivor, on this exact Leave roster
         // and this fresh collection; none cancels before sealing (the room, its creator and admission are kept).
         // A candidate with a leg whose fallback the hub carried since the collection is not eligible: that edge is
-        // discarded, and the qualifier asked again with the mask the manifest is then sealed with. Each pass drops
-        // one place, so this ends.
+        // discarded, and the qualifier asked again with the mask the manifest is then sealed with. Each round drops
+        // one place or takes the second pass, so this ends.
         std::array<std::uint8_t, 16> winner{};
         while (true) {
             if (eligible == 0 ||
                 eden_room_m3b_direct_leave_qualifier(p.reports, p.survivors, eligible, winner.data()) != EDEN_DHT_OK) {
+                if (next_pass != 0) {
+                    eligible = std::exchange(next_pass, std::uint8_t{0});
+                    continue;
+                }
                 CancelPlanned(hub, now, "no direct Leave qualifier");
                 return;
             }

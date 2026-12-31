@@ -125,10 +125,16 @@ enum class HubHandOver : std::uint8_t {
 };
 
 /// 0.3.4: who may take a room over, in the order they are tried (bit i: roster place i): `listed` are the guests who
-/// stay, `hosts_eight` those who said in their join that they can host eight.
-constexpr std::array<std::uint8_t, 2> HandOverPasses(std::uint8_t listed, [[maybe_unused]] std::uint8_t hosts_eight,
-                                                     [[maybe_unused]] std::size_t staying) {
-    return {listed, 0};
+/// stay, `hosts_eight` those who said in their join that they can host eight. Eden keeps the room open whatever the
+/// game shows, so it comes first. A Switch (or an older Eden, which cannot say it) holds four: when more stay and only
+/// such players could take over, nobody does, and the room closes for everyone (PLAN-034, decision 2; the operator has
+/// not confirmed it yet: SwitchHostsUpTo is the only number to change).
+inline constexpr std::size_t SwitchHostsUpTo = 4;
+constexpr std::array<std::uint8_t, 2> HandOverPasses(std::uint8_t listed, std::uint8_t hosts_eight,
+                                                     std::size_t staying) {
+    const auto eden = static_cast<std::uint8_t>(listed & hosts_eight);
+    const auto others = static_cast<std::uint8_t>(listed & ~hosts_eight);
+    return {eden, staying <= SwitchHostsUpTo ? others : std::uint8_t{0}};
 }
 
 /// 0.3.2 host change (Rulings 1285 4 B, 1289 C6), the creator's side: once a transfer has started (any stage but

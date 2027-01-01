@@ -274,6 +274,14 @@ if (_p2p_lib OR _p2p_inc)
         # (12-22) are required, and so is the socket hand-off (eden_room_v3_take_socket), which gives Eden's
         # room the adapter's bound socket instead of closing it for a rebind.
         file(READ "${_p2p_inc}/eden_room_v3.h" _p2p_v3_header)
+        # 0.3.4: no fixed port and no broadcast, the host speaks first, the room follows the local address. No fallback.
+        foreach (_p2p_call IN ITEMS eden_room_v3_host_first eden_room_v3_lan_now)
+            string(FIND "${_p2p_v3_header}" "${_p2p_call}" _p2p_v3_call)
+            if (_p2p_v3_call EQUAL -1)
+                message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no ${_p2p_call}. "
+                                    "Stage a core with p23/core-034-net.")
+            endif()
+        endforeach()
         string(FIND "${_p2p_v3_header}" "eden_room_v3_room_password" _p2p_v3_password)
         string(FIND "${_p2p_v3_header}" "eden_room_v3_next_mark" _p2p_v3_marks)
         string(FIND "${_p2p_v3_header}" "EDEN_ROOM_V3_MARK_HELLO_RETRY_ADVANCED" _p2p_v3_timing)

@@ -29,6 +29,8 @@
 #include "yuzu/multiplayer/p2p_room.h"
 #include "yuzu/multiplayer/state.h"
 #include "yuzu/bootmanager.h"
+#include "frontend_common/shader_files.h"
+#include "video_core/renderer_vulkan/translated_shader_counts.h"
 #include "video_core/shader_notify.h"
 
 import common.scm;
@@ -445,6 +447,43 @@ QJsonObject ControlAdapter::Handle(const QString& method, const QJsonObject& par
             return CS::Error(QStringLiteral("unknown_method"), QStringLiteral("Unknown LDN control method"));
         }
         return CS::Success(LdnStatus());
+    }
+    if (method == QStringLiteral("shaders.status") || method == QStringLiteral("shaders.clear")) {
+        namespace ShaderFiles = FrontendCommon::ShaderFiles;
+        const bool clears = method == QStringLiteral("shaders.clear");
+        const auto id_value = params.value(QStringLiteral("program_id"));
+        const auto program_id = ShaderFiles::ParseProgramId(id_value.toString().toStdString());
+        const auto kind = ShaderFiles::ParseKind(params.value(QStringLiteral("kind")).toString(QStringLiteral("vulkan")).toStdString());
+        if ((!program_id && (clears || !id_value.isUndefined())) || (clears && !kind)) {
+            return CS::Error(QStringLiteral("invalid_params"),
+                             QStringLiteral("program_id must be hexadecimal; kind must be translated, driver, vulkan or all"));
+        }
+        if (clears) {
+            if (QtCommon::system->IsPoweredOn()) {
+                return CS::Error(QStringLiteral("emulation_running"), QStringLiteral("Stop emulation before clearing shaders"));
+            }
+            if (!ShaderFiles::Clear(*program_id, *kind)) {
+                return CS::Error(QStringLiteral("clear_failed"), QStringLiteral("A shader file could not be deleted"));
+            }
+        }
+        QJsonArray files;
+        if (program_id) {
+            for (const auto& file : ShaderFiles::List(*program_id)) {
+                files.append(QJsonObject{{QStringLiteral("name"), QString::fromStdString(file.name)},
+                                         {QStringLiteral("bytes"), static_cast<qint64>(file.bytes)}});
+            }
+        }
+        const auto& counts = Vulkan::GetTranslatedShaderCounts();
+        const auto number = [](const auto& count) { return static_cast<qint64>(count.load()); };
+        return CS::Success(QJsonObject{
+            {QStringLiteral("files"), files},
+            {QStringLiteral("active"), counts.active.load()},
+            {QStringLiteral("loaded"), number(counts.loaded)},
+            {QStringLiteral("translated"), number(counts.translated)},
+            {QStringLiteral("stored"), number(counts.stored)},
+            {QStringLiteral("damaged"), number(counts.damaged)},
+            {QStringLiteral("compared"), number(counts.compared)},
+            {QStringLiteral("different"), number(counts.different)}});
     }
     if (method == QStringLiteral("settings.list")) {
         QJsonArray settings;

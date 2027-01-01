@@ -658,6 +658,11 @@ struct Values {
         linkage, true, "use_vulkan_driver_pipeline_cache", Category::RendererAdvanced,
         Specialization::Default};
 
+    /// Translated shaders are kept on the disk, so that a start does not translate them again
+    SwitchableSetting<bool> use_translated_shader_cache{
+        linkage, true, "use_translated_shader_cache", Category::RendererAdvanced,
+        Specialization::Default};
+
     SwitchableSetting<bool> enable_compute_pipelines{linkage, false, "enable_compute_pipelines",
                                                      Category::RendererAdvanced};
 
@@ -776,6 +781,9 @@ struct Values {
                                                        "vertex_input_dynamic_state", Category::RendererExtensions};
 
     Setting<bool> renderer_debug{linkage, false, "debug", Category::RendererDebug};
+    /// Translates every shader again at a start and compares it with the one on the disk
+    Setting<bool> verify_translated_shader_cache{linkage, false, "verify_translated_shader_cache",
+                                                 Category::RendererDebug};
     Setting<bool> renderer_shader_feedback{linkage, false, "shader_feedback",
                                            Category::RendererDebug};
     Setting<bool> enable_nsight_aftermath{linkage, false, "nsight_aftermath",

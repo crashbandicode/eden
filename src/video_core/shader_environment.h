@@ -63,7 +63,7 @@ public:
 
     void Dump(u64 pipeline_hash, u64 shader_hash) override;
 
-    void Serialize(std::ofstream& file) const;
+    void Serialize(std::ostream& file) const;
 
     bool HasHLEMacroState() const override {
         return has_hle_engine_state;
@@ -168,7 +168,11 @@ public:
     FileEnvironment& operator=(const FileEnvironment&) = delete;
     FileEnvironment(const FileEnvironment&) = delete;
 
-    void Deserialize(std::ifstream& file);
+    void Deserialize(std::istream& file);
+
+    /// Appends everything a translation can ask this environment. The order does not depend on the
+    /// order the hash maps happen to have.
+    void Describe(std::vector<char>& out) const;
 
     [[nodiscard]] u64 ReadInstruction(u32 address) override;
 
@@ -214,6 +218,11 @@ private:
     u32 initial_offset{};
     u32 viewport_transform_state = 1;
 };
+
+/// The environments of a running game as a later start reads them from the disk, or nothing when they
+/// can not be stored
+[[nodiscard]] std::optional<std::vector<FileEnvironment>> RecordEnvironments(
+    std::span<const GenericEnvironment* const> envs);
 
 void SerializePipeline(std::span<const char> key, std::span<const GenericEnvironment* const> envs,
                        const std::filesystem::path& filename, u32 cache_version);

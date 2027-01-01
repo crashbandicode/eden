@@ -139,6 +139,26 @@ UI action or a restart to take visual effect; use the dialog controls for the
 same immediate behavior as a human. Complex options such as game directories,
 input profiles and hotkey bindings are available through their configuration UI.
 
+## Stored shaders
+
+```powershell
+/usr/bin/python3 tools/edenctl.py call shaders.status '{"program_id":"01006a800016e000"}'
+/usr/bin/python3 tools/edenctl.py call shaders.clear '{"program_id":"01006a800016e000","kind":"translated"}'
+/usr/bin/python3 tools/edenctl.py call settings.set '{"key":"core.use_translated_shader_cache","value":false}'
+/usr/bin/python3 tools/edenctl.py call settings.set '{"key":"core.verify_translated_shader_cache","value":true}'
+```
+
+`shaders.status` lists the shader files of a game with their sizes and, for the game started last, how
+many Vulkan shaders came from the disk (`loaded`), had to be translated (`translated`), were given to
+the disk (`stored`) or were refused (`damaged`). `shaders.clear` needs a stopped game. `kind` is
+`translated` (Eden's translations), `driver` (the driver's pipelines), `vulkan` (both and the list of
+pipelines, the default, as the action in the game list) or `all` (the whole folder of the game).
+
+`core.use_translated_shader_cache` (default true) keeps translated shaders on the disk.
+`core.verify_translated_shader_cache` (default false) translates every shader again at a start,
+compares it with the stored one and uses the new one; see `compared` and `different`. Both take effect
+at the next start of a game.
+
 ## Controller input
 
 ```powershell

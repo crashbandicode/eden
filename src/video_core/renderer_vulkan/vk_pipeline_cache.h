@@ -12,20 +12,18 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
 
-#include "shader_recompiler/frontend/ir/basic_block.h"
-#include "shader_recompiler/frontend/ir/value.h"
-#include "shader_recompiler/frontend/maxwell/control_flow.h"
-#include "shader_recompiler/host_translate_info.h"
-#include "shader_recompiler/object_pool.h"
-#include "shader_recompiler/profile.h"
-
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
+#include "video_core/renderer_vulkan/shader_translation.h"
+#include "video_core/renderer_vulkan/translated_shader_store.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -89,18 +87,6 @@ class Scheduler;
 
 using VideoCommon::ShaderInfo;
 
-struct ShaderPools {
-    void ReleaseContents() {
-        flow_block.ReleaseContents();
-        block.ReleaseContents();
-        inst.ReleaseContents();
-    }
-
-    Shader::ObjectPool<Shader::IR::Inst> inst{8192};
-    Shader::ObjectPool<Shader::IR::Block> block{32};
-    Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_block{32};
-};
-
 class PipelineCache : public VideoCommon::ShaderCache {
 public:
     explicit PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_, const Device& device,
@@ -128,7 +114,7 @@ private:
     std::unique_ptr<GraphicsPipeline> CreateGraphicsPipeline(
         ShaderPools& pools, const GraphicsPipelineCacheKey& key,
         std::span<Shader::Environment* const> envs, PipelineStatistics* statistics,
-        bool build_in_parallel);
+        bool build_in_parallel, std::span<const VideoCommon::FileEnvironment> stored_envs = {});
 
     std::unique_ptr<ComputePipeline> CreateComputePipeline(const ComputePipelineCacheKey& key,
                                                            const ShaderInfo* shader);
@@ -137,7 +123,26 @@ private:
                                                            const ComputePipelineCacheKey& key,
                                                            Shader::Environment& env,
                                                            PipelineStatistics* statistics,
-                                                           bool build_in_parallel);
+                                                           bool build_in_parallel,
+                                                           bool is_stored = false);
+
+    /// Takes a translation from the disk, or calls translate and keeps the result there.
+    /// Returns nothing when translate does.
+    template <typename Func>
+    std::optional<TranslatedShaders> LoadOrTranslate(
+        std::span<const char> pipeline_key, std::span<const VideoCommon::FileEnvironment> envs,
+        Func&& translate);
+
+    /// Translates shaders of the running game once more, from what the pipeline list keeps of them,
+    /// and writes the result to the disk. Only on the serialization thread. A translation made while
+    /// drawing is not taken: it can have seen guest memory that the list does not have.
+    void KeepTranslation(const GraphicsPipelineCacheKey& key,
+                         std::span<const VideoCommon::GenericEnvironment* const> envs);
+    void KeepTranslation(const ComputePipelineCacheKey& key,
+                         std::span<const VideoCommon::GenericEnvironment* const> envs);
+
+    /// Logs a shader and wraps it for the driver
+    vk::ShaderModule BuildStage(std::span<const u32> code, u64 unique_hash, std::string_view stage);
 
     void SerializeVulkanPipelineCache(const std::filesystem::path& filename,
                                       const vk::PipelineCache& pipeline_cache, u32 cache_version);
@@ -170,8 +175,10 @@ private:
 
     ShaderPools main_pools;
 
-    Shader::Profile profile;
-    Shader::HostTranslateInfo host_info;
+    TranslationDevice translation_device;
+    u128 translator_hash{};
+    std::unique_ptr<TranslatedShaderStore> shader_store;
+    bool verify_stored_shaders{};
 
     std::filesystem::path pipeline_cache_filename;
 

@@ -1118,6 +1118,7 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 QStringLiteral("ui.trigger"), QStringLiteral("ui.click"), QStringLiteral("ui.set"), QStringLiteral("ui.key"), QStringLiteral("ui.context"),
                 QStringLiteral("ui.items"), QStringLiteral("ui.select"), QStringLiteral("ui.close"), QStringLiteral("ui.screenshot"), QStringLiteral("renderer.screenshot"), QStringLiteral("jobs.list"),
                 QStringLiteral("jobs.get"), QStringLiteral("settings.list"), QStringLiteral("settings.get"), QStringLiteral("settings.set"), QStringLiteral("settings.save"),
+                QStringLiteral("shaders.status"), QStringLiteral("shaders.clear"),
                 QStringLiteral("ldn.configure"), QStringLiteral("ldn.start"), QStringLiteral("ldn.stop"), QStringLiteral("ldn.status"),
                 QStringLiteral("game.load"), QStringLiteral("game.pause"), QStringLiteral("game.resume"), QStringLiteral("game.stop"), QStringLiteral("input.schema"),
                 QStringLiteral("input.state"), QStringLiteral("input.button"), QStringLiteral("input.stick"), QStringLiteral("input.motion"), QStringLiteral("input.touch"),
@@ -1137,6 +1138,8 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 QStringLiteral("room.status"), QStringLiteral("room.leave")})},
             {QStringLiteral("params"), QJsonObject{
                 {QStringLiteral("applet.respond"), QStringLiteral("{action:ok|cancel,text?:string}; see status.applet for available actions and accepts_text")},
+                {QStringLiteral("shaders.status"), QStringLiteral("{program_id?:hex} -> files[name,bytes] of that game and, for the last started game, active,loaded,translated,stored,damaged,compared,different: Vulkan shaders taken from the disk, translated, written, refused; the last two with core.verify_translated_shader_cache")},
+                {QStringLiteral("shaders.clear"), QStringLiteral("{program_id:hex, kind?:translated|driver|vulkan|all=vulkan}; no game running; deletes the shader files of a game, -> as shaders.status")},
                 {QStringLiteral("ldn.configure"), QStringLiteral("{backend:room|ldn_mitm,interface?:string}; stopped emulation only, validates all parameters before applying, stops old listeners when configuration changes; settings.save persists; does not change airplane_mode or lan_online")},
                 {QStringLiteral("ldn.start"), QStringLiteral("{} -> LDN status; starts selected ldn_mitm listeners on the selected real IPv4 interface, UDP/TCP 11452; idempotent; no game or frontend room needed")},
                 {QStringLiteral("ldn.stop"), QStringLiteral("{} -> LDN status; closes owned ldn_mitm listeners/peers; idempotent; does not stop Eden or LAN Online")},

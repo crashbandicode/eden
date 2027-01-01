@@ -28,6 +28,7 @@ add_executable(tests
     video_core/pipeline_cache_file.cpp
     video_core/pipeline_stored_state.cpp
     video_core/texture_cache_unmap.cpp
+    video_core/translated_shader_store.cpp
     input_common/calibration_configuration_job.cpp
     input/virtual_gamepad.cpp
 )

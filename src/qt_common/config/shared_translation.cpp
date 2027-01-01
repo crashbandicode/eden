@@ -292,6 +292,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Enables GPU vendor-specific pipeline cache.\nThis option can improve shader loading "
               "time significantly in cases where the Vulkan driver does not store pipeline cache "
               "files internally."));
+    INSERT(Settings, use_translated_shader_cache, tr("Keep translated shaders"),
+           tr("Keeps the shaders Eden translated for Vulkan on the disk, so that a game starts without "
+              "translating them again.\nThey are translated anew after an update of Eden or the driver "
+              "and after a change of a setting that matters to them."));
     INSERT(Settings, enable_compute_pipelines, tr("Enable Compute Pipelines (Intel Vulkan Only)"),
            tr("Required by some games.\nThis setting only exists for Intel "
               "proprietary drivers and may crash if enabled.\nCompute pipelines are always enabled "

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "frontend_common/shader_files.h"
 #include "qt_common/util/game.h"
 
 #include "core/file_sys/savedata_factory.h"
@@ -276,12 +277,14 @@ void RemoveVulkanDriverPipelineCache(u64 program_id) {
     const auto shader_cache_folder_path = shader_cache_dir / std::format("{:016x}", program_id);
     const auto target_file = shader_cache_folder_path / target_file_name;
 
-    if (!Common::FS::Exists(target_file)) {
-        return;
-    }
-    if (!Common::FS::RemoveFile(target_file)) {
+    if (Common::FS::Exists(target_file) && !Common::FS::RemoveFile(target_file)) {
         QtCommon::Frontend::Warning(tr("Error Removing Vulkan Driver Pipeline Cache"),
                                     tr("Failed to remove the driver pipeline cache."));
+    }
+    if (!FrontendCommon::ShaderFiles::Clear(program_id,
+                                            FrontendCommon::ShaderFiles::Kind::Translated)) {
+        QtCommon::Frontend::Warning(tr("Error Removing Translated Shaders"),
+                                    tr("Failed to remove the translated shaders."));
     }
 }
 

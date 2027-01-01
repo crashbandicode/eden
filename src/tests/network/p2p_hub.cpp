@@ -4348,34 +4348,86 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
 // --- 0.3.4: a room by code changes its host as often as its players like --------------------------------------------
 namespace {
 
-/// A member whose pair datagrams and standby legs also travel on the test's wire after a change of the host, when the
-/// product binds its engine to the member again (ReturnToSuccessor, MemberSink).
-class WireMember final : public Network::RoomMember {
-public:
+/// One player's place on the test's wire, for the member and for the shadow that joins the next host's room.
+struct WirePlace {
     PairWire* wire = nullptr;
     StandbyRig* rig = nullptr;
     std::size_t end = 0;
 
-    template <typename... Rest>
-    void SendRawDatagram(const std::array<std::uint8_t, 4>& ip, std::uint16_t port, std::vector<std::uint8_t> bytes,
-                         std::function<void()> failed, std::function<bool()> allow, Rest&&... sent) {
+    /// Whether `bytes` went on the wire; loopback addresses are real sockets.
+    template <typename... Sent>
+    bool Send(const std::array<std::uint8_t, 4>& ip, std::uint16_t port, std::vector<std::uint8_t>& bytes,
+              std::function<void()>& failed, const std::function<bool()>& allow, const Sent&... sent) const {
         if (wire == nullptr || ip[0] == 127) {
-            Network::RoomMember::SendRawDatagram(ip, port, std::move(bytes), std::move(failed), std::move(allow),
-                                                 std::forward<Rest>(sent)...);
-            return;
+            return false;
         }
         if (allow && !allow()) {
-            return;
+            return true;
         }
         const Endpoint to{(std::uint32_t{ip[0]} << 24) | (std::uint32_t{ip[1]} << 16) | (std::uint32_t{ip[2]} << 8) |
                               ip[3],
                           port};
         wire->Send(end, to, std::move(bytes), std::move(failed));
         (Tell(sent), ...);
+        return true;
     }
-    std::unique_ptr<Network::StandbyLeg> MakeStandbyLeg(bool candidate, std::vector<Network::StandbyPeer> peers) {
-        return rig != nullptr ? rig->Factory(end)(candidate, std::move(peers))
-                              : Network::RoomMember::MakeStandbyLeg(candidate, std::move(peers));
+    /// The member loop's spare slot (recovery and the hand-over check) sends on the real socket: here it travels on
+    /// the wire too, as in AttachOverWire, or it would be lost at a tuple that exists only on the wire.
+    Network::RawIntercept Hook(Network::RawIntercept inner) const {
+        if (wire == nullptr || !inner.on_spare) {
+            return inner;
+        }
+        struct Link {
+            Network::RawIntercept inner;
+            PairWire& wire;
+            std::size_t end;
+        };
+        Network::RawIntercept outer;
+        if (inner.on_datagram) {
+            outer.on_datagram = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                                   std::size_t size, const std::uint8_t** reply, std::size_t* length) noexcept {
+                auto& hook = static_cast<Link*>(ctx)->inner;
+                return hook.on_datagram(hook.context.get(), ip, port, data, size, reply, length);
+            };
+        }
+        if (inner.on_sent) {
+            outer.on_sent = [](void* ctx, bool ok) noexcept {
+                auto& hook = static_cast<Link*>(ctx)->inner;
+                hook.on_sent(hook.context.get(), ok);
+            };
+        }
+        if (inner.on_idle) {
+            outer.on_idle = [](void* ctx) noexcept {
+                auto& hook = static_cast<Link*>(ctx)->inner;
+                hook.on_idle(hook.context.get());
+            };
+        }
+        if (inner.on_admitted) {
+            outer.on_admitted = [](void* ctx) noexcept {
+                auto& hook = static_cast<Link*>(ctx)->inner;
+                hook.on_admitted(hook.context.get());
+            };
+        }
+        if (inner.on_tunnel) {
+            outer.on_tunnel = [](void* ctx, std::uint32_t ip, std::uint16_t port, const std::uint8_t* data,
+                                 std::size_t size, std::uint8_t* out, std::size_t capacity, std::size_t* written,
+                                 std::uint32_t* from_ip, std::uint16_t* from_port) noexcept {
+                auto& hook = static_cast<Link*>(ctx)->inner;
+                return hook.on_tunnel(hook.context.get(), ip, port, data, size, out, capacity, written, from_ip,
+                                      from_port);
+            };
+        }
+        outer.on_spare = [](void* ctx, Network::RawIntercept::Spare& out) noexcept {
+            auto& link = *static_cast<Link*>(ctx);
+            link.inner.on_spare(link.inner.context.get(), out);
+            if (out.size != 0 && (out.ip >> 24) != 127) {
+                link.wire.Send(link.end, Endpoint{out.ip, out.port},
+                               std::vector<std::uint8_t>(out.bytes.begin(), out.bytes.begin() + out.size), nullptr);
+                out.size = 0;
+            }
+        };
+        outer.context = std::make_shared<Link>(Link{std::move(inner), *wire, end});
+        return outer;
     }
 
 private:
@@ -4383,6 +4435,117 @@ private:
         if (sent) {
             sent();
         }
+    }
+};
+
+/// What ReturnToSuccessor and TakeOverRoom use of RoomMember::PrepareNext's shadow, with that player's place on the
+/// wire: the shadow's hooks stay with the connection that the commit moves into the member.
+class WireNext {
+public:
+    using State = Network::RoomMember::State;
+    using Error = Network::RoomMember::Error;
+    static auto ErrorName(Error error) {
+        return Network::RoomMember::ErrorName(error);
+    }
+    WireNext(std::shared_ptr<Network::RoomMember> real_, WirePlace place_)
+        : real{std::move(real_)}, place{place_} {}
+
+    State GetState() const {
+        return real->GetState();
+    }
+    auto GetLastError() const {
+        return real->GetLastError();
+    }
+    auto CodeRoomControlCounts() const {
+        return real->CodeRoomControlCounts();
+    }
+    template <typename Prover>
+    void SetCodeRoomProver(Prover prover) {
+        real->SetCodeRoomProver(std::move(prover));
+    }
+    void SetCodeRoomJoinGate(std::function<bool()> ready) {
+        real->SetCodeRoomJoinGate(std::move(ready));
+    }
+    void SetNextCodeRoomHooks(Network::RoomMember::CodeRoomMessageHandler handler,
+                              Network::RoomMember::CodeRoomPairRouter router, const void* visit = nullptr) {
+        real->SetNextCodeRoomHooks(std::move(handler), std::move(router), visit);
+    }
+    void SetNextCodeRoomDeparture(Network::RoomMember::CodeRoomDeparture departure) {
+        real->SetNextCodeRoomDeparture(std::move(departure));
+    }
+    template <typename Tunnel>
+    void SetNextAdmissionTunnel(std::shared_ptr<Tunnel> tunnel) {
+        real->SetNextAdmissionTunnel(std::move(tunnel));
+    }
+    void SetRawIntercept(Network::RawIntercept hook) {
+        real->SetRawIntercept(place.Hook(std::move(hook)));
+    }
+    void Join(const std::string& nickname, const char* address, std::uint16_t port, std::uint16_t client_port,
+              const Network::IPv4Address& kept, const std::string& password, const std::string& token,
+              Network::AdoptedSocket socket = {}, std::function<bool(std::uint16_t)> bind_creator = {}) {
+        real->Join(nickname, address, port, client_port, kept, password, token, std::move(socket),
+                   std::move(bind_creator));
+    }
+    bool SendCodeRoomRelay(std::span<const std::uint8_t, 16> id, std::span<const std::uint8_t> frame) {
+        return real->SendCodeRoomRelay(id, frame);
+    }
+    bool SendCodeRoomControl(std::span<const std::uint8_t> frame) {
+        return real->SendCodeRoomControl(frame);
+    }
+    bool SendCodeRoomProxies(std::span<const std::vector<std::uint8_t>> copies, std::size_t reserve) {
+        return real->SendCodeRoomProxies(copies, reserve);
+    }
+    bool DeliverCodeRoomMessage(std::span<const std::uint8_t> message) {
+        return real->DeliverCodeRoomMessage(message);
+    }
+    void SendRawDatagram(const std::array<std::uint8_t, 4>& ip, std::uint16_t port, std::vector<std::uint8_t> bytes,
+                         std::function<void()> failed, std::function<bool()> allow,
+                         std::function<void()> sent = {}) {
+        if (!place.Send(ip, port, bytes, failed, allow, sent)) {
+            real->SendRawDatagram(ip, port, std::move(bytes), std::move(failed), std::move(allow), std::move(sent));
+        }
+    }
+    std::unique_ptr<Network::StandbyLeg> MakeStandbyLeg(bool candidate, std::vector<Network::StandbyPeer> peers) {
+        return place.rig != nullptr ? place.rig->Factory(place.end)(candidate, std::move(peers))
+                                    : real->MakeStandbyLeg(candidate, std::move(peers));
+    }
+
+private:
+    std::shared_ptr<Network::RoomMember> real;
+    WirePlace place;
+};
+
+/// A member whose pair datagrams, spare slot and standby legs also travel on the test's wire after a change of the
+/// host, when the product binds its engine to the member again (ReturnToSuccessor, MemberSink).
+class WireMember final : public Network::RoomMember {
+public:
+    PairWire* wire = nullptr;
+    StandbyRig* rig = nullptr;
+    std::size_t end = 0;
+
+    void SendRawDatagram(const std::array<std::uint8_t, 4>& ip, std::uint16_t port, std::vector<std::uint8_t> bytes,
+                         std::function<void()> failed, std::function<bool()> allow,
+                         std::function<void()> sent = {}) {
+        if (!Place().Send(ip, port, bytes, failed, allow, sent)) {
+            Network::RoomMember::SendRawDatagram(ip, port, std::move(bytes), std::move(failed), std::move(allow),
+                                                 std::move(sent));
+        }
+    }
+    void SetRawIntercept(Network::RawIntercept hook) {
+        Network::RoomMember::SetRawIntercept(Place().Hook(std::move(hook)));
+    }
+    std::shared_ptr<WireNext> PrepareNext(bool share_socket) {
+        auto next = Network::RoomMember::PrepareNext(share_socket);
+        return next ? std::make_shared<WireNext>(std::move(next), Place()) : nullptr;
+    }
+    std::unique_ptr<Network::StandbyLeg> MakeStandbyLeg(bool candidate, std::vector<Network::StandbyPeer> peers) {
+        return rig != nullptr ? rig->Factory(end)(candidate, std::move(peers))
+                              : Network::RoomMember::MakeStandbyLeg(candidate, std::move(peers));
+    }
+
+private:
+    WirePlace Place() const {
+        return {wire, rig, end};
     }
 };
 
@@ -6921,6 +7084,9 @@ TEST_CASE("Admission: a guest carried by a member moves to a new host twice, to 
     if (result != CreatorHandOver::Done) {
         FAIL("the first change ended " << static_cast<int>(result) << "\n" << dump());
     }
+    // The next one of them must be able to take the room: from here the carried guest and the third one reach each
+    // other. The new host introduces them once both are back, and that proof has ten seconds.
+    r.isolate_third->store(false);
     const auto told = [&](std::size_t who, std::vector<HandOverText> texts) {
         return WaitFor([&] {
             std::lock_guard lock{said_mutex};
@@ -6935,11 +7101,11 @@ TEST_CASE("Admission: a guest carried by a member moves to a new host twice, to 
     }
     REQUIRE(WaitFor([&] { return r.guests[0]->GetMemberCount() == 3; }, std::chrono::seconds(5)));
     Exchange(r.guests, received);
-    // The first host is gone. The carrier hosts now and leaves too: the carried guest and the third one reach each
-    // other from here, and one of them takes the room.
+    // The first host is gone. The carrier hosts now and leaves too: the carried guest or the third one takes the
+    // room.
     r.creator->Leave();
     r.room.Destroy();
-    r.isolate_third->store(false);
+    TraceInto(r.hub_log, "test: the first host is gone");
     const auto second = ActiveHub();
     REQUIRE(second != nullptr);
     REQUIRE(second != r.hub);

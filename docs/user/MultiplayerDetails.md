@@ -77,7 +77,7 @@ One of the guests takes the room over and the others follow. Each keeps its plac
 | **You host this room now** | The guest that took the room | The players who return stay, and new players can join. |
 | **Room has a new host** | The other guests | Shown for three seconds. |
 
-A room can be handed over once: when the new host leaves, the room closes. A match is not carried over: it ends with the old host. If the host's game crashes, the room closes.
+A room can change its host any number of times, also back to an earlier host. From the second change on, everyone in the room needs 0.3.4, on the Switch too. If an older version is in the room, or was there at an earlier change, it closes at once when its host leaves. A match is not carried over: it ends with the old host. If the host's game crashes, the room closes.
 
 If the host leaves a local room in Smash, the others can see an error window (2054-2618). OK returns them to the main menu. The room by code goes on: open **Local Wireless** again, on a Switch within 60 seconds, and one player opens a new room in Smash.
 

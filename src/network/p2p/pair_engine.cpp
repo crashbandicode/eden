@@ -3013,7 +3013,10 @@ private:
             return;
         }
         if (asking != nullptr) {
-            if (ask_ballots.size() >= SuccessionQuorum()) {
+            // Who has not voted for this request cannot follow it: wait a second for the others. Everybody's vote is
+            // there in milliseconds (as SSC).
+            if (ask_ballots.size() > staying.size() ||
+                (ask_ballots.size() >= SuccessionQuorum() && now >= ask_started + 1000)) {
                 CloseAsk(now);
             } else if (now >= ask_started + timing.successor_ask_again_ms) {
                 eden_room_m3_lease_attempt_stop(asking);
@@ -3077,7 +3080,9 @@ private:
     void CloseAsk(std::uint64_t now) {
         std::vector<std::array<std::uint8_t, EDEN_ROOM_M3_BALLOT_LEN>> ballots;
         for (const auto& [id, ballot] : ask_ballots) {
-            ballots.push_back(ballot);
+            if (ballots.size() < SuccessionQuorum()) {
+                ballots.push_back(ballot); // no more than a majority: the certificate's size
+            }
         }
         if (eden_room_m3_lease_finish(&asking, RemovalTo(), now, reinterpret_cast<Ballots>(ballots.data()),
                                       ballots.size(), &successor_lease) != EDEN_DHT_OK ||

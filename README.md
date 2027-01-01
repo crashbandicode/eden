@@ -120,9 +120,10 @@ These network layouts were tested for the 2026-12-23 release, with two players p
 | The Eden creator of a room of three leaves during a match; a Smash Switch Connect player takes the room over | The other player followed, the one who left joined again with the new code, and the three played a match to Results |
 | One player's game is stopped by force, then the Eden creator leaves at once | The hand-over gave up after three seconds and the room closed; a new room could be made right away |
 | Windows: Smash starts to the main menu, Eden creates a room, a player on Linux joins and leaves | Worked |
-| Android (Galaxy S21): Smash starts to the main menu; the phone joins a room made on Windows and leaves | Worked; no picture errors in the opening film and the menus. No match was played on the phone |
+| Android (Galaxy S21): Smash starts to the main menu; the phone joins a room made on Windows and leaves | Worked; no picture errors in the opening film and the menus |
+| Android (Galaxy S21) creates a room and asks for a new code; Eden on Windows joins with it on the same network; one match of two | Match to Results on both |
 
-In the rows with Smash Switch Connect, the plugin ran in Eden on Linux PCs, not on a Switch. These rows and the two start tests ran on 0.3.4 test builds, made before the faster shader loading and the new connection code were added.
+In the rows with Smash Switch Connect, the plugin ran in Eden on Linux PCs, not on a Switch. These rows and the two start tests ran on 0.3.4 test builds, made before the faster shader loading and the new connection code were added. The match with the phone ran on a later test build that has both.
 
 **0.3.2** (December 30, 2026)
 

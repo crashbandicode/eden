@@ -90,7 +90,7 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core aa1a77ad76be637c52afedd59ed239f1bd5b706f (0.3.4, p23/core-034-net, adapter tree 6e15d540;
+# Core 5ad5103d39c5403f2ff7832f38c1b206f1897647 (0.3.4, p23/core-034-net, adapter tree 6880f12f;
 # header: eden_room_v3_host_first, eden_room_v3_lan_now, eden_room_v3_request_new_code added): a port of the system and no broadcast, the
 # host speaks first, the room follows the local address, New Code while a code is valid.
 # Before it: # Core 75be94ba00ee8b15bfa4fe1e7aae5c1ccf67e3cb (0.3.4, p23/core-034-volunteer, adapter tree 81f31270;

@@ -43,12 +43,13 @@ struct eden_room_m3b_shadow;
 
 namespace Network::P2P {
 
-/// What a guest that holds the next term hands to its own room (M3). The snapshot, voter, roster and pairs stay the
+/// What a guest that holds the next term hands to its own room (M3). The snapshot, roster and pairs stay the
 /// guest's and must outlive Restore; the lease is consumed. The socket is the guest's bound member socket, which the
 /// room only sends on until the room adopts it.
 struct SuccessorSeed {
     const eden_room_m3_snapshot* snapshot = nullptr;
-    const eden_room_m3_voter* voter = nullptr;
+    /// The guest's voting key. A planned successor keeps it for its own hand-over later: null once Restore took it.
+    eden_room_m3_voter* voter = nullptr;
     const eden_room_m3_roster* roster = nullptr; ///< The cohort without the old creator.
     eden_room_m3_lease** lease = nullptr;
     std::uint64_t term = 0;
@@ -282,7 +283,7 @@ public:
     /// False when this build has no hand-over or one was already asked for.
     bool CanHandOver() const {
         const auto stage = hand_over.load();
-        return !restored_room &&
+        return hands_on.load() &&
                (stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Cancelled);
     }
     /// `planned`: the M3b planned flow instead of the M3a lease (false until the planned rows pass, R760 b).
@@ -421,7 +422,9 @@ private:
     std::atomic<std::uint64_t> creator_tuple{0};
     std::atomic<std::size_t> voter_keys{0};
     bool successor_room = false; // immutable after construction: the leased flow's successor (Ruling 710)
-    bool restored_room = false;  // immutable after construction: any successor (no further hand-over)
+    /// 0.3.4: false while this room was taken over and somebody in it cannot move to a new host again (an older
+    /// version; the service thread keeps it current), and always in the leased flow's successor.
+    std::atomic<bool> hands_on{true};
     std::atomic<HubHandOver> hand_over{HubHandOver::None};
     std::mutex hand_over_request_mutex; ///< Publish mode and stage as one request across competing callers.
     std::atomic<std::uint64_t> planned_deadline_ms{0};

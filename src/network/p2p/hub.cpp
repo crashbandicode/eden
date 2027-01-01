@@ -3727,6 +3727,63 @@ struct CodeRoomHub::Impl {
 #endif
     }
 
+    /// Restore: the cohort that the players who stayed certified goes on being certified here, with the voting key this
+    /// host had as their guest. That makes its own hand-over later the same as the first one. Takes the key.
+    void CertifySuccessor(eden_room_m3_voter* voter, const eden_room_m3_roster* cohort) {
+        chair = voter;
+#ifdef EDEN_P2P_ROOM_CERTIFY
+        auto work = std::make_unique<eden_room_m3b_cert_buffers>();
+        certifying = eden_room_m3b_certify_enable(handle, chair, cohort) == EDEN_DHT_OK;
+        if (certifying) {
+            certification_work = std::move(work);
+        }
+#else
+        (void)cohort;
+#endif
+        Trace(std::string{"certification start=successor enabled="} + (certifying ? "1" : "0"));
+    }
+
+    /// 0.3.4, a room that was taken over: whether everybody in it can move to a new host again. An older version cannot
+    /// (FollowHandOvers): it would take the next Retire and then never vote, so nobody could take the room.
+    bool AllMoveAgain() {
+#ifdef EDEN_P2P_MEMBER_ADMISSION
+        eden_room_m2_roster_info roster{};
+        eden_room_m2_roster_addresses map{};
+        bool mapped = false;
+        std::uint8_t moves = 0;
+        const bool built = BuildRoster(roster, map, mapped) > 1;
+        crypto_wipe(&map, sizeof(map));
+        if (!built || eden_room_m3c_moves_again_mask(handle, &roster, &moves) != EDEN_DHT_OK) {
+            return false;
+        }
+        for (std::size_t i = 0; i < std::extent_v<decltype(roster.members)>; ++i) {
+            const auto* id = roster.members[i];
+            const bool listed = std::any_of(id, id + sizeof(roster.members[i]), [](auto b) { return b != 0; });
+            if (listed && !std::equal(creator_id.begin(), creator_id.end(), id) && (moves & (1u << i)) == 0) {
+                return false;
+            }
+        }
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    std::uint64_t moves_checked = 0; ///< The roster generation that `hands_on` was last set for.
+
+    void ServiceHandsOn(CodeRoomHub& hub) {
+        std::uint64_t generation = 0;
+        if (!restored || hub.successor_room || link == nullptr ||
+            eden_room_m2_roster_generation(handle, &generation) != EDEN_DHT_OK || generation == moves_checked) {
+            return;
+        }
+        moves_checked = generation;
+        const bool all = AllMoveAgain();
+        if (hub.hands_on.exchange(all) != all || !all) {
+            Trace(std::string{"this room can change its host again="} + (all ? "1" : "0"));
+        }
+    }
+
 #ifdef EDEN_P2P_ROOM_CERTIFY
     struct CertificationTarget {
         Impl* impl;
@@ -3991,6 +4048,17 @@ struct CodeRoomHub::Impl {
             return;
         }
 #endif
+        // A room that was taken over: whoever stayed is on its way back. Their votes are needed, so this waits for them
+        // as for the electorate below; without them nothing freezes.
+        if (!returning_members.empty()) {
+            if (certified_wait_since == 0) {
+                certified_wait_since = now;
+            }
+            if (now - certified_wait_since >= CertifiedWaitMs) {
+                Stage(hub, HubHandOver::Refused, "somebody who stayed is not back yet");
+            }
+            return;
+        }
         // Precheck, before anything freezes: every live seat is on the current roster with its map and has its
         // voting key. Routes between guests are proved guest to guest; the successor checks its own before it
         // asks for the next term.
@@ -4897,6 +4965,7 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
     }
 #ifdef EDEN_P2P_ROOM_M3
     impl.ServiceCertification(*self, now);
+    impl.ServiceHandsOn(*self);
     impl.ServiceHandOver(*self, now);
     impl.SweepReturning(*self, now);
 #endif
@@ -5577,6 +5646,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
         // otherwise reopens on the host's request, as any coordinator's.
         const auto waiting = eden_room_m3b_waiting(impl->handle, 1, now);
         impl->Trace("planned successor waiting room observed rc=" + std::to_string(waiting));
+        impl->CertifySuccessor(std::exchange(seed.voter, nullptr), seed.roster);
     }
 #endif
     impl->return_deadline = now + Impl::HandOverWindowMs;
@@ -5592,8 +5662,8 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     // The leased flow's successor (tests only) admits returning members only (Ruling 710). A planned successor is an
     // ordinary coordinator once activated (Ruling 851): its admission opens with the service pass's availability.
     hub->successor_room = !planned;
-    // Neither kind certifies a further hand-over in this build: no "Hand over room" control at a successor.
-    hub->restored_room = true;
+    // A planned successor hands its room on like any host, once the first pass found that everybody can move again.
+    hub->hands_on.store(false);
     // Admission is closed from the start either way; the first pass opens a planned successor's.
     hub->impl->admission_open = false;
     hub->admission.store(HubAdmission::Ended);
@@ -5622,7 +5692,7 @@ bool CodeRoomHub::BeginHandOver(bool planned) {
 #endif
     std::lock_guard request_lock{hand_over_request_mutex};
     auto stage = hand_over.load();
-    if (restored_room ||
+    if (!hands_on.load() ||
         !(stage == HubHandOver::None || stage == HubHandOver::Refused || stage == HubHandOver::Cancelled)) {
         return false;
     }

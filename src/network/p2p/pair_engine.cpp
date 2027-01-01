@@ -369,7 +369,7 @@ public:
     // after the lock), so nothing is sent, waited for or ticked here.
     int VolunteerForward(const std::function<bool(eden_room_m3b_relay_forwarder*, bool)>& forward) override {
         std::lock_guard lock{mutex};
-        if (failed || departing || returning || control == nullptr) {
+        if (failed || departing || returning || moved || control == nullptr) {
             return -1; // not a live member: the volunteer uses its own forwarder
         }
         if (forwarder == nullptr) {
@@ -519,6 +519,7 @@ public:
             Trace("successor room not restored");
             return nullptr;
         }
+        voter = seed.voter; // null: the successor's hub has it
         view.restored = true;
         Trace("successor room restored");
         return hub;
@@ -647,7 +648,7 @@ public:
 #endif
         control = follow_control;
         follow_control = nullptr;
-        // Its certification state belonged to the old control; the successor's room does not certify (M3a lease).
+        // Its certification state belonged to the old control; the successor's first frame opens a new one.
         StopCertification();
         grant.coordinator_generation = next_term;
         roster = {};
@@ -670,6 +671,46 @@ public:
         report_queued = false;
         Trace("returns to the successor");
         return true;
+    }
+#endif
+
+#ifdef EDEN_P2P_ROOM_M3
+    void SettleReturn() override {
+        std::lock_guard lock{mutex};
+        if (!returning) {
+            return;
+        }
+        // The change of the host is over for this member. What it kept for that one is gone; its voting key with the
+        // certified electorate, the control at the new host and the carried pairs stay. The next change starts as the
+        // first one did.
+        eden_room_m3_lease_attempt_stop(std::exchange(asking, nullptr));
+        eden_room_m3_lease_stop(std::exchange(successor_lease, nullptr));
+        eden_room_m3_snapshot_stop(std::exchange(snapshot, nullptr));
+        eden_room_m3_roster_stop(std::exchange(next_cohort, nullptr));
+        eden_room_m3_roster_stop(std::exchange(cohort, nullptr));
+        cohort_generation = 0;
+        removal_pending = false;
+        removal_until = 0;
+        removal_digest = {};
+        removal_old.clear();
+        removal_new.clear();
+        next_members.clear();
+        staying.clear();
+        installed_ms = 0;
+        place = 0;
+        ask_started = 0;
+        ask_digest = {};
+        ask_ballots.clear();
+        voted_for.reset();
+        early_request.reset();
+        successor_route.reset();
+        followed_digest = {};
+        install_reported = false;
+        report_queued = false;
+        returning = false;
+        moved = true;
+        view = {};
+        Trace("settled at the new host");
     }
 #endif
 
@@ -950,7 +991,7 @@ public:
     std::shared_ptr<Network::AdmissionTunnel> Tunnel() const override {
 #ifdef EDEN_P2P_ROOM_M3
         std::lock_guard lock{mutex};
-        if (returning) {
+        if (returning || moved) {
             // The tunnel ran to the old creator. A successor that carried this guest has the tunnel's own peer tuple, so
             // a tunnel staged for the return would seal its Join into the old room.
             return nullptr;
@@ -1111,7 +1152,7 @@ public:
             // the successor's proved tuple: its ENet datagrams come from `room` again, as for any guest.
             room_in_tunnel = admission != nullptr && admission->Carried(); // F3: a direct seat's room is plain
 #ifdef EDEN_P2P_ROOM_M3
-            if (returning) {
+            if (returning || moved) {
                 room_in_tunnel = false;
             }
 #endif
@@ -3211,7 +3252,7 @@ private:
     // one. Default Off therefore sends nothing at all. The hub records it in its pool (E-R3).
 
     void OfferRelayIntent(std::uint64_t now) {
-        if (!relay_source || control == nullptr || roster_count == 0 || failed || departing || returning ||
+        if (!relay_source || control == nullptr || roster_count == 0 || failed || departing || returning || moved ||
             planned_live || PlannedFenced() || now < relay_retry_ms || voter_key || !outbox.empty()) {
             return;
         }
@@ -3373,14 +3414,14 @@ private:
     };
 
     bool RelayFenced() const {
-        return failed || departing || returning || !Seated() || roster_count == 0 || planned_live ||
+        return failed || departing || returning || moved || !Seated() || roster_count == 0 || planned_live ||
                PlannedFenced() || creator_handover;
     }
 
     /// R1011 B2: fenced by a planned hand-over alone (no leave, failure, return or missing control/roster). Only the
     /// endpoint's receive of class 4 passes this part of the fence; sending, feedback and forwarding stay fenced.
     bool OnlyHandOverFenced() const {
-        return !(failed || departing || returning || !Seated() || roster_count == 0) &&
+        return !(failed || departing || returning || moved || !Seated() || roster_count == 0) &&
                (planned_live || PlannedFenced());
     }
 
@@ -4821,7 +4862,7 @@ private:
 #endif
 
     void OfferRouteReport(std::uint64_t now) {
-        if (relay_consent == nullptr || control == nullptr || roster_count == 0 || failed || departing || returning ||
+        if (relay_consent == nullptr || control == nullptr || roster_count == 0 || failed || departing || returning || moved ||
             planned_live || PlannedFenced() || voter_key || !outbox.empty()) {
             return;
         }
@@ -4959,7 +5000,7 @@ private:
     }
 
     void AnswerRelayCollection(std::span<const std::uint8_t> context) {
-        if (control == nullptr || roster_count == 0 || failed || departing || returning || planned_live ||
+        if (control == nullptr || roster_count == 0 || failed || departing || returning || moved || planned_live ||
             PlannedFenced() || context.size() != EDEN_ROOM_M3B_COLLECTION_LEN) {
             Trace("collection ignored");
             return;
@@ -6760,7 +6801,10 @@ private:
     std::optional<Endpoint> successor_route;   ///< The successor's proved tuple.
     std::array<std::uint8_t, 32> followed_digest{}; ///< Of the request this member followed.
     bool install_reported = false;
-    bool returning = false;                    ///< On the follower control, back at the successor.
+    bool returning = false;                    ///< On the follower control, on its way into the successor's room.
+    /// This member followed a new host at least once. Its own join's tunnel is over for good, and it uses no other
+    /// player's route until it joins again.
+    bool moved = false;
     bool report_queued = false;                ///< Its key and EDAE 7 are sealed for the successor.
 #ifdef EDEN_P2P_ROOM_CERTIFY
     eden_room_m3b_cert_member* certification = nullptr; ///< This member's part on its current control.

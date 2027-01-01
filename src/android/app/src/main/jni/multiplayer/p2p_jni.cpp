@@ -167,13 +167,13 @@ void FollowRoomHandOver(std::uint64_t gen, std::shared_ptr<P2P::CodeRoomPairs> p
             if (!room || !member) {
                 return;
             }
-            P2P::FollowHandOver(*room, member, engine, follow, marks, name, HandOverLogLine,
-                                [gen](P2P::HandOverText text) {
-                                    ShowHandOverText(text);
-                                    if (text == P2P::HandOverText::YouHost) {
-                                        SetStatus(gen, P2PState::Hosting, ""); // its code panel, as a creator's
-                                    }
-                                });
+            P2P::FollowHandOvers(*room, member, engine, follow, marks, name, HandOverLogLine,
+                                 [gen](P2P::HandOverText text) {
+                                     ShowHandOverText(text);
+                                     if (text == P2P::HandOverText::YouHost) {
+                                         SetStatus(gen, P2PState::Hosting, ""); // its code panel, as a creator's
+                                     }
+                                 });
         }).detach();
     } catch (const std::system_error&) {
         LOG_WARNING(Network, "P2P: no thread to follow a hand-over");

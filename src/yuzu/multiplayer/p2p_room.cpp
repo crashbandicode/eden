@@ -109,7 +109,7 @@ void ShowHandOverText(QPointer<QWidget> owner, P2P::HandOverText text) {
         Qt::QueuedConnection);
 }
 
-/// A guest of a room by code: follows a planned hand-over for the member's whole stay (Ruling 704).
+/// A guest of a room by code: follows every change of the host for the member's whole stay (Ruling 704).
 void FollowRoomHandOver(std::shared_ptr<P2P::CodeRoomPairs> pairs, P2P::SessionOptions options,
                         std::shared_ptr<P2P::StepTimeline> timeline, std::string nick, QPointer<QWidget> owner) {
     try {
@@ -120,8 +120,8 @@ void FollowRoomHandOver(std::shared_ptr<P2P::CodeRoomPairs> pairs, P2P::SessionO
             if (!room || !member) {
                 return;
             }
-            P2P::FollowHandOver(*room, member, engine, follow, marks, name, HandOverLogLine,
-                                [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
+            P2P::FollowHandOvers(*room, member, engine, follow, marks, name, HandOverLogLine,
+                                 [owner](P2P::HandOverText text) { ShowHandOverText(owner, text); });
         }).detach();
     } catch (const std::system_error&) {
         LOG_WARNING(Network, "P2P: no thread to follow a hand-over");

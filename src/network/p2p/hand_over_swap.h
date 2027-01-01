@@ -207,6 +207,7 @@ bool ReturnToSuccessor(const std::shared_ptr<Member>& member, const std::shared_
         mark("aborted");
         return false;
     }
+    pairs->SettleReturn();
     mark("committed");
     return true;
 }
@@ -431,11 +432,11 @@ CreatorHandOver HandOverRoom(const std::shared_ptr<CodeRoomHub>& hub, const std:
     return CreatorHandOver::Failed;
 }
 
-/// Guest: carries the member through a planned hand-over of its room by code, as the successor or a follower, and
-/// returns once it is in the successor's room, the room ended, or the member left. Blocks for the member's whole stay;
-/// run it on a thread of its own after the Join (the room and the member outlive it).
+/// Guest: carries the member through one planned hand-over of its room by code, as the successor or a follower, and
+/// returns once it is in the successor's room, the room ended, or the member left. True: it is a guest of the new host,
+/// and the next change of the host needs the next call (FollowHandOvers).
 template <typename Room, typename Member>
-void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
+bool FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
                     const SessionOptions& options, std::shared_ptr<StepTimeline> timeline, const std::string& nickname,
                     const HandOverLog& log, const HandOverStatus& status) {
     using namespace std::chrono;
@@ -452,7 +453,7 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
     };
     const auto current = [&] { return member->OwnsCodeVisit(pairs.get()); };
     if (!pairs || !wait([&] { return current() && in_room(); }, seconds(60))) {
-        return;
+        return false;
     }
     // When this member first saw the creator's cohort (leased flow) or the planned removal (planned flow).
     std::optional<steady_clock::time_point> began;
@@ -477,7 +478,7 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
                 log("p2p succession role=host state=failed reason=room failure=" +
                     std::to_string(static_cast<int>(failure)));
             }
-            return;
+            return false; // the host of the room now: nobody to follow
         }
         if (view.followed) {
             // As the successor leaves this room for its own (the old creator sees it go once it attached), this
@@ -491,6 +492,7 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
             if (moved && wait(in_room, seconds(10)) && current()) {
                 status(HandOverText::NewHost);
                 log("p2p succession role=guest ms=" + ms());
+                return true;
             } else {
                 log("p2p succession role=guest state=failed reason=return failure=" +
                     std::to_string(static_cast<int>(failure)));
@@ -498,7 +500,7 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
                 // (the frontends' existing lost-connection state), unless the user already moved on.
                 member->LeaveCodeVisit(pairs.get(), Member::Error::LostConnection);
             }
-            return;
+            return false;
         }
         if (view.ended) {
             break;
@@ -511,14 +513,17 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
     if (UnfinishedSuccession(final_view, current())) {
         log("p2p succession state=failed reason=" + std::string{SuccessionFailureReason(final_view)} + " ms=" + ms());
     }
+    return false;
 }
 
-/// Guest: FollowHandOver for the whole stay.
+/// Guest: FollowHandOver for the member's whole stay, however often the room changes its host. Blocks; run it on a
+/// thread of its own after the Join (the room and the member outlive it).
 template <typename Room, typename Member>
 void FollowHandOvers(Room& room, const std::shared_ptr<Member>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
                      const SessionOptions& options, const std::shared_ptr<StepTimeline>& timeline,
                      const std::string& nickname, const HandOverLog& log, const HandOverStatus& status) {
-    FollowHandOver(room, member, pairs, options, timeline, nickname, log, status);
+    while (FollowHandOver(room, member, pairs, options, timeline, nickname, log, status)) {
+    }
 }
 
 } // namespace Network::P2P

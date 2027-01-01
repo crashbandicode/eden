@@ -371,6 +371,8 @@ public:
     }
     /// Follower, after its member detached from the old room: switches to the follower control (the old one and
     /// every pair end here) for the return. Re-attach the engine and join the successor with ReturnGate as the gate.
+    /// Follower, once the successor admitted it: this change is over, and the member is ready for the next one.
+    virtual void SettleReturn() {}
     virtual bool PrepareReturn() {
         return false;
     }

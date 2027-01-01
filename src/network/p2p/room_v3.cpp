@@ -424,6 +424,15 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         if (const auto enabled = eden_room_m3c_hosts_eight_enable(raw, eight ? 1 : 0); enabled != EDEN_DHT_OK) {
             strace("hosts eight not offered rc=" + std::to_string(enabled));
         }
+        // 0.3.4: this player follows or takes a room as often as its host changes (FollowHandOvers). A host that took
+        // its room over hands it on only when everybody who stays said so.
+        bool again = true;
+#ifdef EDEN_P2P_PLANNED_FIXTURES
+        again = !options.test_without_moves_again; // test builds only
+#endif
+        if (const auto enabled = eden_room_m3c_moves_again_enable(raw, again ? 1 : 0); enabled != EDEN_DHT_OK) {
+            strace("moves again not offered rc=" + std::to_string(enabled));
+        }
     }
 #endif
     eden_room_v3_handle* const handle = raw;

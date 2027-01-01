@@ -386,7 +386,7 @@ def main(argv=None):
     shortcuts.add_argument("--marker-gamepad")
     room = commands.add_parser("room", help="room by code: create, code, join (code from stdin), status, leave")
     room_commands = room.add_subparsers(dest="room_command", required=True)
-    for name, text in (("create", "press Create Room (New Code once the code expired); returns a job"),
+    for name, text in (("create", "press Create Room (New Code while hosting a room); returns a job"),
                        ("code", "print the code to hand out (the room's creator only, while it is valid)"),
                        ("join", "join with the code read from the first line of stdin, never from the command line"),
                        ("status", "role, members, capacity, admission; never the code"),

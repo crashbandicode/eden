@@ -114,6 +114,7 @@ public:
                 room.code = QString::fromLatin1(Code);
                 room.seconds_left = seconds_left;
             }
+            room.new_code = admission == QStringLiteral("ended") || (!room.code.isEmpty() && seconds_left <= 290);
         } else if (role == RoomSnapshot::Role::Guest) {
             room.members = 2;
             room.capacity = 8;

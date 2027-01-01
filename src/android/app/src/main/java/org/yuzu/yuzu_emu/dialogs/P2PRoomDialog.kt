@@ -394,7 +394,7 @@ class P2PRoomDialog(private val context: Context) {
         countdownView.visibility = View.GONE
     }
 
-    /** The hosted room's line, as SSC words it, and the "New code" button once its code expired. */
+    /** The hosted room's line, as SSC words it, and the "New code" button. */
     private fun showHosting() {
         val parts = NetPlayManager.netPlayP2PHubSeats().split(',')
         val members = parts.getOrNull(0)?.toIntOrNull() ?: return
@@ -402,8 +402,8 @@ class P2PRoomDialog(private val context: Context) {
         val ended = parts.getOrNull(2) == "1"
         // A handed-over room keeps its members and admits nobody new: no code and no "New code".
         val handedOver = parts.getOrNull(2) == "2"
-        createButton.setText(if (ended) R.string.multiplayer_p2p_new_code else R.string.multiplayer_p2p_create)
-        createButton.isEnabled = ended
+        createButton.setText(if (handedOver) R.string.multiplayer_p2p_create else R.string.multiplayer_p2p_new_code)
+        createButton.isEnabled = parts.getOrNull(3) == "1"
         handOverButton.visibility =
             if (NetPlayManager.netPlayP2PHandOverOffered()) View.VISIBLE else View.GONE
         // A hand-over's line replaces the code line while it applies.

@@ -78,6 +78,7 @@ public:
                 room.code = FixtureCode;
                 room.seconds_left = seconds_left;
             }
+            room.new_code = admission == "ended" || (!room.code.empty() && seconds_left <= 290);
         } else if (role == Role::Guest) {
             room.members = 2;
             room.capacity = 8;

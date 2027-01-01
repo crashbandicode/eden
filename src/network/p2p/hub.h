@@ -210,6 +210,10 @@ public:
             reopen_requested.store(true);
         }
     }
+    /// Any thread: whether RequestReopen() starts a fresh code now.
+    bool CanRequestCode() const {
+        return !successor_room && Admission() == HubAdmission::Ended;
+    }
     /// Any thread: false in a room handed over by the leased flow (Ruling 710, tests only). It keeps the members that
     /// return and admits nobody new: no code, no fresh code, no new seat. A planned successor admits (Ruling 851).
     bool AdmitsNewPlayers() const {

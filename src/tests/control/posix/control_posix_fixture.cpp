@@ -76,7 +76,7 @@ public:
             room.admission = admission;
             if (admission == "open") {
                 room.code = FixtureCode;
-                room.seconds_left = 299;
+                room.seconds_left = seconds_left;
             }
         } else if (role == Role::Guest) {
             room.members = 2;
@@ -97,6 +97,7 @@ public:
             }
             role = Role::Creator;
             admission = "open";
+            seconds_left = 299;
             label = FixtureCode;
             line = std::string{"Room code: "} + FixtureCode + " - 4:59 - waiting for players";
         }
@@ -132,6 +133,8 @@ public:
         std::scoped_lock lock{mutex};
         if (action == "detach") {
             attached = false;
+        } else if (action == "age") {
+            seconds_left = 290;
         } else if (action == "expire") {
             admission = "ended";
             label.clear();
@@ -154,6 +157,7 @@ private:
     std::mutex mutex;
     Role role = Role::None;
     std::string admission;
+    int seconds_left = 299;
     std::string hold;
     std::string label;
     std::string line;

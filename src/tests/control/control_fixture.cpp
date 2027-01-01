@@ -112,7 +112,7 @@ public:
             room.admission = admission;
             if (admission == QStringLiteral("open")) {
                 room.code = QString::fromLatin1(Code);
-                room.seconds_left = 299;
+                room.seconds_left = seconds_left;
             }
         } else if (role == RoomSnapshot::Role::Guest) {
             room.members = 2;
@@ -131,6 +131,7 @@ public:
         }
         role = RoomSnapshot::Role::Creator;
         admission = QStringLiteral("open");
+        seconds_left = 299;
         label->setText(QString::fromLatin1(Code));
         line->setText(QStringLiteral("Room code: %1 · 4:59 · waiting for players").arg(QString::fromLatin1(Code)));
         return ControlServer::Success(ControlServer::RoomStatus(Snapshot()));
@@ -158,6 +159,8 @@ public:
         const auto action = params.value(QStringLiteral("action")).toString();
         if (action == QStringLiteral("detach")) {
             server.SetRoomControl(nullptr);
+        } else if (action == QStringLiteral("age")) {
+            seconds_left = 290;
         } else if (action == QStringLiteral("expire")) {
             admission = QStringLiteral("ended");
             label->clear();
@@ -186,6 +189,7 @@ private:
     QLineEdit* input = nullptr;
     RoomSnapshot::Role role = RoomSnapshot::Role::None;
     QString admission;
+    int seconds_left = 299;
     QString hold;
 };
 } // namespace

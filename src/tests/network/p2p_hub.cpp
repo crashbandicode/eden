@@ -4289,7 +4289,9 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
         REQUIRE(next_hub != nullptr);
         REQUIRE(next_hub != hub);
         CHECK(next_hub->AdmitsNewPlayers());
-        CHECK_FALSE(next_hub->CanHandOver()); // no further hand-over is certified at a successor in this build
+        // 0.3.4: it certifies on and hands the room on like any host: everybody here can move again.
+        CHECK(hub_log->Count("next hub certification start=successor enabled=1") == 1);
+        CHECK(WaitFor([&] { return next_hub->CanHandOver(); }, std::chrono::seconds(3)));
         CHECK(hub_log->Count("next hub planned successor waiting room observed rc=0") == 1);
         if (!WaitFor([&] { return next_hub->Display().HasCode(); }, std::chrono::seconds(5))) {
             WARN("the inherited code was not live: the successor's host asks for a fresh one");
@@ -4342,6 +4344,469 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
 // The player's setting reaches the engine through its consent source. Default Off sends nothing; turning it On sends
 // exactly one EDMI 12 intent, sealed by the adapter, on the admitted member control. The hub records it in its relay
 // pool (E-R3) and changes no admission, seat, key or hand-over state for it.
+
+// --- 0.3.4: a room by code changes its host as often as its players like --------------------------------------------
+namespace {
+
+/// A member whose pair datagrams and standby legs also travel on the test's wire after a change of the host, when the
+/// product binds its engine to the member again (ReturnToSuccessor, MemberSink).
+class WireMember final : public Network::RoomMember {
+public:
+    PairWire* wire = nullptr;
+    StandbyRig* rig = nullptr;
+    std::size_t end = 0;
+
+    template <typename... Rest>
+    void SendRawDatagram(const std::array<std::uint8_t, 4>& ip, std::uint16_t port, std::vector<std::uint8_t> bytes,
+                         std::function<void()> failed, std::function<bool()> allow, Rest&&... sent) {
+        if (wire == nullptr || ip[0] == 127) {
+            Network::RoomMember::SendRawDatagram(ip, port, std::move(bytes), std::move(failed), std::move(allow),
+                                                 std::forward<Rest>(sent)...);
+            return;
+        }
+        if (allow && !allow()) {
+            return;
+        }
+        const Endpoint to{(std::uint32_t{ip[0]} << 24) | (std::uint32_t{ip[1]} << 16) | (std::uint32_t{ip[2]} << 8) |
+                              ip[3],
+                          port};
+        wire->Send(end, to, std::move(bytes), std::move(failed));
+        (Tell(sent), ...);
+    }
+    std::unique_ptr<Network::StandbyLeg> MakeStandbyLeg(bool candidate, std::vector<Network::StandbyPeer> peers) {
+        return rig != nullptr ? rig->Factory(end)(candidate, std::move(peers))
+                              : Network::RoomMember::MakeStandbyLeg(candidate, std::move(peers));
+    }
+
+private:
+    static void Tell(const std::function<void()>& sent) {
+        if (sent) {
+            sent();
+        }
+    }
+};
+
+/// Four players, each on one computer of its own: one room object, one member and one place on the wire for the whole
+/// case. Whoever leaves closes its room as the frontends do and can join again.
+struct FourPlayers {
+    static constexpr std::size_t N = 4;
+    struct Player {
+        std::shared_ptr<WireMember> member;
+        std::unique_ptr<Network::Room> room = std::make_unique<Network::Room>();
+        std::shared_ptr<CodeRoomPairs> engine; ///< A guest's.
+        std::shared_ptr<CodeRoomHub> hub;      ///< The host's.
+        std::unique_ptr<Session> session;
+        std::thread follower;
+        std::shared_ptr<std::atomic<std::size_t>> received;
+        std::shared_ptr<GuestLog> log = std::make_shared<GuestLog>();
+        std::vector<HandOverText> said;
+        std::string lines;
+        bool old_version = false; ///< Does not say that it can move again, as a player on 0.3.3.
+    };
+    NetworkScope network;
+    LocalDht dht;
+    std::vector<Endpoint> ends{{0x0A4F0001u, 43001}, {0x0A4F0002u, 43002}, {0x0A4F0003u, 43003}, {0x0A4F0004u, 43004}};
+    StandbyRig standby{ends};
+    PairWire wire{ends};
+    std::array<Player, N> players;
+    std::mutex said_mutex;
+    std::shared_ptr<std::map<std::uint16_t, Endpoint>> by_port = std::make_shared<std::map<std::uint16_t, Endpoint>>();
+    std::shared_ptr<std::mutex> by_port_mutex = std::make_shared<std::mutex>();
+    /// Only this player reaches every other one directly: the one who can take the room next. None: all do.
+    std::shared_ptr<std::atomic<int>> centre = std::make_shared<std::atomic<int>>(-1);
+    std::shared_ptr<std::atomic<std::uint32_t>> dice = std::make_shared<std::atomic<std::uint32_t>>(0x2545F491u);
+    std::atomic<bool> playing{false};
+    std::thread game;
+    std::vector<std::shared_ptr<CodeRoomHub>> retired;
+
+    /// `loss`: per cent of the pair datagrams and of the replacement carrier's that are lost.
+    explicit FourPlayers(std::uint32_t loss) {
+        const auto lost = [dice = dice, loss] {
+            auto seen = dice->load();
+            std::uint32_t next = 0;
+            do {
+                next = seen;
+                next ^= next << 13;
+                next ^= next >> 17;
+                next ^= next << 5;
+            } while (!dice->compare_exchange_weak(seen, next));
+            return next % 100 < loss;
+        };
+        wire.SetPolicy([lost, centre = centre](std::size_t from, std::size_t to, std::span<const std::uint8_t>) {
+            const int only = centre->load();
+            const bool cut = only >= 0 && from != static_cast<std::size_t>(only) && to != static_cast<std::size_t>(only);
+            return PairWire::Verdict{cut || lost() ? PairWire::Fate::Drop : PairWire::Fate::Deliver};
+        });
+        standby.SetPolicy([lost](std::size_t, std::size_t) { return lost() ? 0 : 1; });
+    }
+    ~FourPlayers() {
+        Play(false);
+        for (auto& p : players) {
+            if (p.member) {
+                p.member->Leave();
+            }
+        }
+        for (auto& p : players) {
+            if (p.follower.joinable()) {
+                p.follower.join();
+            }
+            p.room->Destroy();
+        }
+    }
+
+    SessionOptions Options(std::size_t i) {
+        auto options = Offline(dht);
+        options.trace = [log = players[i].log](const std::string& line) {
+            std::lock_guard lock{log->mutex};
+            log->traces.emplace_back(line, std::chrono::steady_clock::now());
+        };
+        options.test_without_moves_again = players[i].old_version;
+        options.test_pair_candidate = [by_port = by_port, by_port_mutex = by_port_mutex](const Endpoint& seen) {
+            std::lock_guard lock{*by_port_mutex};
+            const auto it = by_port->find(seen.port);
+            return it == by_port->end() ? Endpoint{} : it->second;
+        };
+        options.test_room_tuple = [by_port = by_port, by_port_mutex = by_port_mutex](const Endpoint& proved) {
+            std::lock_guard lock{*by_port_mutex};
+            for (const auto& [port, end] : *by_port) {
+                if (end == proved) {
+                    return Endpoint{0x7F000001u, port};
+                }
+            }
+            return proved;
+        };
+        return options;
+    }
+    std::string Dump() {
+        std::string all;
+        for (std::size_t i = 0; i < N; ++i) {
+            std::lock_guard lock{said_mutex};
+            all += "--- player " + std::to_string(i) + "\n" + players[i].lines + players[i].log->Dump();
+        }
+        return all;
+    }
+    void New(std::size_t i) {
+        auto& p = players[i];
+        p.member = std::make_shared<WireMember>();
+        p.member->wire = &wire;
+        p.member->rig = &standby;
+        p.member->end = i;
+        p.received = CountReceived(*p.member);
+        p.engine.reset();
+        p.hub.reset();
+    }
+
+    void Host(std::size_t i) {
+        auto& p = players[i];
+        New(i);
+        Outcome done;
+        p.session = Session::Host(Options(i), nullptr, done.Fn());
+        REQUIRE(done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+        auto [opened, failure] = done.future.get();
+        REQUIRE(failure == Failure::None);
+        REQUIRE(opened.has_value());
+        p.hub = opened->hub;
+        SetActiveHub(p.hub);
+        REQUIRE(p.room->SetCodeRoomGate(p.hub));
+        REQUIRE(p.room->SetAllowedPeers({{"127.0.0.1", 0}}));
+        p.room->SetRawIntercept(p.hub->MakeIntercept());
+        REQUIRE(p.room->Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                               "Player", {}, {}, std::move(opened->socket)));
+        p.member->Join("Player", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password, "",
+                       {}, [hub = p.hub](std::uint16_t port) { return hub->BindCreator(port); });
+        REQUIRE(WaitFor([&] { return Admitted(*p.member); }, std::chrono::seconds(5)));
+    }
+
+    /// Joins by the code that the host shows now; `fresh`: the host asks for a new one first.
+    void Join(std::size_t i, const std::shared_ptr<CodeRoomHub>& hub, bool fresh = false) {
+        auto& p = players[i];
+        if (p.follower.joinable()) {
+            p.follower.join();
+        }
+        New(i);
+        if (fresh || !WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(10))) {
+            const auto old = hub->Display().code;
+            REQUIRE(WaitFor([&] { return hub->CanRequestCode(); }, std::chrono::seconds(30)));
+            hub->RequestReopen();
+            REQUIRE(WaitFor([&] { const auto now = hub->Display(); return now.HasCode() && now.code != old; },
+                            std::chrono::seconds(40)));
+        }
+        Outcome done;
+        p.session = Session::Join(hub->Display().code, Options(i), nullptr, done.Fn());
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        INFO(Dump());
+        REQUIRE(failure == Failure::None);
+        REQUIRE(joined.has_value());
+        {
+            std::lock_guard lock{*by_port_mutex};
+            std::erase_if(*by_port, [&](const auto& entry) { return entry.second == ends[i]; });
+            (*by_port)[joined->local_port] = ends[i];
+        }
+        p.engine = joined->pairs;
+        p.member->SetCodeRoomProver(joined->prover);
+        AttachCodeRoomPairs(p.member, p.engine, joined->peer);
+        wire.Install(i, p.engine->MakeIntercept(joined->peer));
+        p.member->Join("Player", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
+                       Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*p.member); }, std::chrono::seconds(10)));
+        p.follower = std::thread([this, i, engine = p.engine, timeline = joined->timeline, options = Options(i)] {
+            FollowHandOvers(*players[i].room, players[i].member, engine, options, timeline, "Player",
+                            [this, i](const std::string& line) {
+                                std::lock_guard lock{said_mutex};
+                                players[i].lines += line + "\n";
+                            },
+                            [this, i](HandOverText text) {
+                                std::lock_guard lock{said_mutex};
+                                players[i].said.push_back(text);
+                            });
+        });
+    }
+
+    std::vector<std::size_t> Others(std::size_t host) const {
+        std::vector<std::size_t> out;
+        for (std::size_t i = 0; i < N; ++i) {
+            if (i != host) {
+                out.push_back(i);
+            }
+        }
+        return out;
+    }
+    bool Direct(const std::vector<std::size_t>& who, int only) {
+        return std::all_of(who.begin(), who.end(), [&](std::size_t i) {
+            const auto wanted = only < 0 || static_cast<int>(i) == only ? who.size() - 1 : std::size_t{1};
+            const auto now = players[i].engine->PairsNow();
+            return static_cast<std::size_t>(std::count_if(now.begin(), now.end(),
+                                                          [](const auto& pair) { return pair.direct; })) >= wanted;
+        });
+    }
+    /// Messages between everybody in the room, as a match sends them, until Play(false).
+    void Play(bool on) {
+        if (on == playing.exchange(on)) {
+            return;
+        }
+        if (!on) {
+            game.join();
+            return;
+        }
+        game = std::thread([this] {
+            Network::ProxyPacket packet{};
+            packet.protocol = Network::Protocol::UDP;
+            packet.data.assign(200, 0xA5);
+            while (playing.load()) {
+                for (auto& from : players) {
+                    for (auto& to : players) {
+                        if (&from != &to && from.member && to.member && Admitted(*from.member)) {
+                            packet.local_endpoint = {Network::Domain::INET, from.member->GetFakeIpAddress(), 7000};
+                            packet.remote_endpoint = {Network::Domain::INET, to.member->GetFakeIpAddress(), 7001};
+                            from.member->SendProxyPacket(packet);
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            }
+        });
+    }
+    /// Every one of `who` hears every other one in the room as it is now (again and again: datagrams get lost).
+    void Together(const std::vector<std::size_t>& who) {
+        for (const auto i : who) {
+            REQUIRE(Admitted(*players[i].member));
+            if (!WaitFor([&] { return players[i].member->GetMemberCount() == who.size(); }, std::chrono::seconds(10))) {
+                FAIL("player " << i << " sees " << players[i].member->GetMemberCount() << " players\n" << Dump());
+            }
+        }
+        for (const auto from : who) {
+            for (const auto to : who) {
+                if (from == to) {
+                    continue;
+                }
+                const auto before = players[to].received->load();
+                Network::ProxyPacket packet{};
+                packet.protocol = Network::Protocol::UDP;
+                packet.data = {1, 2, 3, 4};
+                packet.local_endpoint = {Network::Domain::INET, players[from].member->GetFakeIpAddress(), 7000};
+                packet.remote_endpoint = {Network::Domain::INET, players[to].member->GetFakeIpAddress(), 7001};
+                if (!WaitFor([&] {
+                        players[from].member->SendProxyPacket(packet);
+                        return players[to].received->load() > before;
+                    }, std::chrono::seconds(5))) {
+                    FAIL("nothing from player " << from << " reaches player " << to << "\n" << Dump());
+                }
+            }
+        }
+    }
+    /// The host leaves as the frontends do (HandOverOnClose, LeaveStatus). What its hand-over came to.
+    CreatorHandOver Leave(std::size_t host) {
+        auto& p = players[host];
+        const auto hub = p.hub;
+        REQUIRE(hub != nullptr);
+        CreatorHandOver result = CreatorHandOver::NotStarted;
+        if (hub->CanHandOver()) {
+            result = HandOverRoom(hub, p.member,
+                                  [&](const std::string& line) {
+                                      std::lock_guard lock{said_mutex};
+                                      p.lines += line + "\n";
+                                  },
+                                  LeaveStatus([](HandOverText) {}));
+        }
+        p.member->Leave();
+        p.room->Destroy();
+        retired.push_back(hub);
+        p.hub.reset();
+        return result;
+    }
+    /// Who of `stay` took the room: exactly one, and nobody else hosts.
+    std::size_t Taker(const std::vector<std::size_t>& stay) {
+        std::vector<std::size_t> took;
+        for (const auto i : stay) {
+            if (players[i].room->GetState() == Network::Room::State::Open) {
+                took.push_back(i);
+            }
+        }
+        if (took.size() != 1) {
+            FAIL(took.size() << " of the players host a room\n" << Dump());
+        }
+        players[took[0]].hub = ActiveHub();
+        REQUIRE(players[took[0]].hub != nullptr);
+        for (const auto& old : retired) {
+            CHECK(old != players[took[0]].hub);
+            CHECK_FALSE(old->CanHandOver());
+            CHECK_FALSE(old->BeginHandOver(true));
+            CHECK(old->Admission() != HubAdmission::Open);
+        }
+        return took[0];
+    }
+};
+
+/// Where the players are when the host leaves.
+enum class Moment { RoomsList, AfterMatch, InMatch };
+
+} // namespace
+
+TEST_CASE("Hub: the same four players change the host of a room by code four times, and the first one hosts again (0.3.4)",
+          "[network][p2p][hub][rehost]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable() || !PlannedAvailable() ||
+        !PlannedVerifyAvailable()) {
+        SUCCEED("built without the planned verify calls");
+        return;
+    }
+    const auto loss = GENERATE(0u, 1u);
+    const auto moment = GENERATE(Moment::RoomsList, Moment::AfterMatch, Moment::InMatch);
+    INFO("loss " << loss << " moment " << static_cast<int>(moment));
+    FourPlayers r{loss};
+    REQUIRE(r.network.ok);
+    r.Host(0);
+    for (const std::size_t i : {1, 2, 3}) {
+        r.Join(i, r.players[0].hub);
+    }
+    std::size_t host = 0;
+    std::vector<std::size_t> everybody{0, 1, 2, 3};
+    r.Together(everybody);
+    // 1, then 2, then the first host takes the room; the fourth time it is whoever the room chooses.
+    for (const int wanted : {1, 2, 0, -1}) {
+        INFO("host " << host << " leaves, next " << wanted);
+        const auto stay = r.Others(host);
+        r.Play(true);
+        if (!WaitFor([&] { return r.Direct(stay, -1); }, std::chrono::seconds(20))) {
+            FAIL("no direct pairs before the change\n" << r.Dump());
+        }
+        r.centre->store(wanted);
+        if (wanted >= 0) {
+            std::this_thread::sleep_for(std::chrono::seconds(7)); // the cut pairs lose their evidence
+        }
+        if (moment != Moment::InMatch) {
+            r.Play(false);
+            std::this_thread::sleep_for(moment == Moment::RoomsList ? std::chrono::seconds(6) : std::chrono::seconds(1));
+        }
+        REQUIRE(r.players[host].hub->CanHandOver());
+        const auto began = std::chrono::steady_clock::now();
+        const auto result = r.Leave(host);
+        const auto took = std::chrono::steady_clock::now() - began;
+        if (result != CreatorHandOver::Done) {
+            FAIL("the change ended " << static_cast<int>(result) << "\n" << r.Dump());
+        }
+        CHECK(took < std::chrono::seconds(10));
+        r.centre->store(-1);
+        for (const auto i : stay) {
+            REQUIRE(WaitFor([&] {
+                std::lock_guard lock{r.said_mutex};
+                return !r.players[i].said.empty();
+            }, std::chrono::seconds(10)));
+        }
+        r.Play(false);
+        const auto next = r.Taker(stay);
+        if (wanted >= 0) {
+            CHECK(next == static_cast<std::size_t>(wanted));
+        }
+        for (const auto i : stay) {
+            std::lock_guard lock{r.said_mutex};
+            CHECK(r.players[i].said ==
+                  std::vector<HandOverText>{i == next ? HandOverText::YouHost : HandOverText::NewHost});
+            r.players[i].said.clear();
+        }
+        r.Together(stay);
+        // The one that left is back as a guest: by the code the room kept, or by a new one.
+        r.Join(host, r.players[next].hub, wanted == 2);
+        host = next;
+        r.Together(everybody);
+        if (!WaitFor([&] { return r.players[host].hub->CanHandOver(); }, std::chrono::seconds(5))) {
+            FAIL("the new host cannot hand the room on\n" << r.Dump());
+        }
+    }
+}
+
+TEST_CASE("Hub: a room that was taken over closes at once while somebody in it has an older version (0.3.4)",
+          "[network][p2p][hub][rehost]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable() || !PlannedAvailable() ||
+        !PlannedVerifyAvailable()) {
+        SUCCEED("built without the planned verify calls");
+        return;
+    }
+    // From the start: it takes part in the first change as today. Later: it joins the second host's room.
+    const bool from_the_start = GENERATE(true, false);
+    FourPlayers r{0};
+    REQUIRE(r.network.ok);
+    r.players[3].old_version = true;
+    r.Host(0);
+    r.Join(1, r.players[0].hub);
+    r.Join(2, r.players[0].hub);
+    if (from_the_start) {
+        r.Join(3, r.players[0].hub);
+    }
+    std::vector<std::size_t> stay = from_the_start ? std::vector<std::size_t>{1, 2, 3} : std::vector<std::size_t>{1, 2};
+    r.Play(true);
+    REQUIRE(WaitFor([&] { return r.Direct(stay, -1); }, std::chrono::seconds(20)));
+    INFO("first change");
+    const auto first = r.Leave(0);
+    if (first != CreatorHandOver::Done) {
+        FAIL("the first change ended " << static_cast<int>(first) << "\n" << r.Dump());
+    }
+    r.Play(false);
+    for (const auto i : stay) {
+        REQUIRE(WaitFor([&] {
+            std::lock_guard lock{r.said_mutex};
+            return !r.players[i].said.empty();
+        }, std::chrono::seconds(10)));
+    }
+    const auto host = r.Taker(stay);
+    r.Together(stay);
+    if (!from_the_start) {
+        REQUIRE(WaitFor([&] { return r.players[host].hub->CanHandOver(); }, std::chrono::seconds(5)));
+        r.Join(3, r.players[host].hub);
+        stay.push_back(3);
+        r.Together(stay);
+    }
+    REQUIRE(WaitFor([&] { return !r.players[host].hub->CanHandOver(); }, std::chrono::seconds(5)));
+    const auto began = std::chrono::steady_clock::now();
+    CHECK(r.Leave(host) == CreatorHandOver::NotStarted);
+    CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(2));
+    for (const auto i : stay) {
+        if (i != host) {
+            CHECK(WaitFor([&] { return !Admitted(*r.players[i].member); }, std::chrono::seconds(5)));
+            CHECK(r.players[i].room->GetState() != Network::Room::State::Open);
+        }
+    }
+}
 
 namespace {
 

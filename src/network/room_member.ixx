@@ -94,7 +94,7 @@ struct StatusMessageEntry {
  * It also has to be used if you host a game yourself (You'd create both, a Room and a
  * RoomMembership for yourself)
  */
-class RoomMember final {
+class RoomMember {
 public:
     enum class State : u8 {
         Uninitialized, ///< Not initialized

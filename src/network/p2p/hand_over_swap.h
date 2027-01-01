@@ -513,4 +513,12 @@ void FollowHandOver(Room& room, const std::shared_ptr<Member>& member, const std
     }
 }
 
+/// Guest: FollowHandOver for the whole stay.
+template <typename Room, typename Member>
+void FollowHandOvers(Room& room, const std::shared_ptr<Member>& member, const std::shared_ptr<CodeRoomPairs>& pairs,
+                     const SessionOptions& options, const std::shared_ptr<StepTimeline>& timeline,
+                     const std::string& nickname, const HandOverLog& log, const HandOverStatus& status) {
+    FollowHandOver(room, member, pairs, options, timeline, nickname, log, status);
+}
+
 } // namespace Network::P2P

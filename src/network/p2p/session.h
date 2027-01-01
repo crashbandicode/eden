@@ -115,6 +115,9 @@ struct SessionOptions {
     /// Tests only (0.3.4), also without allow_loopback: this guest does not say that it can host eight, as a Switch or an
     /// older Eden. Builds with EDEN_P2P_PLANNED_FIXTURES only.
     bool test_without_hosts_eight = false;
+    /// Tests only (0.3.4), also without allow_loopback: this guest does not say that it can move to a new host more than
+    /// once, as a player on 0.3.3. Builds with EDEN_P2P_PLANNED_FIXTURES only.
+    bool test_without_moves_again = false;
     /// Tests only (0.3.4), also without allow_loopback: the creator's room holds this many, as one made on a Switch holds
     /// four. 0: as built (HubCapacity). Builds with EDEN_P2P_PLANNED_FIXTURES only.
     std::uint32_t test_room_capacity = 0;

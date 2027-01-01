@@ -25,6 +25,7 @@ Play over the internet: one player creates a room and reads out a short code, th
 | How many players? | Eight in a room made with Eden. Four in a room made on a Switch. |
 | How long does it last? | A new one appears every 5 minutes. The old one still works for 60 seconds. The host can press **New Code** to get one sooner (0.3.4). |
 | How do I type it? | Capitals and the hyphen are optional. O counts as 0, I and L as 1. |
+| Does it work at home too? | Yes. Joining takes a few seconds. The code is looked up on the public network, so it needs an internet connection (0.3.4). |
 
 While you are in a room, you automatically help carry other players' gameplay when that gives them a better connection. This averages about 0.5 Mbit/s up and down, about 1 Mbit/s at busy moments, with a cap of 3 Mbit/s. [More](MultiplayerDetails.md#faster-routes)
 
@@ -58,7 +59,7 @@ If you can't reach the room's creator directly, another player in the room or a 
 | **Closing the previous attempt. Try again in a moment.** | Wait a moment. |
 | **The code expired. Players in the room stay; create a new code to admit more.** | Press **New Code**. |
 | **The room expired.** | Create a new room. |
-| **Room closed**, **Connection to room lost** or **Lost connection** | Join again, or make a new room. |
+| **Room closed**, **Connection to room lost** or **Lost connection** | Join again, or make a new room. A room closes when its host leaves and [nobody can take it over](#leaving-and-handing-over). |
 | **Creating a room failed** or **Could not open a UDP socket.** | Restart Eden and try again. |
 | Smash cannot use Local Wireless or Online | Turn **Airplane Mode** off. Desktop: **Emulation → Configure... → Network**. Android: **Settings → Advanced settings → Applets**. It is off by default since 0.3.1. |
 
@@ -72,6 +73,7 @@ When the host leaves, another player takes the room over and the others stay. In
 | During a match? | The match ends. The room goes on. |
 | Who takes it? | An Eden player first. A Switch only if four or fewer players stay. For a room made with Smash Switch Connect, the Eden player needs 0.3.4. |
 | When does the room close instead? | If five or more stay and only a Switch could take it, if nobody can reach all the others directly, or if the host's game crashes. |
+| What if somebody has an older version? | They can lose the room. A Smash Switch Connect before 0.3.4 often misses the new host. Everybody should update. |
 
 [Hand-over messages](MultiplayerDetails.md#handing-the-room-over)
 

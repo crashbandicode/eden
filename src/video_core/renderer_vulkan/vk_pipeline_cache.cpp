@@ -824,26 +824,18 @@ std::optional<TranslatedShaders> PipelineCache::LoadOrTranslate(
     auto& counts{GetTranslatedShaderCounts()};
     const auto settings{TranslationSettings::Current()};
     const auto name{MakeTranslationKey(translator_hash, settings, pipeline_key, envs)};
-    const auto stored{shader_store->Load(name)};
-    if (stored) {
-        auto shaders{DecodeTranslation(*stored)};
-        if (shaders && !verify_stored_shaders) {
-            counts.loaded.fetch_add(1, std::memory_order_relaxed);
-            return shaders;
-        }
-        if (!shaders) {
-            counts.damaged.fetch_add(1, std::memory_order_relaxed);
-            shader_store->Discard(name);
-        }
+    auto stored{shader_store->LoadTranslation(name)};
+    if (stored && !verify_stored_shaders) {
+        counts.loaded.fetch_add(1, std::memory_order_relaxed);
+        return stored;
     }
     auto shaders{translate()};
     if (!shaders || settings != TranslationSettings::Current()) {
         return shaders;
     }
-    const auto encoded{EncodeTranslation(*shaders)};
-    if (stored && verify_stored_shaders) {
+    if (stored) {
         counts.compared.fetch_add(1, std::memory_order_relaxed);
-        if (*stored == encoded) {
+        if (*stored == *shaders) {
             counts.loaded.fetch_add(1, std::memory_order_relaxed);
             return shaders;
         }
@@ -853,7 +845,8 @@ std::optional<TranslatedShaders> PipelineCache::LoadOrTranslate(
         shader_store->Discard(name);
     }
     counts.translated.fetch_add(1, std::memory_order_relaxed);
-    shader_store->Store(name, encoded);
+    shader_store->StoreTranslation(name, *shaders);
+    counts.stored.fetch_add(1, std::memory_order_relaxed);
     return shaders;
 }
 

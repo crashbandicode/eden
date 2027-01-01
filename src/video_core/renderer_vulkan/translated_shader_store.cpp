@@ -362,6 +362,33 @@ std::optional<std::vector<char>> TranslatedShaderStore::Load(const TranslationKe
     return data;
 }
 
+std::optional<TranslatedShaders> TranslatedShaderStore::LoadTranslation(const TranslationKey& key) {
+    const auto data{Load(key)};
+    if (!data) {
+        return std::nullopt;
+    }
+    return DecodeTranslation(*data, [this](const TranslationKey& code_key) {
+        std::vector<u32> code;
+        if (const auto bytes{Load(code_key)}; bytes && bytes->size() % sizeof(u32) == 0) {
+            code.resize(bytes->size() / sizeof(u32));
+            std::memcpy(code.data(), bytes->data(), bytes->size());
+        }
+        return code;
+    });
+}
+
+void TranslatedShaderStore::StoreTranslation(const TranslationKey& key,
+                                             const TranslatedShaders& shaders) {
+    // The modules first: what an interrupted write cuts off is then the entry that needs them
+    for (const auto& stage : shaders) {
+        if (!stage.code.empty()) {
+            Store(MakeCodeKey(stage.code), {reinterpret_cast<const char*>(stage.code.data()),
+                                            stage.code.size() * sizeof(u32)});
+        }
+    }
+    Store(key, EncodeTranslation(shaders));
+}
+
 void TranslatedShaderStore::Discard(const TranslationKey& key) {
     std::scoped_lock lock{index_mutex};
     index.erase(key);
@@ -411,7 +438,6 @@ void TranslatedShaderStore::Store(const TranslationKey& key, std::span<const cha
         is_due = pending.size() >= FLUSH_BYTES ||
                  std::chrono::steady_clock::now() - last_flush >= FLUSH_INTERVAL;
     }
-    GetTranslatedShaderCounts().stored.fetch_add(1, std::memory_order_relaxed);
     if (is_due) {
         Flush();
     }

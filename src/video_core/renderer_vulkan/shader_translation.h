@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -70,6 +71,8 @@ struct TranslationSettings {
 struct TranslatedStage {
     Shader::Info info{};
     std::vector<u32> code; ///< SPIR-V, empty when the stage is not used
+
+    bool operator==(const TranslatedStage& rhs) const;
 };
 
 /// The stages of a graphics pipeline. A compute pipeline uses the first one.
@@ -86,7 +89,7 @@ using TranslatedShaders =
                                                  u64 unique_hash, u64 pipeline_hash,
                                                  Shader::Environment& env);
 
-/// The name of one translation: a hash of everything that went into it
+/// The name of one translation: a hash of everything that went into it, or of a SPIR-V module: of itself
 struct TranslationKey {
     u128 hash{};
     u32 input_size{};
@@ -102,10 +105,18 @@ struct TranslationKey {
     const u128& translator, const TranslationSettings& settings, std::span<const char> pipeline_key,
     std::span<const VideoCommon::FileEnvironment> envs);
 
-/// Translated shaders as bytes, the same bytes for the same shaders
+/// The name of a SPIR-V module. Never the same as a name of MakeTranslationKey.
+[[nodiscard]] TranslationKey MakeCodeKey(std::span<const u32> code);
+
+/// Translated shaders as bytes, the same bytes for the same shaders. The modules are only named: most
+/// pipelines of a game share theirs with others.
 [[nodiscard]] std::vector<char> EncodeTranslation(const TranslatedShaders& shaders);
 
-/// Returns nothing unless the bytes are exactly one complete translation
-[[nodiscard]] std::optional<TranslatedShaders> DecodeTranslation(std::span<const char> data);
+/// Gives the module of a name, or an empty one
+using LoadCode = std::function<std::vector<u32>(const TranslationKey& key)>;
+
+/// Returns nothing unless the bytes are exactly one complete translation and every module is there
+[[nodiscard]] std::optional<TranslatedShaders> DecodeTranslation(std::span<const char> data,
+                                                                 const LoadCode& load_code);
 
 } // namespace Vulkan

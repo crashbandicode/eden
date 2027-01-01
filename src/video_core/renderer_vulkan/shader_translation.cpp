@@ -288,7 +288,8 @@ class Reader {
 public:
     static constexpr bool IS_READER = true;
 
-    explicit Reader(std::span<const char> data_) : data{data_} {}
+    explicit Reader(std::span<const char> data_, const LoadCode& load_code_)
+        : data{data_}, load_code{&load_code_} {}
 
     void Bytes(void* out, size_t size) {
         if (failed || size > data.size()) {
@@ -301,6 +302,7 @@ public:
     }
 
     std::span<const char> data;
+    const LoadCode* load_code{};
     bool failed{};
 };
 
@@ -320,8 +322,9 @@ size_t Count(Archive& archive, size_t size, size_t limit) {
 
 // More elements than any shader has. Only keeps damaged data from asking for memory.
 constexpr size_t MAX_ELEMENTS = 1U << 16;
-constexpr size_t MAX_CODE_WORDS = 1U << 26;
 constexpr u32 SPIRV_MAGIC = 0x07230203;
+// Set in the size of a module's name, which is never that large
+constexpr u32 CODE_KEY_FLAG = 1U << 31;
 
 template <typename Archive, typename... Values>
 void Visit(Archive& archive, Values&... values);
@@ -612,22 +615,23 @@ void VisitOne(Archive& archive, TranslationDevice& value) {
 template <typename Archive>
 void VisitOne(Archive& archive, TranslatedStage& value) {
     auto& [info, code] = value;
-    const size_t words{Count(archive, code.size(), MAX_CODE_WORDS)};
-    if constexpr (Archive::IS_READER) {
-        if (words * sizeof(u32) > archive.data.size()) {
-            archive.failed = true;
-            return;
-        }
-        code.resize(words);
-    }
-    if (words == 0) {
+    bool is_used{!code.empty()};
+    Visit(archive, is_used);
+    if (!is_used) {
         return;
     }
-    archive.Bytes(code.data(), words * sizeof(u32));
-    if constexpr (Archive::IS_READER) {
-        archive.failed |= code.front() != SPIRV_MAGIC;
+    TranslationKey name;
+    if constexpr (!Archive::IS_READER) {
+        name = MakeCodeKey(code);
     }
-    Visit(archive, info);
+    Visit(archive, name.hash, name.input_size, info);
+    if constexpr (Archive::IS_READER) {
+        if (!archive.failed) {
+            code = (*archive.load_code)(name);
+            archive.failed = code.empty() || code.front() != SPIRV_MAGIC ||
+                             name.input_size != (code.size() * sizeof(u32) | CODE_KEY_FLAG);
+        }
+    }
 }
 
 template <typename Archive, typename... Values>
@@ -789,6 +793,22 @@ TranslationKey MakeTranslationKey(const u128& translator, const TranslationSetti
     };
 }
 
+TranslationKey MakeCodeKey(std::span<const u32> code) {
+    return {
+        .hash = Hash({reinterpret_cast<const char*>(code.data()), code.size_bytes()}),
+        .input_size = static_cast<u32>(code.size_bytes()) | CODE_KEY_FLAG,
+    };
+}
+
+bool TranslatedStage::operator==(const TranslatedStage& rhs) const {
+    const auto describe{[](const TranslatedStage& stage) {
+        Writer writer;
+        Visit(writer, const_cast<Shader::Info&>(stage.info)); // Writing does not change it
+        return std::move(writer.out);
+    }};
+    return code == rhs.code && describe(*this) == describe(rhs);
+}
+
 std::vector<char> EncodeTranslation(const TranslatedShaders& shaders) {
     Writer writer;
     // Writing does not change the shaders
@@ -796,8 +816,9 @@ std::vector<char> EncodeTranslation(const TranslatedShaders& shaders) {
     return std::move(writer.out);
 }
 
-std::optional<TranslatedShaders> DecodeTranslation(std::span<const char> data) {
-    Reader reader{data};
+std::optional<TranslatedShaders> DecodeTranslation(std::span<const char> data,
+                                                   const LoadCode& load_code) {
+    Reader reader{data, load_code};
     std::optional<TranslatedShaders> shaders{std::in_place};
     Visit(reader, *shaders);
     if (reader.failed || !reader.data.empty() ||

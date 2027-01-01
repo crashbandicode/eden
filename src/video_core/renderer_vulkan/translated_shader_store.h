@@ -27,7 +27,8 @@ namespace Vulkan {
 /// Safe for several threads, and for several processes with the same file.
 class TranslatedShaderStore {
 public:
-    static constexpr u64 MAX_FILE_BYTES = 512ULL << 20;
+    // Super Smash Bros. Ultimate with 8377 pipelines needs 40 MB
+    static constexpr u64 MAX_FILE_BYTES = 256ULL << 20;
 
     explicit TranslatedShaderStore(std::filesystem::path filename, u64 max_file_bytes = MAX_FILE_BYTES);
     ~TranslatedShaderStore();
@@ -37,6 +38,12 @@ public:
 
     /// The bytes stored under a key. Only until FinishLoad.
     [[nodiscard]] std::optional<std::vector<char>> Load(const TranslationKey& key);
+
+    /// A translation with its modules. Nothing when a part of it is missing or damaged.
+    [[nodiscard]] std::optional<TranslatedShaders> LoadTranslation(const TranslationKey& key);
+
+    /// Keeps a translation. Modules that are there already are not kept twice.
+    void StoreTranslation(const TranslationKey& key, const TranslatedShaders& shaders);
 
     /// Forgets an entry, so that Store takes a new one
     void Discard(const TranslationKey& key);

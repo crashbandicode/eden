@@ -267,9 +267,18 @@ TEST_CASE("Translated shaders: the key does not follow the order of the list",
 TEST_CASE("Translated shaders: written and read back", "[video_core][shader-store]") {
     const auto shaders{SomeShaders()};
     const auto bytes{Vulkan::EncodeTranslation(shaders)};
-    const auto read{Vulkan::DecodeTranslation(bytes)};
+    const auto load_code{[&shaders](const TranslationKey& key) -> std::vector<u32> {
+        for (const auto& stage : shaders) {
+            if (!stage.code.empty() && Vulkan::MakeCodeKey(stage.code) == key) {
+                return stage.code;
+            }
+        }
+        return {};
+    }};
+    const auto read{Vulkan::DecodeTranslation(bytes, load_code)};
     REQUIRE(read);
     REQUIRE(Vulkan::EncodeTranslation(*read) == bytes);
+    REQUIRE(*read == shaders);
     REQUIRE((*read)[0].code == shaders[0].code);
     REQUIRE((*read)[1].code.empty());
     REQUIRE((*read)[4].code == shaders[4].code);
@@ -292,11 +301,69 @@ TEST_CASE("Translated shaders: written and read back", "[video_core][shader-stor
     REQUIRE(a.image_descriptors == b.image_descriptors);
 
     for (size_t size = 0; size < bytes.size(); ++size) {
-        REQUIRE_FALSE(Vulkan::DecodeTranslation(std::span(bytes).first(size)));
+        REQUIRE_FALSE(Vulkan::DecodeTranslation(std::span(bytes).first(size), load_code));
     }
     auto longer{bytes};
     longer.push_back(0);
-    REQUIRE_FALSE(Vulkan::DecodeTranslation(longer));
+    REQUIRE_FALSE(Vulkan::DecodeTranslation(longer, load_code));
+    REQUIRE_FALSE(Vulkan::DecodeTranslation(bytes, [](const TranslationKey&) { return std::vector<u32>{}; }));
+
+    auto other{shaders};
+    other[4].info.texture_descriptors[3].index_cbuf_offset = 1;
+    REQUIRE(other != shaders);
+    other = shaders;
+    other[4].code[1] ^= 1;
+    REQUIRE(other != shaders);
+}
+
+TEST_CASE("Translated shaders: a module of several pipelines is kept once",
+          "[video_core][shader-store]") {
+    TemporaryFile file;
+    std::mt19937 random{1};
+    std::vector<TranslatedShaders> pipelines;
+    TranslatedShaders shared{SomeShaders()};
+    shared[0].code.resize(5000);
+    std::ranges::generate(shared[0].code.begin() + 1, shared[0].code.end(), random);
+    for (u32 index = 0; index < 20; ++index) {
+        shared[4].code[1] = index;
+        shared[4].info.constant_buffer_mask = index;
+        pipelines.push_back(shared);
+    }
+    const auto store_all{[&] {
+        TranslatedShaderStore store{file.path};
+        for (u64 index = 0; index < pipelines.size(); ++index) {
+            store.StoreTranslation(Key(index), pipelines[index]);
+        }
+    }};
+    const auto count{[&] {
+        TranslatedShaderStore store{file.path};
+        size_t right{};
+        for (u64 index = 0; index < pipelines.size(); ++index) {
+            if (const auto read{store.LoadTranslation(Key(index))}) {
+                REQUIRE(*read == pipelines[index]);
+                ++right;
+            }
+        }
+        return right;
+    }};
+    store_all();
+    REQUIRE(std::filesystem::file_size(file.path) < 2 * 5000 * sizeof(u32));
+    REQUIRE(count() == 20);
+
+    // Damage in the shared module: no pipeline gets it, and it is written again
+    auto damaged{file.Read()};
+    damaged[10000] ^= 1;
+    file.Write(damaged);
+    REQUIRE(count() == 0);
+    {
+        TranslatedShaderStore store{file.path};
+        for (u64 index = 0; index < pipelines.size(); ++index) {
+            if (!store.LoadTranslation(Key(index))) {
+                store.StoreTranslation(Key(index), pipelines[index]);
+            }
+        }
+    }
+    REQUIRE(count() == 20);
 }
 
 TEST_CASE("Translated shaders: found again by the next start", "[video_core][shader-store]") {
@@ -591,7 +658,7 @@ TEST_CASE("Translated shaders: a real list of pipelines", "[.shader-store-real]"
     REQUIRE(pipelines.size() > 100);
 
     Vulkan::ShaderPools pools;
-    const auto translate{[&](Pipeline& pipeline) -> std::vector<char> {
+    const auto translate{[&](Pipeline& pipeline) {
         std::optional<TranslatedShaders> shaders;
         try {
             if (pipeline.is_compute) {
@@ -610,7 +677,7 @@ TEST_CASE("Translated shaders: a real list of pipelines", "[.shader-store-real]"
         } catch (const Shader::Exception&) {
         }
         pools.ReleaseContents();
-        return shaders ? Vulkan::EncodeTranslation(*shaders) : std::vector<char>{};
+        return shaders;
     }};
     using Clock = std::chrono::steady_clock;
     const auto since{[](Clock::time_point start) {
@@ -623,11 +690,16 @@ TEST_CASE("Translated shaders: a real list of pipelines", "[.shader-store-real]"
     {
         TranslatedShaderStore store{copy.path};
         for (auto& pipeline : pipelines) {
-            const auto encoded{translate(*pipeline)};
-            raw_bytes += encoded.size();
-            refused += encoded.empty();
-            store.Store(Vulkan::MakeTranslationKey(translator, settings, pipeline->key, pipeline->envs),
-                        encoded);
+            const auto shaders{translate(*pipeline)};
+            if (!shaders) {
+                ++refused;
+                continue;
+            }
+            for (const auto& stage : *shaders) {
+                raw_bytes += stage.code.size() * sizeof(u32);
+            }
+            store.StoreTranslation(
+                Vulkan::MakeTranslationKey(translator, settings, pipeline->key, pipeline->envs), *shaders);
         }
     }
     const auto translate_ms{since(start)};
@@ -638,9 +710,9 @@ TEST_CASE("Translated shaders: a real list of pipelines", "[.shader-store-real]"
     {
         TranslatedShaderStore store{copy.path};
         for (const auto& pipeline : pipelines) {
-            const auto data{store.Load(
-                Vulkan::MakeTranslationKey(translator, settings, pipeline->key, pipeline->envs))};
-            loaded += data && Vulkan::DecodeTranslation(*data);
+            loaded += store.LoadTranslation(Vulkan::MakeTranslationKey(translator, settings, pipeline->key,
+                                                                       pipeline->envs))
+                          .has_value();
         }
     }
     const auto load_ms{since(start)};
@@ -648,21 +720,18 @@ TEST_CASE("Translated shaders: a real list of pipelines", "[.shader-store-real]"
     size_t same{};
     TranslatedShaderStore store{copy.path};
     for (auto& pipeline : pipelines) {
-        const auto encoded{translate(*pipeline)};
-        const auto data{store.Load(
+        const auto shaders{translate(*pipeline)};
+        const auto read{store.LoadTranslation(
             Vulkan::MakeTranslationKey(translator, settings, pipeline->key, pipeline->envs))};
-        REQUIRE(data.has_value() == !encoded.empty());
-        if (data) {
-            REQUIRE(*data == encoded);
-            const auto decoded{Vulkan::DecodeTranslation(*data)};
-            REQUIRE(decoded);
-            REQUIRE(Vulkan::EncodeTranslation(*decoded) == encoded);
+        REQUIRE(read.has_value() == shaders.has_value());
+        if (read) {
+            REQUIRE(*read == *shaders);
             ++same;
         }
     }
     WARN("pipelines " << pipelines.size() << ", refused " << refused << ", the same " << same
                       << ", translate and store " << translate_ms << " ms, load " << load_ms
-                      << " ms, bytes " << raw_bytes << ", file " << file_bytes);
+                      << " ms, SPIR-V " << raw_bytes << ", file " << file_bytes);
     REQUIRE(loaded == same);
     REQUIRE(same + refused == pipelines.size());
 }

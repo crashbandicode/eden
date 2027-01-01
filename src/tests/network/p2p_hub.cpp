@@ -5540,6 +5540,8 @@ struct AdmissionRoom {
     std::shared_ptr<std::atomic<bool>> isolate_newcomer = std::make_shared<std::atomic<bool>>(false);
     /// Every guest's in-room forwarding answers yes, as the product's callers always do (R1241). Set before joins.
     bool consenting = false;
+    /// 0.3.4: the guests, for a case with more than one change of the host: after one, their pairs still use the wire.
+    std::vector<std::shared_ptr<WireMember>> wired;
 
     SessionOptions Admitting() const {
         auto options = Offline(dht);
@@ -5754,7 +5756,13 @@ struct AdmissionRoom {
             std::lock_guard lock{*by_port_mutex};
             (*by_port)[joined->local_port] = guest_ends[end];
         }
-        auto guest = std::make_shared<Network::RoomMember>();
+        auto guest = std::make_shared<WireMember>();
+        if (standby) {
+            guest->wire = slot->Get().get(); // the slot keeps it for the whole case
+            guest->rig = standby.get();
+            guest->end = end;
+        }
+        wired.push_back(guest);
         guest->SetCodeRoomProver(joined->prover);
         // R25: in the product a carrier's tunnel and its pair traffic share one socket, so a carried guest's room
         // peer (its carrier's tuple) is also where that member's probes and pair frames come from. Here the pair
@@ -6799,6 +6807,179 @@ TEST_CASE("Admission: a carried guest follows a hand-over to its carrier (0.3.4)
     }
     REQUIRE(WaitFor([&] { return r.guests[0]->GetMemberCount() == 3; }, std::chrono::seconds(5)));
     Exchange(r.guests, received); // every message both ways under the new host
+}
+
+TEST_CASE("Admission: a guest carried by a member moves to a new host twice, to its carrier and on (0.3.4)",
+          "[network][p2p][hub][admission][rehost]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable() || !PlannedAvailable() ||
+        !PlannedVerifyAvailable()) {
+        SUCCEED("built without the planned verify calls");
+        return;
+    }
+    AdmissionRoom r;
+    r.Open();
+    r.standby = std::make_unique<StandbyRig>(std::vector<Endpoint>(r.guest_ends.begin(), r.guest_ends.end()));
+    r.JoinCarrier();
+    Failure failure = Failure::None;
+    REQUIRE(r.JoinNewcomer(failure));
+    REQUIRE(r.tunnels[1] != nullptr);
+    REQUIRE(r.tunnels[1]->Carried());
+    r.isolate_third->store(true); // the carried guest and the third one never reach each other
+    REQUIRE(r.Join(r.Admitting(), failure));
+    std::array<std::unique_ptr<Network::Room>, 3> successor_rooms;
+    for (auto& next : successor_rooms) {
+        next = std::make_unique<Network::Room>();
+    }
+    struct Teardown {
+        std::function<void()> run;
+        ~Teardown() {
+            run();
+        }
+    } teardown{[&] {
+        for (auto& guest : r.guests) {
+            guest->Leave();
+        }
+        r.creator->Leave();
+        for (auto& next : successor_rooms) {
+            next->Destroy();
+        }
+    }};
+    REQUIRE(WaitFor([&] { return r.creator->GetMemberCount() == 4 && r.hub->VoterKeys() == 3; },
+                    std::chrono::seconds(10)));
+    // The carrier's two pairs are proved, so it alone reaches every other guest.
+    if (!WaitFor(
+            [&] {
+                return r.engines[0]->Count().proved >= 2 && r.engines[1]->Count().proved >= 1 &&
+                       r.engines[2]->Count().proved >= 1;
+            },
+            std::chrono::seconds(20))) {
+        FAIL("pairs not proved\n" << r.Dump());
+    }
+    std::vector<std::shared_ptr<std::atomic<std::size_t>>> received;
+    for (const auto& guest : r.guests) {
+        received.push_back(CountReceived(*guest));
+    }
+    Exchange(r.guests, received);
+
+    auto options = r.Admitting();
+    options.trace = [log = r.hub_log](const std::string& line) { TraceInto(log, "next " + line); };
+    options.test_pair_candidate = [by_port = r.by_port, by_port_mutex = r.by_port_mutex](const Endpoint& seen) {
+        std::lock_guard lock{*by_port_mutex};
+        const auto it = by_port->find(seen.port);
+        return it == by_port->end() ? Endpoint{} : it->second;
+    };
+    options.test_room_tuple = [&r](const Endpoint& proved) {
+        std::lock_guard lock{*r.by_port_mutex};
+        for (const auto& [port, end] : *r.by_port) {
+            if (end == proved) {
+                return Endpoint{0x7F000001u, port};
+            }
+        }
+        return proved;
+    };
+    std::mutex said_mutex;
+    std::array<std::vector<HandOverText>, 4> said; // each guest, then the creator
+    std::string lines;
+    const auto logger = [&](std::size_t who) {
+        return [&, who](const std::string& line) {
+            std::lock_guard lock{said_mutex};
+            lines += std::to_string(who) + " " + line + "\n";
+        };
+    };
+    const auto shower = [&](std::size_t who) {
+        return [&, who](HandOverText text) {
+            std::lock_guard lock{said_mutex};
+            said[who].push_back(text);
+        };
+    };
+    std::vector<std::thread> followers;
+    for (std::size_t i = 0; i < r.guests.size(); ++i) {
+        followers.emplace_back([&, i] {
+            FollowHandOvers(*successor_rooms[i], r.wired[i], r.engines[i], options, r.timelines[i], "Guest", logger(i),
+                            shower(i));
+        });
+    }
+    const auto result = HandOverRoom(r.hub, r.creator, logger(3), shower(3));
+    struct Joiner {
+        std::vector<std::thread>& threads;
+        std::function<void()> leave;
+        ~Joiner() {
+            leave();
+            for (auto& thread : threads) {
+                thread.join();
+            }
+        }
+    } joiner{followers, [&] {
+        for (auto& guest : r.guests) {
+            guest->Leave(); // the followers end with their visits
+        }
+    }};
+    const auto dump = [&] {
+        std::lock_guard lock{said_mutex};
+        return lines + r.Dump();
+    };
+    if (result != CreatorHandOver::Done) {
+        FAIL("the first change ended " << static_cast<int>(result) << "\n" << dump());
+    }
+    const auto told = [&](std::size_t who, std::vector<HandOverText> texts) {
+        return WaitFor([&] {
+            std::lock_guard lock{said_mutex};
+            return said[who] == texts;
+        }, std::chrono::seconds(10));
+    };
+    CHECK(told(0, {HandOverText::YouHost}));
+    CHECK(told(1, {HandOverText::NewHost}));
+    CHECK(told(2, {HandOverText::NewHost}));
+    for (const auto& guest : r.guests) {
+        REQUIRE(Admitted(*guest));
+    }
+    REQUIRE(WaitFor([&] { return r.guests[0]->GetMemberCount() == 3; }, std::chrono::seconds(5)));
+    Exchange(r.guests, received);
+    // The first host is gone. The carrier hosts now and leaves too: the carried guest and the third one reach each
+    // other from here, and one of them takes the room.
+    r.creator->Leave();
+    r.room.Destroy();
+    r.isolate_third->store(false);
+    const auto second = ActiveHub();
+    REQUIRE(second != nullptr);
+    REQUIRE(second != r.hub);
+    const std::vector<std::shared_ptr<Network::RoomMember>> stay{r.guests[1], r.guests[2]};
+    const std::vector<std::shared_ptr<std::atomic<std::size_t>>> heard{received[1], received[2]};
+    const auto direct = [&] {
+        for (const std::size_t i : {1, 2}) {
+            const auto now = r.engines[i]->PairsNow();
+            if (std::none_of(now.begin(), now.end(), [](const auto& pair) { return pair.direct; })) {
+                Exchange(stay, heard);
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!WaitFor(direct, std::chrono::seconds(60))) {
+        FAIL("the two never reach each other under the new host\n" << dump());
+    }
+    if (!WaitFor([&] { return second->CanHandOver(); }, std::chrono::seconds(5))) {
+        FAIL("the carrier cannot hand the room on\n" << dump());
+    }
+    const auto again = HandOverRoom(second, r.wired[0], logger(0), shower(0));
+    r.guests[0]->Leave();
+    successor_rooms[0]->Destroy();
+    if (again != CreatorHandOver::Done) {
+        FAIL("the second change ended " << static_cast<int>(again) << "\n" << dump());
+    }
+    const bool carried_hosts = WaitFor([&] {
+        std::lock_guard lock{said_mutex};
+        return said[1].size() == 2 && said[2].size() == 2;
+    }, std::chrono::seconds(10)) && successor_rooms[1]->GetState() == Network::Room::State::Open;
+    CHECK(told(1, {HandOverText::NewHost, carried_hosts ? HandOverText::YouHost : HandOverText::NewHost}));
+    CHECK(told(2, {HandOverText::NewHost, carried_hosts ? HandOverText::NewHost : HandOverText::YouHost}));
+    CHECK((successor_rooms[2]->GetState() == Network::Room::State::Open) != carried_hosts); // one host, not two
+    CHECK_FALSE(second->CanHandOver());
+    REQUIRE(Admitted(*r.guests[1]));
+    REQUIRE(Admitted(*r.guests[2]));
+    REQUIRE(WaitFor([&] { return r.guests[1]->GetMemberCount() == 2 && r.guests[2]->GetMemberCount() == 2; },
+                    std::chrono::seconds(5)));
+    Exchange(stay, heard);
 }
 
 #ifdef EDEN_P2P_VOLUNTEER

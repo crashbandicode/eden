@@ -2534,8 +2534,10 @@ TEST_CASE("Hub: two guests prove, switch to and fall back from their direct path
         }));
         CHECK_FALSE(stale_ran);
         CHECK(next_hub->Returning() == 0);
-        CHECK(engines[follower]->HandOver().reported);
         CHECK(logs[follower].Traced("reported the followed lease to the successor").has_value());
+        // The change is over for it: its state is that of a member before the next one (0.3.4).
+        CHECK(logs[follower].Traced("settled at the new host").has_value());
+        CHECK_FALSE(engines[follower]->HandOver().reported);
         CHECK(hub_log->Traced("next hub successor connection seen matched=1").has_value());
         CHECK(hub_log->Traced("next hub returning greeting sent").has_value());
         CHECK(guests[successor]->GetMemberCount() == 2);
@@ -6862,6 +6864,9 @@ TEST_CASE("Admission: a restored successor offers no member admission (0.3.2 hos
     CHECK_FALSE(successor.outside_admission);
     CHECK(successor.allow_loopback);
     CHECK(successor.local_port == 41234);
+    CHECK_FALSE(successor.bootstrap_nodes.empty()); // its DHT node finds the others although the frontend named none
+    options.bootstrap_nodes = {"127.0.0.1:1"};
+    CHECK(SuccessorOptions(options).bootstrap_nodes == options.bootstrap_nodes);
 }
 
 // 0.3.4: a player carried by a member follows a planned hand-over. Only its carrier reaches everybody who stays, so the

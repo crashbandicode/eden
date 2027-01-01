@@ -5540,7 +5540,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     // Lent: the adapter sends on the guest's socket; the room adopts it later and closes it with the room.
     impl->native = native;
 
-    impl->resolver.Start(options.bootstrap_nodes, options.bootstrap_dns_timeout_ms);
+    impl->resolver.Start(impl->options.bootstrap_nodes, impl->options.bootstrap_dns_timeout_ms);
     impl->open_offset = timeline->Elapsed();
     const auto now = impl->clock();
     const auto utc_ms = static_cast<std::uint64_t>(

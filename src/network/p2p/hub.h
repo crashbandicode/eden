@@ -29,6 +29,7 @@
 
 #include "network/adopted_socket.h"
 #include "network/code_room_gate.h"
+#include "network/p2p/dht_node.h"
 #include "network/p2p/session.h"
 #include "network/raw_intercept.h"
 
@@ -152,6 +153,11 @@ constexpr bool NominatesDuring(HubHandOver stage) {
 inline SessionOptions SuccessorOptions(SessionOptions options) {
     options.member_admission = false;
     options.outside_admission = false;
+    // The frontends leave the list empty for the built-in nodes and a Session fills it in for itself. Without it a
+    // player that took a room over had no node to ask, unless its stored ones answered: no code, nobody could join.
+    if (options.bootstrap_nodes.empty()) {
+        options.bootstrap_nodes = DefaultBootstrapNodes();
+    }
     return options;
 }
 

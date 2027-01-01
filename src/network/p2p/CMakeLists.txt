@@ -90,7 +90,7 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core cb717095e5b2fba9632f0dfff23e2232e58386b7 (0.3.4, p23/core-034-final, adapter tree 77e63c2b;
+# Core c75cbcef008e9c0f754ff713277e161add672593 (0.3.4, p23/core-034-final, adapter tree 7de7cd7a;
 # header: eden_room_m3c_moves_again_enable/_mask added): what a player says in its join goes over to every next host,
 # one NAT traversal for direct, member and volunteer joins, home players around the full hour, a carried player tries the creator.
 # Before it: Core 5ad5103d39c5403f2ff7832f38c1b206f1897647 (0.3.4, p23/core-034-net, adapter tree 6880f12f;

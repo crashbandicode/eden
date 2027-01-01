@@ -129,7 +129,7 @@ struct GrowingDriver {
             return failure;
         }
         const bool fits{*out_size >= size};
-        *out_size = std::min(*out_size, size);
+        *out_size = (std::min)(*out_size, size);
         std::fill_n(static_cast<char*>(data), *out_size, 'x');
         return fits ? VK_SUCCESS : VK_INCOMPLETE;
     }

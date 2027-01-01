@@ -221,9 +221,12 @@ refusals apply. The window opens as from the Multiplayer menu.
 /usr/bin/python3 tools/edenctl.py --wait 5 room leave
 ```
 
-- `room.create` presses Create Room and returns a job at once. Once the hosted
-  room's code has expired, the button reads New Code; `room.create` then presses
-  that.
+- `room.create` presses Create Room and returns a job at once. While this Eden
+  hosts a room, the button reads New Code and `room.create` presses that: the
+  members stay, and the old code works for 60 seconds more. `room.code` returns
+  `no_code` until the new one is ready. It is refused with `already_hosting`
+  while a renewal runs and for 10 seconds after a code appeared, and with
+  `handed_over` in a handed-over room that admits nobody new.
 - `room.code` returns `code` (as shown, `XXXX-XXXX`) and `seconds_left` (null
   when the code does not rotate). It answers only on the room's creator, and only
   while the code is valid. Otherwise it returns `no_code`.

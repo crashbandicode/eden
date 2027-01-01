@@ -13,8 +13,8 @@ namespace {
 // The desktop's texts (src/yuzu/control_server.cpp), so both schemas describe room.* and jobs.get alike.
 const Json& SharedParams() {
     static const Json params = {
-        {"room.create", "{} -> job; presses Create Room of the room-by-code window (New Code once the code "
-                        "expired); the job's result is room.status; follow room.status for progress"},
+        {"room.create", "{} -> job; presses Create Room of the room-by-code window (New Code while "
+                        "hosting); the job's result is room.status; follow room.status for progress"},
         {"room.code", "{} -> code (XXXX-XXXX as shown), seconds_left (null when the code does not rotate); the "
                       "creator only, while the code is valid, else no_code"},
         {"room.join", "{code:string, any form the code field takes} -> job; presses Join; invalid codes are "

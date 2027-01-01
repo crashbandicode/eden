@@ -194,7 +194,8 @@ public:
         return local_port;
     }
 
-    /// Any thread: the code as the host screen shows it now (Inactive once admission has ended).
+    /// Any thread: the code as the host screen shows it now (Inactive once admission has ended, Refreshing from the
+    /// request for a fresh one on).
     CodeDisplay Display() const;
     /// Any thread: the latest seat counts.
     HubSeats Seats() const;
@@ -202,14 +203,17 @@ public:
     HubAdmission Admission() const {
         return admission.load();
     }
-    /// Any thread: asks for a fresh code after admission ended (the host's explicit action). The service thread
-    /// starts it on its next pass; ignored while admission is open, and always in a leased successor's room (a
-    /// planned successor reopens as any coordinator, Ruling 851).
+    /// Any thread: asks for a fresh code (the host's explicit action), after admission ended or while a code is valid
+    /// (0.3.4). The service thread starts it on its next pass, or once nobody is joining with the shown code. Ignored
+    /// unless CanRequestCode() (a planned successor asks as any coordinator, Ruling 851).
     void RequestReopen() {
-        if (!successor_room) {
+        if (CanRequestCode()) {
             reopen_requested.store(true);
         }
     }
+    /// Any thread: whether RequestReopen() starts a fresh code now. False while a renewal runs, for 10 s after a code
+    /// appeared (the core's limit), and always in a leased successor's room.
+    bool CanRequestCode() const;
     /// Any thread: false in a room handed over by the leased flow (Ruling 710, tests only). It keeps the members that
     /// return and admits nobody new: no code, no fresh code, no new seat. A planned successor admits (Ruling 851).
     bool AdmitsNewPlayers() const {

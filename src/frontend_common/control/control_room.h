@@ -21,6 +21,7 @@ struct RoomSnapshot {
     std::optional<int> capacity;
     std::optional<int> attaching;
     std::string admission; ///< Creator only: open, ended or closed.
+    bool new_code = false; ///< Creator only: New Code can be pressed now.
     std::string progress;  ///< Fixed texts.
     std::string failure;   ///< Fixed texts.
     std::string hold;      ///< Why the last press was held: nickname, lan_online, interface, joining, closing, ...
@@ -31,7 +32,7 @@ public:
     virtual ~RoomControl() = default;
     [[nodiscard]] virtual RoomSnapshot Snapshot() = 0;
     [[nodiscard]] virtual bool ValidCode(const std::string& code) = 0;
-    /// Create Room, or New Code once the code expired. Returns room.status's result, or RoomRefusal.
+    /// Create Room, or New Code while hosting. Returns room.status's result, or RoomRefusal.
     virtual Json Create() = 0;
     virtual Json Join(const std::string& code) = 0;
     /// Cancel an attempt under way, else Leave Room without its prompt.

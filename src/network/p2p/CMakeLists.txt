@@ -297,6 +297,12 @@ if (_p2p_lib OR _p2p_inc)
             message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no eden_room_v3_next_room_full. "
                                 "Stage the adapter of pin 95b8933 or later.")
         endif()
+        # 0.3.4: the host's New Code while a code is valid. No fallback.
+        string(FIND "${_p2p_v3_header}" "eden_room_v3_request_new_code" _p2p_v3_new_code)
+        if (_p2p_v3_new_code EQUAL -1)
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no eden_room_v3_request_new_code. "
+                                "Stage a core with p23/core-034-newcode-ffi.")
+        endif()
         target_link_libraries(network_p2p PRIVATE common) # LOG_INFO for the room-full counts
         # The sealed local pair report (pin 6e1d93b, SH1, R926/R940). The callers compile only with it, so an older
         # adapter must stop the configure instead of building without them. The product enables the capability

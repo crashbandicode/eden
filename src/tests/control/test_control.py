@@ -543,7 +543,12 @@ class LiveControl(unittest.TestCase):
                          ("creator", 1, 8, 0, "open", True, 299))
         self.assertEqual(self.call("room.code"), {"code": FIXTURE_CODE, "seconds_left": 299})
         self.assertEqual(self.error("room.create")["code"], "already_hosting")
-        # The code expired: no code to hand out; the window's button is now New Code and room.create presses it.
+        # 10 s later the button is New Code and room.create presses it, although the code is valid.
+        self.call("fixture.room", action="age")
+        self.assertEqual(self.room_status()["seconds_left"], 290)
+        self.assertEqual(self.job("room.create")["seconds_left"], 299)
+        self.assertEqual(self.error("room.create")["code"], "already_hosting")
+        # The code expired: no code to hand out; room.create presses New Code.
         self.call("fixture.room", action="expire")
         status = self.room_status()
         self.assertEqual((status["admission"], status["code_shown"], status["seconds_left"]), ("ended", False, None))

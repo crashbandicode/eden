@@ -513,6 +513,7 @@ Control::RoomSnapshot ControlSnapshot() {
         room.members = static_cast<int>(seats.members);
         room.capacity = static_cast<int>(seats.capacity);
         room.attaching = static_cast<int>(seats.attaching);
+        room.new_code = hub->CanRequestCode();
         if (!hub->AdmitsNewPlayers()) {
             room.admission = "closed";
         } else if (hub->Admission() == P2P::HubAdmission::Open) {
@@ -822,8 +823,8 @@ JNIEXPORT jint JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2P
     return static_cast<jint>(P2P::HubAvailable() ? P2P::HubCapacity : 2);
 }
 
-/// The hosted room's seats as "members,capacity,ended" (ended 1 once the code expired, 2 in a handed-over room,
-/// which admits nobody new: Ruling 710), or "" with no hosted room.
+/// The hosted room's seats as "members,capacity,ended,new" (ended 1 once the code expired, 2 in a handed-over room,
+/// which admits nobody new: Ruling 710; new 1 while "New code" can be pressed), or "" with no hosted room.
 JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PHubSeats(
     JNIEnv* env, [[maybe_unused]] jobject obj) {
     std::string text;
@@ -832,7 +833,8 @@ JNIEXPORT jstring JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlay
         const char* ended = !hub->AdmitsNewPlayers()                          ? "2"
                             : hub->Admission() == P2P::HubAdmission::Ended ? "1"
                                                                             : "0";
-        text = std::to_string(seats.members) + "," + std::to_string(seats.capacity) + "," + ended;
+        text = std::to_string(seats.members) + "," + std::to_string(seats.capacity) + "," + ended +
+               (hub->CanRequestCode() ? ",1" : ",0");
     }
     return Common::Android::ToJString(env, text);
 }
@@ -844,8 +846,8 @@ JNIEXPORT jboolean JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPla
     return (P2P::ActiveHub() || (member && member->IsCodeRoomMember())) ? JNI_TRUE : JNI_FALSE;
 }
 
-/// The host's explicit request for a fresh code after the previous one expired; members stay. Ignored in a
-/// handed-over room (the hub refuses it).
+/// The host's explicit request for a fresh code; members stay. Ignored while a renewal runs, for 10 s after a code
+/// appeared and in a handed-over room (the hub refuses it).
 JNIEXPORT void JNICALL Java_org_yuzu_yuzu_1emu_network_NetPlayManager_netPlayP2PNewCode(
     [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
     if (const auto hub = P2P::ActiveHub()) {

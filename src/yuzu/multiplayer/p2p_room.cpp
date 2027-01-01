@@ -358,8 +358,8 @@ void P2PRoomWindow::UpdateCodeDisplay() {
             create_button->setText(tr("New Code"));
             create_button->setEnabled(true);
         } else {
-            create_button->setText(tr("Create Room"));
-            create_button->setEnabled(false);
+            create_button->setText(tr("New Code"));
+            create_button->setEnabled(hub->CanRequestCode());
             // SSC's host line: "Room code: XXXX-XXXX · 4:59 · waiting for players", then "· n/8".
             if (shown.HasCode()) {
                 const QString code = QString::fromStdString(shown.shown);
@@ -915,7 +915,7 @@ void P2PRoomWindow::OnDone(std::optional<P2P::Connection> connection, P2P::Failu
 // room.status follows it. The code is only read from the snapshot and handed to the caller; nothing here logs it.
 
 QJsonObject P2PRoomWindow::ControlCreate() {
-    // Once the hosted room's code expired the button reads New Code; it asks the room for a fresh code.
+    // While this window hosts a room the button reads New Code; it asks the room for a fresh code.
     const bool new_code = P2P::ActiveHub() != nullptr;
     if (!new_code) {
         // The button's two modal dialogs are refused here instead: no interface selected; leave the current room?
@@ -983,6 +983,7 @@ RoomSnapshot P2PRoomWindow::ControlSnapshot(const P2PRoomWindow* owner) {
         room.members = static_cast<int>(seats.members);
         room.capacity = static_cast<int>(seats.capacity);
         room.attaching = static_cast<int>(seats.attaching);
+        room.new_code = hub->CanRequestCode();
         if (!hub->AdmitsNewPlayers()) {
             room.admission = QStringLiteral("closed"); // handed over (Ruling 710): no code, no New Code
         } else if (hub->Admission() == P2P::HubAdmission::Open) {

@@ -82,6 +82,9 @@ Network::RawIntercept CodeRoomHub::MakeIntercept() {
 CodeDisplay CodeRoomHub::Display() const {
     return {};
 }
+bool CodeRoomHub::CanRequestCode() const {
+    return false;
+}
 HubSeats CodeRoomHub::Seats() const {
     return {};
 }
@@ -4579,7 +4582,19 @@ Network::RawIntercept CodeRoomHub::MakeIntercept() {
 
 CodeDisplay CodeRoomHub::Display() const {
     std::lock_guard lock{snapshot_mutex};
+    if (display.HasCode() && reopen_requested.load()) {
+        return {.state = CodeDisplay::State::Refreshing};
+    }
     return display;
+}
+
+/// The core gives no new code on request for 10 s after one appeared (it shows each for 300 s).
+static bool MayReplace(const CodeDisplay& shown) {
+    return shown.HasCode() && shown.remaining_seconds.value_or(0) <= 290;
+}
+
+bool CodeRoomHub::CanRequestCode() const {
+    return !successor_room && (Admission() == HubAdmission::Ended || MayReplace(Display()));
 }
 
 HubSeats CodeRoomHub::Seats() const {
@@ -4872,7 +4887,8 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
                    " availability=" + std::to_string(polled.availability));
         self->admission = open ? HubAdmission::Open : HubAdmission::Ended;
     }
-    bool reopen = self->reopen_requested.exchange(false) && rc == EDEN_DHT_OK && polled.availability == 2;
+    const bool asked = self->reopen_requested.load();
+    bool reopen = asked && rc == EDEN_DHT_OK && polled.availability == 2;
 #ifdef EDEN_P2P_ROOM_M2
     reopen = reopen && !impl.frozen;
 #endif
@@ -4909,11 +4925,21 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
             crypto_wipe(shown.code, sizeof(shown.code));
         }
     }
+    // The code is still valid: the core brings its timed renewal forward, or refuses while somebody is joining with
+    // the code; then it is asked again on the next pass.
+    bool waiting = false;
+    if (asked && MayReplace(shown_now)) {
+        waiting = eden_room_v3_request_new_code(impl.handle) != EDEN_DHT_OK;
+        shown_now = {.state = CodeDisplay::State::Refreshing};
+    }
     eden_room_m1_seats counted{};
     const bool have_seats = eden_room_m1_occupancy(impl.handle, now, &counted) == EDEN_DHT_OK;
     {
         std::lock_guard lock{self->snapshot_mutex};
         self->display = std::move(shown_now);
+        if (asked && !waiting) {
+            self->reopen_requested = false;
+        }
         if (have_seats) {
             self->seats = HubSeats{counted.capacity, counted.reserved, counted.attaching, counted.members};
 #ifdef EDEN_P2P_ROOM_M3

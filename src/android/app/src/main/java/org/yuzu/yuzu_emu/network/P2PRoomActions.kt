@@ -46,7 +46,7 @@ object P2PRoomActions {
         return username
     }
 
-    /** Create Room (New code while hosting a room whose code expired). */
+    /** Create Room. */
     fun create(context: Context, username: String): String {
         NetPlayManager.netPlayP2PSetPrivateDir(context.filesDir?.absolutePath.orEmpty())
         return if (NetPlayManager.netPlayP2PCreate(username)) STARTED else "busy"

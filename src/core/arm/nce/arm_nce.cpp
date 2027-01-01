@@ -10,6 +10,7 @@
 #include "core/arm/nce/arm_nce.h"
 #include "core/arm/nce/interpreter_visitor.h"
 #include "core/arm/nce/patcher.h"
+#include "core/arm/nce/thread_pointers.h"
 #include "core/core.h"
 #include "core/memory.h"
 
@@ -195,8 +196,7 @@ void ArmNce::LockThread(Kernel::KThread* thread) {
 
 void ArmNce::UnlockThread(Kernel::KThread* thread) {
     auto* thread_params = &thread->GetNativeExecutionParameters();
-    m_guest_ctx.tpidr_el0 = thread_params->tpidr_el0;
-    m_guest_ctx.tpidrro_el0 = thread_params->tpidrro_el0;
+    ReleaseThreadPointers(m_guest_ctx, *thread_params);
     thread_params->native_context = nullptr;
     UnlockThreadParameters(thread_params);
 }
@@ -213,16 +213,11 @@ HaltReason ArmNce::RunThread(Kernel::KThread* thread) {
     auto* thread_params = &thread->GetNativeExecutionParameters();
     auto* process = thread->GetOwnerProcess();
 
-    // Move non-critical operations outside the locked section
-    const u64 tpidr_el0_cache = m_guest_ctx.tpidr_el0;
-    const u64 tpidrro_el0_cache = m_guest_ctx.tpidrro_el0;
-
     // Critical section begins - minimize operations here
     m_running_thread = thread;
     m_guest_ctx.parent = this;
     thread_params->native_context = &m_guest_ctx;
-    thread_params->tpidr_el0 = tpidr_el0_cache;
-    thread_params->tpidrro_el0 = tpidrro_el0_cache;
+    GiveThreadPointers(m_guest_ctx, *thread_params);
 
     // Memory barrier to ensure visibility of changes
     std::atomic_thread_fence(std::memory_order_release);
@@ -242,16 +237,12 @@ HaltReason ArmNce::RunThread(Kernel::KThread* thread) {
     // Critical section for thread cleanup.
     std::atomic_thread_fence(std::memory_order_acquire);
 
-    // Cache values before releasing thread
-    const u64 final_tpidr_el0 = thread_params->tpidr_el0;
+    TakeThreadPointers(m_guest_ctx, *thread_params);
 
     // Minimize critical section
     thread_params->is_running = false;
     thread_params->native_context = nullptr;
     m_running_thread = nullptr;
-
-    // Non-critical updates can happen after releasing the thread
-    m_guest_ctx.tpidr_el0 = final_tpidr_el0;
 
     // Return the halt reason.
     return hr;

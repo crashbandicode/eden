@@ -2239,6 +2239,10 @@ TEST_CASE("Hub: the creator carries a slow pair's gameplay stream when no other 
     CHECK(r.Count(0).forward_grants == 0);
     CHECK(r.Count(1).forward_grants == 0);
 
+    // An installed chair stream carries no gameplay before each end has heard the other through it (the core holds an
+    // unproved route: a copy sent then goes on the direct lane, once). Count only from there.
+    REQUIRE(WaitFor([&] { return r.Count(0).stream_sent_relay >= 1 && r.Count(1).stream_sent_relay >= 1; }, 10s));
+
     // Guest A's broadcasts: each copy to B through the creator, pair-sealed and authorized. R1248: one-to-one messages
     // both ways ride the chair stream too, each delivered exactly once (no order promise); none on the reliable lane.
     r.Pause(0, true);

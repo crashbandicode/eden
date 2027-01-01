@@ -27,10 +27,11 @@
 
 namespace Network::P2P::RoomAbi {
 
-/// 0.3.4: a Join first lets the host speak, for this long or until the host is heard, and meanwhile opens only its own
-/// router with datagrams that die after this many routers. A router without a firewall of its own, or with an exposed
-/// host, that is spoken to first from outside moves the host to another port, and the two never meet.
-inline constexpr std::uint32_t HostFirstMs = 2'500;
+/// 0.3.4: a Join first lets the host speak, for this long from the moment it knows the host's address or until the host
+/// is heard, and meanwhile opens only its own router with datagrams that die after this many routers (two more every
+/// 1.5 s). A router without a firewall of its own, or with an exposed host, that is spoken to first from outside moves
+/// the host to another port, and the two never meet. Ordinary punching follows by itself and keeps its whole time.
+inline constexpr std::uint32_t HostFirstMs = 6'000;
 inline constexpr std::uint32_t OpeningHops = 4;
 
 inline std::uint64_t SteadyMs() {

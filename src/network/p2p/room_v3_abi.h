@@ -19,6 +19,7 @@
 #include "eden_room_v3.h"
 #include "network/p2p/dht_node.h"
 #include "network/p2p/lan.h"
+#include "network/p2p/lan_follow.h"
 #include "network/p2p/os_random.h"
 #include "network/p2p/session.h"
 #include "network/p2p/types.h"
@@ -26,10 +27,11 @@
 
 namespace Network::P2P::RoomAbi {
 
-/// The adapter's LAN ports (secure/driver.rs HOST_LAN_PORT / GUEST_LAN_PORT): the host's LAN Ready broadcast goes
-/// to the guest's port, so a same-LAN guest must bind it. Taken ports fall back to an OS-chosen one.
-inline constexpr std::uint16_t HostLanPort = 52'362;
-inline constexpr std::uint16_t GuestLanPort = 52'363;
+/// 0.3.4: a Join first lets the host speak, for this long or until the host is heard, and meanwhile opens only its own
+/// router with datagrams that die after this many routers. A router without a firewall of its own, or with an exposed
+/// host, that is spoken to first from outside moves the host to another port, and the two never meet.
+inline constexpr std::uint32_t HostFirstMs = 2'500;
+inline constexpr std::uint32_t OpeningHops = 4;
 
 inline std::uint64_t SteadyMs() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -160,41 +162,76 @@ inline bool LocalPairAllowed(const InterfaceInfo& admitted, const Endpoint& cand
 }
 #endif
 
+/// The LAN that goes with the address the OS uses towards the internet (PickLanSource, lan.h: that route's interface,
+/// or the one physical LAN the OS still routes when a tunnel owns that route), when its prefix is one the adapter
+/// accepts.
+inline std::optional<LanAddress> CurrentLan(std::uint32_t route_source) {
+    const auto interfaces = ListInterfaces(true);
+    const std::uint32_t lan_source = SystemLanSource(interfaces, route_source);
+    if (lan_source == 0 || !PickBroadcast(interfaces, lan_source)) {
+        return std::nullopt;
+    }
+    for (const auto& i : interfaces) {
+        if (i.ip == lan_source && AdapterLanMask(i.mask)) {
+            return LanAddress{i.ip, i.mask};
+        }
+    }
+    return std::nullopt;
+}
+
 /**
  * Fills the LAN part of an adapter config and picks the port to bind.
  *
  * Offline tests (allow_loopback) get a loopback transport with a synthetic private LAN: the adapter lets only
  * such a handle use loopback seeds and peers, and accepts loopback seeds only in LAN mode. Otherwise, with the
- * same-NAT path on, the LAN is PickLanSource's (lan.h: the internet route's interface, or the one physical LAN the OS
- * still routes when a tunnel owns that route) when its prefix is one the adapter accepts; the role's LAN port is
- * then preferred unless a port was configured.
- * Returns the port to bind first (0: the OS picks).
+ * same-NAT path on, the LAN is CurrentLan's. Its address goes, masked, into the room's records, and nothing is
+ * broadcast (use_lan 2, since 0.3.4).
+ * Returns the port to bind (0: the OS picks, as always unless the player configured one).
  */
 inline std::uint16_t ConfigureLan(eden_room_v3_config& config, const SessionOptions& options, bool host) {
-    std::uint16_t port = options.local_port;
+    (void)host;
     if (options.allow_loopback) {
         config.bind = ToAbi(Endpoint{0x7F000001u, 0});
         config.use_lan = 1;
         PutIpv4(config.lan_ipv4, 0x0AFFFF01u);
         PutIpv4(config.lan_mask, 0xFFFFFF00u);
     } else if (options.same_nat_path) {
-        const auto interfaces = ListInterfaces(true);
-        const std::uint32_t lan_source = SystemLanSource(interfaces, InternetRouteSource());
-        if (lan_source != 0 && PickBroadcast(interfaces, lan_source)) {
-            for (const auto& i : interfaces) {
-                if (i.ip == lan_source && AdapterLanMask(i.mask)) {
-                    config.use_lan = 1;
-                    PutIpv4(config.lan_ipv4, i.ip);
-                    PutIpv4(config.lan_mask, i.mask);
-                    break;
-                }
-            }
-        }
-        if (port == 0 && config.use_lan == 1) {
-            port = host ? HostLanPort : GuestLanPort;
+        if (const auto lan = CurrentLan(InternetRouteSource())) {
+            config.use_lan = 2;
+            PutIpv4(config.lan_ipv4, lan->ip);
+            PutIpv4(config.lan_mask, lan->mask);
         }
     }
-    return port;
+    return options.local_port;
+}
+
+inline std::uint32_t GetIpv4(const std::uint8_t (&in)[4]) {
+    return (std::uint32_t{in[0]} << 24) | (std::uint32_t{in[1]} << 16) | (std::uint32_t{in[2]} << 8) | in[3];
+}
+
+/// Follows this machine's address at home for a room or a search opened with `config`. None when the same-network
+/// option is off, and in loopback tests.
+inline std::optional<LanFollow> FollowLan(const eden_room_v3_config& config, const SessionOptions& options) {
+    if (options.allow_loopback || !options.same_nat_path) {
+        return std::nullopt;
+    }
+    const auto opened = config.use_lan == 0
+                            ? std::optional<LanAddress>{}
+                            : LanAddress{GetIpv4(config.lan_ipv4), GetIpv4(config.lan_mask)};
+    return LanFollow{opened, InternetRouteSource, CurrentLan};
+}
+
+/// On the thread that ticks `handle`, before the tick. True when the adapter took a new address; it publishes it with
+/// the next tick.
+inline bool LookAtLan(eden_room_v3_handle* handle, std::optional<LanFollow>& follow, bool used) {
+    const auto lan = follow ? follow->Look(SteadyMs(), used) : std::nullopt;
+    if (!lan) {
+        return false;
+    }
+    std::uint8_t ip[4], mask[4];
+    PutIpv4(ip, lan->ip);
+    PutIpv4(mask, lan->mask);
+    return eden_room_v3_lan_now(handle, &ip, &mask) == EDEN_DHT_OK;
 }
 
 #ifdef EDEN_P2P_ROOM_ROUTING

@@ -213,6 +213,9 @@ enum class OptName : u32 {
     NO_DDP = 0x8000,
 };
 
+/// At level IP. FreeBSD's number, as on the console.
+constexpr u32 OptNameIpTtl = 4;
+
 enum class ShutdownHow : s32 {
     RD = 0,
     WR = 1,

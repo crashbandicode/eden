@@ -874,6 +874,15 @@ Errno BSD_USA::GetSockOptImpl(s32 fd, u32 level, OptName optname, std::vector<u8
         return Errno::BADF;
     }
 
+    if (level == static_cast<u32>(SocketLevel::IP) && static_cast<u32>(optname) == OptNameIpTtl) {
+        if (optval.size() != sizeof(u32)) {
+            return Errno::INVAL;
+        }
+        const auto [hops, error] = descriptor->socket->GetHopLimit();
+        PutValue(optval, hops);
+        return Translate(error);
+    }
+
     if (level != static_cast<u32>(SocketLevel::SOCKET)) {
         UNIMPLEMENTED_MSG("Unknown getsockopt level");
         return Errno::SUCCESS;
@@ -908,6 +917,15 @@ Errno BSD_USA::SetSockOptImpl(s32 fd, u32 level, OptName optname, std::span<cons
     if (!descriptor->socket) {
         LOG_WARNING(Service, "Uninitialized socket");
         return Errno::BADF;
+    }
+
+    if (level == static_cast<u32>(SocketLevel::IP) && static_cast<u32>(optname) == OptNameIpTtl) {
+        // A plugin's room by code opens its own router with datagrams that die on the way.
+        if (optval.size() != sizeof(u32)) {
+            return Errno::INVAL;
+        }
+        const auto hops = GetValue<u32>(optval);
+        return hops >= 1 && hops <= 255 ? Translate(descriptor->socket->SetHopLimit(hops)) : Errno::INVAL;
     }
 
     if (level != static_cast<u32>(SocketLevel::SOCKET)) {

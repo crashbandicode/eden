@@ -13,7 +13,6 @@
 #include <optional>
 #include <span>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 #include <bit>
 #include <numeric>
@@ -29,6 +28,7 @@
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
+#include "video_core/renderer_vulkan/stored_pipelines.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -475,6 +475,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
 #else
     constexpr auto load_placement{Common::ThreadPlacement::Background};
 #endif
+    StoredPipelines stored_graphics{graphics_cache, state.mutex};
     std::optional<Common::StatefulThreadWorker<ShaderPools>> load_workers;
     load_workers.emplace(num_load_workers, "VkPipelineLoad", [] { return ShaderPools{}; },
                          load_placement);
@@ -494,7 +495,6 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         });
         ++state.total;
     }};
-    std::unordered_set<size_t> queued_keys;
     const auto load_graphics{[&](std::ifstream& file, std::vector<FileEnvironment> envs) {
         GraphicsPipelineCacheKey key;
         file.read(reinterpret_cast<char*>(&key), sizeof(key));
@@ -502,25 +502,20 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         if (!key.state.PrepareStored(dynamic_features)) {
             return;
         }
-        // After a driver update the list can hold the same pipeline once per driver version
-        if (!queued_keys.insert(key.Hash()).second) {
-            return;
-        }
 
-        load_workers->QueueWork([this, key, envs_ = std::move(envs), &state,
+        load_workers->QueueWork([this, key, envs_ = std::move(envs), &state, &stored_graphics,
                                  &report_built](ShaderPools* pools) mutable {
             boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram> env_ptrs;
             for (auto& env : envs_) {
                 env_ptrs.push_back(&env);
             }
-            auto pipeline{CreateGraphicsPipeline(*pools, key, MakeSpan(env_ptrs),
-                                                 state.statistics.get(), false, envs_)};
+            stored_graphics.Build(key, [&] {
+                return CreateGraphicsPipeline(*pools, key, MakeSpan(env_ptrs),
+                                              state.statistics.get(), false, envs_);
+            });
             pools->ReleaseContents();
 
             std::scoped_lock lock{state.mutex};
-            if (pipeline) {
-                graphics_cache.emplace(key, std::move(pipeline));
-            }
             report_built();
         });
         ++state.total;
@@ -894,15 +889,13 @@ void PipelineCache::KeepTranslation(const ComputePipelineCacheKey& key,
 void PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& filename,
                                                  const vk::PipelineCache& pipeline_cache,
                                                  u32 cache_version) {
-    size_t cache_size = 0;
-    std::vector<char> cache_data;
-    if (pipeline_cache) {
-        pipeline_cache.Read(&cache_size, nullptr);
-        cache_data.resize(cache_size);
-        pipeline_cache.Read(&cache_size, cache_data.data());
+    const std::vector<char> cache_data{pipeline_cache ? pipeline_cache.Data()
+                                                      : std::vector<char>{}};
+    if (cache_data.empty()) {
+        // Nothing to store: keep the file of an earlier session
+        return;
     }
-    if (WritePipelineCacheFile(filename, VULKAN_CACHE_MAGIC_NUMBER, cache_version,
-                               std::span(cache_data.data(), cache_size))) {
+    if (WritePipelineCacheFile(filename, VULKAN_CACHE_MAGIC_NUMBER, cache_version, cache_data)) {
         LOG_INFO(Render_Vulkan, "Vulkan driver pipelines cached at: {}",
                  Common::FS::PathToUTF8String(filename));
     }

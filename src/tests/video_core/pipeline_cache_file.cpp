@@ -26,10 +26,13 @@
 #endif
 #ifdef __linux__
 #include <cerrno>
+#include <csignal>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #endif
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "shader_recompiler/environment.h"
 #include "video_core/shader_environment.h"
@@ -439,3 +442,45 @@ TEST_CASE("LoadPipelines: a cut-off list ends the load without an exception", "[
         REQUIRE(fs::exists(path) == whole);
     }
 }
+
+TEST_CASE("SerializePipeline: a list that cannot be opened stays", "[video_core][pipeline-cache]") {
+    const TempDir dir;
+    const auto path = dir.path / "vulkan.bin";
+    const Bytes key = Payload(40);
+    VideoCommon::SerializePipeline(key, {}, path, VERSION);
+    const Bytes list = Load(path);
+    REQUIRE(list.size() == 12 + 4 + key.size());
+
+    fs::permissions(path, fs::perms::owner_read);
+    VideoCommon::SerializePipeline(key, {}, path, VERSION);
+    REQUIRE(fs::exists(path));
+    CHECK(Load(path) == list);
+
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+    VideoCommon::SerializePipeline(key, {}, path, VERSION);
+    CHECK(Load(path).size() == list.size() + 4 + key.size());
+}
+
+#ifdef __linux__
+TEST_CASE("SerializePipeline: a full disk costs only the new entry", "[video_core][pipeline-cache]") {
+    const TempDir dir;
+    const auto path = dir.path / "vulkan.bin";
+    VideoCommon::SerializePipeline(Payload(40), {}, path, VERSION);
+    const Bytes list = Load(path);
+
+    // The file may grow by half an entry
+    const size_t entry = GENERATE(size_t{100}, size_t{100'000});
+    rlimit before{};
+    REQUIRE(::getrlimit(RLIMIT_FSIZE, &before) == 0);
+    const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+    const rlimit full{.rlim_cur = list.size() + entry / 2, .rlim_max = before.rlim_max};
+    const int limited = ::setrlimit(RLIMIT_FSIZE, &full);
+    VideoCommon::SerializePipeline(Payload(entry), {}, path, VERSION);
+    const int restored = ::setrlimit(RLIMIT_FSIZE, &before);
+    std::signal(SIGXFSZ, handler);
+    REQUIRE((limited == 0 && restored == 0));
+
+    REQUIRE(fs::exists(path));
+    CHECK(Load(path) == list);
+}
+#endif

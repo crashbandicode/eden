@@ -459,7 +459,8 @@ QJsonObject ControlAdapter::Handle(const QString& method, const QJsonObject& par
                              QStringLiteral("program_id must be hexadecimal; kind must be translated, driver, vulkan or all"));
         }
         if (clears) {
-            if (QtCommon::system->IsPoweredOn()) {
+            // The power is off before the renderer has written its last files, so wait for the thread as well
+            if (QtCommon::emu_thread || QtCommon::system->IsPoweredOn()) {
                 return CS::Error(QStringLiteral("emulation_running"), QStringLiteral("Stop emulation before clearing shaders"));
             }
             if (!ShaderFiles::Clear(*program_id, *kind)) {

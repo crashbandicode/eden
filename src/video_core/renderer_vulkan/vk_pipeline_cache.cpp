@@ -68,6 +68,7 @@ constexpr size_t VULKAN_CACHE_FLUSH_PIPELINES = 128;
 constexpr size_t VULKAN_CACHE_FLUSH_MIN_SECONDS = 30;
 constexpr std::chrono::milliseconds LOAD_REPORT_INTERVAL{50};
 constexpr std::chrono::seconds LOAD_SAVE_INTERVAL{15};
+constexpr size_t MAX_WAITING_TRANSLATIONS = 128;
 constexpr PipelineCacheMagic VULKAN_CACHE_MAGIC_NUMBER{'y', 'u', 'z', 'u', 'v', 'k', 'c', 'h'};
 
 template <typename Key>
@@ -139,7 +140,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
       workers(device.HasBrokenParallelShaderCompiling() ? 1ULL : GetTotalPipelineWorkers(),
               "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),
       serialization_thread(1, "VkPipelineSerialization", {},
-                           Common::ThreadPlacement::Background) {
+                           Common::ThreadPlacement::Background),
+      background_translations{MAX_WAITING_TRANSLATIONS} {
     const auto& float_control{device.FloatControlProperties()};
     const VkDriverId driver_id{device.GetDriverID()};
     const VkShaderStageFlags subgroup_stages{device.GetSubgroupSupportedStages()};
@@ -353,6 +355,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
 }
 
 PipelineCache::~PipelineCache() {
+    background_translations.Cancel();
     // A queued flush writes the same file.
     serialization_thread.WaitForRequests();
     if (use_vulkan_pipeline_cache && !vulkan_pipeline_cache_filename.empty()) {
@@ -405,6 +408,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     if (title_id == 0) {
         return;
     }
+    background_translations.Cancel();
     if (!pipeline_cache_filename.empty()) {
         serialization_thread.WaitForRequests();
         if (use_vulkan_pipeline_cache && !vulkan_pipeline_cache_filename.empty()) {
@@ -552,7 +556,8 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     }
     if (shader_store) {
         const bool complete{!stop_loading.stop_requested()};
-        serialization_thread.QueueWork([this, complete] { shader_store->FinishLoad(complete); });
+        // On the thread that will use the store while the game runs
+        background_translations.Queue([this, complete] { shader_store->FinishLoad(complete); });
         LOG_INFO(Render_Vulkan,
                  "Translated shaders: {} from the disk ({} MB), {} translated, {} damaged",
                  counts.loaded.load(), shader_store->FileBytes() >> 20, counts.translated.load(),
@@ -718,17 +723,26 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline() {
     if (!pipeline || pipeline_cache_filename.empty()) {
         return pipeline;
     }
-    serialization_thread.QueueWork([this, key = graphics_key, envs = std::move(environments.envs)] {
-        boost::container::static_vector<const GenericEnvironment*, Maxwell::MaxShaderProgram>
-            env_ptrs;
+    // The list first and on its own thread: unlike a translation, an entry that is lost is lost
+    const auto envs{std::make_shared<const decltype(environments.envs)>(std::move(environments.envs))};
+    const auto env_ptrs{[](const GraphicsPipelineCacheKey& used_key, const auto& all) {
+        boost::container::static_vector<const GenericEnvironment*, Maxwell::MaxShaderProgram> used;
         for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
-            if (key.unique_hashes[index] != 0) {
-                env_ptrs.push_back(&envs[index]);
+            if (used_key.unique_hashes[index] != 0) {
+                used.push_back(&all[index]);
             }
         }
-        SerializePipeline(key, env_ptrs, pipeline_cache_filename, CACHE_VERSION);
-        KeepTranslation(key, MakeSpan(env_ptrs));
+        return used;
+    }};
+    serialization_thread.QueueWork([this, key = graphics_key, envs, env_ptrs] {
+        SerializePipeline(key, env_ptrs(key, *envs), pipeline_cache_filename, CACHE_VERSION);
     });
+    if (shader_store) {
+        background_translations.Queue([this, key = graphics_key, envs, env_ptrs] {
+            const auto used{env_ptrs(key, *envs)};
+            KeepTranslation(key, MakeSpan(used));
+        });
+    }
     QueueVulkanPipelineCacheFlush();
     return pipeline;
 }
@@ -745,11 +759,17 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
     if (!pipeline || pipeline_cache_filename.empty()) {
         return pipeline;
     }
-    serialization_thread.QueueWork([this, key, env_ = std::move(env)] {
-        const std::array<const GenericEnvironment*, 1> env_ptrs{&env_};
+    const auto shared_env{std::make_shared<const ComputeEnvironment>(std::move(env))};
+    serialization_thread.QueueWork([this, key, shared_env] {
+        const std::array<const GenericEnvironment*, 1> env_ptrs{shared_env.get()};
         SerializePipeline(key, env_ptrs, pipeline_cache_filename, CACHE_VERSION);
-        KeepTranslation(key, env_ptrs);
     });
+    if (shader_store) {
+        background_translations.Queue([this, key, shared_env] {
+            const std::array<const GenericEnvironment*, 1> env_ptrs{shared_env.get()};
+            KeepTranslation(key, env_ptrs);
+        });
+    }
     QueueVulkanPipelineCacheFlush();
     return pipeline;
 }

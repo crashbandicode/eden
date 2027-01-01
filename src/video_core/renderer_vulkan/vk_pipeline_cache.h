@@ -20,6 +20,7 @@
 
 
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/renderer_vulkan/background_translations.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/shader_translation.h"
@@ -134,7 +135,7 @@ private:
         Func&& translate);
 
     /// Translates shaders of the running game once more, from what the pipeline list keeps of them,
-    /// and writes the result to the disk. Only on the serialization thread. A translation made while
+    /// and writes the result to the disk. Only in the background. A translation made while
     /// drawing is not taken: it can have seen guest memory that the list does not have.
     void KeepTranslation(const GraphicsPipelineCacheKey& key,
                          std::span<const VideoCommon::GenericEnvironment* const> envs);
@@ -191,6 +192,7 @@ private:
 
     Common::ThreadWorker workers;
     Common::ThreadWorker serialization_thread;
+    BackgroundTranslations background_translations;
     DynamicFeatures dynamic_features;
 };
 

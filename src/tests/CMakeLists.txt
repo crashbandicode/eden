@@ -22,6 +22,7 @@ add_executable(tests
     core/loader/extracted_nsp.cpp
     core/internal_network/network.cpp
     core/lan_discovery.cpp
+    core/nce_thread_pointers.cpp
     core/spl_csrng.cpp
     video_core/memory_tracker.cpp
     video_core/nv01_timer.cpp

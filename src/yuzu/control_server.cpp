@@ -1180,7 +1180,7 @@ QJsonObject ControlServer::Dispatch(const QString& method, const QJsonObject& pa
                 {QStringLiteral("renderer.screenshot"), QStringLiteral("{path:absolute}; returns job, PNG from the next presented guest frame; result path,width,height,backend,applet")},
                 {QStringLiteral("ui.screenshot"), QStringLiteral("{path, target?} target active (modal, popup, focused, else visible main window), all (every visible window composited), screen, id or objectName; children are cropped from their window. Result: applet (same as status), backend x11-window|screen-window|widget-render|screen, uniform (single colour, i.e. no real pixels), warning")},
                 {QStringLiteral("jobs.get"), QStringLiteral("{job} -> state queued|running|done|error and the final response")},
-                {QStringLiteral("room.create"), QStringLiteral("{} -> job; presses Create Room of the room-by-code window (New Code once the code expired); the job's result is room.status; follow room.status for progress")},
+                {QStringLiteral("room.create"), QStringLiteral("{} -> job; presses Create Room of the room-by-code window (New Code while hosting); the job's result is room.status; follow room.status for progress")},
                 {QStringLiteral("room.code"), QStringLiteral("{} -> code (XXXX-XXXX as shown), seconds_left (null when the code does not rotate); the creator only, while the code is valid, else no_code")},
                 {QStringLiteral("room.join"), QStringLiteral("{code:string, any form the code field takes} -> job; presses Join; invalid codes are refused at once (invalid_code); follow room.status")},
                 {QStringLiteral("room.status"), QStringLiteral("{} -> role none|creating|joining|creator|guest|room, members, capacity, attaching, admission open|ended|closed (creator), code_shown, seconds_left, progress, failure, hold; never the code")},
@@ -1519,7 +1519,7 @@ QJsonObject ControlServer::RoomRefusal(const QString& hold) {
         return Error(QStringLiteral("handed_over"), QStringLiteral("This room was handed over and admits nobody new"));
     }
     if (hold == QStringLiteral("already_hosting")) {
-        return Error(QStringLiteral("already_hosting"), QStringLiteral("This room's code is still valid; read it with room.code"));
+        return Error(QStringLiteral("already_hosting"), QStringLiteral("This room's code is new or being refreshed; a new one can be asked for 10 s after it appears"));
     }
     return Error(QStringLiteral("refused"), QStringLiteral("The room window did not start an attempt; inspect room.status"));
 }
@@ -1576,8 +1576,8 @@ QJsonObject ControlServer::Room(const QString& method, const QJsonObject& params
     if (room.role == Role::Creator && room.admission == QStringLiteral("closed")) {
         return RoomRefusal(QStringLiteral("handed_over"));
     }
-    if (room.role == Role::Creator && room.admission != QStringLiteral("ended")) {
-        return RoomRefusal(QStringLiteral("already_hosting")); // New Code is offered once the code expired
+    if (room.role == Role::Creator && !room.new_code) {
+        return RoomRefusal(QStringLiteral("already_hosting"));
     }
     return Enqueue(method, [this, unavailable] { return rooms ? rooms->Create() : unavailable(); });
 }

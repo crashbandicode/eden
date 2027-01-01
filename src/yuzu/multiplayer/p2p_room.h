@@ -44,7 +44,7 @@ public:
 
     // room.* on the control socket (Ruling 1328): this window's own buttons, GUI thread. Each returns room.status's
     // result or a ControlServer::RoomRefusal; none opens a modal dialog and none writes the code anywhere.
-    /// Create Room (New Code once the hosted room's code expired).
+    /// Create Room (New Code while hosting a room).
     QJsonObject ControlCreate();
     /// Types `code` into the code field as a paste does, then Join.
     QJsonObject ControlJoin(const QString& code);

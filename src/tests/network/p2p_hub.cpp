@@ -536,6 +536,85 @@ TEST_CASE("Hub: a room by code admits several guests by their seats' proofs", "[
     room.Destroy();
 }
 
+TEST_CASE("Hub: the host gets a new code while the old one is valid; members stay and the old code still works (0.3.4)",
+          "[network][p2p][hub]") {
+    if (!HubAvailable()) {
+        SUCCEED("built without the multi-member adapter");
+        return;
+    }
+    NetworkScope network;
+    REQUIRE(network.ok);
+    LocalDht dht;
+    REQUIRE(!dht.address.empty());
+    Outcome host_done;
+    auto host = Session::Host(Offline(dht), nullptr, host_done.Fn());
+    REQUIRE(host_done.future.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    auto [opened, host_failure] = host_done.future.get();
+    REQUIRE(host_failure == Failure::None);
+    REQUIRE(opened.has_value());
+    const auto hub = opened->hub;
+    REQUIRE(hub != nullptr);
+    Network::Room room;
+    REQUIRE(room.SetCodeRoomGate(hub));
+    REQUIRE(room.SetAllowedPeers({{"127.0.0.1", 0}}));
+    room.SetRawIntercept(hub->MakeIntercept());
+    REQUIRE(room.Create("Room by code", "", "", opened->local_port, opened->room_password, opened->capacity,
+                        "Host", {}, {}, std::move(opened->socket)));
+    Network::RoomMember creator;
+    creator.Join("Host", "127.0.0.1", opened->local_port, 0, Network::NoPreferredIP, opened->room_password,
+                 "", {}, [hub](std::uint16_t port) { return hub->BindCreator(port); });
+    REQUIRE(WaitFor([&] { return Admitted(creator); }, std::chrono::seconds(5)));
+
+    std::vector<std::unique_ptr<Network::RoomMember>> guests;
+    std::vector<std::unique_ptr<Session>> sessions;
+    const auto join = [&](const std::string& code) {
+        Outcome done;
+        sessions.push_back(Session::Join(code, Offline(dht), nullptr, done.Fn()));
+        REQUIRE(done.future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        auto [joined, failure] = done.future.get();
+        INFO("guest " << guests.size() << " failure " << Describe(failure));
+        REQUIRE(joined.has_value());
+        auto guest = std::make_unique<Network::RoomMember>();
+        guest->SetCodeRoomProver(joined->prover);
+        guest->SetRawIntercept(MakeGuestDemux(joined->peer));
+        guest->Join("Guest" + std::to_string(guests.size()), DottedIp(joined->peer.ip).c_str(), joined->peer.port,
+                    joined->local_port, Network::NoPreferredIP, "", "", std::move(joined->socket));
+        REQUIRE(WaitFor([&] { return Admitted(*guest); }, std::chrono::seconds(10)));
+        guests.push_back(std::move(guest));
+    };
+
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode(); }, std::chrono::seconds(20)));
+    const std::string first = hub->Display().code;
+    // Not more than one renewal in 10 s: a request on a new code changes nothing, then or later.
+    CHECK_FALSE(hub->CanRequestCode());
+    hub->RequestReopen();
+    join(first);
+    REQUIRE(WaitFor([&] { return hub->Display().remaining_seconds.value_or(300) <= 289; }, std::chrono::seconds(15)));
+    CHECK(hub->Display().code == first);
+
+    CHECK(hub->CanRequestCode());
+    hub->RequestReopen();
+    CHECK(hub->Display().state == CodeDisplay::State::Refreshing); // from the press on
+    CHECK_FALSE(hub->CanRequestCode());
+    hub->RequestReopen(); // pressed again meanwhile: still one renewal
+    REQUIRE(WaitFor([&] { return hub->Display().HasCode() && hub->Display().code != first; }, std::chrono::seconds(20)));
+    const auto second = hub->Display();
+    CHECK(second.remaining_seconds.value_or(0) > 290);
+    CHECK_FALSE(hub->CanRequestCode());
+    CHECK(hub->Admission() == HubAdmission::Open);
+    CHECK(creator.GetMemberCount() == 2);
+    join(first); // the old code works on as after a timed renewal
+    join(second.code);
+    CHECK(WaitFor([&] { return creator.GetMemberCount() == 4; }, std::chrono::seconds(5)));
+    CHECK(hub->Display().code == second.code);
+
+    for (auto& guest : guests) {
+        guest->Leave();
+    }
+    creator.Leave();
+    room.Destroy();
+}
+
 TEST_CASE("Hub: two guests carry their room messages on their pair", "[network][p2p][hub]") {
     if (!HubAvailable() || !PairsAvailable()) {
         SUCCEED("built without the pair calls");
@@ -793,6 +872,7 @@ TEST_CASE("Hub: a planned hand-over leases, snapshots, retires and removes the c
         // Returning members only (Ruling 710), from the start: before its first tick it admits nobody and shows
         // no code.
         CHECK_FALSE(next->AdmitsNewPlayers());
+        CHECK_FALSE(next->CanRequestCode());
         CHECK(next->Admission() == HubAdmission::Ended);
         CHECK_FALSE(next->Display().HasCode());
         Failure again = Failure::None;

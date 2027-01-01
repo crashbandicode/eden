@@ -1120,6 +1120,23 @@ Errno Socket::SetBroadcast(bool enable) {
     return SetSockOpt<u32>(fd, SO_BROADCAST, enable ? 1 : 0);
 }
 
+Errno Socket::SetHopLimit(u32 value) {
+    const int hops = static_cast<int>(value);
+    if (setsockopt(fd, IPPROTO_IP, IP_TTL, reinterpret_cast<const char*>(&hops), sizeof(hops)) == SOCKET_ERROR) {
+        return GetAndLogLastError();
+    }
+    return Errno::SUCCESS;
+}
+
+std::pair<u32, Errno> Socket::GetHopLimit() {
+    int hops = 0;
+    socklen_t len = sizeof(hops);
+    if (getsockopt(fd, IPPROTO_IP, IP_TTL, reinterpret_cast<char*>(&hops), &len) == SOCKET_ERROR) {
+        return {0, GetAndLogLastError()};
+    }
+    return {static_cast<u32>(hops), Errno::SUCCESS};
+}
+
 Errno Socket::SetSndBuf(u32 value) {
     return SetSockOpt(fd, SO_SNDBUF, value);
 }

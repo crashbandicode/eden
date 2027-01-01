@@ -90,7 +90,10 @@ endif()
 #   EDEN_P2P_MAINLINE_LIB + EDEN_P2P_MAINLINE_INCLUDE  for one explicit library and header directory.
 # EDEN_P2P_MAINLINE_LIB_DEBUG optionally names a separate library for Debug; otherwise every configuration links the
 # release library (the adapter is built against the release dynamic CRT, /MD, on MSVC).
-# Core 75be94ba00ee8b15bfa4fe1e7aae5c1ccf67e3cb (0.3.4, p23/core-034-volunteer, adapter tree 81f31270;
+# Core 547206b6e6bd7b7b159c22529e0119aaf017960f (0.3.4, p23/core-034-net, adapter tree bdb67de9;
+# header: eden_room_v3_host_first, eden_room_v3_lan_now, eden_room_v3_request_new_code added): a port of the system and no broadcast, the
+# host speaks first, the room follows the local address, New Code while a code is valid.
+# Before it: # Core 75be94ba00ee8b15bfa4fe1e7aae5c1ccf67e3cb (0.3.4, p23/core-034-volunteer, adapter tree 81f31270;
 # header: eden_room_m3c_hosts_eight_enable/_mask added): a carried player keeps a second volunteer ready, a player says in
 # its join that it can host eight, and a carried seat's tunnel stays up through a planned hand-over's transfer window.
 # Before it: # Core 875226c5d280e34a5038e7256b746966b065f330 (0.3.2, the FINAL core, p23/core-0.3.2-player-pick, adapter tree 5e247d76;
@@ -274,6 +277,14 @@ if (_p2p_lib OR _p2p_inc)
         # (12-22) are required, and so is the socket hand-off (eden_room_v3_take_socket), which gives Eden's
         # room the adapter's bound socket instead of closing it for a rebind.
         file(READ "${_p2p_inc}/eden_room_v3.h" _p2p_v3_header)
+        # 0.3.4: no fixed port and no broadcast, the host speaks first, the room follows the local address. No fallback.
+        foreach (_p2p_call IN ITEMS eden_room_v3_host_first eden_room_v3_lan_now)
+            string(FIND "${_p2p_v3_header}" "${_p2p_call}" _p2p_v3_call)
+            if (_p2p_v3_call EQUAL -1)
+                message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no ${_p2p_call}. "
+                                    "Stage a core with p23/core-034-net.")
+            endif()
+        endforeach()
         string(FIND "${_p2p_v3_header}" "eden_room_v3_room_password" _p2p_v3_password)
         string(FIND "${_p2p_v3_header}" "eden_room_v3_next_mark" _p2p_v3_marks)
         string(FIND "${_p2p_v3_header}" "EDEN_ROOM_V3_MARK_HELLO_RETRY_ADVANCED" _p2p_v3_timing)
@@ -288,6 +299,12 @@ if (_p2p_lib OR _p2p_inc)
         if (_p2p_v3_room_full EQUAL -1)
             message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no eden_room_v3_next_room_full. "
                                 "Stage the adapter of pin 95b8933 or later.")
+        endif()
+        # 0.3.4: the host's New Code while a code is valid. No fallback.
+        string(FIND "${_p2p_v3_header}" "eden_room_v3_request_new_code" _p2p_v3_new_code)
+        if (_p2p_v3_new_code EQUAL -1)
+            message(FATAL_ERROR "P2P: '${_p2p_inc}/eden_room_v3.h' has no eden_room_v3_request_new_code. "
+                                "Stage a core with p23/core-034-newcode-ffi.")
         endif()
         target_link_libraries(network_p2p PRIVATE common) # LOG_INFO for the room-full counts
         # The sealed local pair report (pin 6e1d93b, SH1, R926/R940). The callers compile only with it, so an older

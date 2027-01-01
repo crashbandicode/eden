@@ -29,6 +29,7 @@ struct RoomSnapshot {
     std::optional<int> capacity;
     std::optional<int> attaching;
     QString admission; ///< Creator only: open, ended (New Code) or closed (handed over); empty otherwise.
+    bool new_code = false; ///< Creator only: New Code can be pressed now.
     QString progress;  ///< The window's progress line (fixed texts).
     QString failure;   ///< The last attempt's failure (fixed texts).
     QString hold;      ///< Why the last press was held: nickname, lan_online, interface, joining, closing, ...
@@ -42,7 +43,7 @@ public:
     virtual RoomSnapshot Snapshot() const = 0;
     /// The join field's rule: any entry form the field accepts.
     virtual bool ValidCode(const QString& code) const = 0;
-    /// Create Room, or New Code once the code expired. Returns room.status's result, or a RoomRefusal.
+    /// Create Room, or New Code while hosting. Returns room.status's result, or a RoomRefusal.
     virtual QJsonObject Create() = 0;
     /// Join with `code`. Returns room.status's result, or a RoomRefusal.
     virtual QJsonObject Join(const QString& code) = 0;

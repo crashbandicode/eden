@@ -70,7 +70,7 @@ Json RoomRefusal(const std::string& hold) {
         return Error("handed_over", "This room was handed over and admits nobody new");
     }
     if (hold == "already_hosting") {
-        return Error("already_hosting", "This room's code is still valid; read it with room.code");
+        return Error("already_hosting", "This room's code is new or being refreshed; a new one can be asked for 10 s after it appears");
     }
     return Error("refused", "The room window did not start an attempt; inspect room.status");
 }
@@ -128,8 +128,8 @@ Json RoomDispatch(const std::string& method, const Json& params, const RoomProvi
     if (room.role == Role::Creator && room.admission == "closed") {
         return RoomRefusal("handed_over");
     }
-    if (room.role == Role::Creator && room.admission != "ended") {
-        return RoomRefusal("already_hosting"); // New Code is offered once the code expired
+    if (room.role == Role::Creator && !room.new_code) {
+        return RoomRefusal("already_hosting");
     }
     return jobs.Enqueue(method, [provider] {
         auto* current = provider();

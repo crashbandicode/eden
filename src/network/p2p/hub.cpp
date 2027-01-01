@@ -82,6 +82,9 @@ Network::RawIntercept CodeRoomHub::MakeIntercept() {
 CodeDisplay CodeRoomHub::Display() const {
     return {};
 }
+bool CodeRoomHub::CanRequestCode() const {
+    return false;
+}
 HubSeats CodeRoomHub::Seats() const {
     return {};
 }
@@ -540,6 +543,7 @@ struct CodeRoomHub::Impl {
     std::uint64_t open_offset = 0;
     bool marks_overflowed = false;
     bool admission_open = true;
+    std::optional<LanFollow> lan_follow; ///< This machine's address at home, for the room's records.
 
     std::map<std::uint64_t, Seat> seats;
 
@@ -4482,7 +4486,8 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
     config.common.host = 1;
     config.common.entropy = &RoomAbi::OsEntropy;
     config.common.entropy_context = nullptr;
-    const std::uint16_t preferred = RoomAbi::ConfigureLan(config.common, options, true);
+    const std::uint16_t port = RoomAbi::ConfigureLan(config.common, options, true);
+    impl->lan_follow = RoomAbi::FollowLan(config.common, options);
     std::uint32_t room_capacity = HubCapacity;
 #ifdef EDEN_P2P_PLANNED_FIXTURES
     if (options.test_room_capacity != 0) {
@@ -4496,12 +4501,8 @@ std::optional<CodeRoomHub::Opened> CodeRoomHub::Open(const SessionOptions& optio
     // Eden binds the socket and keeps it for the room; the adapter only sends on it and is fed what arrives.
     const std::uint32_t bind_ip = options.allow_loopback ? LoopbackIpv4 : 0u;
     std::uint16_t bound = 0;
-    impl->native = BindUdp(bind_ip, preferred, bound);
-    const char* port_class = preferred == 0 ? "os" : (options.local_port != 0 ? "set" : "lan");
-    if (impl->native == InvalidNative && preferred != 0 && options.local_port == 0) {
-        impl->native = BindUdp(bind_ip, 0, bound); // the LAN port is taken
-        port_class = "os";
-    }
+    impl->native = BindUdp(bind_ip, port, bound);
+    const char* const port_class = port == 0 ? "os" : "set";
     if (impl->native == InvalidNative) {
         failure = Failure::SocketError;
         return std::nullopt;
@@ -4581,7 +4582,19 @@ Network::RawIntercept CodeRoomHub::MakeIntercept() {
 
 CodeDisplay CodeRoomHub::Display() const {
     std::lock_guard lock{snapshot_mutex};
+    if (display.HasCode() && reopen_requested.load()) {
+        return {.state = CodeDisplay::State::Refreshing};
+    }
     return display;
+}
+
+/// The core gives no new code on request for 10 s after one appeared (it shows each for 300 s).
+static bool MayReplace(const CodeDisplay& shown) {
+    return shown.HasCode() && shown.remaining_seconds.value_or(0) <= 290;
+}
+
+bool CodeRoomHub::CanRequestCode() const {
+    return !successor_room && (Admission() == HubAdmission::Ended || MayReplace(Display()));
 }
 
 HubSeats CodeRoomHub::Seats() const {
@@ -4807,6 +4820,10 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
     const std::uint64_t utc = UtcSeconds();
 
     impl.SeedFromResolver();
+    // Only while somebody can join by the code (the pass before this one says so).
+    if (RoomAbi::LookAtLan(impl.handle, impl.lan_follow, impl.admission_open)) {
+        impl.Trace("lan address changed"); // never the address
+    }
     eden_room_v3_poll polled{};
     const auto rc = eden_room_v3_tick(impl.handle, utc, now, &polled);
     impl.DrainMarks();
@@ -4870,7 +4887,8 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
                    " availability=" + std::to_string(polled.availability));
         self->admission = open ? HubAdmission::Open : HubAdmission::Ended;
     }
-    bool reopen = self->reopen_requested.exchange(false) && rc == EDEN_DHT_OK && polled.availability == 2;
+    const bool asked = self->reopen_requested.load();
+    bool reopen = asked && rc == EDEN_DHT_OK && polled.availability == 2;
 #ifdef EDEN_P2P_ROOM_M2
     reopen = reopen && !impl.frozen;
 #endif
@@ -4907,11 +4925,21 @@ void CodeRoomHub::OnIdle(void* context) noexcept {
             crypto_wipe(shown.code, sizeof(shown.code));
         }
     }
+    // The code is still valid: the core brings its timed renewal forward, or refuses while somebody is joining with
+    // the code; then it is asked again on the next pass.
+    bool waiting = false;
+    if (asked && MayReplace(shown_now)) {
+        waiting = eden_room_v3_request_new_code(impl.handle) != EDEN_DHT_OK;
+        shown_now = {.state = CodeDisplay::State::Refreshing};
+    }
     eden_room_m1_seats counted{};
     const bool have_seats = eden_room_m1_occupancy(impl.handle, now, &counted) == EDEN_DHT_OK;
     {
         std::lock_guard lock{self->snapshot_mutex};
         self->display = std::move(shown_now);
+        if (asked && !waiting) {
+            self->reopen_requested = false;
+        }
         if (have_seats) {
             self->seats = HubSeats{counted.capacity, counted.reserved, counted.attaching, counted.members};
 #ifdef EDEN_P2P_ROOM_M3
@@ -5435,6 +5463,7 @@ std::shared_ptr<CodeRoomHub> CodeRoomHub::Restore(const SessionOptions& options,
     config.common.entropy = &RoomAbi::OsEntropy;
     config.common.entropy_context = nullptr;
     (void)RoomAbi::ConfigureLan(config.common, options, true); // the socket is bound already: its port stays
+    impl->lan_follow = RoomAbi::FollowLan(config.common, options);
     config.common.bind = ToAbi(*bound);
     config.capacity = seed.capacity;
     config.send = &Impl::Send;

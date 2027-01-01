@@ -42,7 +42,7 @@ add_test(NAME tests COMMAND tests)
 
 # Decentralized rooms: fast, offline, no Eden core needed.
 add_executable(network-p2p-tests network/p2p.cpp network/p2p_room_v3.cpp network/p2p_routing.cpp
-    network/p2p_volunteer.cpp)
+    network/p2p_volunteer.cpp network/p2p_lan_follow.cpp)
 target_link_libraries(network-p2p-tests PRIVATE network_p2p Catch2::Catch2WithMain)
 # The room-code cases need the adapter's grammar; a build without the secure room tests the refusals instead.
 get_property(_p2p_tests_room_v3 GLOBAL PROPERTY EDEN_P2P_ROOM_V3)

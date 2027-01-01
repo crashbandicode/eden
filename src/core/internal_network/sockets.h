@@ -86,6 +86,15 @@ public:
 
     virtual Errno SetNonBlock(bool enable) = 0;
 
+    /// How many routers a datagram passes (IP_TTL). Only a host socket has one: others take and report nothing.
+    virtual Errno SetHopLimit(u32) {
+        return Errno::SUCCESS;
+    }
+
+    virtual std::pair<u32, Errno> GetHopLimit() {
+        return {0, Errno::SUCCESS};
+    }
+
     virtual std::pair<Errno, Errno> GetPendingError() = 0;
 
     virtual bool IsOpened() const = 0;
@@ -154,6 +163,10 @@ public:
     Errno SetRcvTimeo(u32 value) override;
 
     Errno SetNonBlock(bool enable) override;
+
+    Errno SetHopLimit(u32 value) override;
+
+    std::pair<u32, Errno> GetHopLimit() override;
 
     template <typename T>
     Errno SetSockOpt(SOCKET fd, int option, T value);

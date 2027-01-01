@@ -65,6 +65,12 @@ struct BsdTestAccess {
                                         Protocol protocol) {
         return bsd.SocketImpl(domain, type, protocol);
     }
+    static Errno SetOption(BSD_USA& bsd, s32 fd, u32 level, u32 option, std::span<const u8> value) {
+        return bsd.SetSockOptImpl(fd, level, static_cast<OptName>(option), value);
+    }
+    static Errno GetOption(BSD_USA& bsd, s32 fd, u32 level, u32 option, std::vector<u8>& value) {
+        return bsd.GetSockOptImpl(fd, level, static_cast<OptName>(option), value);
+    }
     static size_t Published() {
         return BSD_USA::file_descriptors.Sockets().size();
     }
@@ -106,6 +112,32 @@ TEST_CASE("BSD airplane mode refuses stream sockets without publishing them",
     }
     CHECK(BsdTestAccess::Published() == published);
     Settings::values.airplane_mode.SetValue(saved_airplane_mode);
+}
+
+TEST_CASE("BSD passes a datagram's hop limit to the host and back", "[core][bsd-hop-limit]") {
+    using Service::Sockets::BsdTestAccess;
+    using Service::Sockets::Errno;
+    Network::NetworkInstance network_instance;
+    Core::System system;
+    Service::Sockets::BSD_USA bsd{system, "bsd:u", true};
+    const auto [fd, error] = BsdTestAccess::Socket(bsd, Service::Sockets::Domain::INET, Service::Sockets::Type::DGRAM,
+                                                   Service::Sockets::Protocol::UDP);
+    REQUIRE(error == Errno::SUCCESS);
+    constexpr u32 LevelIp = 0;
+    constexpr u32 Ttl = 4;
+    std::vector<u8> usual(4);
+    REQUIRE(BsdTestAccess::GetOption(bsd, fd, LevelIp, Ttl, usual) == Errno::SUCCESS);
+    CHECK(usual[0] > 4); // what the host gives a new socket
+
+    std::vector<u8> read(4);
+    CHECK(BsdTestAccess::SetOption(bsd, fd, LevelIp, Ttl, std::array<u8, 4>{4, 0, 0, 0}) == Errno::SUCCESS);
+    CHECK(BsdTestAccess::GetOption(bsd, fd, LevelIp, Ttl, read) == Errno::SUCCESS);
+    CHECK(read == std::vector<u8>{4, 0, 0, 0});
+    CHECK(BsdTestAccess::SetOption(bsd, fd, LevelIp, Ttl, std::array<u8, 4>{}) == Errno::INVAL);
+    CHECK(BsdTestAccess::SetOption(bsd, fd, LevelIp, Ttl, usual) == Errno::SUCCESS);
+    CHECK(BsdTestAccess::GetOption(bsd, fd, LevelIp, Ttl, read) == Errno::SUCCESS);
+    CHECK(read == usual);
+    CHECK(bsd.CloseImpl(fd) == Errno::SUCCESS);
 }
 
 TEST_CASE("Network::Errors", "[core]") {

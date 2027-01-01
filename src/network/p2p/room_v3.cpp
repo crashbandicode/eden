@@ -368,7 +368,7 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     config.host = host ? 1 : 0;
     config.entropy = &OsEntropy;
     config.entropy_context = nullptr;
-    std::uint16_t port = RoomAbi::ConfigureLan(config, options, host);
+    const std::uint16_t port = RoomAbi::ConfigureLan(config, options, host);
     progress.lan_broadcast = config.use_lan == 1 && !options.allow_loopback;
 
     // Adapter marks count from the now_ms given to open; the product's acceptance came earlier. The offset
@@ -383,14 +383,10 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             host ? nullptr : reinterpret_cast<const std::uint8_t(*)[8]>(digits.data());
         return eden_room_v3_open(&config, nullptr, 0, code_in, nullptr, UtcSeconds(), now, &raw);
     };
-    // Which port the room socket got, for the open trace line (the same classes SSC logs): "lan" = the
-    // preferred LAN port, "set" = an explicitly configured port, "os" = an OS-chosen port.
-    const char* port_class = port == 0 ? "os" : (options.local_port != 0 ? "set" : "lan");
+    // Which port the room socket got, for the open trace line (the same classes SSC logs): "set" = an explicitly
+    // configured port, "os" = an OS-chosen port.
+    const char* const port_class = port == 0 ? "os" : "set";
     std::uint32_t rc = open_room(port);
-    if (rc == EDEN_DHT_IO_ERROR && port != 0 && options.local_port == 0) {
-        rc = open_room(0); // the LAN port is taken: any port (a same-LAN guest then relies on the DHT)
-        port_class = "os";
-    }
     crypto_wipe(digits.data(), digits.size());
     if (rc != EDEN_DHT_OK || raw == nullptr) {
         strace("open rc=" + std::to_string(rc));
@@ -431,18 +427,23 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
     }
 #endif
     eden_room_v3_handle* const handle = raw;
+    if (!host && !options.allow_loopback) {
+        // 0.3.4: before the first tick. Refused (no hop limit on this socket): the Join speaks first, as before.
+        const bool first = eden_room_v3_host_first(handle, RoomAbi::HostFirstMs, RoomAbi::OpeningHops) == EDEN_DHT_OK;
+        strace(std::string{"order host_first="} + (first ? "1" : "0"));
+        timeline->MarkAt(first ? "order_host_first" : "order_joiner_first", open_offset, "caller");
+    }
+    auto lan_follow = RoomAbi::FollowLan(config, options);
 #ifdef EDEN_ROOM_LOCAL_REPORT_BYTES
     std::optional<InterfaceInfo> local_pair_interface;
     Endpoint local_pair_endpoint{};
     if (RoomAbi::LocalPairReportsEnabled && !host && options.same_nat_path && !options.allow_loopback &&
-        config.use_lan == 1) {
+        config.use_lan != 0) {
         const auto interfaces = ListInterfaces(true);
         const auto source = RoomAbi::LocalPairRouteSource(interfaces);
         // The interfaces are listed again here: a VPN that went up or down since ConfigureLan may give another
         // LAN. Only the LAN the room was opened with may be reported.
-        const auto& octets = config.lan_ipv4;
-        const std::uint32_t opened = (std::uint32_t{octets[0]} << 24) | (std::uint32_t{octets[1]} << 16) |
-                                     (std::uint32_t{octets[2]} << 8) | std::uint32_t{octets[3]};
+        const std::uint32_t opened = RoomAbi::GetIpv4(config.lan_ipv4);
         eden_dht_endpoint bound{};
         if (const auto selected = source == opened ? RoomAbi::LocalPairInterface(interfaces, source) : std::nullopt;
             selected && eden_room_v3_bound(handle, &bound) == EDEN_DHT_OK && FromAbi(bound).port >= 1024 &&
@@ -519,6 +520,9 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
             }
         }
 
+        if (RoomAbi::LookAtLan(handle, lan_follow, true)) {
+            strace("lan address changed"); // never the address
+        }
         rc = eden_room_v3_tick(handle, UtcSeconds(), now_ms(), &polled);
         drain();
         if (rc != EDEN_DHT_OK) {
@@ -585,7 +589,8 @@ std::optional<Connection> Session::RunSecure(Failure& failure) {
         }
         // During cache bootstrap sample even between periodic UI updates. A live contact can disappear
         // before DNS finishes. Stop sampling once we have evidence or DNS supplied a usable seed.
-        if (!evidence.answered && seeded == 0 && !config.use_lan) {
+        // Without the DHT nothing finds a player at home either: only the loopback tests still have a broadcast.
+        if (!evidence.answered && seeded == 0 && config.use_lan != 1) {
             std::uint32_t live = 0;
             (void)eden_room_v3_contacts(handle, nullptr, 0, &live);
             evidence.Observe(false, false, false, live);

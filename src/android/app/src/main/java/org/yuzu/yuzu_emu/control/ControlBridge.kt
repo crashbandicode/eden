@@ -148,7 +148,7 @@ object ControlBridge {
 
     // --- room.* (P2PRoomActions = the room dialog's buttons) ------------------------------------------------------
 
-    /** Create Room, or New code once the hosted room's code expired; "" when started, else the hold word. */
+    /** Create Room, or New code while hosting a room; "" when started, else the hold word. */
     @JvmStatic
     fun roomCreate(): String = onMain("busy") {
         if (NetPlayManager.netPlayP2PState() == P2PRoomActions.HOSTING) {

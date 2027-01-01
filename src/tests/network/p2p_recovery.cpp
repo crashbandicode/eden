@@ -576,7 +576,10 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
         CHECK(engines[0]->Count().fallbacks == 1);
         CHECK(engines[1]->Count().fallbacks == 1);
         CHECK(engines[0]->Count().recovered == 0);
-        const auto hub_before = std::array{engines[0]->Count().sent_hub, engines[1]->Count().sent_hub};
+        // Everything made so far has arrived: nothing is outstanding when the path opens again.
+        const auto hub_blocked = std::array{engines[0]->Count().sent_hub, engines[1]->Count().sent_hub};
+        CHECK(hub_blocked[0] == 4); // 3, 4, 5 again after the stall, and 6
+        CHECK(hub_blocked[1] == 3);
 
         blocked->store(false);
         INFO(logs[0].Dump() << "-- guest 1\n" << logs[1].Dump());
@@ -585,6 +588,14 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
         CHECK(logs[1].Traced("recovery returned to direct").has_value());
         for (const auto& engine : engines) {
             CHECK(engine->Count().recovery_sent + engine->Count().recovery_received > 0);
+        }
+
+        // Two counts, apart. (a) Messages made before the return that went, or went again, through the host since the path
+        // opened: none was outstanding, so none. (b) Messages made after the return that went through the host: none, at
+        // either end, whichever end came back first (core: a_new_message_after_the_return_never_goes_through_the_host).
+        const auto hub_before = std::array{engines[0]->Count().sent_hub, engines[1]->Count().sent_hub};
+        for (std::size_t i = 0; i < 2; ++i) {
+            CHECK(hub_before[i] - hub_blocked[i] == 0); // (a)
         }
 
         // Five more each way, direct. Pairs: guest 0 numbers 7..11, guest 1 numbers 3..7.
@@ -598,7 +609,7 @@ TEST_CASE("Hub: a guest pair that fell back returns to its direct path by recove
         expect_numbered(0, 8);
         for (std::size_t i = 0; i < 2; ++i) {
             const auto c = engines[i]->Count();
-            CHECK(c.sent_hub == hub_before[i]);        // the hub carries nothing after the return
+            CHECK(c.sent_hub - hub_before[i] == 0); // (b)
             CHECK(c.sent_direct == direct_before[i] + 5);
             CHECK(c.fallbacks == 1);
             CHECK(c.recovered == 1);

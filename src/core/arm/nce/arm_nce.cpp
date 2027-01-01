@@ -196,8 +196,7 @@ void ArmNce::LockThread(Kernel::KThread* thread) {
 
 void ArmNce::UnlockThread(Kernel::KThread* thread) {
     auto* thread_params = &thread->GetNativeExecutionParameters();
-    ReleaseThreadPointers(m_guest_ctx, *thread_params);
-    thread_params->native_context = nullptr;
+    // RunThread has taken everything back. When it refused to run there is nothing to take.
     UnlockThreadParameters(thread_params);
 }
 

@@ -5,6 +5,7 @@
 // happens to the file or changes around it, the answer is the exact bytes that were stored or nothing.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "shader_recompiler/exception.h"
+#include "video_core/renderer_vulkan/background_translations.h"
 #include "video_core/renderer_vulkan/shader_translation.h"
 #include "video_core/renderer_vulkan/translated_shader_store.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -499,6 +501,89 @@ TEST_CASE("Translated shaders: the file has a limit", "[video_core][shader-store
     }
     REQUIRE(std::filesystem::file_size(file.path) <= LIMIT);
     REQUIRE(CountRight(file.path, 1000) > 100);
+}
+
+TEST_CASE("Translated shaders: a file larger than ours is replaced, not read", "[video_core][shader-store]") {
+    TemporaryFile file;
+    constexpr u64 LIMIT = 1 << 20;
+    Fill(file.path, 0, 5);
+    // No blocks are used for the hole
+    std::filesystem::resize_file(file.path, 64 * LIMIT);
+    {
+        TranslatedShaderStore store{file.path, LIMIT};
+        REQUIRE_FALSE(store.Load(Key(1)));
+        store.Store(Key(7), Data(7));
+        store.FinishLoad(false);
+        store.Store(Key(8), Data(8));
+    }
+    REQUIRE(std::filesystem::file_size(file.path) <= LIMIT);
+    REQUIRE(CountRight(file.path, 10) == 2);
+
+    // Also when a start brings nothing new
+    std::filesystem::resize_file(file.path, 64 * LIMIT);
+    TranslatedShaderStore{file.path, LIMIT}.FinishLoad(true);
+    REQUIRE(std::filesystem::file_size(file.path) <= LIMIT);
+}
+
+TEST_CASE("Translated shaders: closing a game does not wait for what is still to be translated",
+          "[video_core][shader-store]") {
+    std::atomic<int> done{};
+    std::atomic<bool> started{};
+    const auto start{std::chrono::steady_clock::now()};
+    {
+        Vulkan::BackgroundTranslations translations{1000};
+        for (int index = 0; index < 200; ++index) {
+            REQUIRE(translations.Queue([&] {
+                started = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                ++done;
+            }));
+        }
+        while (!started) {
+            std::this_thread::yield();
+        }
+    }
+    const auto seconds{std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()};
+    CAPTURE(seconds);
+    REQUIRE(done >= 1); // The one that had begun is finished
+    REQUIRE(done < 100);
+
+    // Used again for the next game of the same renderer
+    Vulkan::BackgroundTranslations translations{1000};
+    translations.Cancel();
+    std::atomic<bool> ran{};
+    REQUIRE(translations.Queue([&] { ran = true; }));
+    while (!ran) {
+        std::this_thread::yield();
+    }
+}
+
+TEST_CASE("Translated shaders: many new shaders at once do not pile up in memory",
+          "[video_core][shader-store]") {
+    Vulkan::BackgroundTranslations translations{16};
+    std::atomic<bool> go{};
+    std::atomic<int> ran{};
+    int taken{};
+    for (int index = 0; index < 1000; ++index) {
+        taken += translations.Queue([&] {
+            while (!go) {
+                std::this_thread::yield();
+            }
+            ++ran;
+        });
+    }
+    go = true;
+    REQUIRE(taken == 16);
+    while (ran < taken) {
+        std::this_thread::yield();
+    }
+    // There is room again
+    while (!translations.Queue([&] { ++ran; })) {
+        std::this_thread::yield();
+    }
+    while (ran < taken + 1) {
+        std::this_thread::yield();
+    }
 }
 
 TEST_CASE("Translated shaders: several threads and several users of one file",

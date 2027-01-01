@@ -261,6 +261,11 @@ TranslatedShaderStore::TranslatedShaderStore(std::filesystem::path filename_, u6
         return;
     }
     file_bytes = scanned_size = clean_end = file->Size();
+    if (file->Size() > max_file_bytes) {
+        // Never written by us. Searching gigabytes for an entry would hold up the start.
+        LOG_WARNING(Render_Vulkan, "The file of translated shaders is too large and is replaced");
+        return;
+    }
     if (!file->HasHeader()) {
         LOG_INFO(Render_Vulkan, "Translated shaders of another format are not used");
         return;
@@ -492,8 +497,8 @@ bool TranslatedShaderStore::Append(std::span<const char> records, bool& busy) {
             continue;
         }
         u64 size{file.Size()};
-        if (!file.HasHeader()) {
-            // New, or of another format
+        if (size > max_file_bytes || !file.HasHeader()) {
+            // New, of another format or not ours
             const FileHeader header;
             if (!file.Truncate(0) ||
                 !file.WriteAt(0, {reinterpret_cast<const char*>(&header), sizeof(header)})) {
@@ -550,7 +555,7 @@ void TranslatedShaderStore::DropUnwanted() {
         std::filesystem::remove(temporary, ec);
 
         const u64 size{file.Size()};
-        const auto scan{ScanFile(file)};
+        const auto scan{size > max_file_bytes ? Scan{} : ScanFile(file)};
         std::vector<Entry> kept;
         u64 kept_bytes{sizeof(FileHeader)};
         {

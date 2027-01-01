@@ -41,6 +41,8 @@ public:
 
     bool IsRunning() const;
     bool IsPaused() const;
+    /// True when no game is loaded, being loaded or being taken down
+    bool IsGameClosed() const;
     void PauseEmulation();
     void UnPauseEmulation();
     void HaltEmulation();

@@ -792,7 +792,7 @@ private:
                                   "program_id must be hexadecimal; kind must be translated, driver, vulkan or all");
         }
         if (clears) {
-            if (EmulationSession::GetInstance().System().IsPoweredOn()) {
+            if (!EmulationSession::GetInstance().IsGameClosed()) {
                 return Control::Error("emulation_running", "Stop emulation before clearing shaders");
             }
             if (!ShaderFiles::Clear(*program_id, *kind)) {

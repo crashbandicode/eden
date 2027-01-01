@@ -210,6 +210,12 @@ bool EmulationSession::IsPaused() const {
     return m_is_running && m_is_paused;
 }
 
+bool EmulationSession::IsGameClosed() const {
+    // Held for the whole of a load and of a shutdown, which ends with the renderer's last files
+    std::unique_lock lock(m_mutex, std::try_to_lock);
+    return lock.owns_lock() && m_load_result != Core::SystemResultStatus::Success;
+}
+
 namespace {
 // The control socket's loading_complete (see EmulationSession::LoadingComplete).
 std::atomic<bool> g_loading_complete{false};

@@ -1535,6 +1535,8 @@ private:
         std::uint64_t hedged = 0; ///< The highest sequence the last hold copied on the hub (the watermark if none).
         /// R1003 B2: when the first frame after the hold went straight (only there); 0 while none is outstanding.
         std::uint64_t straight_ms = 0;
+        std::uint64_t drain_ms = 0;   ///< Since when a hand-over's drain waits for an acknowledgement (DrainRest).
+        std::uint64_t drain_sent = 0; ///< The highest sequence that drain also put on the hub.
         std::uint64_t hold_ms = 0; ///< When the last hold copied (R1003 review a: a window still full 250 ms later).
         std::uint64_t window_streamed = 0; ///< R1004 B: log only, one-to-one packets on the stream lane (full window).
         std::uint64_t window_dropped = 0;  ///< R1004 B: log only, such packets the lane did not seal (dropped).
@@ -5782,6 +5784,40 @@ private:
         Trace("hold ack timeout copies=" + std::to_string(copied));
     }
 
+#ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
+    /// During a hand-over's drain: what went direct and is unacknowledged also goes on the hub, once, in order.
+    /// Nothing new is sealed then, so a frame that was lost would be missing for good, and the drain, which ends with
+    /// the last frame, would never end. The route stays and no strike counts. What the hub refuses is tried again.
+    void DrainRest(const MemberId& other, Pair& pair, std::uint64_t now) {
+        if (!pair.direct || eden_room_m2_awaiting_delivery(pair.handle) == 0) {
+            pair.drain_ms = 0;
+            return;
+        }
+        if (pair.drain_ms == 0) {
+            pair.drain_ms = now;
+        }
+        if (now - pair.drain_ms < timing.ack_wait_ms) {
+            return;
+        }
+        pair.drain_ms = now;
+        std::size_t copied = 0;
+        for (const auto& copy : pair.unacked) {
+            if (SequenceOf(copy) <= std::max(pair.drain_sent, pair.watermark)) {
+                continue;
+            }
+            if (!CarryFallback(other, copy.data(), copy.size())) {
+                break;
+            }
+            pair.drain_sent = SequenceOf(copy);
+            ++copied;
+        }
+        if (copied != 0) {
+            counters.sent_hold += copied;
+            Trace("drain ack timeout copies=" + std::to_string(copied));
+        }
+    }
+#endif
+
     /// A pair frame from the hub (direct == nullptr) or from the proved direct tuple.
     void OnPairFrame(const MemberId& from, const Endpoint* direct, std::span<const std::uint8_t> frame,
                      std::vector<std::vector<std::uint8_t>>& deliveries) {
@@ -6587,6 +6623,10 @@ private:
                 pair.strikes = 0;
                 pair.hedged = 0;
                 pair.straight_ms = 0;
+                DrainRest(id, pair, now);
+            } else {
+                pair.drain_ms = 0;
+                pair.drain_sent = 0;
             }
 #endif
             if (!stalled) {

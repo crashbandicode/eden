@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -4350,11 +4351,56 @@ TEST_CASE("Hub: a planned M3b Leave seals a successor every survivor reaches dir
 // --- 0.3.4: a room by code changes its host as often as its players like --------------------------------------------
 namespace {
 
+/// The host's word to one player comes late, as when ENet has to send it again: from the next introduction on, while
+/// the members' frames, which are on the other channel, go on.
+struct LateWord {
+    std::atomic<int> ms{0}; ///< How late, once; 0: nothing is held.
+    std::mutex mutex;
+    std::set<std::array<std::uint8_t, 16>> senders; ///< Whose frames came through the host.
+
+    static Network::RoomMember::CodeRoomMessageHandler Wrap(std::shared_ptr<LateWord> late,
+                                                            Network::RoomMember::CodeRoomMessageHandler handler) {
+        struct Held {
+            std::vector<std::vector<std::uint8_t>> words;
+            std::optional<std::chrono::steady_clock::time_point> until;
+        };
+        return [late = std::move(late), handler = std::move(handler),
+                held = std::make_shared<Held>()](std::uint8_t type, std::span<const std::uint8_t> body) {
+            constexpr std::uint8_t Word = 0x1a;
+            constexpr std::uint8_t Introduction = 1;
+            const auto now = std::chrono::steady_clock::now();
+            if (held->until && now >= *held->until) {
+                held->until.reset();
+                for (const auto& word : std::exchange(held->words, {})) {
+                    handler(Word, word);
+                }
+            }
+            if (type == Word && !held->until && body.size() > 5 && body[5] == Introduction) {
+                if (const int ms = late->ms.exchange(0); ms != 0) {
+                    held->until = now + std::chrono::milliseconds(ms);
+                }
+            }
+            if (type == Word && held->until) {
+                held->words.emplace_back(body.begin(), body.end());
+                return;
+            }
+            if (type != Word && body.size() > 16) {
+                std::lock_guard lock{late->mutex};
+                std::array<std::uint8_t, 16> from{};
+                std::copy_n(body.begin(), from.size(), from.begin());
+                late->senders.insert(from);
+            }
+            handler(type, body);
+        };
+    }
+};
+
 /// One player's place on the test's wire, for the member and for the shadow that joins the next host's room.
 struct WirePlace {
     PairWire* wire = nullptr;
     StandbyRig* rig = nullptr;
     std::size_t end = 0;
+    std::shared_ptr<LateWord> late;
 
     /// Whether `bytes` went on the wire; loopback addresses are real sockets.
     template <typename... Sent>
@@ -4470,7 +4516,8 @@ public:
     }
     void SetNextCodeRoomHooks(Network::RoomMember::CodeRoomMessageHandler handler,
                               Network::RoomMember::CodeRoomPairRouter router, const void* visit = nullptr) {
-        real->SetNextCodeRoomHooks(std::move(handler), std::move(router), visit);
+        real->SetNextCodeRoomHooks(place.late ? LateWord::Wrap(place.late, std::move(handler)) : std::move(handler),
+                                   std::move(router), visit);
     }
     void SetNextCodeRoomDeparture(Network::RoomMember::CodeRoomDeparture departure) {
         real->SetNextCodeRoomDeparture(std::move(departure));
@@ -4524,6 +4571,7 @@ public:
     PairWire* wire = nullptr;
     StandbyRig* rig = nullptr;
     std::size_t end = 0;
+    std::shared_ptr<LateWord> late;
 
     void SendRawDatagram(const std::array<std::uint8_t, 4>& ip, std::uint16_t port, std::vector<std::uint8_t> bytes,
                          std::function<void()> failed, std::function<bool()> allow,
@@ -4547,7 +4595,7 @@ public:
 
 private:
     WirePlace Place() const {
-        return {wire, rig, end};
+        return {wire, rig, end, late};
     }
 };
 
@@ -4555,6 +4603,12 @@ private:
 /// case. Whoever leaves closes its room as the frontends do and can join again.
 struct FourPlayers {
     static constexpr std::size_t N = 4;
+    static constexpr std::size_t MatchBytes = 200;
+    /// The numbers of the match's packets that one player heard from each room address, in the order heard.
+    struct Heard {
+        std::mutex mutex;
+        std::map<std::array<std::uint8_t, 4>, std::vector<std::uint32_t>> numbers;
+    };
     struct Player {
         std::shared_ptr<WireMember> member;
         std::unique_ptr<Network::Room> room = std::make_unique<Network::Room>();
@@ -4563,6 +4617,8 @@ struct FourPlayers {
         std::unique_ptr<Session> session;
         std::thread follower;
         std::shared_ptr<std::atomic<std::size_t>> received;
+        std::shared_ptr<Heard> heard;
+        std::shared_ptr<LateWord> late = std::make_shared<LateWord>();
         std::shared_ptr<GuestLog> log = std::make_shared<GuestLog>();
         std::vector<HandOverText> said;
         std::string lines;
@@ -4582,10 +4638,12 @@ struct FourPlayers {
     std::shared_ptr<std::atomic<std::uint32_t>> dice = std::make_shared<std::atomic<std::uint32_t>>(0x2545F491u);
     std::atomic<bool> playing{false};
     std::thread game;
+    std::array<std::array<std::atomic<std::uint32_t>, N>, N> sent{}; ///< The match's packets, by sender and receiver.
     std::vector<std::shared_ptr<CodeRoomHub>> retired;
 
     /// `loss`: per cent of the pair datagrams and of the replacement carrier's that are lost.
-    explicit FourPlayers(std::uint32_t loss) {
+    explicit FourPlayers(std::uint32_t loss, std::uint32_t throw_ = 0x2545F491u) {
+        dice->store(throw_);
         const auto lost = [dice = dice, loss] {
             auto seen = dice->load();
             std::uint32_t next = 0;
@@ -4657,6 +4715,19 @@ struct FourPlayers {
         p.member->rig = &standby;
         p.member->end = i;
         p.received = CountReceived(*p.member);
+        p.member->late = p.late;
+        p.heard = std::make_shared<Heard>();
+        (void)p.member->BindOnProxyPacketReceived([heard = p.heard](const Network::ProxyPacket& packet) {
+            if (packet.data.size() != MatchBytes) {
+                return;
+            }
+            std::uint32_t number = 0;
+            for (std::size_t i = 0; i < 4; ++i) {
+                number = number << 8 | packet.data[i];
+            }
+            std::lock_guard lock{heard->mutex};
+            heard->numbers[packet.local_endpoint.ip].push_back(number);
+        });
         p.engine.reset();
         p.hub.reset();
     }
@@ -4711,6 +4782,14 @@ struct FourPlayers {
         p.engine = joined->pairs;
         p.member->SetCodeRoomProver(joined->prover);
         AttachCodeRoomPairs(p.member, p.engine, joined->peer);
+        p.member->SetNextCodeRoomHooks(
+            LateWord::Wrap(p.late, [engine = p.engine](std::uint8_t type, std::span<const std::uint8_t> body) {
+                engine->OnFrame(type, body);
+            }),
+            [engine = p.engine](std::span<const std::uint8_t> message) { return engine->Route(message); },
+            p.engine.get());
+        p.member->SetNextCodeRoomDeparture({[engine = p.engine] { return engine->BeginDeparture(); },
+                                            [engine = p.engine] { return engine->DepartureVoted(); }});
         wire.Install(i, p.engine->MakeIntercept(joined->peer));
         p.member->Join("Player", DottedIp(joined->peer.ip).c_str(), joined->peer.port, joined->local_port,
                        Network::NoPreferredIP, "", "", std::move(joined->socket));
@@ -4757,11 +4836,17 @@ struct FourPlayers {
         game = std::thread([this] {
             Network::ProxyPacket packet{};
             packet.protocol = Network::Protocol::UDP;
-            packet.data.assign(200, 0xA5);
+            packet.data.assign(MatchBytes, 0xA5);
             while (playing.load()) {
-                for (auto& from : players) {
-                    for (auto& to : players) {
-                        if (&from != &to && from.member && to.member && Admitted(*from.member)) {
+                for (std::size_t f = 0; f < N; ++f) {
+                    for (std::size_t t = 0; t < N; ++t) {
+                        auto& from = players[f];
+                        auto& to = players[t];
+                        if (f != t && from.member && to.member && Admitted(*from.member)) {
+                            const auto number = ++sent[f][t];
+                            for (std::size_t i = 0; i < 4; ++i) {
+                                packet.data[i] = static_cast<std::uint8_t>(number >> (24 - 8 * i));
+                            }
                             packet.local_endpoint = {Network::Domain::INET, from.member->GetFakeIpAddress(), 7000};
                             packet.remote_endpoint = {Network::Domain::INET, to.member->GetFakeIpAddress(), 7001};
                             from.member->SendProxyPacket(packet);
@@ -4771,6 +4856,38 @@ struct FourPlayers {
                 std::this_thread::sleep_for(std::chrono::milliseconds(16));
             }
         });
+    }
+    /// The match is over: each of `who` heard each other one's packets once, in order and to the last one, with no
+    /// more than `breaks` places where some are missing (what was on its way when the host went).
+    void Unbroken(const std::vector<std::size_t>& who, std::size_t breaks) {
+        REQUIRE_FALSE(playing.load());
+        for (const auto from : who) {
+            for (const auto to : who) {
+                if (from == to) {
+                    continue;
+                }
+                const auto ip = players[from].member->GetFakeIpAddress();
+                const auto last = sent[from][to].load();
+                const auto heard = [&] {
+                    std::lock_guard lock{players[to].heard->mutex};
+                    return players[to].heard->numbers[ip];
+                };
+                (void)WaitFor([&] { const auto now = heard(); return !now.empty() && now.back() == last; },
+                              std::chrono::seconds(3));
+                const auto now = heard();
+                std::size_t missing = 0;
+                bool ordered = true;
+                for (std::size_t i = 1; i < now.size(); ++i) {
+                    ordered = ordered && now[i] > now[i - 1];
+                    missing += now[i] > now[i - 1] + 1;
+                }
+                if (now.empty() || now.back() != last || !ordered || missing > breaks) {
+                    FAIL("player " << to << " heard " << now.size() << " packets of player " << from << ", the last "
+                                   << (now.empty() ? 0 : now.back()) << " of " << last << ", in order " << ordered
+                                   << ", broken " << missing << " times\n" << Dump());
+                }
+            }
+        }
     }
     /// Every one of `who` hears every other one in the room as it is now (again and again: datagrams get lost).
     void Together(const std::vector<std::size_t>& who) {
@@ -4857,8 +4974,13 @@ TEST_CASE("Hub: the same four players change the host of a room by code four tim
     }
     const auto loss = GENERATE(0u, 1u);
     const auto moment = GENERATE(Moment::RoomsList, Moment::AfterMatch, Moment::InMatch);
-    INFO("loss " << loss << " moment " << static_cast<int>(moment));
-    FourPlayers r{loss};
+    // A match that goes on while packets get lost: three throws of the dice, as the chain of SSC's tests.
+    const auto thrown = GENERATE(0x2545F491u, 0x1B873593u, 0x85EBCA6Bu);
+    if (thrown != 0x2545F491u && (loss == 0 || moment != Moment::InMatch)) {
+        return;
+    }
+    INFO("loss " << loss << " moment " << static_cast<int>(moment) << " dice " << thrown);
+    FourPlayers r{loss, thrown};
     REQUIRE(r.network.ok);
     r.Host(0);
     for (const std::size_t i : {1, 2, 3}) {
@@ -4918,6 +5040,115 @@ TEST_CASE("Hub: the same four players change the host of a room by code four tim
             FAIL("the new host cannot hand the room on\n" << r.Dump());
         }
     }
+}
+
+TEST_CASE("Hub: what comes before the introduction of a new player is not lost (0.3.4)",
+          "[network][p2p][hub][rehost][early]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the room's pairs");
+        return;
+    }
+    // The newcomer, or somebody who was there, hears late of it: one, two and four losses in a row.
+    const auto ms = GENERATE(50, 300, 900);
+    const auto late = GENERATE(std::size_t{3}, std::size_t{1});
+    INFO("player " << late << " hears it " << ms << " ms late");
+    FourPlayers r{0};
+    REQUIRE(r.network.ok);
+    r.Host(0);
+    r.Join(1, r.players[0].hub);
+    r.Join(2, r.players[0].hub);
+    r.Play(true);
+    r.players[late].late->ms.store(ms);
+    r.Join(3, r.players[0].hub);
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    CHECK(r.players[late].late->ms.load() == 0);
+    r.Play(false);
+    r.Unbroken({1, 2, 3}, 0);
+}
+
+TEST_CASE("Hub: what comes before the new host's introductions is not lost, and the next change goes (0.3.4)",
+          "[network][p2p][hub][rehost][early]") {
+    if (!HubAvailable() || !PairsAvailable() || !HandOverAvailable() || !PlannedAvailable() ||
+        !PlannedVerifyAvailable()) {
+        SUCCEED("built without the planned verify calls");
+        return;
+    }
+    const auto ms = GENERATE(50, 300, 900);
+    const auto late = GENERATE(std::size_t{2}, std::size_t{3});
+    INFO("player " << late << " hears it " << ms << " ms late");
+    FourPlayers r{0};
+    REQUIRE(r.network.ok);
+    r.Host(0);
+    for (const std::size_t i : {1, 2, 3}) {
+        r.Join(i, r.players[0].hub);
+    }
+    const auto stay = r.Others(0);
+    r.Play(true);
+    REQUIRE(WaitFor([&] { return r.Direct(stay, -1); }, std::chrono::seconds(20)));
+    r.centre->store(1);
+    std::this_thread::sleep_for(std::chrono::seconds(7));
+    REQUIRE(r.players[0].hub->CanHandOver());
+    // The pair that the two followers have from the old host is still there when the new one's packets come.
+    r.players[late].late->ms.store(ms);
+    REQUIRE(r.Leave(0) == CreatorHandOver::Done);
+    r.centre->store(-1);
+    for (const auto i : stay) {
+        REQUIRE(WaitFor([&] {
+            std::lock_guard lock{r.said_mutex};
+            return !r.players[i].said.empty();
+        }, std::chrono::seconds(10)));
+    }
+    REQUIRE(r.Taker(stay) == 1);
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    CHECK(r.players[late].late->ms.load() == 0);
+    r.Play(false);
+    r.Unbroken({2, 3}, 2);
+    r.Play(true);
+    REQUIRE(WaitFor([&] { return r.Direct({2, 3}, -1) && r.players[1].hub->CanHandOver(); }, std::chrono::seconds(20)));
+    if (r.Leave(1) != CreatorHandOver::Done) {
+        FAIL("the next change did not go\n" << r.Dump());
+    }
+}
+
+TEST_CASE("Hub: frames with an invented pair number deliver nothing and disturb nobody (0.3.4)",
+          "[network][p2p][hub][rehost][early]") {
+    if (!HubAvailable() || !PairsAvailable()) {
+        SUCCEED("built without the room's pairs");
+        return;
+    }
+    FourPlayers r{0};
+    REQUIRE(r.network.ok);
+    r.Host(0);
+    for (const std::size_t i : {1, 2, 3}) {
+        r.Join(i, r.players[0].hub);
+    }
+    r.Play(true);
+    REQUIRE(WaitFor([&] { return r.Direct({1, 2, 3}, -1); }, std::chrono::seconds(20)));
+    std::set<std::array<std::uint8_t, 16>> senders;
+    {
+        std::lock_guard lock{r.players[1].late->mutex};
+        senders = r.players[1].late->senders;
+    }
+    REQUIRE(senders.size() >= 2); // the other guests at least, by the switch to their direct paths
+    for (const auto& from : senders) {
+        for (const std::uint8_t pair : {1, 2, 3}) {
+            for (std::uint64_t sequence = 1; sequence < 3000; ++sequence) {
+                std::vector<std::uint8_t> body(from.begin(), from.end());
+                body.insert(body.end(), {'E', 'D', 'M', 'T', 2, 1, 0, 0});
+                body.insert(body.end(), 16, pair);
+                for (int shift = 56; shift >= 0; shift -= 8) {
+                    body.push_back(static_cast<std::uint8_t>(sequence >> shift));
+                }
+                body.insert(body.end(), {0, 0, 0, 0, 0, 0, 0, 1});
+                body.resize(body.size() + 400, 0x5A);
+                r.players[1].engine->OnFrame(0x1b, body);
+            }
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    r.Play(false);
+    r.Unbroken({1, 2, 3}, 0);
+    r.Together({0, 1, 2, 3});
 }
 
 TEST_CASE("Hub: a room that was taken over closes at once while somebody in it has an older version (0.3.4)",

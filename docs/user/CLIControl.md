@@ -150,7 +150,7 @@ input profiles and hotkey bindings are available through their configuration UI.
 
 `shaders.status` lists the shader files of a game with their sizes and, for the game started last, how
 many Vulkan shaders came from the disk (`loaded`), had to be translated (`translated`), were given to
-the disk (`stored`) or were refused (`damaged`). `shaders.clear` needs a stopped game. `kind` is
+the disk (`stored`) or were refused (`damaged`). `shaders.clear` is refused until the last game is closed completely. `kind` is
 `translated` (Eden's translations), `driver` (the driver's pipelines), `vulkan` (both and the list of
 pipelines, the default, as the action in the game list) or `all` (the whole folder of the game).
 

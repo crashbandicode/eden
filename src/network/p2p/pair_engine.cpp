@@ -52,6 +52,7 @@ bool RelayStreamAvailable() {
 #include "network/p2p/creator_pairs.h"
 #ifdef EDEN_P2P_MEMBER_ADMISSION
 #include "network/p2p/admission_guest.h"
+#include "network/p2p/early_frames.h"
 #endif
 #include "network/p2p/os_random.h"
 #include "network/p2p/relay_peaks.h"
@@ -431,6 +432,7 @@ public:
         ClearCarrier(); // contract: a departure withdraws the nomination and ends what this member carries, at once
 #endif
         departing = true;
+        early.Clear();
         Trace("departure: leaving with the vote carried");
         return true;
 #else
@@ -653,6 +655,7 @@ public:
         grant.coordinator_generation = next_term;
         roster = {};
         roster_count = 0;
+        early.Clear(); // nothing of the old host's room is introduced any more
         // A returning member keeps its room address (the successor restores it): a carried pair's messages are
         // checked against the same two addresses until the successor's map replaces them.
         std::erase_if(addresses, [this](const auto& entry) {
@@ -739,6 +742,7 @@ public:
                 }
 #endif
                 OnControl(body);
+                OpenEarly(deliveries);
 #ifdef EDEN_P2P_ROOM_PLANNED_VERIFY
                 if (prepare_message && !planned_verified && !verifying_prepare) {
                     VerifyPrepare(lock);
@@ -750,7 +754,9 @@ public:
             } else if (type == RelayType && body.size() > 16) {
                 MemberId from{};
                 std::copy_n(body.begin(), 16, from.begin());
-                OnPairFrame(from, nullptr, body.subspan(16), deliveries);
+                if (!KeepEarly(from, body.subspan(16))) {
+                    OnPairFrame(from, nullptr, body.subspan(16), deliveries);
+                }
             }
         }
         Deliver(deliveries);
@@ -1478,8 +1484,8 @@ private:
         /// R1250 A: a pair with the room's creator (either end): candidates[0], the room connection's address, is
         /// the only address it probes or accepts (AllowPairDestination).
         bool creator_link = false;
+        std::array<std::uint8_t, 16> introduction_id{}; ///< The pair number that its frames carry.
 #ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
-        std::array<std::uint8_t, 16> introduction_id{};
         // Released with this introduction. Keep the actual source for the core's check after arming.
         std::optional<std::pair<Endpoint, std::array<std::uint8_t, EDEN_ROOM_M2_PROBE_BYTES>>> early_check;
 #endif
@@ -5145,12 +5151,21 @@ private:
             DropRelayRoutes("roster"); // its grant left with the old pool; a surviving pair is never re-routed by it
         }
 #endif
+        const auto before = roster;
         roster = opened;
         roster_count = 0;
         while (roster_count < 8 && !std::all_of(std::begin(roster.members[roster_count]),
                                                 std::end(roster.members[roster_count]),
                                                 [](std::uint8_t b) { return b == 0; })) {
             ++roster_count;
+        }
+        // Who is not in the roster yet may be in the next one, which is on its way.
+        for (const auto& member : before.members) {
+            MemberId id{};
+            std::copy(std::begin(member), std::end(member), id.begin());
+            if (!Listed(id)) {
+                early.Left(id);
+            }
         }
         // A member that left takes its address and its pair with it; the others keep theirs until the new map.
         std::erase_if(addresses, [this](const auto& entry) { return !Listed(entry.first); });
@@ -5269,9 +5284,7 @@ private:
         Pair pair;
         pair.handle = handle;
         pair.instance = ++pair_instances;
-#ifdef EDEN_P2P_ROOM_HANDOVER_CHECK
         std::copy(std::begin(info.pair), std::end(info.pair), pair.introduction_id.begin());
-#endif
         // The core wrote lifetime_ms = the introduction's until_ms - opened_ms: the RouteProof deadline it keeps.
         pair.proof_until_ms = opened_ms + info.lifetime_ms;
         std::copy(std::begin(info.candidates), std::end(info.candidates), pair.candidates.begin());
@@ -5824,6 +5837,34 @@ private:
 #endif
 
     /// A pair frame from the hub (direct == nullptr) or from the proved direct tuple.
+    bool KnowsPair(const MemberId& from, const MemberId& pair) const {
+        const auto it = pairs.find(from);
+        return it != pairs.end() && it->second.introduction_id == pair;
+    }
+
+    /// A game packet through the host on a pair it has yet to introduce to this member waits for the introduction,
+    /// which comes on the other ENet channel. Whether it does; what does not fit is dropped as ever.
+    bool KeepEarly(const MemberId& from, std::span<const std::uint8_t> frame) {
+        if (creator_role || failed || frame.size() > FrameMax) {
+            return false; // the creator has its end of a pair before the member does
+        }
+        const auto pair = EarlyFrames::PairOf(frame);
+        return pair && (!KnowsPair(from, *pair) || early.Holds(from, *pair)) && early.Keep(from, frame, SteadyMs());
+    }
+
+    /// Opens what waited for an introduction that is there now, in order, like fresh frames.
+    void OpenEarly(std::vector<std::vector<std::uint8_t>>& deliveries) {
+        std::size_t count = 0;
+        while (const auto next = early.Next(
+                   [this](const MemberId& from, const MemberId& pair) { return KnowsPair(from, pair); })) {
+            OnPairFrame(next->member, nullptr, next->bytes, deliveries);
+            ++count;
+        }
+        if (count != 0) {
+            Trace("pair: " + std::to_string(count) + " packets came before the introduction");
+        }
+    }
+
     void OnPairFrame(const MemberId& from, const Endpoint* direct, std::span<const std::uint8_t> frame,
                      std::vector<std::vector<std::uint8_t>>& deliveries) {
         const auto it = pairs.find(from);
@@ -6533,6 +6574,7 @@ private:
             }
             next_counts_ms = now + CountsEveryMs;
         }
+        early.Expire(now);
         OfferVoterKey();
 #ifdef EDEN_P2P_ROOM_PLANNED
         PlannedCurrent(now);
@@ -6921,6 +6963,7 @@ private:
     std::size_t roster_count = 0;
     std::map<MemberId, std::array<std::uint8_t, 4>> addresses; ///< From the latest map, members on the roster.
     std::map<MemberId, Pair> pairs;
+    EarlyFrames early; ///< What came through the host on a pair it has yet to introduce to this member.
 #ifdef EDEN_P2P_ROOM_RECOVERY
     std::shared_ptr<eden_room_m3b_recovery> recovery_owner; ///< One per physical room socket, across role changes.
     std::size_t recovery_cursor = 0;                        ///< Fair polling: the next pair to try first.

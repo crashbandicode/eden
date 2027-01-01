@@ -20,6 +20,7 @@ add_library(network_p2p STATIC
     dht_node.h
     direct_path.cpp
     direct_path.h
+    early_frames.h
     hand_over_swap.h
     hub.cpp
     hub.h

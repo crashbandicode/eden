@@ -37,6 +37,7 @@
 #include "network/standby_leg_enet.h"
 #include "network/tunnel_budget.h"
 #include "network/p2p/dht_node.h"
+#include "network/p2p/early_frames.h"
 #include "network/p2p/hand_over_swap.h"
 #include "network/p2p/hub.h"
 #ifdef EDEN_P2P_MEMBER_ADMISSION
@@ -5042,6 +5043,71 @@ TEST_CASE("Hub: the same four players change the host of a room by code four tim
     }
 }
 
+TEST_CASE("Early frames: one pair a member, in order, once, within the bounds (0.3.4)", "[network][p2p][early]") {
+    using Network::P2P::EarlyFrames;
+    const auto id = [](std::uint8_t n) { EarlyFrames::Id out{}; out.fill(n); return out; };
+    const auto frame = [](std::uint8_t pair, std::uint64_t sequence, std::size_t payload) {
+        std::vector<std::uint8_t> out{'E', 'D', 'M', 'T', 2, 1, 0, 0};
+        out.insert(out.end(), 16, pair);
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            out.push_back(static_cast<std::uint8_t>(sequence >> shift));
+        }
+        out.insert(out.end(), {0, 0, 0, 0, 0, 0, 0, 1});
+        out.resize(out.size() + payload, pair);
+        return out;
+    };
+    const auto any = [](const EarlyFrames::Id&, const EarlyFrames::Id&) { return true; };
+    const auto none = [](const EarlyFrames::Id&, const EarlyFrames::Id&) { return false; };
+
+    EarlyFrames early;
+    CHECK_FALSE(early.Keep(id(1), frame(7, 2, 100), 0)); // not from the middle
+    for (std::uint64_t n = 1; n <= 3; ++n) {
+        CHECK(early.Keep(id(1), frame(7, n, 100 + n), 0));
+    }
+    CHECK_FALSE(early.Keep(id(1), frame(7, 3, 103), 0)); // neither twice
+    CHECK_FALSE(early.Keep(id(1), frame(7, 5, 100), 0)); // nor after a gap
+    auto offer = frame(7, 4, 16);
+    offer[5] = 2;
+    CHECK_FALSE(early.Keep(id(1), offer, 0)); // only game packets
+    CHECK_FALSE(early.Next(none).has_value());
+    for (std::uint64_t n = 1; n <= 3; ++n) {
+        const auto next = early.Next(any);
+        REQUIRE(next.has_value());
+        const auto wanted = frame(7, n, 100 + n);
+        CHECK(next->member == id(1));
+        CHECK(std::equal(next->bytes.begin(), next->bytes.end(), wanted.begin(), wanted.end()));
+    }
+    CHECK_FALSE(early.Next(any).has_value());
+    CHECK(early.Empty());
+
+    // A newer introduction takes the place of the one before, from its first packet on.
+    CHECK(early.Keep(id(1), frame(7, 1, 100), 0));
+    CHECK_FALSE(early.Keep(id(1), frame(8, 2, 100), 0));
+    CHECK(early.Holds(id(1), id(7)));
+    CHECK(early.Keep(id(1), frame(8, 1, 100), 0));
+    CHECK_FALSE(early.Holds(id(1), id(7)));
+
+    // A flood stays within the bounds and takes no other member's place.
+    for (std::uint8_t member = 2; member != 0; ++member) {
+        for (std::uint64_t n = 1; n < 1000; ++n) {
+            (void)early.Keep(id(member), frame(member, n, member % 2 == 0 ? 100 : 1024), 0);
+        }
+    }
+    CHECK(early.Holds(id(1), id(8)));
+    CHECK(early.Waiting()[0] <= EarlyFrames::Frames * EarlyFrames::Members);
+    CHECK(early.Waiting()[1] <= EarlyFrames::RoomBytes);
+
+    // What a member that left sent goes, and what waits too long.
+    early.Left(id(1));
+    CHECK_FALSE(early.Holds(id(1), id(8)));
+    early.Clear();
+    CHECK(early.Keep(id(1), frame(7, 1, 100), 1000));
+    early.Expire(1000 + EarlyFrames::KeepMs);
+    CHECK_FALSE(early.Empty());
+    early.Expire(1001 + EarlyFrames::KeepMs);
+    CHECK(early.Empty());
+}
+
 TEST_CASE("Hub: what comes before the introduction of a new player is not lost (0.3.4)",
           "[network][p2p][hub][rehost][early]") {
     if (!HubAvailable() || !PairsAvailable()) {
@@ -5062,6 +5128,7 @@ TEST_CASE("Hub: what comes before the introduction of a new player is not lost (
     r.Join(3, r.players[0].hub);
     std::this_thread::sleep_for(std::chrono::seconds(3));
     CHECK(r.players[late].late->ms.load() == 0);
+    CHECK(r.players[late].log->Count("packets came before the introduction") != 0);
     r.Play(false);
     r.Unbroken({1, 2, 3}, 0);
 }
@@ -5101,6 +5168,7 @@ TEST_CASE("Hub: what comes before the new host's introductions is not lost, and 
     REQUIRE(r.Taker(stay) == 1);
     std::this_thread::sleep_for(std::chrono::seconds(3));
     CHECK(r.players[late].late->ms.load() == 0);
+    CHECK(r.players[late].log->Count("packets came before the introduction") != 0);
     r.Play(false);
     r.Unbroken({2, 3}, 2);
     r.Play(true);

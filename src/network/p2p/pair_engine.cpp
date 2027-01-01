@@ -1259,10 +1259,11 @@ public:
         return false;
     }
 
-    /// Whether `at` is a creator pair's room-connection address (that pair's only candidate).
+    /// Whether `at` is an address of a creator pair: its room connection's, or for a carried guest one of the creator's
+    /// room endpoints from its join's record (R6).
     bool HasOwnPairAt(const Endpoint& at) const {
         for (const auto& [id, pair] : pairs) {
-            if (pair.creator_link && FromAbi(pair.candidates[0]) == at) {
+            if (pair.creator_link && IsCandidate(pair, at)) {
                 return true;
             }
         }
@@ -1631,15 +1632,22 @@ private:
         return sink.relay && size != 0 &&
                sink.relay(std::span<const std::uint8_t, 16>{to}, std::span<const std::uint8_t>{frame, size});
     }
+    static bool IsCandidate(const Pair& pair, const Endpoint& to) {
+        return to.port != 0 && std::any_of(pair.candidates.begin(), pair.candidates.end(),
+                                           [&](const auto& candidate) { return FromAbi(candidate) == to; });
+    }
+    /// The second candidate is an address at home only between two guests. A carried guest's creator pair has the
+    /// creator's room endpoints there (R6): taken for an address at home, the second of them was never tried.
     static bool IsLocalHint(const Pair& pair, const Endpoint& to) {
-        return to.port != 0 && FromAbi(pair.candidates[1]) == to;
+        return !pair.creator_link && to.port != 0 && FromAbi(pair.candidates[1]) == to;
     }
 
     bool AllowPairDestination(const Pair& pair, const Endpoint& to, bool require_proof) const {
         if (pair.creator_link) {
             // R1250 A (contract 4.2): a pair with the creator uses only the room's established connection, the
-            // creator the seat's observed room address and the guest its room connection's remote address.
-            return to.port != 0 && FromAbi(pair.candidates[0]) == to;
+            // creator the seat's observed room address and the guest its room connection's remote address; a carried
+            // guest the creator's room endpoints from its join's record (R6). The other places are empty.
+            return IsCandidate(pair, to);
         }
         if (!IsLocalHint(pair, to)) {
             return true;
